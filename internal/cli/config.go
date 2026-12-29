@@ -274,9 +274,10 @@ func (f CommonFlags) Validate(m Mode) error {
 
 // capListFlag implements flag.Value for repeatable and/or comma-separated --cap flags.
 type capListFlag struct {
-	specs []string
-	caps  hostcap.HostCaps
-	set   bool
+	specs   []string
+	caps    hostcap.HostCaps
+	set     bool
+	lastErr error
 }
 
 func (c *capListFlag) String() string {
@@ -286,12 +287,50 @@ func (c *capListFlag) String() string {
 	return c.caps.String()
 }
 
+type errInvalidCapFlag struct {
+	err error
+}
+
+func (e errInvalidCapFlag) Error() string { return e.err.Error() }
+func (e errInvalidCapFlag) Unwrap() error { return e.err }
+
+func sanitizeCapSpecError(specs []string, err error) error {
+	var tokens []string
+	for _, spec := range specs {
+		if strings.TrimSpace(spec) == "" {
+			return fmt.Errorf("%w: empty capability specification (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
+		}
+		for _, part := range strings.Split(spec, ",") {
+			tokens = append(tokens, part)
+		}
+	}
+	for _, tok := range tokens {
+		trimmed := strings.TrimSpace(tok)
+		if trimmed == "" {
+			return fmt.Errorf("%w: empty capability name (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
+		}
+		switch trimmed {
+		case "none", "fs:read", "fs", "exec", "env":
+		default:
+			if strings.EqualFold(trimmed, "all") {
+				return fmt.Errorf("%w: \"all\" is not supported; list explicit capabilities (fs:read, fs, exec, env, or none)", hostcap.ErrInvalidHostCap)
+			}
+			return fmt.Errorf("%w: unknown capability (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
+		}
+	}
+	cleaned := strings.TrimPrefix(err.Error(), hostcap.ErrInvalidHostCap.Error()+": ")
+	return fmt.Errorf("%w: %s", hostcap.ErrInvalidHostCap, redactSecretErrorText(cleaned))
+}
+
 func (c *capListFlag) Set(raw string) error {
 	nextSpecs := append(slices.Clone(c.specs), raw)
 	parsed, err := hostcap.ParseSpecs(nextSpecs)
 	if err != nil {
-		return err
+		sanitized := errInvalidCapFlag{err: sanitizeCapSpecError(nextSpecs, err)}
+		c.lastErr = sanitized
+		return sanitized
 	}
+	c.lastErr = nil
 	c.specs = nextSpecs
 	c.caps = parsed
 	c.set = true
@@ -413,6 +452,23 @@ func parseFlagsWithLegacyPresetCheck(fs *flag.FlagSet, args []string, errOut io.
 		}
 		return errLegacyPresetFlag{msg: msg}
 	}
+	var capErr errInvalidCapFlag
+	if f := fs.Lookup("cap"); f != nil {
+		if cf, ok := f.Value.(*capListFlag); ok && cf != nil && cf.lastErr != nil {
+			errors.As(cf.lastErr, &capErr)
+		}
+	}
+	if capErr.err != nil {
+		msg := "--cap: " + capErr.Error()
+		if errOut != nil {
+			if cmdPrefix != "" {
+				fmt.Fprintf(errOut, "%s: %s\n", cmdPrefix, msg)
+			} else {
+				fmt.Fprintln(errOut, msg)
+			}
+		}
+		return capErr
+	}
 	if errOut != nil && buf.Len() > 0 {
 		_, _ = errOut.Write(buf.Bytes())
 	}
@@ -502,10 +558,14 @@ func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
 }
 
 func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
-	return a.applyWorkspaceConfigWithFallback(m, flags, a.workDir())
+	return a.applyWorkspaceConfigWithOptions(m, flags, a.workDir(), false)
 }
 
 func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallbackWD string) error {
+	return a.applyWorkspaceConfigWithOptions(m, flags, fallbackWD, false)
+}
+
+func (a *App) applyWorkspaceConfigWithOptions(m Mode, flags *CommonFlags, fallbackWD string, ignoreMissingExplicit bool) error {
 	cfgPath := ""
 	if m.usesModelConfig() {
 		cfgPath = strings.TrimSpace(flags.ConfigPath)
@@ -514,11 +574,12 @@ func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallb
 		}
 	}
 	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
-		ConfigPath:      cfgPath,
-		WorkDir:         flags.PrimaryWorkDir(""),
-		WorkDirs:        flags.EffectiveWorkDirs(""),
-		FallbackWorkDir: fallbackWD,
-		Getenv:          a.getenv,
+		ConfigPath:                  cfgPath,
+		WorkDir:                     flags.PrimaryWorkDir(""),
+		WorkDirs:                    flags.EffectiveWorkDirs(""),
+		FallbackWorkDir:             fallbackWD,
+		IgnoreMissingExplicitConfig: ignoreMissingExplicit,
+		Getenv:                      a.getenv,
 	})
 	if err != nil {
 		return err

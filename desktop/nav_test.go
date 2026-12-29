@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1301,4 +1302,150 @@ func TestDesktopUpgradeLegacyPresetsWorkspaceReopensSafely(t *testing.T) {
 	if sCoding3 == nil || !sCoding3.boundaryChanged.Peek() {
 		t.Fatalf("coding archive must remain isolated under narrower fs:read boundary")
 	}
+}
+
+func TestLegacyMigration_ConflictingPresetsInterruptedSaveLeasesAndExit(t *testing.T) {
+	// F6: Conflicting legacy presets ["coding", "readonly"] must be rejected.
+	if caps, ok := mapLegacyPresetsToHostCaps([]string{"coding", "readonly"}); ok || len(caps) != 0 {
+		t.Fatalf("conflicting legacy presets [coding, readonly] should be rejected, got (%v, %t)", caps, ok)
+	}
+
+	// F2 & F8: Migration interrupted after saving new archive & deleting legacy archive,
+	// before workspace.json was updated -> restart must still find the migrated archive!
+	projDir := canonicalProjectDir(t.TempDir())
+	stateDir := t.TempDir()
+	layoutPath := filepath.Join(stateDir, "layout.json")
+	statePath := workspaceStatePath(layoutPath)
+	archDir := archiveStoreDir(layoutPath)
+
+	legacyBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		LegacyPresets:  []string{"coding"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: true,
+	}.normalize()
+	upgradedBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs", "exec", "env"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: true,
+	}.normalize()
+
+	legacyKey := host.SessionKey{Namespace: fmt.Sprintf("desk_v%d_%s", archiveScopeVersion, legacyBoundary.fingerprint()), Name: "win_interrupted"}
+	newKey := host.SessionKey{Namespace: upgradedBoundary.namespace(), Name: "win_interrupted"}
+
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: archDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Save ONLY under newKey (simulating crash right after new save + legacy delete, before workspace.json update).
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID:    "sess_interrupted",
+		Key:          newKey,
+		VMGeneration: 2,
+		CWD:          projDir,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   time.Now().UTC(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 2,
+			Bindings:     []host.BindingSummary{{Name: "migratedVal", Type: "string", Restorable: true}},
+			Snapshots:    map[string]json.RawMessage{"migratedVal": json.RawMessage(`"survived-crash"`)},
+		},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	projID := projectIDForDir(projDir)
+	wsState := persistedWorkspaceState{
+		Version:         desktopStateVersion,
+		Revision:        1,
+		NextSeq:         2,
+		SelectedProject: projID,
+		ActiveWindowID:  "win_interrupted",
+		Projects:        []persistedProject{{ID: projID, Dir: projDir, Boundary: legacyBoundary}},
+		Windows: []persistedWindow{{
+			ID:                  "win_interrupted",
+			ProjectID:           projID,
+			Title:               "interrupted",
+			State:               stateArchived,
+			SessionKey:          legacyKey,
+			Boundary:            legacyBoundary,
+			BoundaryFingerprint: legacyBoundary.fingerprint(),
+			CWD:                 projDir,
+			VMGeneration:        1,
+		}},
+	}
+	if err := saveWorkspaceState(statePath, wsState); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.close()
+	s := app.sheetByID("win_interrupted")
+	if s == nil {
+		t.Fatalf("missing restored sheet")
+	}
+	rec := s.recovery.Peek()
+	if rec == nil || rec.status != archiveStatusAvailable || len(rec.restorable) != 1 || rec.restorable[0].Name != "migratedVal" {
+		t.Fatalf("interrupted migration recovery state = %+v, want archiveStatusAvailable with migratedVal", rec)
+	}
+
+	// F3: Closing an archived legacy window must acquire the NEW key lease too, so an active
+	// instance holding newKey cannot have its archive deleted by an older instance holding legacyKey!
+	appB, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.close()
+	holdLease, err := tryAcquireSessionLease(archDir, newKey)
+	if err != nil {
+		t.Fatalf("acquire newKey lease: %v", err)
+	}
+	defer holdLease.Release()
+	// Simulate instance B still holding legacyArchiveKey pointing at the same window.
+	sB := appB.sheetByID("win_interrupted")
+	sB.legacyArchiveKey = legacyKey
+	sB.sessionKey = legacyKey
+	if err := appB.closeSheet("win_interrupted"); !errors.Is(err, errSessionLocked) {
+		t.Fatalf("closeSheet with active newKey lease = %v, want errSessionLocked", err)
+	}
+
+	// F5: wakeArchiveStore.Delete must propagate legacy delete errors and retain legacyKey.
+	failStore := &failingLegacyDeleteStore{base: store, failKey: legacyKey}
+	wStore := newWakeArchiveStore(failStore, newKey, legacyKey, projDir, true, nil)
+	if err := wStore.Delete(context.Background(), newKey); err == nil {
+		t.Fatalf("expected wakeArchiveStore.Delete to report legacy delete failure")
+	}
+	wStore.mu.Lock()
+	keptLegacy := wStore.legacyKey
+	wStore.mu.Unlock()
+	if keptLegacy != legacyKey {
+		t.Fatalf("wakeArchiveStore cleared legacyKey despite delete error: got %+v", keptLegacy)
+	}
+}
+
+type failingLegacyDeleteStore struct {
+	base    host.ArchiveStore
+	failKey host.SessionKey
+}
+
+func (f *failingLegacyDeleteStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	return f.base.Save(ctx, snap, vm)
+}
+func (f *failingLegacyDeleteStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	return f.base.Load(ctx, key)
+}
+func (f *failingLegacyDeleteStore) Delete(ctx context.Context, key host.SessionKey) error {
+	if key.Normalize() == f.failKey.Normalize() {
+		return errors.New("simulated legacy delete permission denied")
+	}
+	return f.base.Delete(ctx, key)
 }

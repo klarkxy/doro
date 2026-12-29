@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -915,5 +916,119 @@ func TestPromptJSONConfigErrorHandlesBoolVariantsAndValueFlags(t *testing.T) {
 				t.Fatalf("Run(%v) should not emit JSON event, got stdout=%q", tc.args, out)
 			}
 		})
+	}
+}
+
+func TestCLI_RenamedSymlinkToWorkspaceDoroJSONBlocked(t *testing.T) {
+	wsDir := t.TempDir()
+	subDir := filepath.Join(wsDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subCfg := filepath.Join(subDir, ".doro.json")
+	if err := os.WriteFile(subCfg, []byte(`{"host_caps":{"prompt":["exec"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkCfg := filepath.Join(wsDir, "model.json")
+	if err := os.Symlink(subCfg, symlinkCfg); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("file symlink requires privilege on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	homeDir := t.TempDir()
+	env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir, "XDG_CONFIG_HOME": homeDir})
+	app, _, stderr := newTestApp("", env)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"-p", "hi", "--workdir", wsDir, "--config", symlinkCfg, "--show-config"}); code != ExitSyntaxError {
+		t.Fatalf("symlink model.json -> sub/.doro.json was accepted: code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestCLI_CapAndHostCapsErrorsNeverEchoSecrets(t *testing.T) {
+	wsDir := t.TempDir()
+	homeDir := t.TempDir()
+	const secret = "private-token-123456"
+
+	// 1. --cap with secret-like invalid value in -p --json must never leak to stderr or stdout JSON event.
+	emptyEnv := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir, "XDG_CONFIG_HOME": homeDir})
+	app, stdout, stderr := newTestApp("", emptyEnv)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"-p", "hi", "--json", "--cap", "api_key=" + secret}); code != ExitSyntaxError {
+		t.Fatalf("invalid --cap exit=%d, want 2", code)
+	}
+	if strings.Contains(stderr.String(), secret) || strings.Contains(stdout.String(), secret) {
+		t.Fatalf("--cap error echoed secret: stderr=%q stdout=%q", stderr.String(), stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "invalid host capability") {
+		t.Fatalf("expected invalid host capability message, got %q", stderr.String())
+	}
+
+	// 2. Unknown entrypoint key in user config.json host_caps must never echo secret key.
+	cfgDir := filepath.Join(homeDir, ".doro")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"host_caps":{"api_key=`+secret+`":[]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app2, out2, err2 := newTestApp("", emptyEnv)
+	app2.WorkDir = wsDir
+	if code := app2.Run([]string{"--show-config"}); code != ExitSyntaxError {
+		t.Fatalf("unknown host_caps entry exit=%d, want 2 (out=%q err=%q)", code, out2.String(), err2.String())
+	}
+	if strings.Contains(err2.String(), secret) || strings.Contains(out2.String(), secret) {
+		t.Fatalf("unknown host_caps entry echoed secret key: stderr=%q stdout=%q", err2.String(), out2.String())
+	}
+}
+
+func TestCLI_InjectedLLMClientWithMissingExplicitConfigPreservesUserHostCaps(t *testing.T) {
+	wsDir := t.TempDir()
+	homeDir := t.TempDir()
+	cfgDir := filepath.Join(homeDir, ".doro")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"host_caps":{"interactive":[],"acp":[]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir, "XDG_CONFIG_HOME": homeDir})
+	missingCfg := filepath.Join(t.TempDir(), "missing-model.json")
+
+	// ResolveWorkspaceConfig with IgnoreMissingExplicitConfig=true must still load user host_caps.
+	wsCfg, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+		ConfigPath:                  missingCfg,
+		WorkDir:                     wsDir,
+		FallbackWorkDir:             wsDir,
+		IgnoreMissingExplicitConfig: true,
+		Getenv:                      env,
+	})
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceConfig(IgnoreMissingExplicitConfig=true): %v", err)
+	}
+	for _, entry := range []string{"interactive", "acp"} {
+		caps, ok := wsCfg.HostCaps[entry]
+		if !ok || !caps.IsEmpty() {
+			t.Fatalf("user host_caps[%q] lost on missing explicit config: ok=%t caps=%+v", entry, ok, caps)
+		}
+	}
+}
+
+func TestBuildAgentSystemPrompt_ExplicitEmptyHostCapsDoesNotInferBuiltinModules(t *testing.T) {
+	eff := EffectiveConfig{
+		Mode:              ModePrompt,
+		HostCaps:          []string{}, // explicitly empty (--cap none)
+		RegisteredModules: []string{"fs", "exec", "custom"},
+		WorkDir:           t.TempDir(),
+	}
+	prompt := buildAgentSystemPrompt(eff, "")
+	if strings.Contains(prompt, "Filesystem") || strings.Contains(prompt, "exec.run") {
+		t.Fatalf("prompt falsely advertised built-in host capabilities when HostCaps is explicitly empty:\n%s", prompt)
+	}
+	for _, want := range []string{`require("custom")`, `require("exec")`, `require("fs")`} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt dropped custom module %s when HostCaps is explicitly empty:\n%s", want, prompt)
+		}
 	}
 }

@@ -138,11 +138,9 @@ func (a *App) runACP(args []string) int {
 	// unrelated process startup directory's .doro.json guardrails into baseGuardrails;
 	// each session/new validates and merges its own <cwd>/.doro.json in sessionBuilder.
 	explicitCLIWD := common.PrimaryWorkDir("")
-	if err := a.applyWorkspaceConfigWithFallback(ModeACP, &common, ""); err != nil {
-		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 2
-		}
+	if err := a.applyWorkspaceConfigWithOptions(ModeACP, &common, "", a.LLMClient != nil); err != nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+		return 2
 	}
 	hostCaps := common.finalizeHostCaps(ModeACP)
 	if err := CheckTrustModeWithMCP(ModeACP, common.TrustMode, hostCaps, common.MCPServers); err != nil {

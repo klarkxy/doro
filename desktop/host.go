@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -208,7 +209,9 @@ func (w *wakeArchiveStore) Save(ctx context.Context, snap host.PersistedSession,
 	w.mu.Unlock()
 	rec, err := w.base.Save(ctx, snap, vm)
 	if err == nil && legacyKey.Name != "" && legacyKey != snap.Key.Normalize() {
-		_ = w.base.Delete(ctx, legacyKey)
+		if legacyDelErr := w.base.Delete(ctx, legacyKey); legacyDelErr != nil {
+			return rec, fmt.Errorf("清理旧版归档失败：%w", legacyDelErr)
+		}
 		w.mu.Lock()
 		w.legacyKey = host.SessionKey{}
 		w.mu.Unlock()
@@ -264,7 +267,10 @@ func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) erro
 	legacyKey := w.legacyKey
 	w.mu.Unlock()
 	if legacyKey.Name != "" && normKey == targetKey && legacyKey != targetKey {
-		_ = w.base.Delete(ctx, legacyKey)
+		legacyErr := w.base.Delete(ctx, legacyKey)
+		if legacyErr != nil {
+			return errors.Join(err, legacyErr)
+		}
 		w.mu.Lock()
 		w.legacyKey = host.SessionKey{}
 		w.mu.Unlock()

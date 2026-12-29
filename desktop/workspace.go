@@ -194,7 +194,13 @@ func (a *workspace) probeProjectBoundary(dir string) (capabilityBoundary, bool) 
 
 func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilityBoundary) {
 	a.restoringState = true
-	defer func() { a.restoringState = false }()
+	migratedAny := false
+	defer func() {
+		a.restoringState = false
+		if migratedAny {
+			a.persistState()
+		}
+	}()
 
 	var initialProj *projectRecord
 	if initialDir != "" {
@@ -328,10 +334,21 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 				(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != pwBoundary.fingerprint())
 			archiveLookupKey = expectedKey
 		}
+		var migratedOnDisk bool
 		if st == stateArchived && a.archiveStore != nil && !identityCorrupt &&
 			pwBoundary.fingerprint() == proj.Boundary.normalize().fingerprint() {
 			// Only load persisted archive details when identity & capability boundary match.
-			if loaded, loadErr := a.archiveStore.Load(context.Background(), archiveLookupKey); loadErr == nil && loaded != nil {
+			// Use the exact same precedence as wakeArchiveStore.Load: prefer the migrated
+			// new key first, falling back to the verified legacy key if absent.
+			newKey := host.SessionKey{Namespace: pwBoundary.namespace(), Name: pw.ID}
+			if loaded, migrated, loadErr := a.loadCompatibleArchive(newKey, legacyArchiveKey); loadErr == nil && loaded != nil {
+				migratedOnDisk = migrated
+				if migrated {
+					legacyArchiveKey = host.SessionKey{}
+					legacyPresets = nil
+					archiveLookupKey = newKey
+					pw.SessionKey = newKey
+				}
 				pw.Bindings = loaded.Archive.Bindings
 				pw.FilteredEnvKeys = loaded.Archive.FilteredEnvKeys
 				loadedHistory = loaded.History
@@ -363,6 +380,10 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		s.legacyArchiveKey = legacyArchiveKey
 		s.legacyPresets = legacyPresets
 		s.identityCorrupt = identityCorrupt
+		if migratedOnDisk {
+			a.ownedWindows[s.id] = true
+			migratedAny = true
+		}
 		if pw.CWD != "" {
 			s.cwd.Set(pw.CWD)
 		}
@@ -699,6 +720,44 @@ func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []ho
 	return out
 }
 
+func (a *workspace) loadCompatibleArchive(newKey, legacyKey host.SessionKey) (persisted *host.PersistedSession, migratedOnDisk bool, err error) {
+	if a.archiveStore == nil {
+		return nil, false, nil
+	}
+	normNew := newKey.Normalize()
+	normLegacy := legacyKey.Normalize()
+	persisted, err = a.archiveStore.Load(context.Background(), normNew)
+	if err != nil {
+		return nil, false, err
+	}
+	if persisted != nil {
+		return persisted, normLegacy.Name != "" && normLegacy != normNew, nil
+	}
+	if normLegacy.Name != "" && normLegacy != normNew {
+		persisted, err = a.archiveStore.Load(context.Background(), normLegacy)
+		return persisted, false, err
+	}
+	return nil, false, nil
+}
+
+func (s *sheet) matchesExpectedIdentity(curBoundary capabilityBoundary) bool {
+	if s.identityCorrupt {
+		return false
+	}
+	if s.sessionKey.Name == "" {
+		return true
+	}
+	norm := s.sessionKey.Normalize()
+	newKey := host.SessionKey{Namespace: curBoundary.normalize().namespace(), Name: s.id}
+	if norm == newKey {
+		return true
+	}
+	if s.legacyArchiveKey.Name != "" && norm == s.legacyArchiveKey.Normalize() {
+		return true
+	}
+	return false
+}
+
 func (s *sheet) expectedArchiveKey() host.SessionKey {
 	if s.legacyArchiveKey.Name != "" {
 		return s.legacyArchiveKey.Normalize()
@@ -770,8 +829,10 @@ func (s *sheet) closeAndPurge() error {
 	s.backend = nil
 	s.mgr = nil
 	s.ctrl = nil
-	s.legacyArchiveKey = host.SessionKey{}
-	s.legacyPresets = nil
+	if err == nil {
+		s.legacyArchiveKey = host.SessionKey{}
+		s.legacyPresets = nil
+	}
 	s.releaseLease()
 	return err
 }
@@ -1368,17 +1429,21 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		// Events posted by the worker were consumed before finish. Purge any
 		// prior archive and close the host session asynchronously without
 		// mutating sheet pointers off the UI thread.
-		closeHook, release, lease := s.closeHook, s.release, s.sessionLease
+		closeHook, release, lease, legacyLease := s.closeHook, s.release, s.sessionLease, s.legacySessionLease
 		s.closeHook = nil
 		s.archiveHook = nil
 		s.sessionLease = nil
+		s.legacySessionLease = nil
+		s.legacyArchiveKey = host.SessionKey{}
+		s.legacyPresets = nil
 		go func() {
 			if closeHook != nil {
-				closeHook()
+				_ = closeHook()
 			} else if release != nil {
 				release()
 			}
 			lease.Release()
+			legacyLease.Release()
 		}()
 	case out.SessionClosed:
 		s.append("note", "中断", "执行环境已关闭，下一次提交会创建新环境。")

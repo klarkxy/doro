@@ -498,10 +498,8 @@ func (a *App) runAgent(args []string) int {
 	// entry defaults and model config so CLI override + normalization + trust checks
 	// follow the exact unified order.
 	explicitCLIWD := common.PrimaryWorkDir("")
-	if err := a.applyWorkspaceConfig(m, &common); err != nil {
-		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
-			return failConfig("%v", err)
-		}
+	if err := a.applyWorkspaceConfigWithOptions(m, &common, a.workDir(), a.LLMClient != nil); err != nil {
+		return failConfig("%v", err)
 	}
 	resolvedCaps := common.finalizeHostCaps(m)
 	effectiveWD := common.PrimaryWorkDir(a.workDir())

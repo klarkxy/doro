@@ -595,10 +595,11 @@ type WorkspaceConfigOptions struct {
 	// WorkDir is an explicit CLI/caller workspace directory. When empty, user-level
 	// config workdirs[0] (if configured) takes precedence over FallbackWorkDir
 	// before locating <PrimaryWorkDir>/.doro.json.
-	WorkDir         string
-	WorkDirs        []string
-	FallbackWorkDir string
-	Getenv          func(string) string
+	WorkDir                     string
+	WorkDirs                    []string
+	FallbackWorkDir             string
+	IgnoreMissingExplicitConfig bool
+	Getenv                      func(string) string
 }
 
 // ModelConfigOptions configures aligned model configuration resolution across
@@ -803,9 +804,12 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 		wsCheckDirs := collectWorkspaceCheckDirs(effectiveWD, opts.WorkDirs, wsCfg.WorkDirs, fallbackWD)
 		loaded, err := loadConfigFile(explicitPath, isWorkspaceConfigPathAny(explicitPath, wsCheckDirs), false, defaultPath, homeDir)
 		if err != nil {
-			return WorkspaceConfig{}, err
+			if !opts.IgnoreMissingExplicitConfig || !errors.Is(err, os.ErrNotExist) {
+				return WorkspaceConfig{}, err
+			}
+		} else {
+			mergeWorkspaceConfig(&wsCfg, loaded.workspace)
 		}
-		mergeWorkspaceConfig(&wsCfg, loaded.workspace)
 	}
 
 	// Determine effective primary workspace before checking <PrimaryWorkDir>/.doro.json:
@@ -1032,11 +1036,12 @@ func collectWorkspaceCheckDirs(primary string, extra1, extra2 []string, fallback
 }
 
 // isWorkspaceConfigPath reports whether path actually refers to <workDir>/.doro.json
-// (or a .doro.json located inside workDir) rather than a user-level file outside
-// the workspace that happens to share the filename (such as ~/.doro.json).
+// (or a .doro.json located inside workDir, including via a differently named symlink)
+// rather than a user-level file outside the workspace that happens to share the
+// filename (such as ~/.doro.json).
 func isWorkspaceConfigPath(path, workDir string) bool {
 	trimmed := strings.TrimSpace(path)
-	if !strings.EqualFold(filepath.Base(trimmed), ".doro.json") {
+	if trimmed == "" {
 		return false
 	}
 	wd := strings.TrimSpace(workDir)
@@ -1052,22 +1057,39 @@ func isWorkspaceConfigPath(path, workDir string) bool {
 	if normWD == "" {
 		return false
 	}
-	if isPathWithinDir(normWD, canonicalizePathForCompare(trimmed)) {
-		return true
-	}
-	// Resolve symlinks on the parent directory while preserving the leaf filename
-	// (and also check lexical absolute paths) so a symlink inside the workspace
-	// pointing outside (e.g. <workdir>/sub/.doro.json -> /tmp/evil.json) is still
-	// classified as a workspace config rather than a user-level config.
-	if absPath, err := filepath.Abs(trimmed); err == nil {
-		parentNorm := canonicalizePathForCompare(filepath.Dir(absPath))
-		if parentNorm != "" && isPathWithinDir(normWD, filepath.Join(parentNorm, filepath.Base(absPath))) {
+	checkCandidate := func(cand string) bool {
+		if !strings.EqualFold(filepath.Base(cand), ".doro.json") {
+			return false
+		}
+		if isPathWithinDir(normWD, canonicalizePathForCompare(cand)) {
 			return true
 		}
-		if absWD, wdErr := filepath.Abs(wd); wdErr == nil {
-			if isPathWithinDir(normalizeLexicalForCompare(absWD), normalizeLexicalForCompare(absPath)) {
+		// Resolve symlinks on the parent directory while preserving the leaf filename
+		// (and also check lexical absolute paths) so a symlink inside the workspace
+		// pointing outside (e.g. <workdir>/sub/.doro.json -> /tmp/evil.json) is still
+		// classified as a workspace config rather than a user-level config.
+		if absPath, err := filepath.Abs(cand); err == nil {
+			parentNorm := canonicalizePathForCompare(filepath.Dir(absPath))
+			if parentNorm != "" && isPathWithinDir(normWD, filepath.Join(parentNorm, filepath.Base(absPath))) {
 				return true
 			}
+			if absWD, wdErr := filepath.Abs(wd); wdErr == nil {
+				if isPathWithinDir(normalizeLexicalForCompare(absWD), normalizeLexicalForCompare(absPath)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if checkCandidate(trimmed) {
+		return true
+	}
+	// Also follow symlinks on the explicit path so a differently named symlink
+	// (e.g. /repo/model.json -> /repo/sub/.doro.json) cannot bypass workspace
+	// security validation.
+	if evalPath, err := filepath.EvalSymlinks(trimmed); err == nil && evalPath != "" && evalPath != trimmed {
+		if checkCandidate(evalPath) {
+			return true
 		}
 	}
 	return false
@@ -1707,7 +1729,7 @@ func parseUserHostCapsJSON(raw json.RawMessage, path string) (map[string]hostcap
 		case "mcp":
 			return nil, fmt.Errorf("parse config %q: host_caps[%q] is not allowed in user config (doro mcp only accepts explicit --cap or doro mcp --config \"host_caps\")", path, entry)
 		default:
-			return nil, fmt.Errorf("parse config %q: unknown host_caps entry %q (valid entries: interactive, repl, run, prompt, acp)", path, entry)
+			return nil, fmt.Errorf("parse config %q: unknown host_caps entry (valid entries: interactive, repl, run, prompt, acp)", path)
 		}
 
 		val := bytes.TrimSpace(rawMap[entry])

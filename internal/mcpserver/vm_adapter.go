@@ -135,7 +135,17 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}
 	isNamed := !cfg.Spec.Ephemeral && cfg.HostMgr != nil
 	if isNamed {
-		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExports(cfg.ModeOpts.InputLimits)
+		hostCaps := cfg.HostCaps.Normalize().Names()
+		if hostCaps == nil {
+			hostCaps = []string{}
+		}
+		modules := []string{}
+		if cfg.BaseRegistry != nil {
+			if native := cfg.BaseRegistry.ListNative(); len(native) > 0 {
+				modules = slices.Clone(native)
+			}
+		}
+		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExportsWithCapabilities(cfg.ModeOpts.InputLimits, hostCaps, modules)
 	}
 
 	opts := cfg.ModeOpts

@@ -421,8 +421,8 @@ func TestVerify_S02(t *testing.T) {
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
 		Env:          evidence.EnvSnapshot{Entry: "cli"},
-		Expected:     "Explicit --preset coding/readonly mount exact modules; coding+readonly conflicts exit 2; --modules-dir mounts virtual CJS; --mcp-server mounts downstream tools, refuses --trust-mode=false, and redacts query tokens.",
-		Actual:       "coding, readonly (with --trust-mode=false), coding+readonly conflicts, --modules-dir CJS, and local HTTP --mcp-server verified.",
+		Expected:     "Explicit --cap fs,exec and --cap fs:read mount exact modules; invalid --cap combinations (none with other caps, unsupported all) exit 2; --modules-dir mounts virtual CJS; --mcp-server mounts downstream tools, refuses --trust-mode=false, and redacts query tokens.",
+		Actual:       "--cap fs,exec, --cap fs:read (with --trust-mode=false), invalid --cap rejections (none+cap, all), --modules-dir CJS, and local HTTP --mcp-server verified.",
 		SideEffects:  []string{secNotSandboxNote},
 		ReproCommand: "go test -race -count=1 ./verify -run TestVerify_S02",
 	})
@@ -728,9 +728,9 @@ func TestVerify_S04(t *testing.T) {
 	// Relative and symlink/junction escapes must never leak the resolved host parent path.
 	slashParent := filepath.ToSlash(parent)
 	for _, tc := range []struct {
-		name         string
-		code         string
-		inputs       map[string]any
+		name          string
+		code          string
+		inputs        map[string]any
 		callerGaveAbs bool
 	}{
 		{"rel_escape", `await fs.read("../outside/out.txt")`, nil, false},

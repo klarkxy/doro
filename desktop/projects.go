@@ -71,6 +71,9 @@ func mapLegacyPresetsToHostCaps(presets []string) ([]string, bool) {
 			return nil, false
 		}
 	}
+	if hasCoding && hasReadOnly {
+		return nil, false
+	}
 	if hasCoding {
 		return normalizeUniqueList([]string{"fs", "exec", "env"}), true
 	}
@@ -659,7 +662,7 @@ func (a *workspace) updateProjectBoundary(projectID string, boundary capabilityB
 	}
 	p.Boundary = boundary.normalize()
 	for _, s := range a.sheets.Peek() {
-		if s.projectID == projectID && s.state.Peek() == stateArchived {
+		if s.projectID == projectID && s.state.Peek() == stateArchived && !s.reopening {
 			a.refreshArchiveBoundary(s, p.Boundary)
 		}
 	}
@@ -669,8 +672,7 @@ func (a *workspace) updateProjectBoundary(projectID string, boundary capabilityB
 func (a *workspace) refreshArchiveBoundary(s *sheet, currentBoundary capabilityBoundary) {
 	prevBoundary := s.boundary.normalize()
 	curBoundary := currentBoundary.normalize()
-	expectedKey := s.expectedArchiveKey()
-	identityMismatch := s.identityCorrupt || (s.sessionKey.Name != "" && s.sessionKey.Normalize() != expectedKey)
+	identityMismatch := !s.matchesExpectedIdentity(curBoundary)
 	prevFP := prevBoundary.fingerprint()
 	curFP := curBoundary.fingerprint()
 	if prevFP != curFP || identityMismatch {

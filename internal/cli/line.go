@@ -26,21 +26,21 @@ const (
 )
 
 type agentRunOptions struct {
-	Mode           Mode
-	Prompt         string
-	JSON           bool
-	OutputPath     string
-	OutputSchema   *llm.OutputSchema
-	Confirm        bool
-	HistoryPath    string
-	SystemPrompt   ResolvedSystemPrompt
-	SystemExtra    string
-	MaxSteps       int
-	MaxToolCalls   int
-	MaxDuration    time.Duration
-	MaxTotalTokens int64
-	ToolTimeout    time.Duration
-	ModelConfig    ModelConfig
+	Mode             Mode
+	Prompt           string
+	JSON             bool
+	OutputPath       string
+	OutputSchema     *llm.OutputSchema
+	Confirm          bool
+	HistoryPath      string
+	SystemPrompt     ResolvedSystemPrompt
+	SystemExtra      string
+	MaxSteps         int
+	MaxToolCalls     int
+	MaxDuration      time.Duration
+	MaxTotalTokens   int64
+	ToolTimeout      time.Duration
+	ModelConfig      ModelConfig
 	Effective        EffectiveConfig
 	ModeOptions      mode.Options
 	BootstrapScripts []string
@@ -636,10 +636,14 @@ func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedS
 }
 
 func inferHostCapsForPrompt(eff EffectiveConfig) hostcap.HostCaps {
-	if len(eff.HostCaps) > 0 {
+	if eff.HostCaps != nil {
+		if len(eff.HostCaps) == 0 {
+			return hostcap.None()
+		}
 		if caps, err := hostcap.ParseList(eff.HostCaps); err == nil {
 			return caps
 		}
+		return hostcap.None()
 	}
 	if len(eff.RegisteredModules) > 0 {
 		hasFS := slices.Contains(eff.RegisteredModules, "fs")

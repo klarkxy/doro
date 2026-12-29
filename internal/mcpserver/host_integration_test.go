@@ -129,6 +129,49 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 			}
 		}
 	}
+
+	// F13: Named MCP sessions must return normalized host_caps and modules in session.status().
+	wsDir := t.TempDir()
+	buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
+		WorkDirs:  []string{wsDir},
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer buildRes.Close()
+	capSrv, err := New(Config{
+		TrustMode:        true,
+		HostCaps:         hostcap.FullLocal(),
+		WorkDirs:         []string{wsDir},
+		Modules:          buildRes.Registry,
+		BootstrapScripts: buildRes.BootstrapScripts,
+	})
+	if err != nil {
+		t.Fatalf("New capSrv: %v", err)
+	}
+	csCap, _, cleanupCap := connectTestClient(t, capSrv)
+	defer cleanupCap()
+	callRes, err := csCap.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "status-caps",
+			"code":    `const s = await session.status(); ({ host_caps: s.host_caps, modules: s.modules })`,
+		},
+	})
+	if err != nil || callRes.IsError {
+		t.Fatalf("session.status() call failed: res=%+v err=%v", callRes, err)
+	}
+	statusOut := decodeRunCodeOutput(t, callRes)
+	m, ok := statusOut.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected object result, got %#v", statusOut.Result)
+	}
+	gotCaps := fmt.Sprint(m["host_caps"])
+	gotMods := fmt.Sprint(m["modules"])
+	if gotCaps != "[fs exec env]" || gotMods != "[exec fs workspace]" {
+		t.Fatalf("MCP session.status() host_caps=%s modules=%s, want [fs exec env] / [exec fs workspace]", gotCaps, gotMods)
+	}
 }
 
 func TestServer_24ConcurrentSwarmSessionsAndNewAllocation(t *testing.T) {

@@ -72,6 +72,17 @@ func (m *moduleLoader) catalogModule(name string) (modules.ModuleInfo, *modules.
 	return info, mod, ok
 }
 
+// VisibleCapabilityID validates public identity without loading a module,
+// enumerating its exports or invoking a dynamic discovery callback.
+func VisibleCapabilityID(module string, op modules.Operation, redact func(string) string) (string, bool) {
+	if module != "" && !VisibleModuleName(module, redact) {
+		return "", false
+	}
+	c := catalogIndex{bounded: true, redact: redact}
+	item, ok := c.identify(module, op)
+	return item.ID, ok
+}
+
 // VisibleModuleID checks only the public identity. Listing and resolving
 // must not invoke a redactor on summaries, enumerate exports or load sources.
 func VisibleModuleID(info modules.ModuleInfo, redact func(string) string) (string, bool) {

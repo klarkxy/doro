@@ -996,7 +996,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	// EXCEPT when a post-turn session.reset() or session.close() was scheduled
 	// (which blocks subsequent run_code steps and destroys the VM at root turn end).
 	pendingAct := r.win.pendingActionForSession(sess)
-	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && res.TurnSeq > 0 && pendingAct == ""
+	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && hasNumberedResult(res) && pendingAct == ""
 
 	var toolErr *agent.ToolError
 	if res.Error != nil {
@@ -1041,7 +1041,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	if toolErr != nil {
 		turn.ErrorMessage = toolErr.Message
 	}
-	seq = r.win.record.Append(turn)
+	seq = r.win.record.appendVM(sess.ID(), turn)
 
 	r.mu.Lock()
 	if r.callTurnSeq == nil {
@@ -1059,6 +1059,9 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	r.mu.Unlock()
 
 	turnIndex := res.TurnSeq
+	if res.HasResult && !res.IsUndefined && !valueBound {
+		turnIndex = 0
+	}
 	vmGen := r.win.currentVMGeneration()
 	sessClosed := res.SessionClosed || sess.Closed()
 	sessRebuilt := false

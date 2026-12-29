@@ -20,6 +20,7 @@ type (
 	MisuseHint            = engine.MisuseHint
 	SnapshotOptions       = engine.SnapshotOptions
 	BindingSnapshot       = engine.BindingSnapshot
+	LiveSnapshot          = engine.LiveSnapshot
 )
 
 // InspectBindings performs a strictly read-only, bounded inspection of top-level user
@@ -30,8 +31,29 @@ type (
 // while a foreground turn or floor borrow is active (including from a synchronous HostFunc)
 // returns ErrBusy rather than inspecting mid-turn state or deadlocking the event loop.
 func (s *Session) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, error) {
+	var items []BindingSnapshot
+	err := s.inspect(func() (err error) {
+		items, err = s.rt.InspectBindings(opts)
+		return err
+	})
+	return items, err
+}
+
+// InspectLive captures detached, currently bound slots and reference metadata.
+// A deadline cancels a queued read even if a timer is occupying the event loop.
+// Like InspectBindings, this returns raw host data. Redact it before display.
+func (s *Session) InspectLive(ctx context.Context, opts SnapshotOptions) (LiveSnapshot, error) {
+	var out LiveSnapshot
+	err := s.inspect(func() (err error) {
+		out, err = s.rt.InspectLive(ctx, opts)
+		return err
+	})
+	return out, err
+}
+
+func (s *Session) inspect(read func() error) error {
 	if s.rt.OnLoopGoroutine() {
-		return nil, &Error{
+		return &Error{
 			Status:  StatusBusy,
 			Message: "cannot inspect bindings from the event loop goroutine",
 		}
@@ -39,11 +61,11 @@ func (s *Session) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, ErrClosed
+		return ErrClosed
 	}
 	if len(s.floor) > 0 || s.maintActive {
 		s.mu.Unlock()
-		return nil, &Error{
+		return &Error{
 			Status:  StatusBusy,
 			Message: "cannot inspect bindings while session is busy",
 		}
@@ -56,20 +78,19 @@ func (s *Session) InspectBindings(opts SnapshotOptions) ([]BindingSnapshot, erro
 		s.mu.Unlock()
 	}()
 
-	items, err := s.rt.InspectBindings(opts)
-	if err != nil {
+	if err := read(); err != nil {
 		if errors.Is(err, engine.ErrRuntimeClosed) || s.Closed() {
-			return nil, ErrClosed
+			return ErrClosed
 		}
 		if errors.Is(err, engine.ErrLoopReentrant) {
-			return nil, &Error{
+			return &Error{
 				Status:  StatusBusy,
 				Message: "cannot inspect bindings from the event loop goroutine",
 			}
 		}
-		return nil, err
+		return err
 	}
-	return items, nil
+	return nil
 }
 
 // RestoreBinding restores a JSON-serialized top-level binding directly into this Session's

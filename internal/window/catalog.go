@@ -10,8 +10,10 @@ import (
 // public candidates once per VM off the JS loop so session.status() cannot
 // accidentally enumerate private natives or rescan a package directory.
 type windowCatalog struct {
-	entries []mode.ModuleInfo
-	native  []string
+	entries  []mode.ModuleInfo
+	registry mode.ModuleRegistry
+	redact   func(string) string
+	native   []string
 }
 
 func newWindowCatalog(opts mode.Options) windowCatalog {
@@ -19,7 +21,7 @@ func newWindowCatalog(opts mode.Options) windowCatalog {
 		return info.Name == internalWindowModuleName || info.Name == internalWindowDoroModuleName ||
 			!mode.VisibleModuleName(info.Name, opts.Redact)
 	})
-	catalog := windowCatalog{entries: entries}
+	catalog := windowCatalog{entries: entries, registry: opts.Modules, redact: opts.Redact}
 	for _, info := range entries {
 		if info.Kind != "native" {
 			continue

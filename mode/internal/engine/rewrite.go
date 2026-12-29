@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moejs"
@@ -88,7 +87,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	parsed, err := syntax.ParseScript(filename, wrapped, syntax.Options{})
 	if err != nil {
 		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
-		if turnLooksLikeESM(userCode) {
+		if looksLikeESM(userCode) {
 			ev.Message += turnESMHint
 		}
 		return nil, ev
@@ -145,7 +144,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
 	if err != nil {
 		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
-		if turnLooksLikeESM(userCode) {
+		if looksLikeESM(userCode) {
 			ev.Message += turnESMHint
 		}
 		return nil, ev
@@ -184,7 +183,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	compiled, err := compiler.CompileScript(rewrittenParsed)
 	if err != nil {
 		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
-		if turnLooksLikeESM(userCode) {
+		if looksLikeESM(userCode) {
 			ev.Message += turnESMHint
 		}
 		return nil, ev
@@ -688,128 +687,163 @@ func (rw *turnRewriter) collectFuncBodyEdits(fn *syntax.Function, edits *[]textE
 	}
 }
 
-func (rw *turnRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) {
+type astEditHooks interface {
+	collectClassMemberBodyEdits(body syntax.Stmt, edits *[]textEdit)
+	collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]textEdit)
+	collectFunctionEdits(fn *syntax.Function, edits *[]textEdit)
+	collectCallExprEdits(call *syntax.CallExpr, edits *[]textEdit)
+}
+
+func walkClassEdits(h astEditHooks, cls *syntax.Class, edits *[]textEdit) {
 	if cls == nil {
 		return
 	}
 	if cls.Super != nil {
-		rw.collectExprEdits(cls.Super, edits)
+		walkExprEdits(h, cls.Super, edits)
 	}
 	for _, m := range cls.Members {
 		if m.Computed && m.Key != nil {
-			rw.collectExprEdits(m.Key, edits)
+			walkExprEdits(h, m.Key, edits)
 		}
 		if m.Value != nil {
-			rw.collectExprEdits(m.Value, edits)
+			walkExprEdits(h, m.Value, edits)
 		}
 		if m.Body != nil {
-			rw.collectStmtEdits(m.Body, true, edits)
+			h.collectClassMemberBodyEdits(m.Body, edits)
 		}
 	}
 }
 
-func (rw *turnRewriter) collectPatternEdits(pat syntax.Pattern, edits *[]textEdit) {
+func walkPatternEdits(h astEditHooks, pat syntax.Pattern, edits *[]textEdit) {
 	if pat == nil {
 		return
 	}
 	switch p := pat.(type) {
 	case *syntax.Ident:
 	case *syntax.MemberExpr:
-		rw.collectExprEdits(p, edits)
+		walkExprEdits(h, p, edits)
 	case *syntax.ArrayPattern:
 		for _, el := range p.Elems {
-			rw.collectPatternEdits(el, edits)
+			walkPatternEdits(h, el, edits)
 		}
-		rw.collectPatternEdits(p.Rest, edits)
+		walkPatternEdits(h, p.Rest, edits)
 	case *syntax.ObjectPattern:
 		for _, prop := range p.Props {
 			if prop.Computed {
-				rw.collectExprEdits(prop.Key, edits)
+				walkExprEdits(h, prop.Key, edits)
 			}
-			rw.collectPatternEdits(prop.Value, edits)
+			walkPatternEdits(h, prop.Value, edits)
 		}
-		rw.collectPatternEdits(p.Rest, edits)
+		walkPatternEdits(h, p.Rest, edits)
 	case *syntax.AssignPattern:
-		rw.collectPatternEdits(p.Target, edits)
-		rw.collectExprEdits(p.Default, edits)
+		walkPatternEdits(h, p.Target, edits)
+		walkExprEdits(h, p.Default, edits)
 	}
 }
 
-func (rw *turnRewriter) collectExprEdits(expr syntax.Expr, edits *[]textEdit) {
+func walkExprEdits(h astEditHooks, expr syntax.Expr, edits *[]textEdit) {
 	if expr == nil {
 		return
 	}
 	switch e := expr.(type) {
 	case *syntax.AwaitExpr:
-		rw.collectExprEdits(e.X, edits)
+		h.collectAwaitExprEdits(e, edits)
 	case *syntax.Function:
-		rw.collectFuncBodyEdits(e, edits)
+		h.collectFunctionEdits(e, edits)
 	case *syntax.Class:
-		rw.collectClassEdits(e, edits)
+		walkClassEdits(h, e, edits)
 	case *syntax.UnaryExpr:
-		rw.collectExprEdits(e.X, edits)
+		walkExprEdits(h, e.X, edits)
 	case *syntax.UpdateExpr:
-		rw.collectExprEdits(e.X, edits)
+		walkExprEdits(h, e.X, edits)
 	case *syntax.BinaryExpr:
-		rw.collectExprEdits(e.X, edits)
-		rw.collectExprEdits(e.Y, edits)
+		walkExprEdits(h, e.X, edits)
+		walkExprEdits(h, e.Y, edits)
 	case *syntax.LogicalExpr:
-		rw.collectExprEdits(e.X, edits)
-		rw.collectExprEdits(e.Y, edits)
+		walkExprEdits(h, e.X, edits)
+		walkExprEdits(h, e.Y, edits)
 	case *syntax.AssignExpr:
-		rw.collectPatternEdits(e.Target, edits)
-		rw.collectExprEdits(e.Value, edits)
+		walkPatternEdits(h, e.Target, edits)
+		walkExprEdits(h, e.Value, edits)
 	case *syntax.CondExpr:
-		rw.collectExprEdits(e.Test, edits)
-		rw.collectExprEdits(e.Cons, edits)
-		rw.collectExprEdits(e.Alt, edits)
+		walkExprEdits(h, e.Test, edits)
+		walkExprEdits(h, e.Cons, edits)
+		walkExprEdits(h, e.Alt, edits)
 	case *syntax.SeqExpr:
 		for _, x := range e.Exprs {
-			rw.collectExprEdits(x, edits)
+			walkExprEdits(h, x, edits)
 		}
 	case *syntax.CallExpr:
-		rw.collectExprEdits(e.Callee, edits)
-		for _, a := range e.Args {
-			rw.collectExprEdits(a, edits)
-		}
+		h.collectCallExprEdits(e, edits)
 	case *syntax.NewExpr:
-		rw.collectExprEdits(e.Callee, edits)
+		walkExprEdits(h, e.Callee, edits)
 		for _, a := range e.Args {
-			rw.collectExprEdits(a, edits)
+			walkExprEdits(h, a, edits)
 		}
 	case *syntax.MemberExpr:
-		rw.collectExprEdits(e.Object, edits)
+		walkExprEdits(h, e.Object, edits)
 		if e.Computed {
-			rw.collectExprEdits(e.Prop, edits)
+			walkExprEdits(h, e.Prop, edits)
 		}
 	case *syntax.OptChain:
-		rw.collectExprEdits(e.X, edits)
+		walkExprEdits(h, e.X, edits)
 	case *syntax.SpreadElem:
-		rw.collectExprEdits(e.X, edits)
+		walkExprEdits(h, e.X, edits)
 	case *syntax.YieldExpr:
-		rw.collectExprEdits(e.X, edits)
+		walkExprEdits(h, e.X, edits)
 	case *syntax.ArrayLit:
 		for _, el := range e.Elems {
-			rw.collectExprEdits(el, edits)
+			walkExprEdits(h, el, edits)
 		}
 	case *syntax.ObjectLit:
 		for _, prop := range e.Props {
 			if prop.Computed && prop.Key != nil {
-				rw.collectExprEdits(prop.Key, edits)
+				walkExprEdits(h, prop.Key, edits)
 			}
-			rw.collectExprEdits(prop.Value, edits)
+			walkExprEdits(h, prop.Value, edits)
 		}
 	case *syntax.TemplateLit:
 		for _, x := range e.Exprs {
-			rw.collectExprEdits(x, edits)
+			walkExprEdits(h, x, edits)
 		}
 	case *syntax.TaggedTemplate:
-		rw.collectExprEdits(e.Tag, edits)
+		walkExprEdits(h, e.Tag, edits)
 		if e.Quasi != nil {
-			rw.collectExprEdits(e.Quasi, edits)
+			walkExprEdits(h, e.Quasi, edits)
 		}
 	case *syntax.ImportCall:
-		rw.collectExprEdits(e.Source, edits)
+		walkExprEdits(h, e.Source, edits)
+	}
+}
+
+func (rw *turnRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) {
+	walkClassEdits(rw, cls, edits)
+}
+
+func (rw *turnRewriter) collectPatternEdits(pat syntax.Pattern, edits *[]textEdit) {
+	walkPatternEdits(rw, pat, edits)
+}
+
+func (rw *turnRewriter) collectExprEdits(expr syntax.Expr, edits *[]textEdit) {
+	walkExprEdits(rw, expr, edits)
+}
+
+func (rw *turnRewriter) collectClassMemberBodyEdits(body syntax.Stmt, edits *[]textEdit) {
+	rw.collectStmtEdits(body, true, edits)
+}
+
+func (rw *turnRewriter) collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]textEdit) {
+	walkExprEdits(rw, expr.X, edits)
+}
+
+func (rw *turnRewriter) collectFunctionEdits(fn *syntax.Function, edits *[]textEdit) {
+	rw.collectFuncBodyEdits(fn, edits)
+}
+
+func (rw *turnRewriter) collectCallExprEdits(call *syntax.CallExpr, edits *[]textEdit) {
+	walkExprEdits(rw, call.Callee, edits)
+	for _, a := range call.Args {
+		walkExprEdits(rw, a, edits)
 	}
 }
 
@@ -1234,268 +1268,4 @@ func mapSyntaxErrorWithPrefix(filename string, userLineCount, inlinePrefix int, 
 		Column:   1,
 		Cause:    err,
 	}
-}
-
-// turnLooksLikeESM performs a lightweight lexical scan skipping comments, strings,
-// templates, and regex literals while tracking ASI statement boundaries and member
-// access (obj.import) to detect ECMAScript import/export statements, import.meta,
-// or dynamic import().
-func turnLooksLikeESM(source string) bool {
-	n := len(source)
-	i := 0
-	isIdentChar := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
-	}
-	isWS := func(pos int) (int, bool) {
-		if pos >= n {
-			return 0, false
-		}
-		switch source[pos] {
-		case ' ', '\t', '\v', '\f':
-			return 1, true
-		}
-		if source[pos] < utf8.RuneSelf {
-			return 0, false
-		}
-		r, sz := utf8.DecodeRuneInString(source[pos:])
-		if r == '\u00A0' || r == '\uFEFF' || unicode.Is(unicode.Zs, r) {
-			return sz, true
-		}
-		return 0, false
-	}
-	skipWSAndComments := func(pos int) int {
-		for pos < n {
-			if step, ok := isWS(pos); ok {
-				pos += step
-				continue
-			}
-			if step, ok := lineTerminatorAt(source, pos); ok {
-				pos += step
-				continue
-			}
-			c := source[pos]
-			if c == '/' && pos+1 < n {
-				if source[pos+1] == '/' {
-					pos += 2
-					for pos < n {
-						if _, nl := lineTerminatorAt(source, pos); nl {
-							break
-						}
-						pos++
-					}
-					continue
-				}
-				if source[pos+1] == '*' {
-					pos += 2
-					for pos+1 < n && (source[pos] != '*' || source[pos+1] != '/') {
-						pos++
-					}
-					if pos+1 < n {
-						pos += 2
-					} else {
-						pos = n
-					}
-					continue
-				}
-			}
-			break
-		}
-		return pos
-	}
-
-	atStmtStart := true
-	prevWasDot := false
-	regexAllowed := true
-	parenDepth := 0
-
-	for i < n {
-		c := source[i]
-		if step, ok := lineTerminatorAt(source, i); ok {
-			if parenDepth == 0 {
-				atStmtStart = true
-			}
-			i += step
-			continue
-		}
-		if step, ok := isWS(i); ok {
-			i += step
-			continue
-		}
-		if c == '/' {
-			if i+1 < n && source[i+1] == '/' {
-				i += 2
-				for i < n {
-					if _, nl := lineTerminatorAt(source, i); nl {
-						break
-					}
-					i++
-				}
-				continue
-			}
-			if i+1 < n && source[i+1] == '*' {
-				i += 2
-				for i+1 < n && (source[i] != '*' || source[i+1] != '/') {
-					if step, nl := lineTerminatorAt(source, i); nl {
-						if parenDepth == 0 {
-							atStmtStart = true
-						}
-						i += step
-						continue
-					}
-					i++
-				}
-				if i+1 < n {
-					i += 2
-				} else {
-					i = n
-				}
-				continue
-			}
-			if regexAllowed {
-				i++
-				inClass := false
-				for i < n {
-					if _, nl := lineTerminatorAt(source, i); nl {
-						break
-					}
-					ch := source[i]
-					if ch == '\\' {
-						i += 2
-						continue
-					}
-					if ch == '[' {
-						inClass = true
-						i++
-						continue
-					}
-					if ch == ']' && inClass {
-						inClass = false
-						i++
-						continue
-					}
-					if ch == '/' && !inClass {
-						i++
-						for i < n && isIdentChar(source[i]) {
-							i++
-						}
-						break
-					}
-					i++
-				}
-				atStmtStart = false
-				prevWasDot = false
-				regexAllowed = false
-				continue
-			}
-			atStmtStart = false
-			prevWasDot = false
-			regexAllowed = true
-			i++
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote := c
-			i++
-			for i < n {
-				if source[i] == '\\' {
-					i += 2
-					continue
-				}
-				if source[i] == quote {
-					i++
-					break
-				}
-				i++
-			}
-			atStmtStart = false
-			prevWasDot = false
-			regexAllowed = false
-			continue
-		}
-		if c == ';' || c == '{' || c == '}' {
-			atStmtStart = true
-			prevWasDot = false
-			regexAllowed = true
-			i++
-			continue
-		}
-		if c == '(' {
-			parenDepth++
-			atStmtStart = false
-			prevWasDot = false
-			regexAllowed = true
-			i++
-			continue
-		}
-		if c == ')' {
-			if parenDepth > 0 {
-				parenDepth--
-			}
-			atStmtStart = false
-			prevWasDot = false
-			regexAllowed = false
-			i++
-			continue
-		}
-		if c == '.' {
-			if i+2 < n && source[i+1] == '.' && source[i+2] == '.' {
-				atStmtStart = false
-				prevWasDot = false
-				regexAllowed = true
-				i += 3
-				continue
-			}
-			atStmtStart = false
-			prevWasDot = true
-			regexAllowed = false
-			i++
-			continue
-		}
-		if isIdentChar(c) {
-			start := i
-			for i < n && isIdentChar(source[i]) {
-				i++
-			}
-			word := source[start:i]
-			next := skipWSAndComments(i)
-			if !prevWasDot {
-				if word == "import" && next < n {
-					nc := source[next]
-					if nc == '(' || nc == '.' {
-						return true
-					}
-					if atStmtStart && (nc == '{' || nc == '*' || nc == '"' || nc == '\'' || isIdentChar(nc)) {
-						return true
-					}
-				}
-				if word == "export" && atStmtStart && next < n {
-					nc := source[next]
-					if nc == '{' || nc == '*' || isIdentChar(nc) {
-						return true
-					}
-				}
-			}
-			atStmtStart = false
-			prevWasDot = false
-			switch word {
-			case "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do":
-				regexAllowed = true
-			default:
-				regexAllowed = false
-			}
-			continue
-		}
-		atStmtStart = false
-		prevWasDot = false
-		switch c {
-		case ']', '+', '-':
-			regexAllowed = (c != ']')
-		case '[', ',', ':', '=', '!', '?', '&', '|', '^', '~', '*', '%', '<', '>':
-			regexAllowed = true
-		default:
-			regexAllowed = false
-		}
-		i++
-	}
-	return false
 }

@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +23,204 @@ import (
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
+
+// WindowBoundary describes the secret-free capability & resource boundary
+// resolved for an interactive window before session acquisition.
+type WindowBoundary struct {
+	PrimaryWorkDir string
+	WorkDirs       []string
+	Presets        []string
+	Capabilities   []string
+	TrustMode      bool
+	ConfineWorkDir bool
+	GuardrailsHash string
+	ModulesDir     string
+	MCPDigest      string
+}
+
+func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
+	var guardrailsHash string
+	prot := normalizeSortedUnique(opts.Common.Guardrails.ProtectedPaths)
+	protWrite := normalizeSortedUnique(opts.Common.Guardrails.ProtectedWritePaths)
+	allowed := normalizeSortedUnique(opts.Common.Guardrails.AllowedPaths)
+	if len(prot) > 0 || len(protWrite) > 0 || len(allowed) > 0 {
+		raw, _ := json.Marshal(struct {
+			P []string `json:"p,omitempty"`
+			W []string `json:"w,omitempty"`
+			A []string `json:"a,omitempty"`
+		}{P: prot, W: protWrite, A: allowed})
+		sum := sha256.Sum256(raw)
+		guardrailsHash = hex.EncodeToString(sum[:12])
+	}
+	var mcpDigest string
+	if len(opts.Common.MCPServers) > 0 {
+		if specs, err := preset.ParseMCPServerSpecs(opts.Common.MCPServers); err == nil && len(specs) > 0 {
+			slices.SortFunc(specs, func(a, b preset.MCPServerSpec) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			raw, _ := json.Marshal(specs)
+			sum := sha256.Sum256(raw)
+			mcpDigest = hex.EncodeToString(sum[:12])
+		} else {
+			rawSpecs := normalizeSortedUnique(opts.Common.MCPServers)
+			raw, _ := json.Marshal(rawSpecs)
+			sum := sha256.Sum256(raw)
+			mcpDigest = hex.EncodeToString(sum[:12])
+		}
+	}
+	return WindowBoundary{
+		PrimaryWorkDir: opts.Effective.WorkDir,
+		WorkDirs:       slices.Clone(opts.Effective.WorkDirs),
+		Presets:        slices.Clone(opts.Effective.Presets),
+		Capabilities:   slices.Clone(opts.Effective.RegisteredModules),
+		TrustMode:      opts.Common.TrustMode,
+		ConfineWorkDir: opts.Common.ConfineWorkDir,
+		GuardrailsHash: guardrailsHash,
+		ModulesDir:     opts.Effective.ModulesDir,
+		MCPDigest:      mcpDigest,
+	}
+}
+
+func normalizeSortedUnique(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// WindowModelChoice describes one host-configured switchable model entry and
+// its resolved reasoning-effort capabilities without exposing credentials.
+type WindowModelChoice struct {
+	ID                string // exact model identifier passed to doro.set({ model })
+	Provider          string // explicit provider, route prefix, or protocol
+	Model             string // short display model name (after provider/ prefix when present)
+	Protocol          llm.Protocol
+	SupportsReasoning bool
+	AllowedEfforts    []llm.ReasoningEffort
+	DefaultEffort     llm.ReasoningEffort
+	ContextWindow     int
+}
+
+// WindowModelInfo describes the secret-free model catalog and provider metadata
+// resolved for an interactive window.
+type WindowModelInfo struct {
+	Configured bool
+	Provider   string
+	Protocol   string
+	Source     string
+	Models     []WindowModelChoice
+}
+
+func splitWindowModelRoute(rawModel, defaultProvider string) (provider, shortModel string) {
+	id := strings.TrimSpace(rawModel)
+	if idx := strings.Index(id, "/"); idx > 0 && idx < len(id)-1 {
+		return strings.TrimSpace(id[:idx]), strings.TrimSpace(id[idx+1:])
+	}
+	return strings.TrimSpace(defaultProvider), id
+}
+
+func buildWindowModelInfo(mc ModelConfig, client llm.Client, clientInjected bool, allowedModels []string) WindowModelInfo {
+	fixedProto := mc.ToBaseLLMConfig().ResolvedProtocol()
+	if client != nil {
+		if pp, ok := client.(llm.ProtocolProvider); ok {
+			if p := llm.NormalizeProtocol(pp.Protocol()); llm.IsConcreteProtocol(p) {
+				fixedProto = p
+			}
+		}
+	}
+	defaultProvider := strings.TrimSpace(mc.ExplicitProvider)
+	if defaultProvider == "" {
+		defaultProvider = strings.TrimSpace(mc.Provider)
+	}
+	if defaultProvider == "" {
+		defaultProvider = string(fixedProto)
+	}
+	allEfforts := []llm.ReasoningEffort{
+		llm.EffortDefault,
+		llm.EffortLow,
+		llm.EffortMedium,
+		llm.EffortHigh,
+		llm.EffortXHigh,
+	}
+	choices := make([]WindowModelChoice, 0, len(allowedModels))
+	for _, id := range allowedModels {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		provider, shortName := splitWindowModelRoute(id, defaultProvider)
+		choice := WindowModelChoice{
+			ID:       id,
+			Provider: provider,
+			Model:    shortName,
+			Protocol: fixedProto,
+		}
+		if resolved, err := mc.ResolveForModelWithClient(id, client, clientInjected); err == nil {
+			choice.Protocol = resolved.Protocol
+			choice.DefaultEffort = resolved.Effort
+			choice.ContextWindow = resolved.Capabilities.ContextWindow
+			// Mirror DoroParticipant.reasoningProtocol() so queued picker validation
+			// matches runtime SetReasoningEffort even for injected clients without ProtocolProvider.
+			effortProto := resolved.Protocol
+			if clientInjected && client != nil {
+				if pp, ok := client.(llm.ProtocolProvider); ok {
+					effortProto = pp.Protocol()
+				} else {
+					effortProto = ""
+				}
+			}
+			if resolved.Capabilities.Reasoning.IsSupported() && llm.EffortFieldEnabled(effortProto, resolved.Model, resolved.Compat) {
+				var allowed []llm.ReasoningEffort
+				for _, e := range allEfforts {
+					if llm.ValidateEffortBudget(effortProto, resolved.Model, e, resolved.Capabilities, resolved.MaxTokens) == nil {
+						allowed = append(allowed, e)
+					}
+				}
+				if len(allowed) > 0 {
+					choice.SupportsReasoning = true
+					choice.AllowedEfforts = allowed
+				}
+			}
+		}
+		choices = append(choices, choice)
+	}
+	return WindowModelInfo{
+		Configured: len(choices) > 0,
+		Provider:   defaultProvider,
+		Protocol:   string(fixedProto),
+		Source:     strings.TrimSpace(mc.Source),
+		Models:     choices,
+	}
+}
+
+// WindowFrontend attaches an in-process view to a configured interactive
+// window. The callback must not use the window after returning. As with the
+// terminal, host policy and credentials are resolved before invoking Run.
+type WindowFrontend struct {
+	Ask               window.UserAsker
+	View              window.ViewHost
+	Run               func(context.Context, *window.Window, console.WindowBackend) error
+	SessionKey        host.SessionKey
+	ArchiveStore      host.ArchiveStore
+	PrimaryWorkDir    string
+	ResolveSessionKey func(WindowBoundary) (host.SessionKey, error)
+	OnAcquire         func(host.AcquireResult, *host.Manager, *host.SessionControl)
+	OnModelInfo       func(WindowModelInfo)
+}
 
 type interactiveWindowOptions struct {
 	Mode           Mode
@@ -135,13 +336,41 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	// Keep the real directory selected at startup, including on reset.
 	// A symlink used to open the workspace can later point elsewhere.
 	dirs := opts.Common.EffectiveWorkDirs(opts.Effective.WorkDir)
-	for i, dir := range dirs {
-		dirs[i] = host.ResolveWorkspaceDir(dir)
+	dirsChanged := false
+	if a.Frontend != nil && strings.TrimSpace(a.Frontend.PrimaryWorkDir) != "" {
+		primary := host.ResolveWorkspaceDir(a.Frontend.PrimaryWorkDir)
+		reordered := []string{primary}
+		for _, dir := range dirs {
+			resolved := host.ResolveWorkspaceDir(dir)
+			if resolved != "" && resolved != primary && !slices.Contains(reordered, resolved) {
+				reordered = append(reordered, resolved)
+			}
+		}
+		if !slices.Equal(reordered, dirs) {
+			dirsChanged = true
+		}
+		dirs = reordered
+	} else {
+		for i, dir := range dirs {
+			dirs[i] = host.ResolveWorkspaceDir(dir)
+		}
 	}
 	if len(dirs) > 0 {
 		opts.Common.WorkDirs = dirs
 		opts.Common.WorkDir = dirs[0]
 		opts.Effective.WorkDir = dirs[0]
+		opts.Effective.WorkDirs = slices.Clone(dirs)
+	}
+	// If desktop overrode PrimaryWorkDir after CLI pre-built modules (e.g. with
+	// confine_workdir enabled), discard the pre-built bundle so generation 1
+	// constructs modules with the exact merged workspace directory list.
+	if dirsChanged {
+		initialBuildMu.Lock()
+		if initialBuild != nil {
+			_ = initialBuild.Close()
+			initialBuild = nil
+		}
+		initialBuildMu.Unlock()
 	}
 	hasCoding := hasCodingPreset(opts.Effective.Presets)
 	var saveFunc func(context.Context, string, []byte) (string, error)
@@ -156,6 +385,24 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 
 	sessionKey := host.SessionKey{Namespace: "tui", Name: "main"}
+	var archiveStore host.ArchiveStore
+	if a.Frontend != nil {
+		if a.Frontend.Run == nil {
+			return ExitSyntaxError
+		}
+		if a.Frontend.ResolveSessionKey != nil {
+			resolvedKey, err := a.Frontend.ResolveSessionKey(buildWindowBoundary(opts))
+			if err != nil {
+				return ExitRuntimeError
+			}
+			sessionKey = resolvedKey.Normalize()
+		} else if a.Frontend.SessionKey.Name != "" {
+			sessionKey = a.Frontend.SessionKey.Normalize()
+		} else {
+			sessionKey.Namespace = "desktop"
+		}
+		archiveStore = a.Frontend.ArchiveStore
+	}
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        sessionKey,
 		HumanActor: "user",
@@ -183,6 +430,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
+		ArchiveStore:  archiveStore,
 		DefaultCWD:    opts.Effective.WorkDir,
 	})
 	if err != nil {
@@ -191,7 +439,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 	defer func() { _ = mgr.Close() }()
 
-	if _, err := mgr.Acquire(ctx, sessionKey, host.AcquireOptions{CWD: opts.Effective.WorkDir}); err != nil {
+	acqRes, err := mgr.Acquire(ctx, sessionKey, host.AcquireOptions{CWD: opts.Effective.WorkDir})
+	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: acquire window session: %v\n", err)
 		return ExitRuntimeError
 	}
@@ -231,9 +480,21 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return reply, nil
 	}
 
+	var viewHost window.ViewHost
+	if a.Frontend != nil {
+		userAsker = a.Frontend.Ask
+		viewHost = a.Frontend.View
+		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
+	}
+
 	var doroCfg *window.DoroConfig
 	if opts.HasModel && client != nil {
 		decider := a.PermissionDecider
+		if decider == nil && a.Frontend != nil {
+			decider = agent.PermissionDeciderFunc(func(context.Context, agent.PermissionRequest) (agent.PermissionReply, error) {
+				return agent.PermissionReply{Decision: agent.PermissionDeny, Reason: "no permission handler"}, nil
+			})
+		}
 		if decider == nil && opts.Confirm {
 			decider = agent.PermissionDeciderFunc(func(pCtx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 				if ui == nil || (!interactive && !opts.ForcePrompt) {
@@ -299,10 +560,19 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 	}
 
+	if a.Frontend != nil && a.Frontend.OnModelInfo != nil {
+		if opts.HasModel && client != nil {
+			a.Frontend.OnModelInfo(buildWindowModelInfo(opts.ModelConfig, client, a.LLMClient != nil, allowedModels))
+		} else {
+			a.Frontend.OnModelInfo(WindowModelInfo{Configured: false})
+		}
+	}
+
 	ctrl := mgr.SessionControl(sessionKey)
 	win, err := window.New(window.Config{
 		HumanActor:         "user",
 		UserAsker:          userAsker,
+		ViewHost:           viewHost,
 		Agent:              doroCfg,
 		Renderer:           sharedRenderer,
 		WorkDir:            opts.Effective.WorkDir,
@@ -330,25 +600,33 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		debugRec:          opts.DebugRecorder,
 	}
 
-	showPrompt := interactive || opts.ForcePrompt
-	tuiCfg := tui.Config{
-		Backend:     backend,
-		HasModel:    doroCfg != nil,
-		Editor:      opts.Editor,
-		Actor:       "user",
-		Stdin:       a.stdin(),
-		Stdout:      a.stdout(),
-		Stderr:      a.stderr(),
-		InterruptCh: opts.InterruptCh,
-		PlainMode:   plain,
-		ShowPrompt:  &showPrompt,
-		LookupEnv:   lookupEnv,
-		Renderer:    sharedRenderer,
-	}
-	ui = tui.New(tuiCfg)
-	defer func() { _ = ui.Close() }()
+	var runErr error
+	if a.Frontend != nil {
+		if a.Frontend.OnAcquire != nil {
+			a.Frontend.OnAcquire(acqRes, mgr, ctrl)
+		}
+		runErr = a.Frontend.Run(ctx, win, backend)
+	} else {
+		showPrompt := interactive || opts.ForcePrompt
+		tuiCfg := tui.Config{
+			Backend:     backend,
+			HasModel:    doroCfg != nil,
+			Editor:      opts.Editor,
+			Actor:       "user",
+			Stdin:       a.stdin(),
+			Stdout:      a.stdout(),
+			Stderr:      a.stderr(),
+			InterruptCh: opts.InterruptCh,
+			PlainMode:   plain,
+			ShowPrompt:  &showPrompt,
+			LookupEnv:   lookupEnv,
+			Renderer:    sharedRenderer,
+		}
+		ui = tui.New(tuiCfg)
+		defer func() { _ = ui.Close() }()
 
-	runErr := ui.Run(ctx)
+		runErr = ui.Run(ctx)
+	}
 
 	if opts.HasModel && opts.HistoryPath != "" && win.Doro() != nil {
 		toSave := mergePreservedHistoryPrefix(rawInitialHistory, win.Doro().History())
@@ -362,7 +640,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		fmt.Fprintf(a.stderr(), "doro: %v\n", runErr)
 		return ExitRuntimeError
 	}
-	if ui.Exited() {
+	if ui != nil && ui.Exited() {
 		return ui.LastExitCode()
 	}
 	return ExitOK

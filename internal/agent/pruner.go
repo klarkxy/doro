@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 
 	"github.com/klarkxy/doro/internal/llm"
 )
@@ -150,9 +149,6 @@ func (c ThinkingPrunerConfig) normalized() (ThinkingPrunerConfig, error) {
 // reaches PruneThreshold.
 type ThinkingPruner struct {
 	cfg ThinkingPrunerConfig
-
-	mu              sync.Mutex
-	lastPrunedCount int
 }
 
 // NewThinkingPruner constructs a ThinkingPruner with cfg. Invalid thresholds
@@ -172,17 +168,6 @@ func (p *ThinkingPruner) Validate() error {
 	}
 	_, err := p.cfg.normalized()
 	return err
-}
-
-// LastPrunedMessageCount returns the history length covered by the most recent
-// prune pass (for cache-stability diagnostics and tests).
-func (p *ThinkingPruner) LastPrunedMessageCount() int {
-	if p == nil {
-		return 0
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.lastPrunedCount
 }
 
 // Compact implements Compactor for standalone use outside RunTurn.
@@ -317,10 +302,6 @@ func (p *ThinkingPruner) evaluateAndPrune(
 				Blocks: kept,
 			}
 		}
-
-		p.mu.Lock()
-		p.lastPrunedCount = len(prunedMsgs)
-		p.mu.Unlock()
 
 		out.Messages = prunedMsgs
 		out.Pruned = true

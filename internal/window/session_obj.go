@@ -173,7 +173,18 @@ func (w *Window) effectiveModules(owner *statusVM) []string {
 	}
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return append([]string{}, w.activeModules...)
+	return append([]string{}, w.activeCatalog.native...)
+}
+
+// WorkDir returns the host's effective working directory. The configured
+// root is still available to standalone windows without a host controller.
+func (w *Window) WorkDir() string {
+	if c := w.cfg.HostSessionControl; c != nil {
+		if state, err := c.Status(); err == nil && state.CWD != "" {
+			return state.CWD
+		}
+	}
+	return w.cfg.WorkDir
 }
 
 func (w *Window) sessionStatus() (map[string]any, error) {

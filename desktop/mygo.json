@@ -1,0 +1,10 @@
+{
+  "name": "doro Desktop",
+  "slug": "doro-desktop",
+  "identifier": "io.github.klarkxy.doro",
+  "version": "0.1.0-dev",
+  "license": "Apache-2.0",
+  "windows": {
+    "icon": "../assets/brand/doro.ico"
+  }
+}

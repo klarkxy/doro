@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
@@ -237,7 +236,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			return nil, context.Canceled
 		}
 
-		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && res.TurnSeq > 0
+		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && hasNumberedResult(res)
 
 		var toolErr *agent.ToolError
 		if res.Error != nil {
@@ -289,7 +288,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				Logs: res.BackgroundLogs, LogsTruncated: res.BackgroundLogsTruncated, LogsDropped: res.BackgroundLogsDropped, BackgroundLogs: true})
 		}
 		for _, turn := range batch {
-			w.record.Append(turn)
+			w.record.appendVM(sess.ID(), turn)
 		}
 		// A tool can expire while the top-level submission and observer
 		// remain live. Deliver completed data to that observer only; the
@@ -361,10 +360,12 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if !res.HasResult || res.IsUndefined {
 			return map[string]any{askSentinelUndefined: true}, nil
 		}
-		if res.TurnSeq > 0 {
-			return map[string]any{askSentinelTurnVar: "_" + strconv.FormatInt(res.TurnSeq, 10)}, nil
+		if hasNumberedResult(res) || res.ResultRef == "_" {
+			return map[string]any{askSentinelTurnVar: res.ResultRef}, nil
 		}
-		return res.Value, nil
+		// No result slot could be committed. The serialized display value
+		// can be partial or redacted and cannot replace the actual JS value.
+		return nil, fmt.Errorf("user.ask: could not bind the reply in the current VM")
 	})
 	// The asking JS must finish aborting before its try/catch can see a
 	// rejection. Release the user floor first: the tool cannot finish while

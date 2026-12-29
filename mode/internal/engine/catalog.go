@@ -184,10 +184,14 @@ func (m *moduleLoader) catalogInfos(scope *evalScope) []modules.ModuleInfo {
 // Iterate lazily so the overview can stop at its byte limit. Do not consult
 // Discover or re-enumerate virtual packages for either module listing.
 func (m *moduleLoader) visibleModules(yield func(modules.ModuleInfo, *modules.NativeModule) bool) {
+	m.visibleModulesWhile(nil, yield)
+}
+
+func (m *moduleLoader) visibleModulesWhile(stop func() error, yield func(modules.ModuleInfo, *modules.NativeModule) bool) {
 	scope := m.rt.getScope(m.rt.loop.CurrentExecScope())
 	infos := m.catalogInfos(scope)
 	for i, item := range infos {
-		if scope.catalogCanceled() {
+		if scope.catalogCanceled() || (stop != nil && stop() != nil) {
 			return
 		}
 		if i > 0 && infos[i-1].Name == item.Name {

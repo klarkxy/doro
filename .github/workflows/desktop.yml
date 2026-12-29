@@ -1,0 +1,35 @@
+name: Desktop
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'internal/**'
+      - 'assets/brand/**'
+      - 'mode/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: desktop/go.sum
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test -count=1 -timeout=3m ./...
+      - run: go build -trimpath -ldflags="-H windowsgui" -o "$env:RUNNER_TEMP/doro-desktop.exe" .

@@ -119,6 +119,10 @@ type App struct {
 	// first-run model setup (used in tests without a real PTY).
 	SetupSecretReader func(prompt string) (string, error)
 
+	// Frontend optionally replaces the terminal after the interactive window
+	// is fully configured. The CLI owns and closes the host when Run returns.
+	Frontend *WindowFrontend
+
 	// Hooks for follow-up issues (#48 run/repl, #50/#51 interactive agent & -p).
 	AgentHandler func(ctx context.Context, inv AgentInvocation) int
 	RunHandler   func(ctx context.Context, inv RunInvocation) int

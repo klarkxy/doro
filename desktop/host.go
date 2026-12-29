@@ -15,9 +15,11 @@ import (
 
 	"github.com/klarkxy/doro/desktop/internal/deepview"
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/internal/window"
 )
 
@@ -326,7 +328,9 @@ func standalone(a *workspace, p *sheet) error {
 	ctrl := mgr.SessionControl(key)
 	w, err := window.New(window.Config{
 		WorkDir:            workDir,
-		UserAsker:          window.PromptAsker(ask),
+		UserAsker:          a.makeUserAsker(p, ask),
+		SupportsSecretAsk:  true,
+		SecretAsker:        func(ctx context.Context, req window.UserAskRequest) (string, error) { return a.askSecret(ctx, p, req) },
 		ViewHost:           a.makeViewHost(p, askViews),
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
@@ -347,6 +351,9 @@ func standalone(a *workspace, p *sheet) error {
 	p.wokeFromArchive = acq.WokeFromArchive
 	p.wokeArchive = acq.PreviousArchive
 	p.wokeHistory = slices.Clone(acq.Session.History)
+	p.wokeReconcile = acq.Reconcile.Clone()
+	p.approvalSummary.Set(formatApprovalSummary(p.boundary, false))
+	p.projectCtxSummary.Set(formatProjectContextSummary(w))
 	if acq.Session.VMGeneration > 0 {
 		p.generation.Set(acq.Session.VMGeneration)
 	}
@@ -439,6 +446,9 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		if setup != nil {
 			setup(app)
 		}
+		if a.configGetenv == nil && app.Getenv != nil {
+			a.configGetenv = app.Getenv
+		}
 		start := make(chan struct{})
 		release := make(chan struct{})
 		done := make(chan struct{})
@@ -468,12 +478,17 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
+		app.ActionDecider = approval.DeciderFunc(func(ctx context.Context, act approval.Action) (approval.Reply, error) {
+			return a.decideAction(ctx, p, act)
+		})
 		app.Frontend = &cli.WindowFrontend{
-			Ask:            window.PromptAsker(ask),
-			View:           a.makeViewHost(p, askViews),
-			SessionKey:     key,
-			ArchiveStore:   store,
-			PrimaryWorkDir: primaryOverride,
+			Ask:               a.makeUserAsker(p, ask),
+			SecretAsker:       func(ctx context.Context, req window.UserAskRequest) (string, error) { return a.askSecret(ctx, p, req) },
+			SupportsSecretAsk: true,
+			View:              a.makeViewHost(p, askViews),
+			SessionKey:        key,
+			ArchiveStore:      store,
+			PrimaryWorkDir:    primaryOverride,
 			OnModelInfo: func(info cli.WindowModelInfo) {
 				modelInfoMu.Lock()
 				resolvedModelInfo = info
@@ -516,6 +531,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 				p.wokeFromArchive = acq.WokeFromArchive
 				p.wokeArchive = acq.PreviousArchive
 				p.wokeHistory = slices.Clone(acq.Session.History)
+				p.wokeReconcile = acq.Reconcile.Clone()
 				if acq.Session.VMGeneration > 0 {
 					p.generation.Set(acq.Session.VMGeneration)
 				}
@@ -641,6 +657,8 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 				p.boundary = rb
 				a.updateProjectBoundary(p.projectID, rb)
 			}
+			p.approvalSummary.Set(formatApprovalSummary(p.boundary, true))
+			p.projectCtxSummary.Set(formatProjectContextSummary(p.win))
 			p.release = sync.OnceFunc(func() { close(release); <-done })
 			p.archiveHook = func(reason host.ArchiveReason) (bool, error) {
 				replyCh := make(chan archiveReply, 1)
@@ -745,32 +763,128 @@ func (a *workspace) makeViewHost(p *sheet, askViews chan<- *window.ViewPrompt) w
 	}, askViews)
 }
 
+type secretAskOutcome struct {
+	value    string
+	canceled bool
+}
+
 type interaction struct {
-	reply      *ui.Signal[string]
-	asJS       *ui.Signal[bool]
-	question   *window.Prompt
-	viewPrompt *window.ViewPrompt
-	formCard   *deepview.Card
-	formRedact func(string) string
-	confirm    *agent.PermissionRequest
-	detail     string
-	inputs     string
-	field      ui.Element
-	done       <-chan struct{}
-	decision   chan bool
-	once       sync.Once
+	reply          *ui.Signal[string]
+	asJS           *ui.Signal[bool]
+	question       *window.Prompt
+	secretPrompt   *window.UserAskRequest
+	secretQuestion string
+	secretReply    chan secretAskOutcome
+	viewPrompt     *window.ViewPrompt
+	formCard       *deepview.Card
+	formRedact     func(string) string
+	confirm        *agent.PermissionRequest
+	actionApproval *approval.Action
+	actionDecision chan approval.Reply
+	detail         string
+	inputs         string
+	field          ui.Element
+	done           <-chan struct{}
+	decision       chan bool
+	once           sync.Once
+}
+
+func (v *interaction) isDone() bool {
+	if v == nil || v.done == nil {
+		return false
+	}
+	select {
+	case <-v.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (v *interaction) scrubSecretReply() {
+	if v != nil && v.secretPrompt != nil && v.reply != nil {
+		v.reply.Set("")
+	}
 }
 
 func (v *interaction) rejectOnDrop() {
 	if v == nil {
 		return
 	}
+	v.scrubSecretReply()
 	if v.viewPrompt != nil {
 		v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
 	}
 	if v.confirm != nil {
 		v.decide(false)
 	}
+	if v.actionApproval != nil {
+		v.decideAction(false)
+	}
+	if v.secretPrompt != nil {
+		v.cancelSecret()
+	}
+}
+
+// clearAllInteractions cancels/rejects the active interaction and every queued
+// interaction on the sheet, scrubbing any secret inputs. Must run on UI thread.
+func (s *sheet) clearAllInteractions() {
+	if s == nil {
+		return
+	}
+	cur := s.waiting.Peek()
+	queued := s.waitingQueue
+	s.waitingQueue = nil
+	s.waiting.Set(nil)
+	if cur != nil {
+		cur.rejectOnDrop()
+	}
+	for _, q := range queued {
+		if q != nil {
+			q.rejectOnDrop()
+		}
+	}
+}
+
+func (a *workspace) activateInteraction(p *sheet, v *interaction) {
+	if v.question != nil {
+		p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
+	} else if v.secretPrompt != nil {
+		p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{
+			FromActor: v.secretPrompt.FromActor,
+			Question:  v.secretQuestion,
+			Secret:    true,
+		}})
+	}
+	p.waiting.Set(v)
+	a.markUnreadIfInactive(p)
+	if p.list != nil && p.list.AtEnd() {
+		p.list.ScrollToEnd()
+	}
+}
+
+func (a *workspace) advanceWaitingQueue(p *sheet) {
+	if p == nil {
+		return
+	}
+	if a.closed.Load() || p.run.Peek() == nil {
+		p.clearAllInteractions()
+		return
+	}
+	for len(p.waitingQueue) > 0 {
+		next := p.waitingQueue[0]
+		p.waitingQueue = p.waitingQueue[1:]
+		if next == nil {
+			continue
+		}
+		if next.isDone() {
+			next.scrubSecretReply()
+			continue
+		}
+		a.activateInteraction(p, next)
+		return
+	}
+	p.waiting.Set(nil)
 }
 
 func (a *workspace) present(p *sheet, v *interaction) {
@@ -783,19 +897,20 @@ func (a *workspace) present(p *sheet, v *interaction) {
 			v.rejectOnDrop()
 			return
 		}
-		select {
-		case <-v.done:
+		if v.isDone() {
+			v.scrubSecretReply()
 			return
-		default:
 		}
-		if v.question != nil {
-			p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
+		if cur := p.waiting.Peek(); cur != nil && cur != v {
+			if !cur.isDone() {
+				p.waitingQueue = append(p.waitingQueue, v)
+				a.markUnreadIfInactive(p)
+				return
+			}
+			cur.scrubSecretReply()
+			p.waiting.Set(nil)
 		}
-		p.waiting.Set(v)
-		a.markUnreadIfInactive(p)
-		if p.list != nil && p.list.AtEnd() {
-			p.list.ScrollToEnd()
-		}
+		a.activateInteraction(p, v)
 	})
 }
 
@@ -804,8 +919,19 @@ func (a *workspace) dismiss(p *sheet, v *interaction) {
 		return
 	}
 	a.c.Post(func() {
-		if !a.closed.Load() && p.waiting.Peek() == v {
+		v.scrubSecretReply()
+		if a.closed.Load() {
+			return
+		}
+		if p.waiting.Peek() == v {
 			p.waiting.Set(nil)
+			a.advanceWaitingQueue(p)
+			return
+		}
+		if len(p.waitingQueue) > 0 {
+			p.waitingQueue = slices.DeleteFunc(p.waitingQueue, func(item *interaction) bool {
+				return item == v
+			})
 		}
 	})
 }
@@ -857,6 +983,11 @@ func (a *workspace) settleView(p *sheet, v *interaction) {
 		}
 		if p.waiting.Peek() == v {
 			p.waiting.Set(nil)
+			a.advanceWaitingQueue(p)
+		} else if len(p.waitingQueue) > 0 {
+			p.waitingQueue = slices.DeleteFunc(p.waitingQueue, func(item *interaction) bool {
+				return item == v
+			})
 		}
 	})
 }
@@ -902,6 +1033,164 @@ func (v *interaction) decide(allow bool) {
 		case v.decision <- allow:
 		}
 	})
+}
+
+func (a *workspace) decideAction(ctx context.Context, p *sheet, act approval.Action) (approval.Reply, error) {
+	deny := approval.Reply{Decision: approval.DenyOnce, Reason: "declined by user"}
+	if a.closed.Load() {
+		return deny, context.Canceled
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	actCopy := act
+	v := &interaction{
+		actionApproval: &actCopy,
+		actionDecision: make(chan approval.Reply, 1),
+		done:           ctx.Done(),
+	}
+	a.present(p, v)
+	defer a.dismiss(p, v)
+	select {
+	case <-ctx.Done():
+		return deny, ctx.Err()
+	case rep := <-v.actionDecision:
+		if ctx.Err() != nil {
+			return deny, ctx.Err()
+		}
+		return rep, nil
+	}
+}
+
+func (v *interaction) decideAction(allow bool) {
+	if v == nil || v.actionApproval == nil {
+		return
+	}
+	v.once.Do(func() {
+		rep := approval.Reply{Decision: approval.DenyOnce, Reason: "declined by user"}
+		if allow {
+			rep = approval.Reply{Decision: approval.AllowOnce, Reason: "approved once"}
+		}
+		select {
+		case <-v.done:
+		case v.actionDecision <- rep:
+		}
+	})
+}
+
+func (a *workspace) makeUserAsker(p *sheet, regular chan<- *window.Prompt) window.UserAsker {
+	base := window.PromptAsker(regular)
+	return func(ctx context.Context, req window.UserAskRequest) (window.UserAskReply, error) {
+		if req.Secret {
+			val, err := a.askSecret(ctx, p, req)
+			if err != nil {
+				return window.UserAskReply{}, err
+			}
+			return window.UserAskReply{
+				DirectValue:     val,
+				HasDirectValue:  true,
+				SecretProtected: true,
+			}, nil
+		}
+		return base(ctx, req)
+	}
+}
+
+func (a *workspace) askSecret(ctx context.Context, p *sheet, req window.UserAskRequest) (string, error) {
+	if a.closed.Load() {
+		return "", secrets.ErrSecretInputUnavailable
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reqCopy := req
+	qText := strings.TrimSpace(req.Question)
+	if qText == "" {
+		qText = "请输入敏感凭据（仅保存在当前窗口内存 Vault）"
+	}
+	if p != nil && p.redact != nil {
+		qText = p.redact(qText)
+	}
+	v := &interaction{
+		secretPrompt:   &reqCopy,
+		secretQuestion: qText,
+		secretReply:    make(chan secretAskOutcome, 1),
+		done:           ctx.Done(),
+	}
+	a.present(p, v)
+	defer a.dismiss(p, v)
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case out := <-v.secretReply:
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if out.canceled {
+			return "", console.ErrInterrupted
+		}
+		return out.value, nil
+	}
+}
+
+func (v *interaction) answerSecret(val string) bool {
+	if v == nil || v.secretPrompt == nil || val == "" {
+		return false
+	}
+	sent := false
+	v.once.Do(func() {
+		select {
+		case <-v.done:
+		case v.secretReply <- secretAskOutcome{value: val}:
+			sent = true
+		}
+	})
+	return sent
+}
+
+func (v *interaction) cancelSecret() {
+	if v == nil || v.secretPrompt == nil {
+		return
+	}
+	v.once.Do(func() {
+		select {
+		case <-v.done:
+		case v.secretReply <- secretAskOutcome{canceled: true}:
+		}
+	})
+}
+
+func formatProjectContextSummary(w *window.Window) string {
+	if w == nil {
+		return ""
+	}
+	pc := w.ProjectContext()
+	if pc == nil {
+		return "无 AGENTS.md"
+	}
+	var parts []string
+	if n := len(pc.Instructions); n > 0 {
+		parts = append(parts, fmt.Sprintf("AGENTS.md · %d 份规则", n))
+	} else {
+		parts = append(parts, "无 AGENTS.md")
+	}
+	if len(pc.Tooling.Languages) > 0 {
+		langs := pc.Tooling.Languages
+		if len(langs) > 2 {
+			langs = langs[:2]
+		}
+		parts = append(parts, strings.Join(langs, "/"))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatApprovalSummary(b capabilityBoundary, actionConfirm bool) string {
+	n := b.normalize()
+	if len(n.HostCaps) == 0 && len(n.Capabilities) == 0 {
+		return "纯 JS 沙箱"
+	}
+	if actionConfirm {
+		return "变更需逐项确认"
+	}
+	return "标准模式"
 }
 
 // Only an explicit user answer resumes a question. The JS/AI prompt mode

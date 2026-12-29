@@ -1008,7 +1008,7 @@ func TestVerify_C06(t *testing.T) {
 			t.Fatalf("Prompt: resp=%+v err=%v", resp, err)
 		}
 		got := proc.client.text()
-		if !strings.Contains(got, "does not support form elicitation") || !strings.Contains(got, "not supported in v0.1") {
+		if !strings.Contains(got, "does not support form elicitation") || !strings.Contains(got, "not supported over ACP form elicitation") {
 			t.Fatalf("missing clean fallback errors in response: %s", got)
 		}
 		if err := proc.CloseAndWait(5 * time.Second); err != nil {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/klarkxy/doro/desktop/internal/filedialog"
 )
 
 // The sidebar composes CrychicUI navigation/kit primitives with keyed MyGo
@@ -321,9 +325,60 @@ func (a *workspace) openRenameDialog(windowID string) {
 	a.renameOpen.Set(true)
 }
 
+func (a *workspace) browseProjectFolder() {
+	if a.pickingFolder.Peek() {
+		return
+	}
+	if !filedialog.Supported() {
+		a.addProjectErr.Set("当前系统暂不支持原生文件夹选择器，请直接输入目录路径。")
+		return
+	}
+	initialDir := strings.TrimSpace(a.addProjectInput.Peek())
+	if initialDir == "" {
+		initialDir = a.dir
+	}
+	a.pickingFolder.Set(true)
+	a.addProjectErr.Set("")
+	pickCtx := a.closeCtx
+	if pickCtx == nil {
+		pickCtx = context.Background()
+	}
+	post := a.c.Post
+	go func() {
+		picked, cancelled, err := filedialog.PickFolder(pickCtx, filedialog.Options{
+			Title:      "选择要授权的项目目录",
+			InitialDir: initialDir,
+		})
+		if a.closed.Load() || post == nil {
+			return
+		}
+		post(func() {
+			if a.closed.Load() {
+				return
+			}
+			a.pickingFolder.Set(false)
+			if cancelled {
+				return
+			}
+			if err != nil {
+				if errors.Is(err, filedialog.ErrUnsupported) {
+					a.addProjectErr.Set("当前环境暂不支持原生文件夹选择器，请直接输入目录路径。")
+					return
+				}
+				a.addProjectErr.Set("打开系统文件夹选择器失败，请手动输入路径。")
+				return
+			}
+			if trimmed := strings.TrimSpace(picked); trimmed != "" {
+				a.addProjectInput.Set(trimmed)
+				a.addProjectErr.Set("")
+			}
+		})
+	}()
+}
+
 func (a *workspace) dialogs() {
 	ui.Dialog(a.addProjectOpen, func(panel ui.Element) {
-		panel.Style(s.Width(420), s.Padding(18), s.Gap(12), s.Background(surface), s.Radius(10))
+		panel.Style(s.Width(460), s.Padding(18), s.Gap(12), s.Background(surface), s.Radius(10))
 		submit := func() {
 			if _, err := a.addProject(a.addProjectInput.Peek()); err != nil {
 				a.addProjectErr.Set(err.Error())
@@ -334,8 +389,21 @@ func (a *workspace) dialogs() {
 			a.c.Post(a.focus)
 		}
 		ui.Text("添加授权项目").Style(s.FontWeight(s.Semibold), s.FontSize(16))
-		ui.Text("输入本地项目目录路径。跨项目搜索仅限已添加的授权项目范围。").Style(muted, s.FontSize(12))
-		ui.TextInput(a.addProjectInput).Placeholder("例如 H:\\Code\\my-project").OnSubmit(submit).Label("项目目录路径").AutoFocus()
+		ui.Text("选择或输入本地项目目录路径。跨项目搜索仅限已添加的授权项目范围。").Style(muted, s.FontSize(12))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.TextInput(a.addProjectInput).Placeholder("例如 H:\\Code\\my-project").OnSubmit(submit).Label("项目目录路径").AutoFocus().Style(s.Grow(1), s.MinWidth(0))
+			if filedialog.Supported() {
+				ui.Button(func() string {
+					if a.pickingFolder.Get() {
+						return "选择中…"
+					}
+					return "浏览文件夹…"
+				}).Disabled(a.pickingFolder.Get).OnClick(a.browseProjectFolder)
+			}
+		})
+		if !filedialog.Supported() {
+			ui.Text("当前平台无原生文件夹对话框，请直接输入目录路径。").Style(muted, s.FontSize(11))
+		}
 		ui.Show(func() bool { return a.addProjectErr.Get() != "" }, func() {
 			ui.Text(a.addProjectErr).Style(s.TextColor(s.Palette.Danger), s.FontSize(12))
 		})
@@ -344,6 +412,8 @@ func (a *workspace) dialogs() {
 			ui.PrimaryButton("添加项目").OnClick(submit)
 		})
 	})
+
+	a.onboardingDialog()
 
 	ui.Dialog(a.renameOpen, func(panel ui.Element) {
 		panel.Style(s.Width(400), s.Padding(18), s.Gap(12), s.Background(surface), s.Radius(10))

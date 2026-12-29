@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
@@ -53,13 +54,13 @@ func (a *workspace) isSearchFocused() bool {
 
 func (a *workspace) focus() {
 	page := a.activeOrNil()
-	if page == nil || a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() || a.isSearchFocused() {
+	if page == nil || a.closed.Load() || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() || a.onboardingOpen.Peek() || a.isSearchFocused() {
 		return
 	}
 	if page.state.Peek() != stateHot {
 		return
 	}
-	if v := page.waiting.Peek(); v != nil && (v.question != nil || v.viewPrompt != nil) && v.field.Valid() {
+	if v := page.waiting.Peek(); v != nil && (v.question != nil || v.secretPrompt != nil || v.viewPrompt != nil) && v.field.Valid() {
 		v.field.Focus(ui.FocusOptions{PreventScroll: true})
 		return
 	}
@@ -173,6 +174,15 @@ func (a *workspace) view() {
 		return struct{}{}
 	})
 	a.dialogs()
+	if a.autoOfferOnboarding && !a.onboardingDismissed && !a.onboardingOpen.Peek() {
+		if cur := a.activeOrNil(); cur != nil && cur.state.Peek() == stateHot && cur.model.Peek() == "" && cur.modelState.Peek() == modelStateMissing {
+			a.c.Post(func() {
+				if !a.closed.Load() && !a.onboardingDismissed && !a.onboardingOpen.Peek() {
+					a.openOnboardingDialog()
+				}
+			})
+		}
+	}
 }
 
 func (a *workspace) focusSearch() {
@@ -256,12 +266,47 @@ func (a *workspace) mainPane() {
 					a.errorText.Set("")
 				})
 			})
+			ui.Show(func() bool {
+				cur := a.active()
+				return cur.state.Get() == stateHot && len(cur.fileDiffs.Get()) > 0
+			}, func() {
+				action("git-compare", "查看本次变更", "变更", func() {
+					a.openDiffPanel(a.active(), "")
+				}).KeepFocus().Style(s.TextColor(pink))
+			})
 			a.modelButton()
 			action("arrow-down-to-line", "返回末尾", "", a.bottom)
 			a.panelButtons()
 			action("panel-right", "窗口详情", "", a.showDetails)
 		})
+		// Compact project context, AGENTS.md status, and effective HostCaps/approval strip.
+		ui.Row().Unselectable().Style(s.Padding(4, 14), s.Align(s.Center), s.Gap(10), s.Background(side)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Icon(icon.Must("folder")).Style(s.Width(12), s.Height(12), muted)
+				ui.Text(func() string {
+					cur := a.active()
+					return a.projectLabelReactive(cur.projectID)
+				}).Tooltip(func() string { return a.active().cwd.Get() }).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.NoWrap(true))
+			})
+			ui.Text("·").Style(muted, s.FontSize(11))
+			ui.Text(func() string {
+				if sum := a.active().projectCtxSummary.Get(); sum != "" {
+					return sum
+				}
+				return "无 AGENTS.md"
+			}).Style(muted, s.FontSize(11), s.NoWrap(true))
+			ui.Text("·").Style(muted, s.FontSize(11))
+			ui.Text(func() string {
+				cur := a.active()
+				summary := cur.boundary.summary()
+				if appr := cur.approvalSummary.Get(); appr != "" && !strings.Contains(summary, appr) {
+					summary += " · " + appr
+				}
+				return summary
+			}).Style(muted, s.FontSize(11), s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Overflow(s.Clip))
+		})
 		ui.Divider()
+		a.onboardingBanner()
 		a.modelErrorBanner()
 		ui.Show(func() bool { return a.errorText.Get() != "" }, func() {
 			ui.Row().Style(s.Padding(6, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -294,10 +339,10 @@ func (a *workspace) bottom() {
 		if a.closed.Load() {
 			return
 		}
-		if page.state.Peek() != stateHot || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() {
+		if page.state.Peek() != stateHot || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() || a.onboardingOpen.Peek() {
 			return
 		}
-		if v := page.waiting.Peek(); v != nil && (v.question != nil || v.viewPrompt != nil) && v.field.Valid() {
+		if v := page.waiting.Peek(); v != nil && (v.question != nil || v.secretPrompt != nil || v.viewPrompt != nil) && v.field.Valid() {
 			v.field.Focus(ui.FocusOptions{PreventScroll: true})
 			return
 		}
@@ -345,6 +390,26 @@ func (a *workspace) details() {
 			return fmt.Sprintf("状态 %s · VM %d · 已提交 %d 次", windowStateLabel(page.state.Get()), page.generation.Get(), page.turnCount())
 		}).Style(muted)
 		ui.Text(func() string { return "能力边界：" + a.active().boundary.summary() }).Style(muted, s.FontSize(12))
+		ui.Text(func() string {
+			cur := a.active()
+			ctxSum := cur.projectCtxSummary.Get()
+			if ctxSum == "" {
+				ctxSum = "无 AGENTS.md"
+			}
+			appr := cur.approvalSummary.Get()
+			if appr == "" {
+				appr = "标准模式"
+			}
+			return fmt.Sprintf("项目规则：%s · 审批策略：%s", ctxSum, appr)
+		}).Style(muted, s.FontSize(12))
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.Button("模型与提供商设置…").OnClick(a.openOnboardingDialog).Style(s.FontSize(12), s.Padding(4, 10))
+			ui.Show(func() bool { return len(a.active().fileDiffs.Get()) > 0 }, func() {
+				ui.Button(func() string { return fmt.Sprintf("本次变更 (%d)", len(a.active().fileDiffs.Get())) }).OnClick(func() {
+					a.openDiffPanel(a.active(), "")
+				}).Style(s.FontSize(12), s.Padding(4, 10))
+			})
+		})
 		ui.Divider()
 		stepper := func(label string, value func() string, update func(int)) {
 			ui.Row().Style(s.Gap(6)).Children(func() {

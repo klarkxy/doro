@@ -71,10 +71,14 @@ return match ? help(match.id) : page
 ### Read the full MCP receipt
 
 In the **caller**, run `readReceipt(reply)` on the MCP response, including errors.
-Keep the receipt for its `notice`, `error`, logs and session metadata. If transport
+Keep the receipt for its `notice`, `error`, logs, `receipts`, `diff_summary`, `reconcile`, and session metadata. If transport
 fails or the receipt is missing, check what happened before retrying a write.
 `busy` and `pool_busy` reject a request before execution. Keep the error details.
 Only `session_archived` signals the first step of archive wake-up.
+
+- **`receipts`**: bounded, secret-redacted host action summary (`total`, `completed`, `failed`, `denied`, `unknown`, `has_unknown_write`, `mutated_paths`, `items`) attached whenever `fs`, `exec`, or downstream `mcp` actions occurred. If `has_unknown_write` is `true` after a timeout/interrupt, inspect disk/downstream state before retrying any mutating step (no automatic retry is performed).
+- **`diff_summary`**: compact per-file mutation overview (`files`, `total_files`, `truncated`, `drill_down_hint`) attached on file writes/edits/removals. For full bounded unified diffs, `pre_task_git`, `can_undo`, and `external_drift`, call `await fs.diff(path)` inside `run_code`.
+- **`status: "approval_required"`**: returned with `0` side effects when `doro mcp` is launched with `--approval mutating` or `--approval all` (since `doro mcp` has no interactive human approval channel, prompted actions fail closed with `ErrNoChannel`).
 
 ```js receipt
 function readReceipt(reply) {
@@ -104,20 +108,27 @@ A bare `return;` also has no result. `return undefined` has a result, flagged
 
 ## 3. Common Capabilities (`--cap fs,exec` / `--cap fs:read`)
 
-With `--cap fs:read`, use `require("fs")` and `require("workspace")` (or globals `fs`, `glob`, `cd`, `pwd`). `fs` supplies `read`, `list`, `grep`, `glob`, and `stat`. It exposes no file mutation, subprocess, or `process` module. The same read-only `require("fs")` + `require("workspace")` script runs unmodified under `--cap fs:read`, `--cap fs`, and `--cap fs,exec`.
+Choose capability profiles explicitly — `doro mcp` mounts **zero host capabilities by default**:
+- **Read-only inspection (`--cap fs:read`)**: mounts `require("fs")` (`read`, `list`, `grep`, `glob`, `stat`, `diff`) and `require("workspace")` (`cd`, `pwd`) along with globals `fs`, `glob`, `cd`, `pwd`. Exposes no file mutation, subprocess, or `process` module. The same read-only `require("fs")` + `require("workspace")` script runs unmodified under `--cap fs:read`, `--cap fs`, and `--cap fs,exec`.
+- **Dev workflow (`--cap fs,exec`)**: mounts full `fs`, `workspace`, `exec` (including background process controls), `$`, and `process` (`exec` automatically implies `env`; `PathGuard` is not an OS sandbox, and any window with `exec` — including `fs:read,exec` — is not read-only).
 
 Read text from `.content` and check the source's `.truncated` before filtering. For `list` or `glob`, inspect the original array before slicing. If it has page fields, follow numeric `.nextOffset` with unchanged options on a stable tree. Only `.complete === true` confirms the end. Without page fields, split by directory and keep coverage unknown. Check `grep` results for `.truncatedReason`, `.ioError` and `.textTruncated`. When present, receipt `source_warnings` can flag incomplete input even for a short result. A turn's `preview` or `truncated` describes its output.
 
-With `--cap fs,exec` (`exec` automatically implies `env`; `PathGuard` is not an OS sandbox, and any window with `exec` — including `fs:read,exec` — is not read-only), the following neutral modules are available:
-- `require("fs")` includes the read-only methods plus `write`, `edit`, and `remove` (and `fs.glob`, also exposed as global `glob`). `await fs.read(path, { startLine, endLine, maxBytes })` uses optional, one-based inclusive line bounds and returns `{ path, content, bytes, truncated }`. The default read limit is 4 MiB. Check `truncated` before parsing the content as a complete file. Each line-range read scans from the start of the file, up to 64 MiB. If a truncated page has empty content, keep verified pages, mark the remaining range as unverified, and stop.
+With `--cap fs,exec`, the following neutral modules are available:
+- `require("fs")` includes the read-only methods plus `write`, `edit`, `remove`, and `diff` (and `fs.glob`, also exposed as global `glob`).
+  - `await fs.read(path, { startLine, endLine, maxBytes })` uses optional, one-based inclusive line bounds and returns `{ path, content, bytes, truncated, version }`. The default read limit is 4 MiB. Check `truncated` before parsing the content as a complete file. Each line-range read scans from the start of the file, up to 64 MiB. If a truncated page has empty content, keep verified pages, mark the remaining range as unverified, and stop.
+  - `await fs.write(path, content, { expectedVersion?, dryRun? })` and `await fs.edit(path, target, replacement, { replaceAll?, expectedVersion?, dryRun? })` perform atomic writes, preserve CRLF/BOM/permissions, and return `{ version, additions, deletions, diff, diffTruncated }`.
+  - `await fs.diff(path?)` returns bounded, redacted current-task unified diffs (`pre_task_git`, `additions`, `deletions`, `unified`, `can_undo`, `external_drift`) for drill-down after inspecting `diff_summary`.
 - `require("workspace")` provides `{ cd, pwd }` (`cd` and `pwd` are also exposed as globals). `cd(dir)` is synchronous. A relative operation uses the directory at the time you call it. When using the chainable `$` wrapper, await it or start the command before changing directories.
-- `require("exec")` provides `await exec.run(command, args, options)` for structured subprocess execution (including per-call `options.cwd` and `options.env` overrides without mutating window `cwd` or `process.env`). Check `help(require("exec").run)` for limits and output fields.
+- `require("exec")` provides:
+  - `await exec.run(command, args, options)` for structured subprocess execution (including per-call `options.cwd`, `options.env`, and `options.secretEnv` overrides without mutating window `cwd` or `process.env`). Check `help(require("exec").run)` for limits and output fields.
+  - Background process & dev-server controls: `await exec.start(cmd, args?, opts?)`, `await exec.status(id)`, `await exec.logs(id, { after?, stream?, maxBytes?, tailLines? }?)`, `await exec.waitReady(id, { pattern?, regex?, port?, url?, timeoutMs? })` (timeout never kills the running process), `await exec.waitExit(id, opts?)`, `await exec.stop(id, { graceMs? }?)`, `await exec.restart(id, opts?)`, and `await exec.list()`. All started background process trees are automatically reaped on `session.close()`, `session.reset()`, archive eviction, and MCP server shutdown (`0` orphans).
 - `require("$")`: zero-shell tagged template over `exec.run` with identical behavior on Windows, macOS, and Linux:
   - Backslashes are literal (`C:\path` stays `C:\path`), no shell glob/variable expansion.
   - Scalar `${arg}` is always one argument; array `${args}` expands into multiple arguments.
   - Returns a chainable thenable (`.env(map)`, `.nothrow()`, `.quiet()`, `.timeout(ms)`, `.stdin(str)`) resolving to `{ stdout, stderr, exitCode, ... }` (for a per-command working directory, use `exec.run(command, args, { cwd })` or `cd(dir)`); non-zero exits reject by default unless `.nothrow()` is chained before `await`. Both the wrapper and resolved result expose `.text()`, `.lines()`, `.json()`, and `.bytes()`.
-- `require("process")` (mounted when `env` or `exec` is enabled): window-scoped writable `process.env` (doro model API keys are automatically scrubbed from env and output). Without `env`/`exec`, check `help("process")` for the required `--cap env` / `--cap exec` flag.
-- **Optional mounts**: downstream MCP servers appear as `require("mcp")` / `require("mcp/<name>")` (`--mcp-server`), and local CommonJS modules via `--modules-dir`.
+- `require("process")` (mounted when `env` or `exec` is enabled): window-scoped writable `process.env` (doro model API keys and developer secrets are automatically scrubbed from `process.env` and output; pass authorized developer secrets to one subprocess via `secretEnv`). Without `env`/`exec`, check `help("process")` for the required `--cap env` / `--cap exec` flag.
+- **Optional mounts**: downstream MCP servers appear as `require("mcp")` / `require("mcp/<name>")` (`--mcp-server`), and local CommonJS modules via `--modules-dir`. Downstream runtime disconnects are surfaced without silent retries while healthy downstream sources remain available.
 
 ### Quick Idioms
 
@@ -204,8 +215,10 @@ same workspace and archive directory before the archive expires.
 
 1. **First call** — try `await session.status()` in `basket`. A reply with
    `session_archived` means the submitted code **did not run**.
-   Read `notice`. The same `session_id` now has a new `vm_generation`.
-   No logical turn was consumed. Never automatically replay a write.
+   Read `notice` and `reconcile` (which reports externally modified or missing
+   files, `stopped_bg_procs` terminated at archive time, unrecovered bindings,
+   and prior unknown-outcome receipts). The same `session_id` now has a new
+   `vm_generation`. No logical turn was consumed. Never automatically replay a write.
 2. **Next call** — send a new request in `basket`. If the inputs are cheap
    and safe to recreate, initialize them again. Otherwise inspect what survived.
 

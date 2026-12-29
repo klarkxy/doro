@@ -118,3 +118,35 @@ func TestDoctorFlagsAndHelp(t *testing.T) {
 	}
 	requireDoctorOutput(t, out.String(), "doro doctor", "Offline", "mcp-config")
 }
+
+func TestDoctorApprovalAndSecretEnvFlags(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{"yolo", "PASS  approval  Policy=yolo"},
+		{"mutating", "PASS  approval  Policy=mutating"},
+		{"all", "PASS  approval  Policy=all"},
+		{"readonly", "PASS  approval  Policy=readonly"},
+	} {
+		t.Run("valid_"+tc.mode, func(t *testing.T) {
+			app, out, stderr := doctorFixture(t)
+			if code := app.Run([]string{"doctor", "--approval", tc.mode, "--secret-env", "PRIVATE_VAR_NAME", "--no-archive"}); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("exit=%d stderr=%q out=%q", code, stderr.String(), out.String())
+			}
+			if strings.Contains(out.String(), "PRIVATE_VAR_NAME") {
+				t.Fatalf("doctor echoed secret-env name: %s", out.String())
+			}
+			requireDoctorOutput(t, out.String(), tc.want)
+		})
+	}
+	for _, badArgs := range [][]string{
+		{"doctor", "--approval", "private-invalid-mode"},
+		{"doctor", "--secret-env", "KEY=private-leaked-secret"},
+	} {
+		app, out, stderr := doctorFixture(t)
+		if code := app.Run(badArgs); code != 2 || out.Len() != 0 || strings.Contains(stderr.String(), "private") {
+			t.Fatalf("args=%v: expected exit 2 with redacted stderr, got code=%d out=%q stderr=%q", badArgs, code, out.String(), stderr.String())
+		}
+	}
+}

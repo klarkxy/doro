@@ -67,11 +67,26 @@ replaced local rule edits and preserved a disabled state. The test manually
 reapplied a customization and restored the old bundle on rollback.
 [Back up before upgrading](./MIGRATION.md).
 
+## Lifecycle Matrix: Codex CLI & Antigravity (No Duplicate Registrations)
+
+Keep **one** registration and **one** `doro-mode` Skill per workspace. Verify offline static parity first with `doro doctor --mcp-config <path>` (or `doro doctor --cap fs:read` / `--cap fs,exec` — checks `host_caps`, `approval`, `archive_scope`, and read-only `project_context` hints without spawning unauthorized commands).
+
+| Action | Codex CLI | Antigravity (`agy`) |
+| --- | --- | --- |
+| **Install (dev)** | Register `[mcp_servers.doro]` with `args = ["mcp", "--cap", "fs,exec"]` (or `codex mcp add doro -- doro mcp --cap fs,exec`) and copy `integrations/doro-mode/SKILL.md` to `$CODEX_HOME/skills/doro-mode/SKILL.md`. | Run `agy plugin install ./integrations/doro-plugin` (or copy the bundle to `~/.gemini/config/plugins/doro/`). Remove any standalone `"doro"` entry in `mcp_config.json` (`agy mcp list`) so plugin `mode` is the sole server. |
+| **Install (read-only)** | Use `args = ["mcp", "--cap", "fs:read", "--confine-workdir", "--approval", "readonly"]` (or `--config /path/to/doro.mcp.readonly.example.json`). | Edit both `mcp.json` and `mcp_config.json` inside the plugin to pass `["mcp", "--cap", "fs:read", "--confine-workdir", "--approval", "readonly"]` (or `--config ...`). |
+| **Verify no duplicates** | `codex mcp list --json` must list a single `doro` entry with `run_code` not in `disabled_tools`; `skills/list` must list one `doro-mode` Skill. Remove stale aliases via `codex mcp remove <alias>`. | `agy plugin list --json` must show one `doro` plugin (`enabled: true`, server `mode`, rule `AGENTS.md`, Skill `doro-mode`) and `agy mcp list` must show no overlapping standalone `doro` server. |
+| **Upgrade** | Back up `$CODEX_HOME/skills/doro-mode/` and `config.toml` outside discovery roots; replace `SKILL.md` in place (move any old `doro-code-mode/` out of discovery) and update launch flags to `--cap`. | Back up the entire plugin directory outside discovery roots; move the old bundle out and install the whole new bundle as a unit (never overlay directories); reapply local rule/arg overrides and verify `enabled: true`. |
+| **Disable** | Set `enabled = false` under `[mcp_servers.doro]` in `config.toml` (leaving `disabled_tools` empty so state is unambiguous); confirm `codex mcp list --json` reports `doro` disabled. | Run `agy plugin disable doro` and verify `enabled: false` in `agy plugin list --json` (note `plugin list` still shows the components while disabled). Re-enable with `agy plugin enable doro`. |
+| **Rollback** | Move the updated Skill outside discovery roots, restore the backed-up Skill directory and `config.toml` registration, reload Codex, and rerun the two-turn check in [MIGRATION.md](./MIGRATION.md#check-a-clean-install-or-upgrade). | Move the updated plugin bundle outside discovery roots, restore the complete backed-up bundle at its original path, reload Antigravity, and verify `agy plugin list --json` + `agy mcp list` + the two-turn check. |
+
 ## Diagnose a missing tool
 
-1. Run `doro doctor` in the intended workspace. In the clean fixture its
+1. Run `doro doctor` (with `--mcp-config <path>` or matching `--cap` / `--approval` flags) in the intended workspace. In the clean fixture its
    isolated MCP handshake, listing and two turns passed. It skipped the model
-   and external host. Check launch flags and PATH separately. Without
+   and external host, while verifying `host_caps`, `approval`, `archive_scope`,
+   and read-only `project_context` hints offline without launching downstream servers.
+   Check launch flags and PATH separately. Without
    `doro` on PATH, strict agy validation failed even though it counted
    all three plugin components.
 2. Compare registrations and the **enabled tool list**. Repeated Codex adds

@@ -11,9 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/term"
-
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/filediff"
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -53,29 +54,48 @@ type Config struct {
 	// RenderConfig optionally customizes folding thresholds and inspect limits
 	// when Renderer is nil.
 	RenderConfig console.RenderConfig
+	// SecretReader optionally supplies a protected non-echoing secret reader for
+	// `user.ask(q, { secret: true })` (used in tests/wrappers without a real TTY).
+	// When nil, PromptSecret uses term.ReadPassword on real TTYs and fails closed
+	// with secrets.ErrSecretInputUnavailable on non-TTY streams.
+	SecretReader func(ctx context.Context, prompt string) (string, error)
+	// DiffProvider optionally supplies live current-task FileDiffs (e.g. from
+	// WindowState.Tracker().ListChanges()) for `.diff [path]` inspection.
+	DiffProvider func() []filediff.FileDiff
+	// UndoHandler optionally handles `.undo [path]` directly; when nil, `.undo`
+	// executes `await session.undo(...)` through Backend.
+	UndoHandler func(ctx context.Context, path string) (string, error)
+	// StartupNotices optionally emits lifecycle notices (such as archive
+	// reconciliation banners) immediately when Run starts.
+	StartupNotices []string
 }
 
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
 // fixed bottom input bar or status bar).
 type TUI struct {
-	cfg              Config
-	actor            string
-	stdin            io.Reader
-	stdout           io.Writer
-	stderr           io.Writer
-	interactive      bool
-	inputMode        inputMode
-	inputMu          sync.Mutex
-	promptGeneration atomic.Pointer[inputPrompt]
-	plain            bool
-	color            bool
-	ownedEd          bool
-	editor           LineEditor
-	renderer         *console.Renderer
-	consumer         EventConsumer
-	interrupts       *InterruptController
-	exited           bool
-	lastExitCode     int
+	cfg               Config
+	actor             string
+	stdin             io.Reader
+	stdout            io.Writer
+	stderr            io.Writer
+	interactive       bool
+	inputMode         inputMode
+	inputMu           sync.Mutex
+	ttyReadSemMu      sync.Mutex
+	ttyReadSem        chan struct{}
+	draftMu           sync.Mutex
+	queuedDraft       string
+	queuedDraftCursor int
+	promptGeneration  atomic.Pointer[inputPrompt]
+	plain             bool
+	color             bool
+	ownedEd           bool
+	editor            LineEditor
+	renderer          *console.Renderer
+	consumer          EventConsumer
+	interrupts        *InterruptController
+	exited            bool
+	lastExitCode      int
 }
 
 // New constructs a TUI controller, resolving TTY and NO_COLOR fallback automatically.
@@ -162,22 +182,28 @@ func New(cfg Config) *TUI {
 	if !plain {
 		initialMode = jsInput
 	}
+	if tc, ok := consumer.(*TUIConsumer); ok {
+		tc.SetInteractiveHints(!plain)
+		tc.SetDraftPreserver(ed)
+	}
 
 	return &TUI{
-		cfg:         cfg,
-		inputMode:   initialMode,
-		actor:       actor,
-		stdin:       stdin,
-		stdout:      stdout,
-		stderr:      stderr,
-		interactive: interactive,
-		plain:       plain,
-		color:       color,
-		ownedEd:     ownedEd,
-		editor:      ed,
-		renderer:    renderer,
-		consumer:    consumer,
-		interrupts:  NewInterruptController(grace),
+		cfg:               cfg,
+		inputMode:         initialMode,
+		ttyReadSem:        make(chan struct{}, 1),
+		queuedDraftCursor: -1,
+		actor:             actor,
+		stdin:             stdin,
+		stdout:            stdout,
+		stderr:            stderr,
+		interactive:       interactive,
+		plain:             plain,
+		color:             color,
+		ownedEd:           ownedEd,
+		editor:            ed,
+		renderer:          renderer,
+		consumer:          consumer,
+		interrupts:        NewInterruptController(grace),
 	}
 }
 
@@ -235,6 +261,18 @@ func Run(ctx context.Context, cfg Config) error {
 func (t *TUI) Run(ctx context.Context) error {
 	if t.cfg.Backend == nil {
 		return errors.New("tui: WindowBackend must not be nil")
+	}
+
+	for _, notice := range t.cfg.StartupNotices {
+		if strings.TrimSpace(notice) == "" {
+			continue
+		}
+		if err := t.consumer.Consume(console.WindowEvent{
+			Type:   console.EventSystemNotice,
+			Notice: notice,
+		}); err != nil {
+			return err
+		}
 	}
 
 	for {
@@ -372,17 +410,20 @@ func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int
 		return "", console.InputClassification{}, err
 	}
 	floorDepth = max(1, floorDepth)
-	if err := t.announceAsk(fromActor, floorDepth, question, secret); err != nil {
-		return "", console.InputClassification{}, err
-	}
 	if secret {
-		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
+		announce := func() error {
+			return t.announceAsk(fromActor, floorDepth, question, true)
+		}
+		raw, err := t.readSecretLineWithBanner(ctx, p, t.renderer.FormatPrompt(t.actor, floorDepth), announce)
 		t.inputMu.Lock()
 		defer t.inputMu.Unlock()
 		if err := t.promptErrorLocked(ctx, p, err); err != nil {
 			return "", console.InputClassification{}, err
 		}
 		return raw, console.InputClassification{}, nil
+	}
+	if err := t.announceAsk(fromActor, floorDepth, question, false); err != nil {
+		return "", console.InputClassification{}, err
 	}
 	p.replyReady.Store(true)
 	return t.readPrompt(ctx, p, floorDepth)
@@ -434,28 +475,178 @@ func (t *TUI) PromptAskInput(ctx context.Context, floorDepth int, secret bool) (
 	return raw, err
 }
 
-func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error) {
+// SetQueuedDraft stores a user draft to prefill into the next top-level prompt
+// (never submitted automatically and never cleared by confirmation prompts).
+func (t *TUI) SetQueuedDraft(text string) {
+	t.SetQueuedDraftWithCursor(text, -1)
+}
+
+// SetQueuedDraftWithCursor stores a user draft and explicit cursor position
+// (cell index; negative places the cursor at the end of the draft).
+func (t *TUI) SetQueuedDraftWithCursor(text string, cursor int) {
+	t.draftMu.Lock()
+	t.queuedDraft = text
+	t.queuedDraftCursor = cursor
+	t.draftMu.Unlock()
+}
+
+// QueuedDraft returns the currently preserved top-level user draft.
+func (t *TUI) QueuedDraft() string {
+	t.draftMu.Lock()
+	defer t.draftMu.Unlock()
+	return t.queuedDraft
+}
+
+func (t *TUI) takeQueuedDraft() (string, int) {
+	t.draftMu.Lock()
+	defer t.draftMu.Unlock()
+	text, cur := t.queuedDraft, t.queuedDraftCursor
+	t.queuedDraft, t.queuedDraftCursor = "", -1
+	return text, cur
+}
+
+func (t *TUI) restoreQueuedDraftIfEmpty(text string, cursor int) {
+	if text == "" {
+		return
+	}
+	t.draftMu.Lock()
+	if t.queuedDraft == "" {
+		t.queuedDraft = text
+		t.queuedDraftCursor = cursor
+	}
+	t.draftMu.Unlock()
+}
+
+func (t *TUI) snapshotActiveDraft() {
+	if ed, ok := t.editor.(interface{ ActiveDraft() (string, int, bool) }); ok {
+		if text, cur, active := ed.ActiveDraft(); active && text != "" {
+			t.draftMu.Lock()
+			if t.queuedDraft == "" {
+				t.queuedDraft = text
+				t.queuedDraftCursor = cur
+			}
+			t.draftMu.Unlock()
+		}
+	}
+}
+
+// EmitReconcileReport renders a disk/archive reconciliation notice cleanly
+// through the active EventConsumer (respecting NO_COLOR / PlainMode).
+func (t *TUI) EmitReconcileReport(rep *host.ReconcileReport) error {
+	msg := FormatReconcileReport(rep)
+	if msg == "" {
+		return nil
+	}
+	return t.consumer.Consume(console.WindowEvent{
+		Type:   console.EventSystemNotice,
+		Notice: msg,
+	})
+}
+
+func (t *TUI) currentDiffs() []filediff.FileDiff {
+	if t.cfg.DiffProvider != nil {
+		return t.cfg.DiffProvider()
+	}
+	if prov, ok := t.consumer.(interface{ LatestDiffs() []filediff.FileDiff }); ok {
+		return prov.LatestDiffs()
+	}
+	return nil
+}
+
+func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
+	diffs := t.currentDiffs()
+	theme := t.renderer.Theme()
+	if t.plain {
+		theme = console.DefaultTheme(false)
+	}
+	rendered := FormatUnifiedDiffView(diffs, filterPath, floorDepth, theme)
+	if rendered == "" {
+		return nil
+	}
+	if t.plain {
+		_, err := io.WriteString(t.stdout, rendered+"\n")
+		return err
+	}
+	return t.renderer.WriteLine(rendered)
+}
+
+func (t *TUI) acquireTTYReadLock(ctx context.Context) (func(), error) {
+	if ed, ok := t.editor.(*ReadlineEditor); ok && ed != nil {
+		if err := ed.acquireTerminal(ctx); err != nil {
+			return nil, err
+		}
+		return ed.releaseTerminal, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.ttyReadSemMu.Lock()
+	if t.ttyReadSem == nil {
+		t.ttyReadSem = make(chan struct{}, 1)
+	}
+	sem := t.ttyReadSem
+	t.ttyReadSemMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	default:
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (t *TUI) withTerminalReadLock(ctx context.Context, fn func() (string, error)) (string, error) {
+	release, err := t.acquireTTYReadLock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return fn()
+}
+
+func (t *TUI) readSecretLineWithBanner(ctx context.Context, p *inputPrompt, prompt string, announce func() error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if t.cfg.SecretReader != nil {
+		if announce != nil {
+			if err := announce(); err != nil {
+				return "", err
+			}
+		}
+		return t.cfg.SecretReader(ctx, prompt)
+	}
+	if f, ok := t.hasExclusiveTTYSecretAccess(); ok {
+		pw := t.stdout
+		if t.plain {
+			pw = t.stderr
+		}
+		return t.withTerminalReadLock(ctx, func() (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if p != nil && t.promptGeneration.Load() != p {
+				return "", errPromptSuperseded
+			}
+			return readTTYPasswordWithBanner(ctx, f, pw, prompt, announce)
+		})
+	}
 	if t.ownedEd {
-		if f, ok := t.stdin.(*os.File); ok && IsTTYFile(f) {
-			pw := t.stdout
-			if t.plain {
-				pw = t.stderr
-			}
-			if _, err := io.WriteString(pw, prompt); err != nil {
-				return "", err
-			}
-			raw, err := term.ReadPassword(int(f.Fd()))
-			_, _ = io.WriteString(pw, "\n")
-			if err != nil {
-				return "", err
-			}
-			return string(raw), nil
+		// Fail closed when exclusive non-echoing TTY ownership is unavailable
+		// (non-TTY pipe, redirected stdout / ReaderEditor, or PlainMode) (#412).
+		return "", fmt.Errorf("%w (tui): non-interactive or shared stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
+	}
+	// Fallback only when a caller/test explicitly injected a custom LineEditor
+	// (e.g. auto.Pilot or ReaderEditor in unit tests): read without adding to history.
+	if announce != nil {
+		if err := announce(); err != nil {
+			return "", err
 		}
 	}
-	// Fallback for injected LineEditors (e.g. auto.Pilot / tests) or non-TTY:
-	// read a single line without adding to history.
 	return t.editor.ReadLine(ctx, prompt)
 }

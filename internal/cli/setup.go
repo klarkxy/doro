@@ -14,6 +14,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/internal/tui"
 )
 
@@ -180,7 +181,8 @@ func (a *App) runFirstRunSetup() (ModelConfig, bool, error) {
 	// Validate protocol, base URL, model, and key BEFORE writing ~/.doro/config.json
 	// so invalid settings never persist a broken user config file.
 	if _, err := llm.NewClient(candidate.ToLLMConfig()); err != nil {
-		return ModelConfig{}, false, fmt.Errorf("invalid model configuration (not saved): %w", err)
+		scrubber := secrets.NewSecretScrubber(apiKey)
+		return ModelConfig{}, false, fmt.Errorf("invalid model configuration (not saved): %s", scrubber.RedactOverlapping(err.Error()))
 	}
 
 	filePayload := setupConfigFile{
@@ -231,19 +233,16 @@ func (a *App) readSetupSecret(prompt string, in io.Reader) (string, error) {
 		}
 		_, _ = io.WriteString(errOut, "\n")
 		if err != nil {
+			clear(raw)
 			return "", err
 		}
-		return string(raw), nil
+		secret := string(raw)
+		clear(raw)
+		return secret, nil
 	}
-	// Non-TTY fallback (used only when ForceSetupPrompt is set without SetupSecretReader).
-	if _, err := io.WriteString(errOut, prompt); err != nil {
-		return "", err
-	}
-	line, err := readLineUnbuffered(in)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	return strings.TrimRight(line, "\r\n"), nil
+	// Fail closed on non-TTY streams without a protected SetupSecretReader so
+	// API keys are never echoed or read in plaintext over pipes (#412).
+	return "", fmt.Errorf("%w: first-run API key input requires an interactive terminal (use --config or DORO_API_KEY in non-interactive shells)", secrets.ErrSecretInputUnavailable)
 }
 
 func parseModelListCSV(raw string) []string {

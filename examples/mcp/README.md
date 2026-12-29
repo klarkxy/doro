@@ -17,7 +17,7 @@ go test -count=1 -v ./verify -run '^TestExamplesMCP'
 Unix 目录含冒号时，测试在系统临时目录下创建指向原目录的符号链接。如果 `TMPDIR` 也含冒号，则把链接放在 `/tmp` 下。可执行文件留在原目录，因此链接所在的文件系统可以挂载为 `noexec`。
 启动前核对 `PATH` 能还原为唯一的绝对目录。宿主用两个回环地址填入 `--mcp-server`，
 通过 stdio 驱动 `doro mcp --no-archive --workdir . --confine-workdir`。组合时额外传入
-`--preset coding --modules-dir examples/mcp/modules --cli "shopctl=金额格式化 format currency"`。
+`--cap fs,exec --modules-dir examples/mcp/modules --cli "shopctl=金额格式化 format currency"`。
 无需模型、外部服务或手动安装。测试结束自动关闭窗口、进程和服务，移除临时目录。
 
 ## 跟着输出核对
@@ -37,13 +37,13 @@ Unix 目录含冒号时，测试在系统临时目录下创建指向原目录的
 
 [本地 CommonJS 模块](modules/receipt.js)只接受本例选定的命令和参数格式，先核对 `exec.run`，
 开票时再读取上一轮结果 `_` 并传递字符串参数数组。不要把帮助文本当作代码执行。
-`on_path` 仅表示启动时找到了程序。执行能力来自宿主挂载的 `coding`，`--cli` 只提供发现信息。
-工作目录边界无法隔离子进程，示例只运行可信的本地夹具。
+`on_path` 仅表示启动时找到了程序。执行能力来自宿主挂载的 `exec` 能力（`--cap fs,exec`），`--cli` 只提供发现信息。
+工作目录边界（`PathGuard`）无法隔离子进程，示例只运行可信的本地夹具。
 
 ## 失败与隔离
 
 - 只搜 `lookup` 有两项，脚本停止。来源离线时重新核对参数失败，后续搜索显示目录不完整。
-- 程序在 `PATH` 上但未登记，搜索不到。只读或零预设窗口即使传入声明也找不到命令，直接加载 `exec` 失败。
+- 程序在 `PATH` 上但未登记，搜索不到。`--cap fs:read` 或零能力窗口即使传入声明也找不到命令，直接加载 `exec` 失败。
 - 已登记但缺少程序时，调用前摘要不推荐它，详细帮助显示 `not_found`。重复登记 `shopctl` 和 `SHOPCTL` 会以退出码 2 拒绝启动。
 - 找命令和小票包时，`formatter.js` 会沿 `nextOffset` 翻页。跨页出现多个候选命令时停止。目录标为 `partial` 时报告 `search incomplete`。
 - 仅登记命令、未挂载模块目录时，搜 `format currency` 仍能找到 `shopctl`，但脚本报告 `missing receipt package`，不会启动命令。

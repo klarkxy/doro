@@ -1,9 +1,18 @@
 # Upgrading to doro mode
 
 The Skill ID changes from `doro-code-mode` to `doro-mode`. The CLI and plugin
-are still `doro`. Keep your MCP configuration, including the plugin server key
-`mode`, tool `run_code`, launch arguments, workspace and archive location.
-A Skill rename requires no changes to stored sessions.
+are still `doro`. Keep your MCP server key `mode` and tool `run_code`.
+
+> **Host capability (`HostCaps`) & archive scope upgrade**: Launch arguments and
+> MCP config files now use `--cap` / `"host_caps"` (`--cap fs,exec` for full
+> filesystem + command execution with implicit `env`, or `--cap fs:read` for
+> read-only filesystem + `workspace`; legacy `--preset` and `"presets"` flags
+> are removed with exit code `2` and migration errors — see [CLI.md](../CLI.md)).
+> Physical cold archive scopes now incorporate a canonical capability and
+> resource boundary fingerprint (workspaces, `host_caps`, `confine_workdir`,
+> guardrails, `modules_dir`, and downstream MCP targets); sessions archived
+> under legacy un-fingerprinted scopes do not auto-fallback, and different
+> capability configs no longer collide.
 
 ## Upgrade one installation
 

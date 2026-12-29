@@ -68,6 +68,6 @@
 - 新增 `TestBackgroundCallKeepsOriginalDeadline`、`TestForegroundCallCannotCatchItsOwnTimeout` 和 `TestBackgroundActivity*` 用可控时钟覆盖截止时间、定时器、取消与迟到结果。
 - `TestBackgroundSourceWarningsConcurrentSettlement` 同时释放多轮宿主调用，核对排队计数、取消后的订阅和同一警告的轮次归属。动态 `eval` 的原生 `await` 另有[软中断限制](async_interrupt.md)。
 - `TestBackgroundSourceWarningsBoundedByOrigin`、`TestMCPWindowBackgroundSourceWarnings` 和 `TestAsyncHostResultRequiresOriginalFulfillment` 覆盖原轮次、收取时机、脱敏限额和异步交付。
-- `TestMCPWindowCrossTurnReadAndArchive` 通过 `readonly` 和 `coding` 预设核对跨轮读取、目录限长和冷归档。支持分页的预设还会核对原轮次警告。普通数组没有分页凭据，`TestMCPWindowBackgroundSourceWarnings` 用宿主探针验证分页属性和警告。`TestMCPWindowIdleSweepWithBackgroundActivity` 验证后台工作不阻止空闲回收。`TestMCPWindowBackgroundWarningOnTimeout` 检查超时响应中已交付的后台警告。
+- `TestMCPWindowCrossTurnReadAndArchive` 分别在 `--cap fs:read` 和 `--cap fs,exec` 宿主能力下核对跨轮读取、目录限长和冷归档。支持分页的宿主模块还会核对原轮次警告。普通数组没有分页凭据，`TestMCPWindowBackgroundSourceWarnings` 用宿主探针验证分页属性和警告。`TestMCPWindowIdleSweepWithBackgroundActivity` 验证后台工作不阻止空闲回收。`TestMCPWindowBackgroundWarningOnTimeout` 检查超时响应中已交付的后台警告。
 - `TestMCPWindowBackgroundActivity`、`TestMCPWindowReclaimsBackgroundActivity` 和 `TestMCPWindowStatusInputDepth` 覆盖 MCP 查询、回收与浅层配置。`TestWindowBackgroundActivity` 和 `TestWindowStatusFailedBootstrap` 检查初始化时的 VM 归属和失败后的窗口状态。
 - `TestStatusWithoutObservableActivity`、`TestStatusNilActivityVM`、`TestStatusDuringVMReplacement` 和 `TestStatusDuringMetadataChanges` 检查自定义 VM、并发替换和连续变化时的快照。

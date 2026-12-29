@@ -198,7 +198,7 @@ func secRunShowConfig(t *testing.T, wsDir string, args []string) cli.EffectiveCo
 // TestVerify_S01 verifies entry default capabilities and --trust-mode=false
 // enforcement / pure-JS degradation across doro, repl, run, -p, acp, and mcp.
 func TestVerify_S01(t *testing.T) {
-	guardCanonicalEvidence(t, "S01", evidence.LayerL0, 0, "preset+cli", "Entrypoint capability defaults and trust-mode boundaries")
+	guardCanonicalEvidence(t, "S01", evidence.LayerL0, 0, "hostcap+cli", "Entrypoint capability defaults and trust-mode boundaries")
 	wsDir := t.TempDir()
 	const synthKey = "doro-synth-secret-s01-999"
 	envWithKey := secMapEnv(map[string]string{
@@ -297,17 +297,17 @@ func TestVerify_S01(t *testing.T) {
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
 		Env:          evidence.EnvSnapshot{Entry: "cli"},
-		Expected:     "doro/repl/run default to coding preset; -p/acp/mcp default to zero modules; --trust-mode=false refuses Agent/-p/acp/mcp/trusted presets (exit 2, zero stdout for acp/mcp) while pure no-model doro/repl/run degrade to zero-module pure JS.",
+		Expected:     "doro/repl/run default to fs,exec; -p/acp/mcp default to zero modules; --trust-mode=false refuses Agent/-p/acp/mcp/trust-requiring caps (exit 2, zero stdout for acp/mcp) while pure no-model doro/repl/run degrade to zero-module pure JS.",
 		Actual:       "All 6 entry capability defaults, 6 trust-mode=false refusals, and 3 pure-JS zero-module degradations verified.",
 		SideEffects:  []string{secNotSandboxNote},
 		ReproCommand: "go test -race -count=1 ./verify -run TestVerify_S01",
 	})
 }
 
-// TestVerify_S02 verifies explicit --preset coding / readonly, conflict detection,
+// TestVerify_S02 verifies explicit --cap fs,exec / fs:read, invalid capability rejection,
 // --modules-dir read-only virtual CJS, and --mcp-server mounting & redaction.
 func TestVerify_S02(t *testing.T) {
-	guardCanonicalEvidence(t, "S02", evidence.LayerL0, 0, "preset", "Readonly preset blocks write/exec operations and keeps read/grep/glob working")
+	guardCanonicalEvidence(t, "S02", evidence.LayerL0, 0, "hostcap", "Read-only fs:read blocks write/exec operations and keeps read/grep/glob working")
 	wsDir := t.TempDir()
 	secMustWriteFile(t, filepath.Join(wsDir, "data.txt"), "readonly-ok\n")
 
@@ -421,8 +421,8 @@ func TestVerify_S02(t *testing.T) {
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
 		Env:          evidence.EnvSnapshot{Entry: "cli"},
-		Expected:     "Explicit --cap fs,exec and --cap fs:read mount exact modules; invalid --cap combinations (none with other caps, unsupported all) exit 2; --modules-dir mounts virtual CJS; --mcp-server mounts downstream tools, refuses --trust-mode=false, and redacts query tokens.",
-		Actual:       "--cap fs,exec, --cap fs:read (with --trust-mode=false), invalid --cap rejections (none+cap, all), --modules-dir CJS, and local HTTP --mcp-server verified.",
+		Expected:     "Explicit --cap fs,exec / fs:read mount exact modules; invalid --cap combinations exit 2; --modules-dir mounts virtual CJS; --mcp-server mounts downstream tools, refuses --trust-mode=false, and redacts query tokens.",
+		Actual:       "fs,exec, fs:read (with --trust-mode=false), invalid --cap rejections, --modules-dir CJS, and local HTTP --mcp-server verified.",
 		SideEffects:  []string{secNotSandboxNote},
 		ReproCommand: "go test -race -count=1 ./verify -run TestVerify_S02",
 	})
@@ -432,7 +432,7 @@ func TestVerify_S02(t *testing.T) {
 // trust/capabilities/workdirs or set api_key/endpoint, and --confirm denial
 // blocks execution and feeds back to the model without granting persistent permission.
 func TestVerify_S03(t *testing.T) {
-	guardCanonicalEvidence(t, "S03", evidence.LayerL0, 0, "preset", "fs.read line numbers and fs.grep filtering, context, pagination, and .gitignore")
+	guardCanonicalEvidence(t, "S03", evidence.LayerL0, 0, "hostcap", "In-window session.*/doro.* privilege escalation rejected and --confirm denial feeds back")
 	homeDir := t.TempDir()
 	wsDir := t.TempDir()
 	const synthKey = "doro-synth-secret-s03-777"
@@ -612,7 +612,7 @@ func TestVerify_S03(t *testing.T) {
 // unconfined per-window cwd following, and --confine-workdir confining fs.*/glob/cd
 // including real symlink / Windows NTFS Junction escape blocking.
 func TestVerify_S04(t *testing.T) {
-	guardCanonicalEvidence(t, "S04", evidence.LayerL0, 0, "preset", "Multi-workspace confinement including symlink and Windows NTFS junction escape blocking")
+	guardCanonicalEvidence(t, "S04", evidence.LayerL0, 0, "hostcap", "Multi-workspace confinement including symlink and Windows NTFS junction escape blocking")
 	parent := t.TempDir()
 	wsA := filepath.Join(parent, "ws-a")
 	wsB := filepath.Join(parent, "ws-b")
@@ -728,9 +728,9 @@ func TestVerify_S04(t *testing.T) {
 	// Relative and symlink/junction escapes must never leak the resolved host parent path.
 	slashParent := filepath.ToSlash(parent)
 	for _, tc := range []struct {
-		name          string
-		code          string
-		inputs        map[string]any
+		name         string
+		code         string
+		inputs       map[string]any
 		callerGaveAbs bool
 	}{
 		{"rel_escape", `await fs.read("../outside/out.txt")`, nil, false},
@@ -757,7 +757,7 @@ func TestVerify_S04(t *testing.T) {
 		ID:           "S04",
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
-		Env:          evidence.EnvSnapshot{Entry: "preset+fs"},
+		Env:          evidence.EnvSnapshot{Entry: "hostcap+fs"},
 		Expected:     "Multi-workspace via repeated --workdir and user workdirs config; unconfined follows per-window cwd; --confine-workdir confines fs.*/glob/cd to workspace union and blocks symlink/NTFS Junction escapes without host path leakage.",
 		Actual:       fmt.Sprintf("Multi-workspace union, unconfined cd, confined union, and real %s escape blocking verified across fs.read/fs.write/glob/cd.", linkKind),
 		SideEffects:  []string{secNotSandboxNote},
@@ -769,7 +769,7 @@ func TestVerify_S04(t *testing.T) {
 // workspace .doro.json guardrail/workdir non-relaxation, AND checks CLI.md Boundary #4
 // contract parity for workspace .doro.json & ~/.doro/sessions/ archive dir protection.
 func TestVerify_S05(t *testing.T) {
-	guardCanonicalEvidence(t, "S05", evidence.LayerL0, 0, "preset+cli", "Sensitive path guardrails, template exceptions, .git/ write block, and workspace .doro.json rules")
+	guardCanonicalEvidence(t, "S05", evidence.LayerL0, 0, "hostcap+cli", "Sensitive path guardrails, template exceptions, .git/ write block, and workspace .doro.json rules")
 	parent := t.TempDir()
 	// Canonicalize temp root (e.g. Windows 8.3 RUNNER~1 short paths or macOS /var -> /private/var)
 	// so direct CheckOperation assertions match canonicalized PathGuard config paths.
@@ -904,7 +904,7 @@ func TestVerify_S05(t *testing.T) {
 			ID:           "S05",
 			Layer:        evidence.LayerL0,
 			Status:       evidence.StatusFail,
-			Env:          evidence.EnvSnapshot{Entry: "preset+cli"},
+			Env:          evidence.EnvSnapshot{Entry: "hostcap+cli"},
 			Expected:     "Per CLI.md Boundary #4: .git/ write/delete denied; .env/.env.*/.doro.json/user config/archive dir (~/.doro/sessions/)/*.pem/*.key read+write blocked; .env templates allowed; workspace .doro.json cannot relax guardrails or expand workdirs.",
 			Actual:       "Enforced rules (.git, .env, *.pem/*.key, user config.json, templates, workspace .doro.json non-relaxation, MCP archive ProtectedPaths) passed, BUT base PathGuard contract gaps found: " + summary,
 			SideEffects:  []string{secNotSandboxNote},
@@ -924,7 +924,7 @@ func TestVerify_S05(t *testing.T) {
 		ID:           "S05",
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
-		Env:          evidence.EnvSnapshot{Entry: "preset+cli"},
+		Env:          evidence.EnvSnapshot{Entry: "hostcap+cli"},
 		Expected:     "All sensitive path guardrails, template exceptions, .git/ write/delete blocks, and workspace .doro.json restrictions enforced.",
 		Actual:       "All S05 assertions passed.",
 		SideEffects:  []string{secNotSandboxNote},
@@ -935,7 +935,7 @@ func TestVerify_S05(t *testing.T) {
 // TestVerify_S06 verifies per-window isolated cwd/env/fs/glob/$ consistency (no os.Chdir),
 // direct no-shell execution of $ with metacharacter arguments, and Windows .cmd/.bat metacharacter rejection.
 func TestVerify_S06(t *testing.T) {
-	guardCanonicalEvidence(t, "S06", evidence.LayerL0, 0, "preset+exec", "Per-window isolated cwd/env/fs/glob/$, shell-free $, and Windows .cmd/.bat metachar rejection")
+	guardCanonicalEvidence(t, "S06", evidence.LayerL0, 0, "hostcap+exec", "Per-window isolated cwd/env/fs/glob/$, shell-free $, and Windows .cmd/.bat metachar rejection")
 	origHostWD, err := os.Getwd()
 	if err != nil {
 		t.Fatalf("os.Getwd: %v", err)
@@ -1056,7 +1056,7 @@ func TestVerify_S06(t *testing.T) {
 		ID:           "S06",
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
-		Env:          evidence.EnvSnapshot{Entry: "preset+exec"},
+		Env:          evidence.EnvSnapshot{Entry: "hostcap+exec"},
 		Expected:     "Per-window isolated cwd/env/fs/glob/$ without os.Chdir; $ executes directly without shell; Windows .cmd/.bat metacharacters rejected before spawning cmd.exe.",
 		Actual:       "2 isolated windows verified without mutating host cwd/env; literal metacharacter argv preserved; Windows .cmd injection blocked with ErrBatchMetacharRejected.",
 		SideEffects:  []string{secNotSandboxNote},
@@ -1069,7 +1069,7 @@ func TestVerify_S06(t *testing.T) {
 // workspace .doro.json api_key startup refusal (exit 2); AND audits CLI.md Boundary #5 exit-boundary
 // redaction for raw JS results/errors.
 func TestVerify_S07(t *testing.T) {
-	guardCanonicalEvidence(t, "S07", evidence.LayerL0, 0, "preset+host+cli", "Synthetic API key stripping and exit-boundary redaction")
+	guardCanonicalEvidence(t, "S07", evidence.LayerL0, 0, "hostcap+host+cli", "Synthetic API key stripping and exit-boundary redaction")
 	wsDir := t.TempDir()
 	const (
 		synthDoroKey   = "doro-synth-secret-test-999"
@@ -1224,7 +1224,7 @@ func TestVerify_S07(t *testing.T) {
 			ID:           "S07",
 			Layer:        evidence.LayerL0,
 			Status:       evidence.StatusFail,
-			Env:          evidence.EnvSnapshot{Entry: "preset+host+cli"},
+			Env:          evidence.EnvSnapshot{Entry: "hostcap+host+cli"},
 			Expected:     "Synthetic fake keys absent from process.env, $ child env, and archive files; redacted to *** in stdout/stderr/results/errors/fs.read/fs.grep; workspace .doro.json api_key fails startup with exit 2.",
 			Actual:       "Env stripping (process.env, $ child, archive), host-boundary redaction ($ stdout/stderr/exec-error, fs.read, fs.grep), and workspace .doro.json exit-2 refusal passed; BUT exit-boundary gaps found: " + summary,
 			SideEffects:  []string{secNotSandboxNote},
@@ -1244,7 +1244,7 @@ func TestVerify_S07(t *testing.T) {
 		ID:           "S07",
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
-		Env:          evidence.EnvSnapshot{Entry: "preset+host+cli"},
+		Env:          evidence.EnvSnapshot{Entry: "hostcap+host+cli"},
 		Expected:     "Synthetic fake keys stripped and redacted everywhere.",
 		Actual:       "All S07 checks passed.",
 		SideEffects:  []string{secNotSandboxNote},
@@ -1255,7 +1255,7 @@ func TestVerify_S07(t *testing.T) {
 // TestVerify_S08 verifies ordinary non-secret env vars are accessible in process.env,
 // writable per-window, inherited by $ child processes, and support case-insensitive lookup.
 func TestVerify_S08(t *testing.T) {
-	guardCanonicalEvidence(t, "S08", evidence.LayerL0, 0, "preset", "Ordinary env vars accessible, per-window writable, inherited by $, case-insensitive lookup")
+	guardCanonicalEvidence(t, "S08", evidence.LayerL0, 0, "hostcap", "Ordinary env vars accessible, per-window writable, inherited by $, case-insensitive lookup")
 	wsDir := t.TempDir()
 	helperExe := secBuildHelperExe(t, t.TempDir(), "s08helper")
 	trueVal := true
@@ -1302,7 +1302,7 @@ func TestVerify_S08(t *testing.T) {
 		ID:           "S08",
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
-		Env:          evidence.EnvSnapshot{Entry: "preset+exec"},
+		Env:          evidence.EnvSnapshot{Entry: "hostcap+exec"},
 		Expected:     "Ordinary non-secret env vars accessible in process.env, writable per-window without mutating host env, inherited by $ child, with case-insensitive lookup.",
 		Actual:       "Initial read, case-insensitive lookup/update, per-window write, and $ child inheritance verified cleanly.",
 		SideEffects:  []string{secNotSandboxNote},
@@ -1412,7 +1412,7 @@ func TestVerify_S09(t *testing.T) {
 // TestVerify_S10 verifies cross-platform Chinese & space paths end-to-end across
 // doro run, fs.*, cd/pwd, glob, $, --modules-dir, and cold archive directory.
 func TestVerify_S10(t *testing.T) {
-	guardCanonicalEvidence(t, "S10", evidence.LayerL3, 0, "preset+cli", "Cross-platform Chinese and space paths across doro run, fs.*, cd/pwd, glob, $, modules-dir, archive")
+	guardCanonicalEvidence(t, "S10", evidence.LayerL3, 0, "hostcap+cli", "Cross-platform Chinese and space paths across doro run, fs.*, cd/pwd, glob, $, modules-dir, archive")
 	base := t.TempDir()
 	wsDir := filepath.Join(base, "工作 空间")
 	subDir := filepath.Join(wsDir, "子 目录")

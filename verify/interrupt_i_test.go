@@ -792,7 +792,7 @@ func TestVerify_I07(t *testing.T) {
 		actual string
 		sid    string
 	)
-	iRecordEvidence(t, "I07", "mode+preset",
+	iRecordEvidence(t, "I07", "mode+hostcap",
 		"Abandoned Promise from interrupted turn cannot resurrect in next turn; interrupting $/exec terminates entire OS process tree including grandchild",
 		func() string { return actual },
 		func() string { return sid },

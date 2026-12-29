@@ -649,7 +649,7 @@ func CanonicalCatalog68() []evidence.CatalogEntry {
 		{
 			ID:     "S02",
 			Group:  "S",
-			Title:  "Explicit --cap fs,exec / fs:read capability validation, none/all rejection, --modules-dir virtual CJS, and --mcp-server",
+			Title:  "Explicit --cap fs,exec / fs:read validation, --modules-dir read-only virtual CJS, and --mcp-server",
 			Layers: []evidence.Layer{evidence.LayerL0, evidence.LayerL3},
 			ExistingTests: []string{
 				"internal/hostcap:TestReadOnlyPresetPositiveCapabilitiesAndStrictExclusion",

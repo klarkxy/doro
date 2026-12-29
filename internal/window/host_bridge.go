@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -49,6 +50,8 @@ type HostBridge struct {
 	sess             *mode.Session
 	vm               *bridgedHostVM
 	windowState      *hostcap.WindowState
+	boundaryMeta     hostcap.BoundaryMetadata
+	hasBoundaryMeta  bool
 	sessionID        string
 	generation       int
 	bootstrappedSess *mode.Session
@@ -105,6 +108,25 @@ func (b *HostBridge) ActiveWindowState() *hostcap.WindowState {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.windowState
+}
+
+// BoundaryMetadata returns the compiled hostcap.BoundaryMetadata captured from
+// the bridge's base or active VM module registry.
+func (b *HostBridge) BoundaryMetadata() (hostcap.BoundaryMetadata, bool) {
+	if b == nil {
+		return hostcap.BoundaryMetadata{}, false
+	}
+	b.mu.RLock()
+	has := b.hasBoundaryMeta
+	meta := b.boundaryMeta
+	b.mu.RUnlock()
+	if has {
+		return meta, true
+	}
+	if b.baseOpts.Modules != nil {
+		return hostcap.BoundaryMetadataForRegistry(b.baseOpts.Modules)
+	}
+	return hostcap.BoundaryMetadata{}, false
 }
 
 func (b *HostBridge) registeredModules() []string {
@@ -306,7 +328,12 @@ func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any 
 		})
 	}
 	if w, err := b.activeWindow(); err == nil && w.canUndo() {
-		sessionExports["undo"] = newSessionUndoFunc(func(ctx context.Context, args []any) (any, error) {
+		sessionExports["undo"] = newSessionUndoFunc(func(ctx context.Context) context.Context {
+			if cur, err := b.activeWindow(); err == nil {
+				return cur.captureUndoContext(ctx)
+			}
+			return pathguard.CaptureCWD(ctx)
+		}, func(ctx context.Context, args []any) (any, error) {
 			cur, err := b.activeWindow()
 			if err != nil {
 				return nil, err
@@ -512,6 +539,10 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		b.sessionID, b.generation = spec.SessionID, spec.VMGeneration
 		b.vm = vm
 		b.windowState = vmWindowState
+		if meta, ok := hostcap.BoundaryMetadataForRegistry(opts.Modules); ok {
+			b.boundaryMeta = meta
+			b.hasBoundaryMeta = true
+		}
 		if bootstrapped {
 			b.bootstrappedSess = sess
 			b.mountedHasDoro = w.doro != nil

@@ -130,6 +130,7 @@ type Window struct {
 	projMu            sync.RWMutex
 	projectCtx        *projectctx.Context
 	projectDir        string
+	visitedCWDs       []string
 	guardMu           sync.Mutex
 	lazyGuard         *pathguard.PathGuard
 	vaultMu           sync.Mutex
@@ -868,7 +869,8 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	turnSeq := w.record.NextSeq()
-	runCtx, rCol, ownedReceipts := w.startTurnReceipts(ctx)
+	runCtx := w.withTurnActionApproval(ctx, actor, 0, nil)
+	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
 		MinTurnSeq: turnSeq,
 		Actor:      actor,

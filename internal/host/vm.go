@@ -46,6 +46,7 @@ type VMSpec struct {
 	Env                 map[string]string
 	UnsetEnv            []string
 	onWindowChange      func(hostcap.WindowChange)
+	onWindowBound       func(*hostcap.WindowState, mode.ModuleRegistry, func(context.Context) context.Context)
 	validateExternalCWD func(string) (string, bool)
 }
 
@@ -56,9 +57,12 @@ type VMFactory func(ctx context.Context, spec VMSpec) (VM, error)
 // ModeVM adapts *mode.Session to host.VM, host.SlotInspector, and host.SlotRestorer
 // using mode.Session's native InspectBindings and RestoreBindingWithContext APIs (#76).
 type ModeVM struct {
-	session          *mode.Session
-	mu               sync.RWMutex
-	protectedGlobals map[string]struct{}
+	session           *mode.Session
+	mu                sync.RWMutex
+	protectedGlobals  map[string]struct{}
+	windowState       *hostcap.WindowState
+	boundRegistry     mode.ModuleRegistry
+	hadUnknownReceipt bool
 }
 
 // NewModeVM wraps sess in a ModeVM implementing VM, SlotInspector, and SlotRestorer.
@@ -101,6 +105,50 @@ func (m *ModeVM) Submit(ctx context.Context, req mode.Request) (mode.Result, err
 }
 func (m *ModeVM) Close() error { return m.session.Close() }
 func (m *ModeVM) Closed() bool { return m.session.Closed() }
+
+// BindResumeState attaches the per-generation WindowState and registry so
+// ModeVM can supply ResumeMetadata on archive without custom wiring.
+func (m *ModeVM) BindResumeState(ws *hostcap.WindowState, reg mode.ModuleRegistry) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if ws != nil {
+		m.windowState = ws
+	}
+	if reg != nil {
+		m.boundRegistry = reg
+	}
+	m.mu.Unlock()
+}
+
+// MarkUnknownReceipt records that this VM generation had an interrupted or
+// timed-out mutating host action whose final outcome is unknown.
+func (m *ModeVM) MarkUnknownReceipt() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.hadUnknownReceipt = true
+	m.mu.Unlock()
+}
+
+// ResumeMetadata implements ResumeMetadataProvider for default MCP/ACP/host VMs.
+func (m *ModeVM) ResumeMetadata(ctx context.Context) ResumeMetadata {
+	if m == nil {
+		return ResumeMetadata{}
+	}
+	m.mu.RLock()
+	ws := m.windowState
+	reg := m.boundRegistry
+	unknown := m.hadUnknownReceipt
+	m.mu.RUnlock()
+	meta := ResumeMetadataFromWindowState(ctx, ws, pathGuardFromRegistry(reg), nil)
+	if unknown {
+		meta.HadUnknownReceipts = true
+	}
+	return meta
+}
 
 // InspectSlots implements SlotInspector via mode.Session.InspectBindings (#76).
 // Inspection is strictly read-only and never invokes JS getters or Proxy traps.
@@ -391,6 +439,7 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 			}
 		}()
 		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(local.Modules))
+		mvm.BindResumeState(resolveBoundWindowState(&local), local.Modules)
 		ok = true
 		return mvm, nil
 	}
@@ -439,6 +488,7 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 			}
 		}()
 		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(opts.Modules))
+		mvm.BindResumeState(resolveBoundWindowState(&opts), opts.Modules)
 		if cleanup == nil {
 			ok = true
 			return mvm, nil

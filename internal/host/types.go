@@ -218,6 +218,9 @@ type ArchiveRecord struct {
 // external drift without auto-replaying side effects.
 type PersistedFileState struct {
 	Path            string `json:"path"`
+	DisplayPath     string `json:"display_path,omitempty"`
+	RootIndex       int    `json:"root_index,omitempty"`
+	HasRootIndex    bool   `json:"has_root_index,omitempty"`
 	LastWrittenHash string `json:"last_written_hash,omitempty"`
 	ChangeType      string `json:"change_type,omitempty"` // "created" | "modified" | "deleted"
 }
@@ -255,7 +258,11 @@ func dedupPersistedFiles(in []PersistedFileState) []PersistedFileState {
 		if strings.TrimSpace(tf.Path) == "" {
 			continue
 		}
-		key := filepath.ToSlash(filepath.Clean(tf.Path))
+		clean := filepath.ToSlash(filepath.Clean(tf.Path))
+		key := clean
+		if tf.HasRootIndex {
+			key = fmt.Sprintf("root:%d:%s", tf.RootIndex, clean)
+		}
 		if idx, exists := pos[key]; exists {
 			out[idx] = tf
 		} else {

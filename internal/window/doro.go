@@ -82,6 +82,9 @@ type DoroParticipant struct {
 	name                  string
 	client                llm.Client
 	system                string
+	dynamicProjectPrompt  bool
+	systemBeforeProject   string
+	systemAfterProject    string
 	toolTimeout           time.Duration
 	maxPublicContextBytes int
 	resolveModel          func(model string) (ResolvedModelProfile, error)
@@ -195,7 +198,7 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		effCaps = norm.Capabilities
 	}
 
-	return &DoroParticipant{
+	d := &DoroParticipant{
 		win:                   win,
 		name:                  name,
 		client:                cfg.Client,
@@ -218,7 +221,9 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		compactor:             cfg.Compactor,
 		decider:               cfg.PermissionDecider,
 		history:               llm.CloneMessages(cfg.InitialHistory),
-	}, nil
+	}
+	d.initDynamicProjectPrompt()
+	return d, nil
 }
 
 func resolveFallbackCapabilities(client llm.Client, model string, base llm.Capabilities) llm.Capabilities {
@@ -741,6 +746,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		sess:       sess,
 		actor:      d.name,
 		floorDepth: floorDepth,
+		emit:       emit,
 	}
 
 	var initBaseline *agent.ContextBaselineSnapshot
@@ -749,11 +755,12 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		initBaseline = &cp
 	}
 
+	liveSystem := d.effectiveSystemPrompt(floorCtx)
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            d.client,
 		Runner:            runner,
 		Model:             model,
-		System:            d.system,
+		System:            liveSystem,
 		MaxTokens:         maxTokens,
 		Effort:            effort,
 		Capabilities:      caps,
@@ -937,6 +944,7 @@ type windowFloorRunner struct {
 	sess       *mode.Session
 	actor      string
 	floorDepth int
+	emit       func(console.WindowEvent) error
 
 	mu           sync.Mutex
 	callTurnSeq  map[string]int64
@@ -1056,7 +1064,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: r.win.id, id: req.CallID, done: execDone})
 
 	seq := r.win.record.NextSeq()
-	runCtx, rCol, ownedReceipts := r.win.startTurnReceipts(ctx)
+	runCtx := r.win.withTurnActionApproval(ctx, r.actor, r.floorDepth, r.emit)
+	runCtx, rCol := r.win.startChildTurnReceipts(runCtx)
 	beforeDiffs := r.win.snapshotDiffVersions(runCtx)
 	res, err := sess.Submit(runCtx, mode.Request{
 		MinTurnSeq: seq,
@@ -1066,7 +1075,7 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		Timeout:    req.Timeout,
 	})
 	var turnReceipts *receipts.TurnSummary
-	if ownedReceipts && rCol != nil {
+	if rCol != nil {
 		canceledOrTimedOut := runCtx.Err() != nil || res.Status == mode.StatusCanceled || res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted
 		sum := rCol.Finalize(canceledOrTimedOut)
 		if sum.Total > 0 {

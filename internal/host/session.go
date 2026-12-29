@@ -158,6 +158,7 @@ func (m *Manager) vmSpecLocked(s *logicalSession) VMSpec {
 		Key:            s.key,
 		VMGeneration:   s.vmGen + 1,
 		onWindowChange: s.window.observe,
+		onWindowBound:  s.window.bindState,
 		Ephemeral:      false,
 		InitialCWD:     s.initialCWD,
 		CWD:            s.cwd,

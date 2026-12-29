@@ -202,9 +202,14 @@ func ReconcileArchiveWithRedactor(persisted *PersistedSession, guard *pathguard.
 
 	for _, tf := range dedup {
 		baseDir := primaryBase
-		// If tf.Path is a safe downward relative path absent under PrimaryRoot,
-		// fall back to persisted.CWD when recorded CWD-relative after cd().
-		if !filepath.IsAbs(tf.Path) && fallbackBase != "" {
+		if tf.HasRootIndex && guard != nil {
+			roots := guard.Roots()
+			if tf.RootIndex >= 0 && tf.RootIndex < len(roots) {
+				baseDir = roots[tf.RootIndex]
+			}
+		} else if !filepath.IsAbs(tf.Path) && fallbackBase != "" {
+			// Legacy archives without RootIndex: if tf.Path is a safe downward
+			// relative path absent under PrimaryRoot, fall back to persisted.CWD.
 			cleanRel := filepath.ToSlash(filepath.Clean(tf.Path))
 			if cleanRel != ".." && !strings.HasPrefix(cleanRel, "../") {
 				if _, err := os.Lstat(filepath.Join(primaryBase, tf.Path)); errors.Is(err, os.ErrNotExist) {
@@ -234,6 +239,9 @@ func ReconcileArchiveWithRedactor(persisted *PersistedSession, guard *pathguard.
 func reconcileOneFile(tf PersistedFileState, baseDir, rawCWD string, guard *pathguard.PathGuard, redact func(string) string) FileReconcileEntry {
 	confined := guard != nil && guard.Confined()
 	safePath := func(disp string) string {
+		if strings.TrimSpace(tf.DisplayPath) != "" {
+			return redact(tf.DisplayPath)
+		}
 		if disp != "" {
 			return redact(disp)
 		}

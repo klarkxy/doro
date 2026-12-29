@@ -2273,6 +2273,31 @@ func (m *Manager) attachFreshVM(
 	return s, snap, isCreated, isWoke, prevArchive, reconcilePtr, restoreNotice, nil
 }
 
+// MarkUnknownReceipt records that key's currently active VM generation had an
+// interrupted or timed-out mutating host action whose final outcome is unknown,
+// ensuring subsequent archiving persists HadUnknownReceipts for safe resume.
+func (m *Manager) MarkUnknownReceipt(key SessionKey) {
+	if m == nil {
+		return
+	}
+	norm := key.Normalize()
+	m.withLock(func() {
+		if m.closed {
+			return
+		}
+		s := m.sessions[norm]
+		if s == nil {
+			return
+		}
+		if s.window != nil {
+			s.window.markUnknownReceipt()
+		}
+		if s.vm != nil {
+			markVMUnknownReceipt(s.vm.raw)
+		}
+	})
+}
+
 // ensureHotSlotForLocked guarantees a hot slot for target under m.mu.
 //   - If a free slot exists, claims it immediately.
 //   - If full, reserves an idle LRU victim. Its slot transfers to target after close.

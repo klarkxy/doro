@@ -1,0 +1,128 @@
+package host_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/mode"
+)
+
+func TestFix425_DefaultModeVMArchivePopulatesResumeMetadata(t *testing.T) {
+	wsDir := t.TempDir()
+	subDir := filepath.Join(wsDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+	rootGo := filepath.Join(wsDir, "a.go")
+	subGo := filepath.Join(subDir, "a.go")
+	if err := os.WriteFile(rootGo, []byte("package root\n"), 0o600); err != nil {
+		t.Fatalf("write root a.go: %v", err)
+	}
+	if err := os.WriteFile(subGo, []byte("package sub\n"), 0o600); err != nil {
+		t.Fatalf("write sub a.go: %v", err)
+	}
+
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+		Dir:            t.TempDir(),
+		SnapshotPolicy: host.DefaultSnapshotPolicy(),
+	})
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+
+	built, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite, Exec: true}, hostcap.ApplyOptions{
+		WorkDirs:       []string{wsDir},
+		ConfineWorkDir: true,
+		TrustMode:      true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer built.Close()
+
+	guard, err := pathguard.NewPathGuard([]string{wsDir}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+
+	key := host.SessionKey{Namespace: "fix425-default-vm", Name: "acp-or-mcp"}
+	// Deliberately use default ModeVMFactory WITHOUT SnapshotMetadataProvider (MCP/ACP path).
+	mgr, err := host.NewManager(host.Config{
+		ArchiveStore:  store,
+		DefaultCWD:    wsDir,
+		DisableReaper: true,
+		ModeOptions:   mode.Options{Modules: built.Registry},
+		RestorePolicy: &host.RestorePolicy{
+			ExpectedNamespace: key.Namespace,
+			PathGuard:         guard,
+			FallbackCWD:       wsDir,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	startCall := `await ex.start("sh", ["-c", "sleep 30"], { name: "bg-srv" });`
+	if runtime.GOOS == "windows" {
+		startCall = `await ex.start("cmd", ["/c", "ping -n 30 127.0.0.1 >nul"], { name: "bg-srv" });`
+	}
+
+	// Turn 1: cd("sub"), write sub/a.go, start a background process.
+	subRes, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code: `
+			const ws = require("workspace");
+			const fs = require("fs");
+			const ex = require("exec");
+			ws.cd("sub");
+			await fs.write("a.go", "package sub\n// session write\n");
+			` + startCall + `
+			"started"
+		`,
+	}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil || subRes.Result.Status != mode.StatusCompleted {
+		t.Fatalf("turn 1 failed: err=%v res=%+v", err, subRes.Result)
+	}
+
+	// Mark unknown receipt via Manager API (as MCP/ACP does on interrupted mutating turn).
+	mgr.MarkUnknownReceipt(key)
+
+	// Archive session; VM teardown reaps bgproc while archive records pre-close metadata.
+	if _, err := mgr.Archive(context.Background(), key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+
+	// Externally modify sub/a.go while archived.
+	if err := os.WriteFile(subGo, []byte("package sub\n// external overwrite\n"), 0o600); err != nil {
+		t.Fatalf("external edit sub/a.go: %v", err)
+	}
+
+	// Beat-1 wake must populate ReconcileReport with externally modified file, stopped bgproc, and unknown receipts!
+	wakeRes, err := mgr.Submit(context.Background(), key, mode.Request{Code: `1 + 1`}, host.SubmitOptions{
+		WakePolicy: host.WakeTwoBeat,
+	})
+	if err != nil {
+		t.Fatalf("Beat-1 wake err: %v", err)
+	}
+	if !wakeRes.WokeFromArchive || wakeRes.CodeExecuted {
+		t.Fatalf("expected Beat-1 wake without executing code, got %+v", wakeRes)
+	}
+	if wakeRes.Reconcile == nil {
+		t.Fatalf("expected non-nil ReconcileReport on Beat-1 wake")
+	}
+	if len(wakeRes.Reconcile.ExternallyModified) != 1 {
+		t.Fatalf("expected 1 ExternallyModified file (sub/a.go), got %+v", wakeRes.Reconcile.ExternallyModified)
+	}
+	if wakeRes.Reconcile.StoppedBGProcs < 1 {
+		t.Fatalf("expected StoppedBGProcs >= 1, got %+v", wakeRes.Reconcile)
+	}
+	if !wakeRes.Reconcile.HadUnknownReceipts {
+		t.Fatalf("expected HadUnknownReceipts == true, got %+v", wakeRes.Reconcile)
+	}
+}

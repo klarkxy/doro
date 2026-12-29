@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/projectctx"
+	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -776,16 +777,8 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 			ConfineWorkDir: eff.ConfineWorkDir,
 			Guard:          guard,
 		})
-		hasDiscovery := pc != nil && (pc.IsGitRepo || len(pc.Instructions) > 0 || len(pc.Tooling.Languages) > 0 || len(pc.Tooling.BuildHints) > 0 || len(pc.Tooling.TestHints) > 0 || len(pc.Tooling.EntryPoints) > 0)
-		if hasDiscovery {
-			if sec := strings.TrimSpace(pc.PromptSection()); sec != "" {
-				// Avoid the phrase "read-only" when exec is also enabled so the
-				// system prompt never contradicts the fs:read+exec honest boundary.
-				if caps.Exec {
-					sec = strings.Replace(sec, "Project context (read-only discovery; no scripts executed):", "Project context (static discovery; no scripts executed):", 1)
-				}
-				sections = append(sections, sec)
-			}
+		if sec := window.RenderProjectContextPromptSection(pc, caps.Exec); sec != "" {
+			sections = append(sections, sec)
 		}
 	}
 

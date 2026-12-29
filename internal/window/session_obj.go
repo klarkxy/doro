@@ -260,6 +260,11 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 			out["state"] = string(view.State)
 			out["vm_generation"] = view.VMGeneration
 			activity = view.BackgroundActivity
+			if view.LastReconcile != nil && w.cfg.ModeOptions.InputLimits.MaxDepth != 1 {
+				if recMap, err := structToPlainMap(view.LastReconcile); err == nil {
+					out["last_reconcile"] = recMap
+				}
+			}
 		} else {
 			// Reset and wake publish the candidate's cd changes only after
 			// OnSessionReady succeeds. Read the same live directory as pwd().
@@ -743,7 +748,7 @@ func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	}
 	// Mount `session.undo` ONLY when FSReadWrite ("fs") capability is enabled.
 	if w.canUndo() {
-		exports["undo"] = newSessionUndoFunc(w.sessionUndoJS)
+		exports["undo"] = newSessionUndoFunc(w.captureUndoContext, w.sessionUndoJS)
 	}
 	return exports
 }

@@ -2,12 +2,8 @@ package window
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,7 +23,135 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
-const askSentinelSecretHandle = "__doro_ask_secret_handle__"
+const (
+	askSentinelSecretHandle = "__doro_ask_secret_handle__"
+	defaultSystemPrefix     = "You have one tool: `run_code"
+)
+
+// RenderProjectContextPromptSection renders pc into a bounded system-prompt
+// section when discovery produced any project root, instruction, tooling hint,
+// omission note, or diagnostic (such as unreadable/out-of-bounds AGENTS.md).
+// When execEnabled is true, it avoids the phrase "read-only" so the prompt
+// never contradicts the fs+exec boundary.
+func RenderProjectContextPromptSection(pc *projectctx.Context, execEnabled bool) string {
+	if pc == nil {
+		return ""
+	}
+	hasDiscovery := pc.IsGitRepo ||
+		len(pc.Instructions) > 0 ||
+		len(pc.Tooling.Languages) > 0 ||
+		len(pc.Tooling.BuildHints) > 0 ||
+		len(pc.Tooling.TestHints) > 0 ||
+		len(pc.Tooling.EntryPoints) > 0 ||
+		len(pc.Diagnostics) > 0 ||
+		len(pc.Omitted) > 0
+	if !hasDiscovery {
+		return ""
+	}
+	sec := strings.TrimSpace(pc.PromptSection())
+	if sec == "" {
+		return ""
+	}
+	if execEnabled {
+		sec = strings.Replace(sec, "Project context (read-only discovery; no scripts executed):", "Project context (static discovery; no scripts executed):", 1)
+	}
+	return sec
+}
+
+func (w *Window) boundaryMetadata() (hostcap.BoundaryMetadata, bool) {
+	if w == nil {
+		return hostcap.BoundaryMetadata{}, false
+	}
+	if w.cfg.HostBridge != nil {
+		if meta, ok := w.cfg.HostBridge.BoundaryMetadata(); ok {
+			return meta, true
+		}
+	}
+	if w.cfg.ModeOptions.Modules != nil {
+		if meta, ok := hostcap.BoundaryMetadataForRegistry(w.cfg.ModeOptions.Modules); ok {
+			return meta, true
+		}
+	}
+	return hostcap.BoundaryMetadata{}, false
+}
+
+func (w *Window) hasFSCapability() bool {
+	if w == nil {
+		return false
+	}
+	if slices.Contains(w.cfg.HostCaps, "fs") || slices.Contains(w.cfg.HostCaps, "fs:read") {
+		return true
+	}
+	if meta, ok := w.boundaryMetadata(); ok && meta.Caps.HasFS() {
+		return true
+	}
+	return false
+}
+
+func (w *Window) hasExecCapability() bool {
+	if w == nil {
+		return false
+	}
+	if slices.Contains(w.cfg.HostCaps, "exec") {
+		return true
+	}
+	if meta, ok := w.boundaryMetadata(); ok && meta.Caps.Exec {
+		return true
+	}
+	return false
+}
+
+func (w *Window) effectiveProjectBoundary() (workDirs []string, confine bool, guardCfg pathguard.PathGuardConfig) {
+	if meta, ok := w.boundaryMetadata(); ok {
+		workDirs = slices.Clone(meta.WorkDirs)
+		confine = meta.ConfineWorkDir
+		guardCfg = meta.Guardrails
+	}
+	if len(workDirs) == 0 {
+		workDirs = slices.Clone(w.cfg.WorkDirs)
+	}
+	if len(workDirs) == 0 && strings.TrimSpace(w.cfg.WorkDir) != "" {
+		workDirs = []string{strings.TrimSpace(w.cfg.WorkDir)}
+	}
+	if w.cfg.ConfineWorkDir {
+		confine = true
+	}
+	return workDirs, confine, guardCfg
+}
+
+func (w *Window) recordVisitedCWD(dir string) {
+	if w == nil || strings.TrimSpace(dir) == "" {
+		return
+	}
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	w.projMu.Lock()
+	if !slices.Contains(w.visitedCWDs, clean) && len(w.visitedCWDs) < 64 {
+		w.visitedCWDs = append(w.visitedCWDs, clean)
+	}
+	w.projMu.Unlock()
+}
+
+func (w *Window) snapshotVisitedCWDs() []string {
+	if w == nil {
+		return nil
+	}
+	w.projMu.RLock()
+	out := slices.Clone(w.visitedCWDs)
+	w.projMu.RUnlock()
+	return out
+}
+
+func (w *Window) liveActiveDir(ctx context.Context) string {
+	if ws := w.activeWindowState(ctx); ws != nil {
+		if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+			return dir
+		}
+	}
+	if dir := strings.TrimSpace(pathguard.CWDFromContext(pathguard.CaptureCWD(ctx))); dir != "" {
+		return dir
+	}
+	return strings.TrimSpace(w.WorkDir())
+}
 
 func (w *Window) initProjectContext() {
 	if w.cfg.ProjectContext != nil {
@@ -35,23 +159,27 @@ func (w *Window) initProjectContext() {
 		w.projectCtx = w.cfg.ProjectContext
 		w.projectDir = w.cfg.ProjectContext.ActiveDir
 		w.projMu.Unlock()
+		w.recordVisitedCWD(w.cfg.ProjectContext.ActiveDir)
 		return
 	}
-	activeDir := strings.TrimSpace(w.cfg.WorkDir)
-	workDirs := slices.Clone(w.cfg.WorkDirs)
-	if len(workDirs) == 0 && activeDir != "" {
-		workDirs = []string{activeDir}
+	if !w.hasFSCapability() {
+		return
 	}
+	workDirs, confine, guardCfg := w.effectiveProjectBoundary()
+	activeDir := strings.TrimSpace(w.cfg.WorkDir)
 	if activeDir == "" && len(workDirs) > 0 {
 		activeDir = workDirs[0]
 	}
 	if activeDir == "" {
 		return
 	}
+	w.recordVisitedCWD(activeDir)
 	pc := projectctx.Resolve(projectctx.ResolveOptions{
 		ActiveDir:      activeDir,
 		WorkDirs:       workDirs,
-		ConfineWorkDir: w.cfg.ConfineWorkDir,
+		UserConfigDir:  guardCfg.UserConfigDir,
+		HomeDir:        guardCfg.HomeDir,
+		ConfineWorkDir: confine,
 		Guard:          w.activePathGuard(),
 	})
 	w.projMu.Lock()
@@ -61,7 +189,8 @@ func (w *Window) initProjectContext() {
 }
 
 // ProjectContext returns the active project root, cascading AGENTS.md rules,
-// and static tooling snapshot for this Window (nil when no workspace dir is set).
+// and static tooling snapshot for this Window (nil when no workspace dir is set
+// or when filesystem capability is not granted).
 func (w *Window) ProjectContext() *projectctx.Context {
 	if w == nil {
 		return nil
@@ -74,12 +203,19 @@ func (w *Window) ProjectContext() *projectctx.Context {
 
 // RefreshProjectContext resolves project context for activeDir (e.g. after
 // workspace.cd or switching directories). Moving into a different project root
-// never carries over rules from the previous project.
+// never carries over rules from the previous project. Without filesystem
+// capability, returns nil without probing disk.
 func (w *Window) RefreshProjectContext(activeDir string) *projectctx.Context {
 	if w == nil {
 		return nil
 	}
 	target := strings.TrimSpace(activeDir)
+	if target != "" {
+		w.recordVisitedCWD(target)
+	}
+	if !w.hasFSCapability() && w.cfg.ProjectContext == nil {
+		return nil
+	}
 	if target == "" {
 		return w.ProjectContext()
 	}
@@ -94,14 +230,13 @@ func (w *Window) RefreshProjectContext(activeDir string) *projectctx.Context {
 	if cur != nil {
 		next = cur.ForSubdir(target)
 	} else {
-		workDirs := slices.Clone(w.cfg.WorkDirs)
-		if len(workDirs) == 0 && w.cfg.WorkDir != "" {
-			workDirs = []string{w.cfg.WorkDir}
-		}
+		workDirs, confine, guardCfg := w.effectiveProjectBoundary()
 		next = projectctx.Resolve(projectctx.ResolveOptions{
 			ActiveDir:      target,
 			WorkDirs:       workDirs,
-			ConfineWorkDir: w.cfg.ConfineWorkDir,
+			UserConfigDir:  guardCfg.UserConfigDir,
+			HomeDir:        guardCfg.HomeDir,
+			ConfineWorkDir: confine,
 			Guard:          w.activePathGuard(),
 		})
 	}
@@ -165,7 +300,14 @@ func (w *Window) activeBGProc(ctx context.Context) *bgproc.Manager {
 	return nil
 }
 
+type baseApprovalKey struct{}
+
 func (w *Window) activeApproval(ctx context.Context) *approval.Engine {
+	if ctx != nil {
+		if base, ok := ctx.Value(baseApprovalKey{}).(*approval.Engine); ok && base != nil {
+			return base
+		}
+	}
 	if eng := approval.FromContext(ctx); eng != nil {
 		return eng
 	}
@@ -186,14 +328,11 @@ func (w *Window) activePathGuard() *pathguard.PathGuard {
 	if w.lazyGuard != nil {
 		return w.lazyGuard
 	}
-	workDirs := slices.Clone(w.cfg.WorkDirs)
-	if len(workDirs) == 0 && strings.TrimSpace(w.cfg.WorkDir) != "" {
-		workDirs = []string{w.cfg.WorkDir}
-	}
+	workDirs, confine, guardCfg := w.effectiveProjectBoundary()
 	if len(workDirs) == 0 {
 		return nil
 	}
-	g, err := pathguard.NewPathGuard(workDirs, w.cfg.ConfineWorkDir, pathguard.PathGuardConfig{})
+	g, err := pathguard.NewPathGuard(workDirs, confine, guardCfg)
 	if err != nil {
 		return nil
 	}
@@ -228,14 +367,17 @@ func (w *Window) hasUnknownReceipt() bool {
 	return v
 }
 
-// withTurnActionApproval attaches an event-emitting wrapper around the active
-// approval.Engine when emit != nil so TUI and Desktop GUI receive structured
-// EventActionApprovalRequest and EventActionApprovalReply events on every
-// dispatch-time confirmation prompt (#411).
+// withTurnActionApproval ensures the active approval.Engine (including
+// window.Config.Approval for readonly/mutating/all policies even when Decider
+// or emit is nil) is always bound to ctx via approval.WithEngine, and adds
+// event-emitting wrappers when an interactive Decider and emit callback exist.
 func (w *Window) withTurnActionApproval(ctx context.Context, actor string, floorDepth int, emit func(console.WindowEvent) error) context.Context {
 	eng := w.activeApproval(ctx)
-	if eng == nil || eng.Mode == approval.ModeYOLO || eng.Decider == nil || emit == nil {
+	if eng == nil {
 		return ctx
+	}
+	if eng.Mode == approval.ModeYOLO || eng.Decider == nil || emit == nil {
+		return approval.WithEngine(context.WithValue(ctx, baseApprovalKey{}, eng), eng)
 	}
 	wrapped := &approval.Engine{
 		Mode:     eng.Mode,
@@ -263,7 +405,7 @@ func (w *Window) withTurnActionApproval(ctx context.Context, actor string, floor
 			return reply, err
 		}),
 	}
-	return approval.WithEngine(ctx, wrapped)
+	return approval.WithEngine(context.WithValue(ctx, baseApprovalKey{}, eng), wrapped)
 }
 
 // snapshotDiffVersions captures current tracked diff new_version tokens before
@@ -280,7 +422,11 @@ func (w *Window) snapshotDiffVersions(ctx context.Context) map[string]string {
 	}
 	out := make(map[string]string, len(changes))
 	for _, ch := range changes {
-		out[ch.Path] = ch.ChangeType + ":" + ch.NewVersion
+		key := ch.ID
+		if key == "" {
+			key = ch.Path
+		}
+		out[key] = ch.ChangeType + ":" + ch.NewVersion
 	}
 	return out
 }
@@ -296,8 +442,12 @@ func (w *Window) collectTurnDiffs(ctx context.Context, before map[string]string)
 	}
 	var out []filediff.FileDiff
 	for _, ch := range changes {
+		key := ch.ID
+		if key == "" {
+			key = ch.Path
+		}
 		sig := ch.ChangeType + ":" + ch.NewVersion
-		if before != nil && before[ch.Path] == sig {
+		if before != nil && before[key] == sig {
 			continue
 		}
 		out = append(out, ch)
@@ -311,11 +461,13 @@ func (w *Window) collectTurnDiffs(ctx context.Context, before map[string]string)
 func (w *Window) TaskStateProvider() agent.TaskStateProvider {
 	return func() agent.TaskStateSnapshot {
 		var snap agent.TaskStateSnapshot
-		if pc := w.ProjectContext(); pc != nil {
-			snap.ProjectRoot = filepath.ToSlash(pc.ProjectRoot)
-			snap.RuleDigest = formatProjectRuleDigest(pc)
-		} else if wd := w.WorkDir(); wd != "" {
-			snap.ProjectRoot = filepath.ToSlash(wd)
+		if w.hasFSCapability() || w.cfg.ProjectContext != nil {
+			if pc := w.ProjectContext(); pc != nil {
+				snap.ProjectRoot = filepath.ToSlash(pc.ProjectRoot)
+				snap.RuleDigest = formatProjectRuleDigest(pc)
+			} else if wd := w.WorkDir(); wd != "" {
+				snap.ProjectRoot = filepath.ToSlash(wd)
+			}
 		}
 		if tr := w.activeTracker(context.Background()); tr != nil {
 			for _, ch := range tr.ListChanges() {
@@ -375,35 +527,18 @@ func formatProjectRuleDigest(pc *projectctx.Context) string {
 	return strings.Join(lines, "\n")
 }
 
-// resumeMetadata captures active TouchedFiles, running background process count,
-// and unknown-receipt state when a HostBridge VM transitions to StateArchived.
+// resumeMetadata captures active TouchedFiles (using canonical workspace-root
+// relative identity), running background process count, and unknown-receipt
+// state when a HostBridge VM transitions to StateArchived.
 func (w *Window) resumeMetadata(ctx context.Context) host.ResumeMetadata {
 	var meta host.ResumeMetadata
 	guard := w.activePathGuard()
+	baseDir := w.liveActiveDir(ctx)
+	if baseDir == "" && guard != nil {
+		baseDir = guard.PrimaryRoot()
+	}
 	if tr := w.activeTracker(ctx); tr != nil {
-		changes := tr.ListChanges()
-		if len(changes) > 0 {
-			meta.TouchedFiles = make([]host.PersistedFileState, 0, len(changes))
-			baseDir := w.WorkDir()
-			if guard != nil && guard.PrimaryRoot() != "" {
-				baseDir = guard.PrimaryRoot()
-			}
-			for _, ch := range changes {
-				lastHash := ""
-				if ch.ChangeType != "deleted" && !ch.ExternalDrift {
-					if absPath, ok := resolveHashTargetForResume(guard, baseDir, ch.Path); ok {
-						if h, err := sha256RegularFileHex(absPath, 64*1024*1024); err == nil {
-							lastHash = h
-						}
-					}
-				}
-				meta.TouchedFiles = append(meta.TouchedFiles, host.PersistedFileState{
-					Path:            ch.Path,
-					LastWrittenHash: lastHash,
-					ChangeType:      ch.ChangeType,
-				})
-			}
-		}
+		meta.TouchedFiles = host.BuildPersistedFileStates(tr, guard, baseDir, w.snapshotVisitedCWDs())
 	}
 	if mgr := w.activeBGProc(ctx); mgr != nil {
 		for _, info := range mgr.List() {
@@ -416,65 +551,24 @@ func (w *Window) resumeMetadata(ctx context.Context) host.ResumeMetadata {
 	return meta
 }
 
-func resolveHashTargetForResume(guard *pathguard.PathGuard, baseDir, rawPath string) (string, bool) {
-	if guard != nil {
-		absPath, dispPath, hops, err := guard.ResolvePathFrom(baseDir, rawPath, false)
-		if err != nil {
-			return "", false
-		}
-		for _, hop := range hops {
-			if !isStrictAncestorOf(hop, baseDir) {
-				return "", false
+func (w *Window) captureUndoContext(ctx context.Context) context.Context {
+	ctx = pathguard.CaptureCWD(ctx)
+	if pathguard.CWDFromContext(ctx) == "" {
+		if ws := w.activeWindowState(ctx); ws != nil {
+			if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+				ctx = pathguard.WithCWD(ctx, dir)
 			}
 		}
-		if err := guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, dispPath, hops); err != nil {
-			return "", false
-		}
-		return absPath, true
 	}
-	absPath := rawPath
-	if !filepath.IsAbs(absPath) && baseDir != "" {
-		absPath = filepath.Join(baseDir, filepath.FromSlash(absPath))
-	}
-	return absPath, absPath != ""
+	return ctx
 }
 
-func isStrictAncestorOf(ancestor, target string) bool {
-	if ancestor == "" || target == "" {
-		return false
+func newSessionUndoFunc(captureFn func(context.Context) context.Context, handler mode.HostFuncHandler) *mode.HostFunc {
+	if captureFn == nil {
+		captureFn = pathguard.CaptureCWD
 	}
-	rel, err := filepath.Rel(filepath.Clean(ancestor), filepath.Clean(target))
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
-}
-
-func sha256RegularFileHex(absPath string, maxBytes int64) (string, error) {
-	lfi, err := os.Lstat(absPath)
-	if err != nil || lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !lfi.Mode().IsRegular() || lfi.Size() > maxBytes {
-		return "", fmt.Errorf("skip hash")
-	}
-	f, err := os.Open(absPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	ffi, err := f.Stat()
-	if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) || ffi.Size() > maxBytes {
-		return "", fmt.Errorf("skip hash: file changed")
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
-	if err != nil || n > maxBytes {
-		return "", fmt.Errorf("skip hash")
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func newSessionUndoFunc(handler mode.HostFuncHandler) *mode.HostFunc {
 	return mode.NewHostFunc(mode.HostFuncOptions{
-		Name: "session.undo", CaptureContext: pathguard.CaptureCWD,
+		Name: "session.undo", CaptureContext: captureFn,
 		Description: "await session.undo(path?) -> UndoResult | { undone, conflicts }",
 		Detail:      "Revert current-task edits for one file (or all tracked files when omitted) with conflict checking. Never overwrites files modified externally after doro's edit.\nExample: await session.undo(\"src/app.ts\")",
 	}, handler)
@@ -493,16 +587,30 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 	}
 	guard := w.activePathGuard()
 
-	var rawPath string
-	if len(args) >= 1 && args[0] != nil {
-		s, ok := args[0].(string)
+	// Only enter batch undo-all when NO argument was supplied. Explicit null,
+	// empty, or whitespace-only arguments return ErrInvalidArgument; non-empty
+	// paths preserve original leading/trailing whitespace verbatim.
+	if len(args) >= 1 {
+		if args[0] == nil {
+			return nil, fmt.Errorf("%w: session.undo(path?) expects a non-empty string path (omit argument to undo all)", mode.ErrInvalidArgument)
+		}
+		rawPath, ok := args[0].(string)
 		if !ok {
 			return nil, fmt.Errorf("%w: session.undo(path?) expects a string path", mode.ErrInvalidArgument)
 		}
-		rawPath = strings.TrimSpace(s)
-	}
+		if strings.TrimSpace(rawPath) == "" {
+			return nil, fmt.Errorf("%w: session.undo(path?) path must not be empty", mode.ErrInvalidArgument)
+		}
 
-	if rawPath != "" {
+		// Ensure standalone windows without BindWindow still resolve relative to live WindowState CWD.
+		if pathguard.CWDFromContext(ctx) == "" {
+			if ws := w.activeWindowState(ctx); ws != nil {
+				if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+					ctx = pathguard.WithCWD(ctx, dir)
+				}
+			}
+		}
+
 		absPath := rawPath
 		displayPath := rawPath
 		outOfWS := false
@@ -558,7 +666,9 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		}, nil
 	}
 
-	// Undo all tracked changes in reverse order, reporting conflicts without overwriting external edits.
+	// Undo all tracked changes in reverse order, resolving each entry via its
+	// canonical tracked absolute path (never mis-resolving CWD-relative display
+	// paths against PrimaryRoot after cd()).
 	changes := tracker.ListChanges()
 	if len(changes) == 0 {
 		return map[string]any{
@@ -567,20 +677,29 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		}, nil
 	}
 
+	baseDir := w.liveActiveDir(ctx)
+	visited := w.snapshotVisitedCWDs()
+	type resolvedChange struct {
+		diff    filediff.FileDiff
+		absPath string
+		ok      bool
+	}
+	targets := make([]resolvedChange, len(changes))
 	allOutOfWS := false
-	if guard != nil {
-		for _, ch := range changes {
-			resolved, _, _, err := guard.ResolvePathFrom(guard.PrimaryRoot(), ch.Path, false)
-			if err != nil {
+	for i, ch := range changes {
+		absPath, found := host.ResolveTrackedAbsPath(tracker, guard, baseDir, visited, ch)
+		targets[i] = resolvedChange{diff: ch, absPath: absPath, ok: found}
+		if guard != nil {
+			if !found {
 				allOutOfWS = true
-				break
+				continue
 			}
-			if _, inWS := guard.MatchRoot(resolved); !inWS {
+			if _, inWS := guard.MatchRoot(absPath); !inWS {
 				allOutOfWS = true
-				break
 			}
 		}
 	}
+
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, "session.undo(all)")
 	if eng := w.activeApproval(ctx); eng != nil {
 		if err := eng.Check(ctx, approval.Action{
@@ -597,14 +716,26 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 	rh.MarkStarted(nil)
 	undone := make([]any, 0, len(changes))
 	conflicts := make([]any, 0)
-	for i := len(changes) - 1; i >= 0; i-- {
+	for i := len(targets) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		ch := changes[i]
-		targetAbs := ch.Path
+		tc := targets[i]
+		ch := tc.diff
+		if !tc.ok || tc.absPath == "" {
+			conflicts = append(conflicts, map[string]any{
+				"path":  ch.Path,
+				"error": filediff.ErrUndoNotTracked.Error(),
+			})
+			continue
+		}
+		targetAbs := tc.absPath
 		if guard != nil {
-			resolved, disp, hops, err := guard.ResolvePathFrom(guard.PrimaryRoot(), ch.Path, false)
+			checkBase := guard.PrimaryRoot()
+			if checkBase == "" {
+				checkBase = filepath.Dir(targetAbs)
+			}
+			resolved, disp, hops, err := guard.ResolvePathFrom(checkBase, targetAbs, false)
 			if err != nil {
 				conflicts = append(conflicts, map[string]any{
 					"path":  ch.Path,
@@ -715,10 +846,64 @@ func (w *Window) startTurnReceipts(ctx context.Context) (context.Context, *recei
 	if existing := receipts.FromContext(ctx); existing != nil {
 		return ctx, existing, false
 	}
+	rCtx, col := w.startChildTurnReceipts(ctx)
+	return rCtx, col, true
+}
+
+func (w *Window) startChildTurnReceipts(ctx context.Context) (context.Context, *receipts.Collector) {
 	var scrubber *secrets.SecretScrubber
 	if ws := w.activeWindowState(ctx); ws != nil && ws.Vault() != nil {
 		scrubber = ws.Vault().Scrubber()
 	}
-	rCtx, col := receipts.Start(ctx, receipts.Options{Redactor: scrubber})
-	return rCtx, col, true
+	return receipts.Start(ctx, receipts.Options{Redactor: scrubber})
+}
+
+func (d *DoroParticipant) initDynamicProjectPrompt() {
+	if d == nil || d.win == nil {
+		return
+	}
+	if !strings.HasPrefix(d.system, defaultSystemPrefix) || !d.win.hasFSCapability() {
+		return
+	}
+	initSec := RenderProjectContextPromptSection(d.win.ProjectContext(), d.win.hasExecCapability())
+	if initSec != "" {
+		if idx := strings.Index(d.system, initSec); idx >= 0 {
+			d.dynamicProjectPrompt = true
+			d.systemBeforeProject = strings.TrimRight(d.system[:idx], "\n")
+			d.systemAfterProject = strings.TrimLeft(d.system[idx+len(initSec):], "\n")
+			return
+		}
+	}
+	const workflowAnchor = "\n\nCoding workflow:\n"
+	if idx := strings.Index(d.system, workflowAnchor); idx >= 0 {
+		d.dynamicProjectPrompt = true
+		d.systemBeforeProject = strings.TrimRight(d.system[:idx], "\n")
+		d.systemAfterProject = strings.TrimLeft(d.system[idx:], "\n")
+		return
+	}
+	// Default prompt without initial project section or Coding workflow (e.g. fs:read
+	// starting in an empty non-git directory): append refreshed project section cleanly.
+	d.dynamicProjectPrompt = true
+	d.systemBeforeProject = strings.TrimRight(d.system, "\n")
+	d.systemAfterProject = ""
+}
+
+func (d *DoroParticipant) effectiveSystemPrompt(ctx context.Context) string {
+	if d == nil || !d.dynamicProjectPrompt || d.win == nil || !d.win.hasFSCapability() {
+		return d.system
+	}
+	liveDir := d.win.liveActiveDir(ctx)
+	pc := d.win.RefreshProjectContext(liveDir)
+	sec := RenderProjectContextPromptSection(pc, d.win.hasExecCapability())
+	var parts []string
+	if d.systemBeforeProject != "" {
+		parts = append(parts, d.systemBeforeProject)
+	}
+	if sec != "" {
+		parts = append(parts, sec)
+	}
+	if d.systemAfterProject != "" {
+		parts = append(parts, d.systemAfterProject)
+	}
+	return strings.Join(parts, "\n\n")
 }

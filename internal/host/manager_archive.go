@@ -5,11 +5,14 @@ import (
 	"errors"
 	"reflect"
 	"time"
+
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 type archiveWork struct {
 	session                   *logicalSession
 	vm                        *managedVM
+	window                    *vmWindow
 	vmAlreadyClosed           bool
 	returnSnapshot            bool // explicit Archive caller needs the final session view
 	idleSweep                 bool
@@ -26,6 +29,7 @@ func (m *Manager) beginArchiveLocked(s *logicalSession, reason ArchiveReason, no
 	return archiveWork{
 		session:                   s,
 		vm:                        s.vm,
+		window:                    s.window,
 		preservePriorRuntimeFlags: preserveFlags,
 		persisted:                 s.persistedLocked(rec),
 	}
@@ -113,6 +117,11 @@ func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecor
 		meta.HadUnknownReceipts = persisted.HadUnknownReceipts
 	}
 	if hookVM != nil {
+		var policyGuard *pathguard.PathGuard
+		if m.restorePolicy != nil {
+			policyGuard = m.restorePolicy.PathGuard
+		}
+		meta = mergeResumeMetadata(meta, extractWindowResumeMetadata(ctx, w.window, policyGuard))
 		meta = mergeResumeMetadata(meta, extractVMResumeMetadata(ctx, hookVM))
 	}
 	if m.snapshotMetaProvider != nil {

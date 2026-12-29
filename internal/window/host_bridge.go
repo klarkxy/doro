@@ -474,9 +474,11 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			}
 		}
 
+		var boundRelease func() error
 		if opts.Modules != nil {
-			spec.BindWindow(&opts)
+			boundRelease = spec.BindWindowWithCleanup(&opts)
 		}
+		vmCleanup := combineCleanup(cleanup, boundRelease)
 
 		var vmWindowState *hostcap.WindowState
 		if opts.WithHostContext != nil {
@@ -491,13 +493,13 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		if spec.Ephemeral || spec.Key.Normalize() != b.key {
 			s, err := mode.New(opts)
 			if err != nil {
-				if cleanup != nil {
-					_ = cleanup()
+				if vmCleanup != nil {
+					_ = vmCleanup()
 				}
 				return nil, err
 			}
-			if cleanup != nil {
-				return &cleanupHostVM{sess: s, cleanup: cleanup}, nil
+			if vmCleanup != nil {
+				return &cleanupHostVM{sess: s, cleanup: vmCleanup}, nil
 			}
 			return s, nil
 		}
@@ -521,8 +523,8 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			}
 		}
 		if err != nil {
-			if cleanup != nil {
-				_ = cleanup()
+			if vmCleanup != nil {
+				_ = vmCleanup()
 			}
 			return nil, err
 		}
@@ -531,7 +533,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			bridge:           b,
 			sess:             sess,
 			windowState:      vmWindowState,
-			cleanup:          cleanup,
+			cleanup:          vmCleanup,
 			protectedGlobals: host.ProtectedGlobalsForRegistry(opts.Modules),
 		}
 		b.mu.Lock()
@@ -666,6 +668,24 @@ func (v *cleanupHostVM) Close() error {
 	return v.closeErr
 }
 func (v *cleanupHostVM) UnwrapVM() host.VM { return v.sess }
+
+func combineCleanup(first, second func() error) func() error {
+	switch {
+	case first == nil:
+		return second
+	case second == nil:
+		return first
+	default:
+		var once sync.Once
+		var err error
+		return func() error {
+			once.Do(func() {
+				err = errors.Join(first(), second())
+			})
+			return err
+		}
+	}
+}
 
 var _ host.ResumeMetadataProvider = (*bridgedHostVM)(nil)
 

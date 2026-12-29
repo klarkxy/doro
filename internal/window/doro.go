@@ -1067,7 +1067,8 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	runCtx := r.win.withTurnActionApproval(ctx, r.actor, r.floorDepth, r.emit)
 	runCtx, rCol := r.win.startChildTurnReceipts(runCtx)
 	beforeDiffs := r.win.snapshotDiffVersions(runCtx)
-	res, err := sess.Submit(runCtx, mode.Request{
+	toolRunCtx := withTurnDiffSnapshot(runCtx, beforeDiffs)
+	res, err := sess.Submit(toolRunCtx, mode.Request{
 		MinTurnSeq: seq,
 		Actor:      r.actor,
 		Code:       req.Code,

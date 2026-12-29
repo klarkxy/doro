@@ -175,7 +175,8 @@ func (w *Window) executeHumanTurn(
 	runCtx := w.withTurnActionApproval(ctx, actor, floorDepth, emit)
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	beforeDiffs := w.snapshotDiffVersions(runCtx)
-	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
+	execCtx := withTurnDiffSnapshot(runCtx, beforeDiffs)
+	res, runErr := w.submitRoot(execCtx, sess, mode.Request{
 		MinTurnSeq: seq,
 		Actor:      actor,
 		Code:       execCode,

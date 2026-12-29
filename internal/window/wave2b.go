@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/klarkxy/doro/internal/agent"
@@ -408,50 +409,276 @@ func (w *Window) withTurnActionApproval(ctx context.Context, actor string, floor
 	return approval.WithEngine(context.WithValue(ctx, baseApprovalKey{}, eng), wrapped)
 }
 
-// snapshotDiffVersions captures current tracked diff new_version tokens before
-// a turn runs so post-turn WindowEvent.FileDiffs contains only files changed
-// during this turn.
-func (w *Window) snapshotDiffVersions(ctx context.Context) map[string]string {
-	tr := w.activeTracker(ctx)
-	if tr == nil {
-		return nil
-	}
-	changes := tr.ListChanges()
-	if len(changes) == 0 {
-		return map[string]string{}
-	}
-	out := make(map[string]string, len(changes))
-	for _, ch := range changes {
-		key := ch.ID
-		if key == "" {
-			key = ch.Path
-		}
-		out[key] = ch.ChangeType + ":" + ch.NewVersion
-	}
-	return out
+const maxTurnDiffSnapshotBytes = 256 * 1024
+
+type turnDiffSnapshotKey struct{}
+
+type turnDiffFileState struct {
+	diff        filediff.FileDiff
+	absPath     string
+	sig         string
+	preText     string
+	baseText    string
+	hasText     bool
+	existed     bool
+	baseExisted bool
 }
 
-func (w *Window) collectTurnDiffs(ctx context.Context, before map[string]string) []filediff.FileDiff {
+type turnDiffSnapshot struct {
+	mu    sync.Mutex
+	files map[string]turnDiffFileState
+	order []string
+}
+
+func withTurnDiffSnapshot(ctx context.Context, snap *turnDiffSnapshot) context.Context {
+	if snap == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, turnDiffSnapshotKey{}, snap)
+}
+
+func turnDiffSnapshotFromContext(ctx context.Context) *turnDiffSnapshot {
+	if ctx == nil {
+		return nil
+	}
+	snap, _ := ctx.Value(turnDiffSnapshotKey{}).(*turnDiffSnapshot)
+	return snap
+}
+
+func (s *turnDiffSnapshot) snapshotCopy() (map[string]turnDiffFileState, []string) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	files := make(map[string]turnDiffFileState, len(s.files))
+	for k, v := range s.files {
+		files[k] = v
+	}
+	order := slices.Clone(s.order)
+	return files, order
+}
+
+func (s *turnDiffSnapshot) setFile(key string, st turnDiffFileState) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.files == nil {
+		s.files = make(map[string]turnDiffFileState)
+	}
+	if _, exists := s.files[key]; !exists {
+		s.order = append(s.order, key)
+	}
+	s.files[key] = st
+	s.mu.Unlock()
+}
+
+func (s *turnDiffSnapshot) deleteFile(key string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.files, key)
+	if idx := slices.Index(s.order, key); idx >= 0 {
+		s.order = slices.Delete(s.order, idx, idx+1)
+	}
+	s.mu.Unlock()
+}
+
+func turnDiffKeyFor(tr *filediff.Tracker, ch filediff.FileDiff) (key, absPath string) {
+	if tr != nil && ch.ID != "" {
+		if abs, ok := tr.AbsPathByID(ch.ID); ok && abs != "" {
+			return filepath.Clean(abs), abs
+		}
+	}
+	if ch.ID != "" {
+		return ch.ID, ""
+	}
+	return ch.Path, ""
+}
+
+func (w *Window) captureTurnDiffState(ctx context.Context) *turnDiffSnapshot {
 	tr := w.activeTracker(ctx)
 	if tr == nil {
 		return nil
 	}
 	changes := tr.ListChanges()
-	if len(changes) == 0 {
+	snap := &turnDiffSnapshot{
+		files: make(map[string]turnDiffFileState, len(changes)),
+		order: make([]string, 0, len(changes)),
+	}
+	for _, ch := range changes {
+		key, absPath := turnDiffKeyFor(tr, ch)
+		baseText, curText, complete := tr.RedactedTextsByID(ch.ID, maxTurnDiffSnapshotBytes)
+		st := turnDiffFileState{
+			diff:        ch,
+			absPath:     absPath,
+			sig:         ch.ChangeType + ":" + ch.NewVersion,
+			preText:     curText,
+			baseText:    baseText,
+			hasText:     complete,
+			existed:     ch.ChangeType != "deleted",
+			baseExisted: ch.ChangeType != "created",
+		}
+		if _, exists := snap.files[key]; !exists {
+			snap.order = append(snap.order, key)
+		}
+		snap.files[key] = st
+	}
+	return snap
+}
+
+// snapshotDiffVersions captures bounded, secret-redacted pre-turn file state
+// before a turn runs so post-turn WindowEvent.FileDiffs reflects exact per-turn
+// changes (including subsequent edits to already-tracked files and undone files)
+// while leaving fs.diff()'s task-cumulative baseline untouched.
+func (w *Window) snapshotDiffVersions(ctx context.Context) *turnDiffSnapshot {
+	return w.captureTurnDiffState(ctx)
+}
+
+func (w *Window) activeScrubber(ctx context.Context) *secrets.SecretScrubber {
+	if ws := w.activeWindowState(ctx); ws != nil && ws.Vault() != nil {
+		return ws.Vault().Scrubber()
+	}
+	return nil
+}
+
+func (w *Window) redactTarget(ctx context.Context, s string) string {
+	if s == "" {
+		return s
+	}
+	if sc := w.activeScrubber(ctx); sc != nil {
+		s = sc.RedactOverlapping(s)
+	}
+	if fn := w.redactFunc(); fn != nil {
+		s = fn(s)
+	}
+	return s
+}
+
+func (w *Window) collectTurnDiffs(ctx context.Context, before *turnDiffSnapshot) []filediff.FileDiff {
+	afterSnap := w.captureTurnDiffState(ctx)
+	if afterSnap == nil {
 		return nil
 	}
+	beforeFiles, beforeOrder := before.snapshotCopy()
+	afterFiles, afterOrder := afterSnap.snapshotCopy()
+	scrubber := w.activeScrubber(ctx)
+	parentSnap := turnDiffSnapshotFromContext(ctx)
+	if parentSnap == before {
+		parentSnap = nil
+	}
+
 	var out []filediff.FileDiff
-	for _, ch := range changes {
-		key := ch.ID
-		if key == "" {
-			key = ch.Path
-		}
-		sig := ch.ChangeType + ":" + ch.NewVersion
-		if before != nil && before[key] == sig {
+
+	// 1. Files newly tracked or modified during this turn.
+	for _, key := range afterOrder {
+		after := afterFiles[key]
+		prev, hadPrev := beforeFiles[key]
+		if hadPrev && prev.sig == after.sig {
 			continue
 		}
-		out = append(out, ch)
+		if parentSnap != nil {
+			parentSnap.setFile(key, after)
+		}
+		if !hadPrev {
+			// First mutation to this file in the task: task diff == turn diff.
+			out = append(out, after.diff)
+			continue
+		}
+		turnDiff := after.diff
+		turnDiff.OldVersion = prev.diff.NewVersion
+		switch {
+		case !prev.existed && after.existed:
+			turnDiff.ChangeType = "created"
+		case prev.existed && !after.existed:
+			turnDiff.ChangeType = "deleted"
+		default:
+			turnDiff.ChangeType = "modified"
+		}
+		if prev.hasText && after.hasText {
+			var oldBytes, newBytes []byte
+			if prev.existed {
+				oldBytes = []byte(prev.preText)
+			}
+			if after.existed {
+				newBytes = []byte(after.preText)
+			}
+			u := filediff.ComputeUnifiedDiff(after.diff.Path, oldBytes, newBytes, filediff.DiffOptions{
+				Redactor: scrubber,
+			})
+			turnDiff.Additions = u.Additions
+			turnDiff.Deletions = u.Deletions
+			turnDiff.Binary = u.Binary
+			turnDiff.Truncated = u.Truncated
+			turnDiff.Unified = u.Unified
+		} else if after.diff.Binary || prev.diff.Binary {
+			turnDiff.Binary = true
+			turnDiff.Additions = 0
+			turnDiff.Deletions = 0
+			turnDiff.Unified = fmt.Sprintf("Binary file %s changed in this turn", after.diff.Path)
+		} else {
+			turnDiff.Additions = 0
+			turnDiff.Deletions = 0
+			turnDiff.Truncated = true
+			turnDiff.Unified = fmt.Sprintf("File %s modified in this turn (run fs.diff(%q) for cumulative task diff)", after.diff.Path, after.diff.Path)
+		}
+		out = append(out, turnDiff)
 	}
+
+	// 2. Files removed from tracker during this turn (e.g. successful session.undo).
+	for _, key := range beforeOrder {
+		if _, stillTracked := afterFiles[key]; stillTracked {
+			continue
+		}
+		prev := beforeFiles[key]
+		if parentSnap != nil {
+			parentSnap.deleteFile(key)
+		}
+		undoneDiff := filediff.FileDiff{
+			ID:         prev.diff.ID,
+			Path:       prev.diff.Path,
+			OldVersion: prev.diff.NewVersion,
+			NewVersion: prev.diff.OldVersion,
+			Binary:     prev.diff.Binary,
+		}
+		switch {
+		case !prev.baseExisted:
+			undoneDiff.ChangeType = "deleted"
+			undoneDiff.NewVersion = ""
+		case !prev.existed:
+			undoneDiff.ChangeType = "created"
+		default:
+			undoneDiff.ChangeType = "modified"
+		}
+		if prev.hasText {
+			var oldBytes, newBytes []byte
+			if prev.existed {
+				oldBytes = []byte(prev.preText)
+			}
+			if prev.baseExisted {
+				newBytes = []byte(prev.baseText)
+			}
+			u := filediff.ComputeUnifiedDiff(prev.diff.Path, oldBytes, newBytes, filediff.DiffOptions{
+				Redactor: scrubber,
+			})
+			undoneDiff.Additions = u.Additions
+			undoneDiff.Deletions = u.Deletions
+			undoneDiff.Binary = u.Binary
+			undoneDiff.Truncated = u.Truncated
+			undoneDiff.Unified = u.Unified
+		} else if !prev.baseExisted {
+			undoneDiff.Unified = fmt.Sprintf("File %s removed by session.undo", prev.diff.Path)
+		} else {
+			undoneDiff.Unified = fmt.Sprintf("File %s restored by session.undo", prev.diff.Path)
+		}
+		out = append(out, undoneDiff)
+	}
+
 	return out
 }
 
@@ -614,18 +841,12 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		absPath := rawPath
 		displayPath := rawPath
 		outOfWS := false
+		var resolvedHops []string
 		if guard != nil {
-			var hops []string
 			var err error
-			absPath, displayPath, hops, err = guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+			absPath, displayPath, resolvedHops, err = guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 			if err != nil {
-				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, rawPath); rh != nil {
-					rh.MarkDenied("path_guard", err.Error())
-				}
-				return nil, err
-			}
-			if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
-				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, displayPath); rh != nil {
+				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, w.redactTarget(ctx, rawPath)); rh != nil {
 					rh.MarkDenied("path_guard", err.Error())
 				}
 				return nil, err
@@ -634,14 +855,27 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			outOfWS = !inWS
 		}
 
-		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, displayPath)
+		trackedDiff, hasTracked := tracker.GetDiff(absPath)
+		actKind, rcptKind, pathOp, detail := classifyUndoAction(trackedDiff, hasTracked)
+		safeDisplay := w.redactTarget(ctx, displayPath)
+
+		if guard != nil {
+			if err := guard.CheckOperationWithHops(pathOp, rawPath, absPath, displayPath, resolvedHops); err != nil {
+				if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay); rh != nil {
+					rh.MarkDenied("path_guard", err.Error())
+				}
+				return nil, err
+			}
+		}
+
+		rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay)
 		if eng := w.activeApproval(ctx); eng != nil {
 			if err := eng.Check(ctx, approval.Action{
-				Kind:           approval.ActionFSWrite,
+				Kind:           actKind,
 				Mutating:       true,
 				OutOfWorkspace: outOfWS,
-				Target:         displayPath,
-				Detail:         "session.undo",
+				Target:         safeDisplay,
+				Detail:         detail,
 			}, rh); err != nil {
 				return nil, err
 			}
@@ -668,7 +902,8 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 
 	// Undo all tracked changes in reverse order, resolving each entry via its
 	// canonical tracked absolute path (never mis-resolving CWD-relative display
-	// paths against PrimaryRoot after cd()).
+	// paths against PrimaryRoot after cd()) and requesting per-file approval with
+	// the exact delete/restore action kind, redacted path, and workspace flag.
 	changes := tracker.ListChanges()
 	if len(changes) == 0 {
 		return map[string]any{
@@ -685,35 +920,12 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		ok      bool
 	}
 	targets := make([]resolvedChange, len(changes))
-	allOutOfWS := false
 	for i, ch := range changes {
 		absPath, found := host.ResolveTrackedAbsPath(tracker, guard, baseDir, visited, ch)
 		targets[i] = resolvedChange{diff: ch, absPath: absPath, ok: found}
-		if guard != nil {
-			if !found {
-				allOutOfWS = true
-				continue
-			}
-			if _, inWS := guard.MatchRoot(absPath); !inWS {
-				allOutOfWS = true
-			}
-		}
 	}
 
-	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, "session.undo(all)")
-	if eng := w.activeApproval(ctx); eng != nil {
-		if err := eng.Check(ctx, approval.Action{
-			Kind:           approval.ActionFSWrite,
-			Mutating:       true,
-			OutOfWorkspace: allOutOfWS,
-			Target:         "session.undo",
-			Detail:         fmt.Sprintf("files=%d", len(changes)),
-		}, rh); err != nil {
-			return nil, err
-		}
-	}
-
-	rh.MarkStarted(nil)
+	eng := w.activeApproval(ctx)
 	undone := make([]any, 0, len(changes))
 	conflicts := make([]any, 0)
 	for i := len(targets) - 1; i >= 0; i-- {
@@ -722,14 +934,17 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		}
 		tc := targets[i]
 		ch := tc.diff
+		actKind, rcptKind, pathOp, detail := classifyUndoAction(ch, true)
 		if !tc.ok || tc.absPath == "" {
 			conflicts = append(conflicts, map[string]any{
-				"path":  ch.Path,
+				"path":  w.redactTarget(ctx, ch.Path),
 				"error": filediff.ErrUndoNotTracked.Error(),
 			})
 			continue
 		}
 		targetAbs := tc.absPath
+		displayTarget := ch.Path
+		outOfWS := false
 		if guard != nil {
 			checkBase := guard.PrimaryRoot()
 			if checkBase == "" {
@@ -737,32 +952,75 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			}
 			resolved, disp, hops, err := guard.ResolvePathFrom(checkBase, targetAbs, false)
 			if err != nil {
+				safeDisp := w.redactTarget(ctx, ch.Path)
+				if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
+					rh.MarkDenied("path_guard", err.Error())
+				}
 				conflicts = append(conflicts, map[string]any{
-					"path":  ch.Path,
+					"path":  safeDisp,
 					"error": err.Error(),
 				})
 				continue
 			}
-			if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, ch.Path, resolved, disp, hops); err != nil {
+			if disp != "" {
+				displayTarget = disp
+			}
+			if err := guard.CheckOperationWithHops(pathOp, ch.Path, resolved, disp, hops); err != nil {
+				safeDisp := w.redactTarget(ctx, displayTarget)
+				if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
+					rh.MarkDenied("path_guard", err.Error())
+				}
 				conflicts = append(conflicts, map[string]any{
-					"path":  ch.Path,
+					"path":  safeDisp,
 					"error": err.Error(),
 				})
 				continue
 			}
 			targetAbs = resolved
+			_, inWS := guard.MatchRoot(targetAbs)
+			outOfWS = !inWS
 		}
+		safeDisplay := w.redactTarget(ctx, displayTarget)
+		rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay)
+		if eng != nil {
+			if err := eng.Check(ctx, approval.Action{
+				Kind:           actKind,
+				Mutating:       true,
+				OutOfWorkspace: outOfWS,
+				Target:         safeDisplay,
+				Detail:         detail,
+			}, rh); err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
+				if eng.Mode == approval.ModeReadOnly || errors.Is(err, approval.ErrNoChannel) {
+					return nil, err
+				}
+				conflicts = append(conflicts, map[string]any{
+					"path":  safeDisplay,
+					"error": err.Error(),
+				})
+				continue
+			}
+		}
+
+		rh.MarkStarted(nil)
 		res, err := tracker.Undo(ctx, targetAbs)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			rh.MarkFailed("undo_error", err.Error(), nil)
 			conflicts = append(conflicts, map[string]any{
-				"path":  ch.Path,
+				"path":  safeDisplay,
 				"error": err.Error(),
 			})
 			continue
 		}
+		rh.MarkCompleted(&receipts.DiffStat{
+			ChangeType: res.Action,
+			Version:    res.NewVersion,
+		}, nil)
 		undone = append(undone, map[string]any{
 			"path":        res.Path,
 			"action":      res.Action,
@@ -772,15 +1030,17 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if len(conflicts) > 0 && len(undone) == 0 {
-		rh.MarkFailed("conflict", fmt.Sprintf("%d undo conflict(s)", len(conflicts)), nil)
-	} else {
-		rh.MarkCompleted(nil, nil)
-	}
 	return map[string]any{
 		"undone":    undone,
 		"conflicts": conflicts,
 	}, nil
+}
+
+func classifyUndoAction(ch filediff.FileDiff, hasTracked bool) (approval.ActionKind, receipts.Kind, pathguard.PathOp, string) {
+	if hasTracked && ch.ChangeType == "created" {
+		return approval.ActionFSDelete, receipts.KindFSRemove, pathguard.PathOpRemove, "session.undo (delete created file)"
+	}
+	return approval.ActionFSWrite, receipts.KindFSWrite, pathguard.PathOpWrite, "session.undo (restore previous content)"
 }
 
 func sanitizeSecretLabel(question string) string {

@@ -757,10 +757,16 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 
 	liveSystem := d.effectiveSystemPrompt(floorCtx)
 	loop, err := agent.NewLoop(agent.Config{
-		Client:            d.client,
-		Runner:            runner,
-		Model:             model,
-		System:            liveSystem,
+		Client: d.client,
+		Runner: runner,
+		Model:  model,
+		System: liveSystem,
+		SystemPromptProvider: func(stepCtx context.Context) string {
+			if stepCtx == nil {
+				stepCtx = floorCtx
+			}
+			return d.effectiveSystemPrompt(stepCtx)
+		},
 		MaxTokens:         maxTokens,
 		Effort:            effort,
 		Capabilities:      caps,

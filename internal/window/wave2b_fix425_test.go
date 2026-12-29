@@ -169,6 +169,67 @@ func TestFix425_DynamicProjectPromptRefreshAfterCD(t *testing.T) {
 		t.Fatalf("turn 2 system prompt lost appended suffix:\n%s", got[1])
 	}
 
+	// Verify mid-turn cd() inside a SINGLE doro.ask() refreshes the system prompt
+	// before step 2 via agent.Config.SystemPromptProvider!
+	var midTurnSystems []string
+	midClient := llm.NewMockClient(
+		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			midTurnSystems = append(midTurnSystems, req.System)
+			tc := llm.ToolCall{
+				ID:        "tc_cd_projB",
+				Name:      "run_code",
+				Arguments: json.RawMessage(`{"code":` + mustJSONString(t, `require("workspace").cd(`+mustJSONString(t, projB)+`); "moved"`) + `}`),
+			}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{Model: "mock", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			midTurnSystems = append(midTurnSystems, req.System)
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "done-midturn"})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Model: "mock", Content: "done-midturn", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+	midBuilt, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite}, hostcap.ApplyOptions{
+		WorkDirs:  []string{projA, projB},
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build(mid): %v", err)
+	}
+	defer midBuilt.Close()
+	midWin, err := New(Config{
+		WorkDir:     projA,
+		WorkDirs:    []string{projA, projB},
+		HostCaps:    []string{"fs"},
+		ModeOptions: mode.Options{Modules: midBuilt.Registry},
+		Agent: &DoroConfig{
+			Client: midClient,
+			Model:  "mock",
+			System: initWinPrompt,
+		},
+	})
+	if err != nil {
+		t.Fatalf("window.New(mid): %v", err)
+	}
+	defer midWin.Close()
+	if _, err := midWin.Submit(context.Background(), console.SubmitRequest{
+		Actor: "user",
+		Code:  `await doro.ask("cd to projB and report")`,
+	}, nil); err != nil {
+		t.Fatalf("mid-turn ask: %v", err)
+	}
+	if len(midTurnSystems) != 2 {
+		t.Fatalf("expected 2 mid-turn LLM steps, got %d", len(midTurnSystems))
+	}
+	if !strings.Contains(midTurnSystems[0], "ALPHA-RULE-111") || strings.Contains(midTurnSystems[0], "BETA-RULE-222") {
+		t.Fatalf("mid-turn step 1 should have ALPHA-RULE-111 only, got:\n%s", midTurnSystems[0])
+	}
+	if !strings.Contains(midTurnSystems[1], "BETA-RULE-222") || strings.Contains(midTurnSystems[1], "ALPHA-RULE-111") {
+		t.Fatalf("mid-turn step 2 after cd(projB) should refresh to BETA-RULE-222 only, got:\n%s", midTurnSystems[1])
+	}
+
 	// Verify explicit --system-prompt override is NEVER modified.
 	var overrideCaptured string
 	overrideClient := llm.NewMockClient(func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {

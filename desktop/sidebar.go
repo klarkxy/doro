@@ -88,7 +88,6 @@ func (a *workspace) searchResultList() {
 			sh.run.Get()
 			sh.waiting.Get()
 			sh.unread.Get()
-			sh.rows.Get()
 			sh.boundaryChanged.Get()
 			sh.recovery.Get()
 		}

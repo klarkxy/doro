@@ -96,6 +96,81 @@ func (a *workspace) searchWindows(query, scope string) []searchHit {
 	return hits
 }
 
+var normalizeSearchRowText = func(text string) string {
+	return sanitizeTitle(text, 0)
+}
+
+func (s *sheet) rowSearchText(r *row) (clean, lower string) {
+	if r == nil {
+		return "", ""
+	}
+	rev := s.redactRev
+	if r.live == nil {
+		if r.searchCache.valid && r.searchCache.redactRev == rev {
+			return r.searchCache.clean, r.searchCache.lower
+		}
+		text := r.text
+		if s.redact != nil {
+			text = s.redact(text)
+		}
+		clean = normalizeSearchRowText(text)
+		lower = strings.ToLower(clean)
+		r.searchCache = rowSearchCache{
+			valid:     true,
+			frozen:    true,
+			redactRev: rev,
+			clean:     clean,
+			lower:     lower,
+		}
+		return clean, lower
+	}
+
+	if r.searchCache.valid && r.searchCache.redactRev == rev {
+		if r.searchCache.frozen {
+			return r.searchCache.clean, r.searchCache.lower
+		}
+		raw := r.live.Peek()
+		if raw == r.searchCache.liveSnap {
+			if r.done != nil && r.done.Peek() {
+				r.searchCache.frozen = true
+			}
+			return r.searchCache.clean, r.searchCache.lower
+		}
+		text := raw
+		if s.redact != nil {
+			text = s.redact(text)
+		}
+		clean = normalizeSearchRowText(text)
+		lower = strings.ToLower(clean)
+		r.searchCache = rowSearchCache{
+			valid:     true,
+			frozen:    r.done != nil && r.done.Peek(),
+			redactRev: rev,
+			liveSnap:  raw,
+			clean:     clean,
+			lower:     lower,
+		}
+		return clean, lower
+	}
+
+	raw := r.live.Peek()
+	text := raw
+	if s.redact != nil {
+		text = s.redact(text)
+	}
+	clean = normalizeSearchRowText(text)
+	lower = strings.ToLower(clean)
+	r.searchCache = rowSearchCache{
+		valid:     true,
+		frozen:    r.done != nil && r.done.Peek(),
+		redactRev: rev,
+		liveSnap:  raw,
+		clean:     clean,
+		lower:     lower,
+	}
+	return clean, lower
+}
+
 func matchSheet(s *sheet, title, projLabel, needle string) (score int, field, snippet string) {
 	lowerTitle := strings.ToLower(strings.TrimSpace(title))
 	switch {
@@ -117,14 +192,8 @@ func matchSheet(s *sheet, title, projLabel, needle string) (score int, field, sn
 			if r == nil || r.kind == "prompt" || r.kind == "busy" {
 				continue
 			}
-			text := r.text
-			if r.live != nil {
-				text = r.live.Peek()
-			}
-			if s.redact != nil {
-				text = s.redact(text)
-			}
-			if sn := matchSnippet(text, needle); sn != "" {
+			clean, lower := s.rowSearchText(r)
+			if sn := matchNormalizedSnippet(clean, lower, needle); sn != "" {
 				return 60, "内容", sn
 			}
 		}
@@ -162,8 +231,18 @@ func matchSnippet(text, needle string) string {
 	if text == "" || needle == "" {
 		return ""
 	}
-	clean := sanitizeTitle(text, 0)
+	clean := normalizeSearchRowText(text)
 	if clean == "" {
+		return ""
+	}
+	return matchNormalizedSnippet(clean, strings.ToLower(clean), needle)
+}
+
+func matchNormalizedSnippet(clean, lowerClean, needle string) string {
+	if clean == "" || lowerClean == "" || needle == "" {
+		return ""
+	}
+	if !strings.Contains(lowerClean, needle) {
 		return ""
 	}
 	// Map each rune index in clean to its lowercased expansion so case folding

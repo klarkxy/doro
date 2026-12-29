@@ -362,7 +362,11 @@ func redactJSONStrings(raw string, redact func(string) string) (string, bool) {
 			}
 			cand := redacted
 			enc := encodeJSONString(cand)
-			if top.usedJSON[enc] || redact(enc) != enc {
+			outputTok := enc
+			if cand == decoded {
+				outputTok = tok
+			}
+			if top.usedJSON[enc] || redact(outputTok) != outputTok {
 				base := redacted
 				found := false
 				mutatedAttempts := 0

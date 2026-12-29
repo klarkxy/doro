@@ -280,6 +280,33 @@ func (e *exitRequestError) Error() string {
 // control-flow spoofing) and without imposing an arbitrary wrap-depth cutoff.
 // If any concrete non-nil *exitRequestError matches wantTok, it is preferred
 // over stale *exitRequestError branches from earlier invocations.
+func errorVisitKey(err error) (any, bool) {
+	v := reflect.ValueOf(err)
+	if !v.IsValid() {
+		return nil, false
+	}
+	if v.Comparable() && err == err {
+		return err, true
+	}
+	switch v.Kind() {
+	case reflect.Slice:
+		type sliceKey struct {
+			typ reflect.Type
+			ptr uintptr
+			len int
+		}
+		return sliceKey{typ: v.Type(), ptr: v.Pointer(), len: v.Len()}, true
+	case reflect.Map, reflect.Func:
+		type refKey struct {
+			typ reflect.Type
+			ptr uintptr
+		}
+		return refKey{typ: v.Type(), ptr: v.Pointer()}, true
+	default:
+		return nil, false
+	}
+}
+
 func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestError {
 	if root == nil {
 		return nil
@@ -290,7 +317,7 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 		nonCompDepth int
 	}
 	stack := []errFrame{{err: root}}
-	var seen map[any]struct{}
+	var seen map[any]int
 	var stale *exitRequestError
 	for len(stack) > 0 {
 		frame := stack[len(stack)-1]
@@ -299,15 +326,15 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 		if err == nil {
 			continue
 		}
-		comparable := reflect.ValueOf(err).Comparable() && err == err
-		if comparable {
+		visitKey, tracked := errorVisitKey(err)
+		if tracked {
 			if seen == nil {
-				seen = make(map[any]struct{})
+				seen = make(map[any]int)
 			}
-			if _, dup := seen[err]; dup {
+			if prevDepth, dup := seen[visitKey]; dup && prevDepth <= frame.nonCompDepth {
 				continue
 			}
-			seen[err] = struct{}{}
+			seen[visitKey] = frame.nonCompDepth
 		}
 		switch e := err.(type) {
 		case *exitRequestError:
@@ -322,7 +349,7 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 			}
 		case interface{ Unwrap() []error }:
 			nextDepth := frame.nonCompDepth
-			if !comparable {
+			if !tracked {
 				nextDepth++
 				if nextDepth > maxNonComparableBranchDepth {
 					continue
@@ -336,7 +363,7 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 			}
 		case interface{ Unwrap() error }:
 			nextDepth := frame.nonCompDepth
-			if !comparable {
+			if !tracked {
 				nextDepth++
 				if nextDepth > maxNonComparableBranchDepth {
 					continue

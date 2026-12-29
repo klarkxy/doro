@@ -1387,6 +1387,28 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 				t.Fatalf("expected verbatim pair %q in %q", wantPair, live[0])
 			}
 		}
+
+		// Key containing real U+2028 must stay intact even when a secret matches literal `\u2028`.
+		var liveSep []string
+		sessSep, err := mode.New(mode.Options{
+			Redact: func(s string) string { return strings.ReplaceAll(s, `prefix\u2028`, "***") },
+			OnConsole: func(ev mode.ConsoleEvent) {
+				liveSep = append(liveSep, ev.Entry.Message)
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New sep: %v", err)
+		}
+		defer sessSep.Close()
+		resSep, err := sessSep.Submit(context.Background(), mode.Request{
+			Code: `console.log({ ["prefix\u2028field"]: 1 })`,
+		})
+		if err != nil || resSep.Status != mode.StatusCompleted || len(liveSep) != 1 {
+			t.Fatalf("U+2028 key submit = (%+v, %v) live=%v", resSep, err, liveSep)
+		}
+		if strings.Contains(liveSep[0], "redacted_key_") || !strings.Contains(liveSep[0], "prefix\u2028field") {
+			t.Fatalf("safe U+2028 key was wrongly rewritten: %q", liveSep[0])
+		}
 	})
 
 	// 6. b947e20912fb & 8dc959036ac3: Disambiguating colliding Proxy keys must

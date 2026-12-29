@@ -242,24 +242,29 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		stderrTruncated bool
 		flushed         bool
 	)
+	flushStreams := func(stdoutTrunc, stderrTrunc bool) {
+		if flushed {
+			return
+		}
+		if stdoutStream != nil {
+			stdoutStream.Flush(stdoutTrunc)
+		}
+		if stderrStream != nil {
+			stderrStream.Flush(stderrTrunc)
+		}
+		flushed = true
+	}
 	const maxFinalizeRedactionRetries = 16
 	stabilized := false
 	for range maxFinalizeRedactionRetries {
 		if ctx.Err() != nil {
+			flushStreams(true, true)
 			return nil, ctx.Err()
 		}
 		sc, verBefore := liveScrubber.currentWithVersion()
 		stdoutStr, stdoutTruncated = finalizeExecStream(stdoutBuf, maxOutput, sc, stopErr != nil)
 		stderrStr, stderrTruncated = finalizeExecStream(stderrBuf, maxOutput, sc, stopErr != nil)
-		if !flushed {
-			if stdoutStream != nil {
-				stdoutStream.Flush(stdoutTruncated || stopErr != nil)
-			}
-			if stderrStream != nil {
-				stderrStream.Flush(stderrTruncated || stopErr != nil)
-			}
-			flushed = true
-		}
+		flushStreams(stdoutTruncated || stopErr != nil, stderrTruncated || stopErr != nil)
 		if liveScrubber.sourceVersionSum() == verBefore {
 			stabilized = true
 			break

@@ -1440,7 +1440,9 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 		got := r.Value.(map[string]any)
 		r1 := got["r1"].(map[string]any)
 		r2 := got["r2"].(map[string]any)
-		if r1["DEBUG"] != nil || r2["DEBUG"] != nil || r2["EXTRA"] != "ok" {
+		v1, ok1 := r1["DEBUG"]
+		v2, ok2 := r2["DEBUG"]
+		if !ok1 || v1 != nil || !ok2 || v2 != nil || r2["EXTRA"] != "ok" {
 			t.Fatalf("DEBUG leaked or chained env failed through prototype pollution: %#v", got)
 		}
 	})

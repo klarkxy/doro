@@ -58,6 +58,11 @@ type batchSliceErr []byte
 
 func (batchSliceErr) Error() string { return "leaf" }
 
+type wrapSliceErr []error
+
+func (wrapSliceErr) Error() string     { return "wrap-slice" }
+func (w wrapSliceErr) Unwrap() []error { return w }
+
 type nilExitAsError struct{}
 
 func (nilExitAsError) Error() string { return "custom nil exit match" }
@@ -156,6 +161,20 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	wideRes, err := r.Eval(ctx, `try { inputs.wideExit() } catch (e) {} return "continued"`, map[string]any{"wideExit": wideExit})
 	if err != nil || !wideRes.ExitRequested || wideRes.ExitCode != 37 {
 		t.Fatalf("wide non-comparable errors.Join RequestExit = (%+v, %v), want ExitRequested=true ExitCode=37", wideRes, err)
+	}
+
+	// Deep (>1024) slice-wrapper chain sharing a node with a shallow path must still exit.
+	deepSharedExit := NewSyncFunc("deepSharedExit", func(ctx context.Context, _ []any) (any, error) {
+		shared := errors.Join(wrapSliceErr{RequestExit(ctx, 41)})
+		var deep error = shared
+		for range 1030 {
+			deep = wrapSliceErr{deep}
+		}
+		return nil, errors.Join(deep, shared)
+	})
+	dsRes, err := r.Eval(ctx, `try { inputs.deepSharedExit() } catch (e) {} return "continued"`, map[string]any{"deepSharedExit": deepSharedExit})
+	if err != nil || !dsRes.ExitRequested || dsRes.ExitCode != 41 {
+		t.Fatalf("deep shared slice-wrapper RequestExit = (%+v, %v), want ExitRequested=true ExitCode=41", dsRes, err)
 	}
 }
 

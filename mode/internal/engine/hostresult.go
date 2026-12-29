@@ -274,7 +274,7 @@ func (r *Runtime) reportHostDeliveryError(scope *evalScope, id int64, err error)
 		scope.commitRuntimeError(err)
 	} else if r.onConsole != nil && !r.loop.IsClosing() {
 		r.onConsole(ConsoleEntry{
-			Level: "error", Scope: id, Background: true,
+			Level: "error", Scope: id, Background: true, Diagnostic: true,
 			Message: "host delivery failed: " + r.mapRuntimeError("<host>", err).Error(),
 		})
 	}

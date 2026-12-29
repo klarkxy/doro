@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -48,7 +50,7 @@ const (
 	fsWriteUsage  = "await fs.write(path, content) -> { path, bytes }"
 	fsEditUsage   = "await fs.edit(path, target, replacement, { replaceAll? }?) -> { path, replacements }"
 	fsRemoveUsage = "await fs.remove(path) -> { path, removed }"
-	execRunUsage  = "await exec.run(cmd, args?, { cwd?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
+	execRunUsage  = "await exec.run(cmd, args?, { cwd?, env?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
 )
 
 // Package-level safety caps for fs.grep so unit tests can exercise truncation
@@ -69,6 +71,52 @@ type workspace struct {
 	childEnv      func([]string) []string
 	secrets       *secrets.SecretScrubber
 	onExecOutput  func(stream, chunk string)
+	execMu        sync.Mutex
+	activeExec    int
+	execIdle      chan struct{}
+}
+
+func (w *workspace) beginExec() func() {
+	w.execMu.Lock()
+	w.activeExec++
+	w.execMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.execMu.Lock()
+			w.activeExec--
+			if w.activeExec == 0 && w.execIdle != nil {
+				close(w.execIdle)
+				w.execIdle = nil
+			}
+			w.execMu.Unlock()
+		})
+	}
+}
+
+func (w *workspace) drainExec(timeout time.Duration) bool {
+	w.execMu.Lock()
+	if w.activeExec == 0 {
+		w.execMu.Unlock()
+		return true
+	}
+	ch := w.execIdle
+	if ch == nil {
+		ch = make(chan struct{})
+		w.execIdle = ch
+	}
+	w.execMu.Unlock()
+	if timeout <= 0 {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func newWorkspace(opts ApplyOptions) (*workspace, error) {
@@ -87,12 +135,13 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	if state == nil {
 		state = newWindowState(guard, scrubber, opts)
 	} else if state.secrets != nil {
-		// Merge any workspace-supplied SecretValues into the reused WindowState's scrubber
-		// and share it so fs.* and exec.run redact all window-level secrets consistently.
+		// Merge any workspace-supplied SecretValues into the reused WindowState's
+		// scrubber (so concurrent operations watching state.secrets observe them),
+		// while keeping w.secrets strictly registry-wide so other windows bound via
+		// WithWindowState never inherit this caller WindowState's private secrets.
 		for _, v := range opts.SecretValues {
 			state.secrets.AddValue(v)
 		}
-		scrubber = state.secrets
 	}
 
 	return &workspace{
@@ -118,10 +167,22 @@ func (w *workspace) activeState(ctx context.Context) *WindowState {
 }
 
 func (w *workspace) activeSecrets(ctx context.Context) *secrets.SecretScrubber {
-	if st := w.activeState(ctx); st != nil && st.secrets != nil {
+	st := w.activeState(ctx)
+	if st == nil || st.secrets == nil || st.secrets == w.secrets {
+		return w.secrets
+	}
+	if w.secrets == nil {
 		return st.secrets
 	}
-	return w.secrets
+	return w.secrets.Merge(st.secrets)
+}
+
+func (w *workspace) liveSecrets(ctx context.Context) *liveSecretScrubber {
+	st := w.activeState(ctx)
+	if st == nil {
+		return newLiveSecretScrubber(w.secrets)
+	}
+	return newLiveSecretScrubber(w.secrets, st.secrets)
 }
 
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {

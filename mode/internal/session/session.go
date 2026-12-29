@@ -156,6 +156,23 @@ type LogEntry struct {
 	Message string `json:"message"`
 }
 
+// ConsoleEvent describes a single redacted console.* entry observed live via
+// Options.OnConsole, carrying turn attribution metadata alongside the LogEntry.
+type ConsoleEvent struct {
+	SessionID  string   `json:"session_id"`
+	TurnSeq    int64    `json:"turn_seq,omitempty"`
+	Actor      string   `json:"actor,omitempty"`
+	FloorDepth int      `json:"floor_depth"`
+	Background bool     `json:"background,omitempty"`
+	Entry      LogEntry `json:"entry"`
+	// Buffered reports whether this entry was retained in the session's bounded
+	// egress buffer (Result.Logs, or Result.BackgroundLogs when Background is
+	// true) within MaxLogBytes / MaxBackgroundLogBytes. When false, the live
+	// observer still receives the full redacted entry while the egress buffer
+	// records a drop.
+	Buffered bool `json:"buffered,omitempty"`
+}
+
 // Options configures a new Session.
 // Deadlines are no longer enforced by Session by default; callers supply deadlines
 // via Submit's ctx or Request.Timeout.
@@ -227,6 +244,23 @@ type Options struct {
 	// invoke read-only queries (FloorTop, FloorDepth, Closed, ID) or InterruptTop/InterruptAll;
 	// calling Submit reentrantly on the occupied slot returns ErrBusy.
 	OnTurnEvent func(TurnEvent)
+
+	// OnConsole optionally observes redacted console.log/info/warn/error/debug
+	// entries live as they are emitted, carrying turn attribution metadata
+	// (SessionID, TurnSeq, Actor, FloorDepth, Background) alongside the LogEntry.
+	//
+	// Entries emitted by Internal / Bootstrap submissions are suppressed (matching
+	// OnTurnEvent and OnExit). Background runtime diagnostics (uncaught timer
+	// errors and unhandled Promise rejections) continue to flow to BackgroundLogs
+	// rather than OnConsole. Buffering into Result.Logs / Result.BackgroundLogs
+	// (bounded by MaxLogBytes / MaxBackgroundLogBytes) remains active and
+	// unchanged whether or not OnConsole is set.
+	//
+	// Calls are strictly serialized on the JS event loop goroutine and invoked
+	// outside Session's internal lock so callbacks may safely invoke read-only
+	// queries (ID, Closed, FloorTop, FloorDepth) or InterruptTop/InterruptAll.
+	// Callbacks should be fast and non-blocking; heavy blocking stalls the event loop.
+	OnConsole func(ConsoleEvent)
 
 	// UnavailableCapabilities optionally lists capabilities/modules that are intentionally
 	// not mounted in this window along with reasons shown by help() and require().
@@ -335,14 +369,17 @@ type Session struct {
 	reentrantActors map[string]struct{}
 	interruptGrace  time.Duration
 	onTurnEvent     func(TurnEvent)
+	onConsole       func(ConsoleEvent)
 	onExit          func(code int)
 	redact          func(string) string
 	redactEdge      func(string, bool) (string, bool)
 
-	// eventMu serializes OnTurnEvent callbacks. Lock ordering: s.mu must NEVER be held
-	// while acquiring eventMu or invoking onTurnEvent so callbacks can safely call
+	// eventMu serializes OnTurnEvent callbacks and consoleMu serializes OnConsole
+	// callbacks. Lock ordering: s.mu must NEVER be held while acquiring eventMu,
+	// consoleMu, or invoking callbacks so callbacks can safely call
 	// FloorTop / FloorDepth / Closed / InterruptTop / InterruptAll without deadlocking.
-	eventMu sync.Mutex
+	eventMu   sync.Mutex
+	consoleMu sync.Mutex
 
 	mu          sync.Mutex
 	closed      bool
@@ -351,7 +388,7 @@ type Session struct {
 	floor       []*floorFrame
 	nextFloorID uint64
 	nextTurnID  uint64
-	turnLogMap  map[int64]*boundedLogBuffer
+	turnLogMap  map[int64]*turnLogSink
 	bgLogs      boundedLogBuffer
 }
 
@@ -387,11 +424,12 @@ func New(opts Options) (*Session, error) {
 		reentrantActors: reentrant,
 		interruptGrace:  grace,
 		onTurnEvent:     opts.OnTurnEvent,
+		onConsole:       opts.OnConsole,
 		onExit:          opts.OnExit,
 		redact:          opts.Redact,
 		redactEdge:      opts.RedactPreviewEdge,
 		closedCh:        make(chan struct{}),
-		turnLogMap:      make(map[int64]*boundedLogBuffer),
+		turnLogMap:      make(map[int64]*turnLogSink),
 		bgLogs:          newBoundedLogBuffer(maxBgLogBytes),
 	}
 
@@ -409,7 +447,11 @@ func New(opts Options) (*Session, error) {
 		MisuseHints:             opts.MisuseHints,
 		Redact:                  opts.Redact,
 		OnConsole: func(entry engine.ConsoleEntry) {
-			s.appendConsole(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Scope, entry.Background)
+			if entry.Diagnostic {
+				s.appendBackground(LogEntry{Level: entry.Level, Message: entry.Message})
+				return
+			}
+			s.appendLog(LogEntry{Level: entry.Level, Message: entry.Message}, entry.Scope, entry.Background, true, true)
 		},
 		OnTimerError: func(evalErr *engine.EvalError) {
 			if evalErr == nil {
@@ -511,30 +553,74 @@ func (s *Session) redactError(se *Error) {
 }
 
 func (s *Session) appendConsole(entry LogEntry, scope int64, background bool) {
-	if background {
-		scope = 0
-	}
-	if s.redact != nil && entry.Message != "" {
-		// The message may shrink to nothing, but the entry overhead is
-		// fixed. Count guaranteed drops without calling a redactor.
-		s.mu.Lock()
-		buf := s.logBuffer(scope)
-		if buf.maxBytes-buf.usedBytes < len(entry.Level)+2 {
-			buf.append(entry)
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-		entry.Message = s.redactLogMessage(entry.Message)
-	}
-	// Redactors run outside the lock. A turn may have detached meanwhile.
-	s.mu.Lock()
-	s.logBuffer(scope).append(entry)
-	s.mu.Unlock()
+	s.appendLog(entry, scope, background, true, false)
 }
 
 func (s *Session) appendBackground(entry LogEntry) {
-	s.appendConsole(entry, 0, true)
+	s.appendLog(entry, 0, true, false, false)
+}
+
+func (s *Session) appendLog(entry LogEntry, scope int64, background, observe, alreadyRedacted bool) {
+	// Suppress OnConsole for both explicit internal/bootstrap scopes (> MaxSafeInteger)
+	// and unscoped (scope <= 0) async continuations (e.g. indirect eval / new Function
+	// continuations spawned during Bootstrap/Internal) while still buffering into bgLogs.
+	fromInternalOrUnscoped := scope <= 0 || scope > engine.MaxSafeInteger
+	effectiveScope := scope
+	if background {
+		effectiveScope = 0
+	}
+	wantObserve := observe && s.onConsole != nil && !fromInternalOrUnscoped
+
+	if !alreadyRedacted && s.redact != nil && entry.Message != "" {
+		s.mu.Lock()
+		sink := s.turnSink(effectiveScope)
+		isInternal := fromInternalOrUnscoped || (sink != nil && sink.internal)
+		observeNow := wantObserve && !isInternal && !s.closed
+		if !observeNow {
+			// The message may shrink to nothing, but the entry overhead is
+			// fixed. Count guaranteed drops without calling a redactor.
+			buf := s.logBufferForSink(sink)
+			if buf.maxBytes-buf.usedBytes < len(entry.Level)+2 {
+				buf.append(entry)
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+			entry.Message = s.redactLogMessage(entry.Message)
+		} else {
+			s.mu.Unlock()
+			entry.Message = s.redactString(entry.Message)
+		}
+	}
+
+	// Redactors run outside the lock. A turn may have detached meanwhile.
+	s.mu.Lock()
+	sink := s.turnSink(effectiveScope)
+	isInternal := fromInternalOrUnscoped || (sink != nil && sink.internal)
+	buf := s.logBufferForSink(sink)
+	buffered := buf.append(entry)
+	var ev ConsoleEvent
+	shouldEmit := wantObserve && !isInternal && !s.closed
+	if shouldEmit {
+		ev = ConsoleEvent{
+			SessionID:  s.id,
+			Entry:      entry,
+			Buffered:   buffered,
+			Background: sink == nil,
+		}
+		if sink != nil {
+			ev.TurnSeq = sink.turnSeq
+			ev.Actor = sink.actor
+			ev.FloorDepth = sink.floorDepth
+		}
+	}
+	s.mu.Unlock()
+
+	if shouldEmit {
+		s.consoleMu.Lock()
+		defer s.consoleMu.Unlock()
+		s.onConsole(ev)
+	}
 }
 
 // Closed reports whether the session has been closed.
@@ -762,7 +848,16 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 		OnLogScopeStart: func(scopeID int64) {
 			s.mu.Lock()
 			logScopeID = scopeID
-			s.turnLogMap[scopeID] = &turnBuf
+			sink := &turnLogSink{
+				buf:        &turnBuf,
+				actor:      actor,
+				floorDepth: depth,
+				internal:   req.Internal,
+			}
+			if !req.Internal {
+				sink.turnSeq = scopeID
+			}
+			s.turnLogMap[scopeID] = sink
 			s.mu.Unlock()
 		},
 		OnScopeStart: func(seq int64) {
@@ -772,6 +867,9 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			s.mu.Lock()
 			turnSeq = seq
 			frame.activeTurnSeq = seq
+			if sink := s.turnLogMap[logScopeID]; sink != nil {
+				sink.turnSeq = seq
+			}
 			s.mu.Unlock()
 			if s.onTurnEvent != nil {
 				s.eventMu.Lock()

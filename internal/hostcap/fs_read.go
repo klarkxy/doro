@@ -95,12 +95,12 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 	}
 	defer f.Close()
 
-	secrets := w.activeSecrets(ctx)
+	liveSecrets := w.liveSecrets(ctx)
 	if startLine > 0 || endLine > 0 || numbered {
 		if startLine == 0 {
 			startLine = 1
 		}
-		content, coverage, err := readRangeCoverage(ctx, f, startLine, endLine, maxBytes, numbered, secrets, info.Size())
+		content, coverage, err := readRangeCoverageLive(ctx, f, startLine, endLine, maxBytes, numbered, liveSecrets, info.Size())
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
@@ -109,7 +109,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 	// Read iteratively with lookahead so multiple redacted secrets shortening the
 	// buffer can never pull an incomplete second secret prefix across maxBytes.
-	content, coverage, err := readBoundedCoverage(ctx, f, maxBytes, secrets, info.Size())
+	content, coverage, err := readBoundedCoverageLive(ctx, f, maxBytes, liveSecrets, info.Size())
 	if err != nil {
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
@@ -170,9 +170,14 @@ func boundedReadLimit(maxBytes, lookahead int) int64 {
 // sizeHint is a preallocation hint from stat, never an input bound. The
 // file may have changed since stat or may report a size of zero despite data.
 func readBoundedCoverage(ctx context.Context, r io.Reader, maxBytes int, scrubber *secrets.SecretScrubber, sizeHint int64) (string, readCoverage, error) {
+	return readBoundedCoverageLive(ctx, r, maxBytes, newLiveSecretScrubber(scrubber), sizeHint)
+}
+
+func readBoundedCoverageLive(ctx context.Context, r io.Reader, maxBytes int, live *liveSecretScrubber, sizeHint int64) (string, readCoverage, error) {
 	if err := ctx.Err(); err != nil {
 		return "", readComplete, err
 	}
+	scrubber := live.current()
 	lookahead := scrubber.MaxSecretLen()
 	rawCap := boundedReadLimit(maxBytes, lookahead)
 	var stream secrets.Stream
@@ -198,7 +203,8 @@ func readBoundedCoverage(ctx context.Context, r io.Reader, maxBytes int, scrubbe
 		if n > 0 {
 			totalRawRead += int64(n)
 			// A value can be registered while Read is blocked, including
-			// the first value on a previously empty scrubber.
+			// the first value on a previously empty scrubber or a reused WindowState.
+			scrubber = live.current()
 			if current := scrubber.MaxSecretLen(); current > lookahead {
 				lookahead = current
 				rawCap = boundedReadLimit(maxBytes, lookahead)
@@ -221,7 +227,7 @@ func readBoundedCoverage(ctx context.Context, r io.Reader, maxBytes int, scrubbe
 	}
 
 	if out.Len() <= maxBytes && len(pending) > 0 {
-		tail := stream.Finish(string(pending), scrubber, false, !hitEOF && totalRawRead >= rawCap)
+		tail := stream.Finish(string(pending), live.current(), false, !hitEOF && totalRawRead >= rawCap)
 		out.WriteString(tail)
 	}
 	if out.Len() > maxBytes {
@@ -234,12 +240,16 @@ func readBoundedCoverage(ctx context.Context, r io.Reader, maxBytes int, scrubbe
 }
 
 func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, scrubber *secrets.SecretScrubber, sizeHint int64) (string, readCoverage, error) {
+	return readRangeCoverageLive(ctx, r, startLine, endLine, maxBytes, numbered, newLiveSecretScrubber(scrubber), sizeHint)
+}
+
+func readRangeCoverageLive(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, live *liveSecretScrubber, sizeHint int64) (string, readCoverage, error) {
 	var input io.Reader = &lineScanReader{io.LimitedReader{R: r, N: maxLineScanFileBytes + 1}}
 	// Detect registrations after each read and always mask before
 	// splitting. A newly registered value may span physical lines.
 	var masked *multilineReader
-	if scrubber != nil {
-		masked = &multilineReader{ctx: ctx, src: input, secrets: scrubber}
+	if live != nil && live.current() != nil {
+		masked = &multilineReader{ctx: ctx, src: input, live: live}
 		input = masked
 	}
 	br := bufio.NewReaderSize(input, int(min(64*1024, max(4096, sizeHint))))
@@ -313,7 +323,7 @@ func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, max
 			if atLineStart && len(fragment) == 0 {
 				return out.String(), scanClipped, nil
 			}
-			return secrets.TruncateUTF8Bytes(out.String(), maxBytes), lineLimitCoverage(scrubber), nil
+			return secrets.TruncateUTF8Bytes(out.String(), maxBytes), lineLimitCoverage(live.current()), nil
 		}
 		if continuing {
 			continue

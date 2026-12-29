@@ -165,6 +165,36 @@ func TestPreviewBoundsDeepMaskCascades(t *testing.T) {
 	}
 }
 
+func TestSecretScrubberCloneAndMergeDoNotMutateInputs(t *testing.T) {
+	a := NewSecretScrubber("sk-alpha-secret-12345")
+	b := NewSecretScrubber("sk-beta-secret-67890")
+
+	merged := a.Merge(b)
+	merged.AddValue("sk-gamma-secret-abcde")
+
+	if !merged.MatchesValue("sk-alpha-secret-12345") || !merged.MatchesValue("sk-beta-secret-67890") || !merged.MatchesValue("sk-gamma-secret-abcde") {
+		t.Fatalf("merged scrubber missing expected values")
+	}
+	if a.MatchesValue("sk-beta-secret-67890") || a.MatchesValue("sk-gamma-secret-abcde") {
+		t.Fatalf("Merge mutated receiver scrubber a")
+	}
+	if b.MatchesValue("sk-alpha-secret-12345") || b.MatchesValue("sk-gamma-secret-abcde") {
+		t.Fatalf("Merge mutated argument scrubber b")
+	}
+
+	// Nil safety on Clone and Merge.
+	var nilScrubber *SecretScrubber
+	if c := nilScrubber.Clone(); c == nil || c.MaxSecretLen() != 0 {
+		t.Fatalf("nil.Clone() unexpected: %#v", c)
+	}
+	if m := nilScrubber.Merge(a); !m.MatchesValue("sk-alpha-secret-12345") {
+		t.Fatalf("nil.Merge(a) missing a")
+	}
+	if m := a.Merge(nilScrubber); !m.MatchesValue("sk-alpha-secret-12345") {
+		t.Fatalf("a.Merge(nil) missing a")
+	}
+}
+
 func BenchmarkRedactSparseField(b *testing.B) {
 	const key = "synthetic-key"
 	s := NewSecretScrubber(key, "unmatched-key")

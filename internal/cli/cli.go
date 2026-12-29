@@ -872,7 +872,8 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
-	ctrl := &runControl{}
+	ctrl := newRunControl(a.stdout(), a.stderr())
+	defer ctrl.closeOutput()
 	argv := make([]string, 0, 2+len(scriptArgs))
 	argv = append(argv, "doro", scriptPath)
 	argv = append(argv, scriptArgs...)
@@ -887,23 +888,12 @@ func (a *App) runScript(args []string) int {
 		opts.RunMode = true
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
-		if a.RunHandler == nil {
-			opts.OnExit = ctrl.onExit
-		}
 		if liveStream {
 			opts.OnExecOutput = func(stream, chunk string) {
 				if stream == "stderr" {
-					ctrl.writeLocked(a.stderr(), chunk)
+					ctrl.writeStderr(chunk)
 				} else {
-					ctrl.writeLocked(a.stdout(), chunk)
-				}
-			}
-			opts.OnConsoleOutput = func(level, message string) {
-				switch level {
-				case "warn", "error":
-					ctrl.writeLocked(a.stderr(), message+"\n")
-				default:
-					ctrl.writeLocked(a.stdout(), message+"\n")
+					ctrl.writeStdout(chunk)
 				}
 			}
 		}
@@ -916,11 +906,25 @@ func (a *App) runScript(args []string) int {
 		return 1
 	}
 	defer buildRes.Close()
+	ctrl.setDrain(buildRes.DrainExec)
 
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, presetDetails, buildRes.Modules)
 	modeOpts := a.buildModeOptions(common, buildRes)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
+		if liveStream {
+			modeOpts.OnConsole = func(ev mode.ConsoleEvent) {
+				if ev.Background {
+					return
+				}
+				switch ev.Entry.Level {
+				case "warn", "error":
+					ctrl.writeStderr(ev.Entry.Message + "\n")
+				default:
+					ctrl.writeStdout(ev.Entry.Message + "\n")
+				}
+			}
+		}
 	}
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.RunInterrupt, 2)
@@ -1477,7 +1481,8 @@ func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,
-		Redact:                scrubber.Redact,
+		Redact:                scrubber.RedactOverlapping,
+		RedactPreviewEdge:     scrubber.RedactPreviewEdge,
 	}
 	return buildRes.ApplyModeOptions(opts)
 }

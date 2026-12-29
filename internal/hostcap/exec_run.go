@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -33,6 +34,8 @@ func (w *workspace) execModule() map[string]any {
 }
 
 func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
+	endExec := w.beginExec()
+	defer endExec()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -67,6 +70,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	maxOutput := defaultExecMaxOutput
 	var stdinText string
 	quiet := false
+	var envOverrides map[string]any
 
 	if len(args) >= 3 && args[2] != nil {
 		opts, ok := args[2].(map[string]any)
@@ -87,6 +91,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 				return nil, fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
 			}
 			cwdAbs = resolvedCwd
+		}
+		if v, exists := opts["env"]; exists && v != nil {
+			m, ok := v.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.env must be an object mapping variable names to strings or null", mode.ErrInvalidArgument)
+			}
+			envOverrides = m
 		}
 		if v, exists := opts["timeoutMs"]; exists && v != nil {
 			ms, err := toNonNegativeInt64(v, "timeoutMs")
@@ -124,15 +135,33 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
-	secrets := w.activeSecrets(ctx)
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, state)
-	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
+	hostEnv := os.Environ()
+	if w.secrets != nil {
+		// Persist any host-level API credentials discovered in os.Environ() after
+		// workspace creation onto both the registry-level scrubber and the active
+		// WindowState scrubber (if distinct) so both current-generation file reads
+		// and future generations reusing WindowState keep redacting rotated keys,
+		// without copying window-private secrets onto w.secrets.
+		w.secrets.AddFromEnv(hostEnv)
+	}
+	if state != nil && state.secrets != nil && state.secrets != w.secrets {
+		state.secrets.AddFromEnv(hostEnv)
+	}
+	liveScrubber := w.liveSecrets(ctx)
+	scrubber := liveScrubber.current()
+	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
+	if err != nil {
+		return nil, err
+	}
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
+	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
-		msg := secrets.Redact(notFoundErr.Error())
+		safeCmd := scrubber.Redact(cmdName)
+		msg := scrubber.Redact(notFoundErr.Error())
 		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
-			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
 		}
-		return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+		return nil, fmt.Errorf("exec %q failed: %s", safeCmd, msg)
 	}
 	if runtime.GOOS == "windows" {
 		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
@@ -147,10 +176,10 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		defer cancel()
 	}
 
-	// Build child env from per-window isolated env (never mutating host os.Environ),
-	// always scrubbing doro API keys and attaching recursion-guard markers.
-	windowEnv := state.Environ()
-	secrets.AddFromEnv(os.Environ())
+	// Build child env from per-window isolated env merged with any single-command
+	// overrides (never mutating live process.env or host os.Environ), preserving
+	// inherited recursion-guard markers and always scrubbing doro API keys.
+	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
 
 	execTarget := cmdName
 	if resolvedCmd != "" {
@@ -166,20 +195,22 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	cmd.Dir = cwdAbs
-	cmd.Env = secrets.ScrubEnv(w.childEnv(windowEnv))
+	cmd.Env = liveScrubber.current().ScrubEnv(w.childEnv(windowEnv))
 	cmd.WaitDelay = execProcessWaitDelay
 
 	procTree := prepareProcessTree(cmd)
 
-	lookahead := secrets.MaxSecretLen()
-	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
-	stdoutBuf := &limitedBuffer{limit: captureLimit}
-	stderrBuf := &limitedBuffer{limit: captureLimit}
+	captureLimit := func() int {
+		lookahead := liveScrubber.current().MaxSecretLen()
+		return min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
+	}
+	stdoutBuf := &limitedBuffer{liveLimit: captureLimit}
+	stderrBuf := &limitedBuffer{liveLimit: captureLimit}
 
 	var stdoutStream, stderrStream *redactingStreamWriter
 	if w.onExecOutput != nil && !quiet {
-		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, secrets, w.onExecOutput)
-		stderrStream = newRedactingStreamWriter("stderr", maxOutput, secrets, w.onExecOutput)
+		stdoutStream = newLiveRedactingStreamWriter("stdout", maxOutput, liveScrubber, w.onExecOutput)
+		stderrStream = newLiveRedactingStreamWriter("stderr", maxOutput, liveScrubber, w.onExecOutput)
 		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
 		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
 	} else {
@@ -191,7 +222,6 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	start := time.Now()
-	var err error
 	if startErr := cmd.Start(); startErr != nil {
 		procTree.close(false)
 		err = startErr
@@ -202,17 +232,57 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	durationMs := time.Since(start).Milliseconds()
 
-	// Capture the execution outcome once. The deadline can also elapse
-	// while we decode output after the process has already finished.
+	// Capture the execution outcome once. Re-read the live scrubber and converge
+	// if another Build registers a new secret while finalizing stdout/stderr or
+	// flushing live streams so stdout, stderr, and any start error share a
+	// consistent up-to-date scrubber snapshot.
 	stopErr := runCtx.Err()
-	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, secrets, stopErr != nil)
-	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, secrets, stopErr != nil)
-
-	if stdoutStream != nil {
-		stdoutStream.Flush(stdoutTruncated || stopErr != nil)
+	var (
+		stdoutStr       string
+		stdoutTruncated bool
+		stderrStr       string
+		stderrTruncated bool
+		flushed         bool
+	)
+	flushStreams := func(stdoutTrunc, stderrTrunc bool) {
+		if flushed {
+			return
+		}
+		if stdoutStream != nil {
+			stdoutStream.Flush(stdoutTrunc)
+		}
+		if stderrStream != nil {
+			stderrStream.Flush(stderrTrunc)
+		}
+		flushed = true
 	}
-	if stderrStream != nil {
-		stderrStream.Flush(stderrTruncated || stopErr != nil)
+	const maxFinalizeRedactionRetries = 16
+	stabilized := false
+	for range maxFinalizeRedactionRetries {
+		if ctx.Err() != nil {
+			flushStreams(true, true)
+			return nil, ctx.Err()
+		}
+		sc, verBefore := liveScrubber.currentWithVersion()
+		stdoutStr, stdoutTruncated = finalizeExecStream(stdoutBuf, maxOutput, sc, stopErr != nil)
+		stderrStr, stderrTruncated = finalizeExecStream(stderrBuf, maxOutput, sc, stopErr != nil)
+		flushStreams(stdoutTruncated || stopErr != nil, stderrTruncated || stopErr != nil)
+		if liveScrubber.sourceVersionSum() == verBefore {
+			stabilized = true
+			break
+		}
+	}
+	if !stabilized {
+		// Fail closed on unconfirmed output while preserving the command's
+		// exit/timeout receipt semantics.
+		if stdoutBuf.hasOutput() {
+			stdoutStr = ""
+			stdoutTruncated = true
+		}
+		if stderrBuf.hasOutput() {
+			stderrStr = ""
+			stderrTruncated = true
+		}
 	}
 
 	if hasExplicitTimeout && errors.Is(stopErr, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -236,13 +306,15 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			msg := secrets.Redact(err.Error())
+			errScrubber := liveScrubber.current()
+			safeCmd := errScrubber.Redact(cmdName)
+			msg := errScrubber.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
-					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
 				}
 			}
-			return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+			return nil, fmt.Errorf("exec %q failed: %s", safeCmd, msg)
 		}
 	}
 
@@ -257,24 +329,40 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}, nil
 }
 
-func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
+func resolveCommandPath(cmdName, cwdAbs string, state *WindowState, scrubber *secrets.SecretScrubber) string {
 	if state == nil {
 		return ""
 	}
-	return lookupCommand(cmdName, cwdAbs, state.EnvGet)
+	return lookupCommand(cmdName, cwdAbs, func(key string) (string, bool) {
+		return state.envGetFiltered(key, scrubber)
+	})
+}
+
+// hasPathSeparator reports whether name contains an OS path separator
+// ('/' on Unix; '/' or '\' on Windows). On Unix, '\' is a valid filename
+// character and must not bypass PATH lookup into the current working directory.
+func hasPathSeparator(name string) bool {
+	return hasPathSeparatorForOS(name, runtime.GOOS)
+}
+
+func hasPathSeparatorForOS(name, goos string) bool {
+	if goos == "windows" {
+		return strings.ContainsAny(name, `/\`)
+	}
+	return strings.ContainsRune(name, '/')
 }
 
 // CommandOnStartupPath checks a declared bare name with the same absolute
 // PATH entries and extension rules as exec.run, without starting a process.
 func CommandOnStartupPath(name string) bool {
-	return !strings.ContainsAny(name, `/\`) && lookupCommand(name, "", os.LookupEnv) != ""
+	return !hasPathSeparator(name) && lookupCommand(name, "", os.LookupEnv) != ""
 }
 
 func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) string {
 	if strings.TrimSpace(cmdName) == "" {
 		return ""
 	}
-	hasSep := strings.ContainsAny(cmdName, `/\`)
+	hasSep := hasPathSeparator(cmdName)
 	if runtime.GOOS == "windows" {
 		pathExt, _ := getenv("PATHEXT")
 		if strings.TrimSpace(pathExt) == "" {
@@ -305,7 +393,7 @@ func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) s
 			}
 			return ""
 		}
-		if hasSep {
+		if hasSep || filepath.VolumeName(cmdName) != "" {
 			base := cmdName
 			if !filepath.IsAbs(base) {
 				base = filepath.Join(cwdAbs, base)
@@ -359,6 +447,28 @@ func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) s
 		}
 	}
 	return ""
+}
+
+// preserveInheritedNestingEnv strips any per-command override of DORO_NESTED /
+// DORO_NESTING_DEPTH and restores the inherited pre-override markers so a
+// command's temporary env override can never clear DORO_NESTED or lower depth.
+// Uses secrets.IsProtectedInternalEnvVar (exact non-trimmed case-insensitive
+// comparison) so ordinary env vars with surrounding whitespace remain overridable
+// and subject to secret validation/scrubbing.
+func preserveInheritedNestingEnv(merged, inherited []string) []string {
+	out := make([]string, 0, len(merged)+2)
+	for _, entry := range merged {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for _, entry := range inherited {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // defaultNestedChildEnv provides fallback recursion-guard env markers when

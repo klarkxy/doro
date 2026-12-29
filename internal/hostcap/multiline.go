@@ -30,6 +30,7 @@ type multilineReader struct {
 	ctx         context.Context
 	src         io.Reader
 	secrets     *secrets.SecretScrubber
+	live        *liveSecretScrubber
 	stream      secrets.Stream
 	grep        bool // allow ordinary single-line matches against original text
 	pending     []byte
@@ -38,10 +39,17 @@ type multilineReader struct {
 	provisional int // final mask length, in output bytes, at a scan cutoff
 }
 
+func (r *multilineReader) currentSecrets() *secrets.SecretScrubber {
+	if r.live != nil {
+		return r.live.current()
+	}
+	return r.secrets
+}
+
 // Reuse only storage, never unread bytes or terminal errors from a previous
 // file. A files-only search can stop in the middle of the first buffer.
-func (r *multilineReader) resetForGrep(ctx context.Context, src io.Reader, scrubber *secrets.SecretScrubber) {
-	r.ctx, r.src, r.secrets = ctx, src, scrubber
+func (r *multilineReader) resetForGrep(ctx context.Context, src io.Reader, scrubber *secrets.SecretScrubber, live *liveSecretScrubber) {
+	r.ctx, r.src, r.secrets, r.live = ctx, src, scrubber, live
 	r.stream = secrets.Stream{}
 	r.grep = true
 	r.pending = r.pending[:0]
@@ -89,7 +97,7 @@ func (r *multilineReader) Read(p []byte) (int, error) {
 				if err == errLineScanLimit {
 					tail = secrets.TruncateUTF8Bytes(tail, len(tail))
 				}
-				masked, provisional := r.stream.FinishWithTail(tail, r.secrets, true, err == errLineScanLimit)
+				masked, provisional := r.stream.FinishWithTail(tail, r.currentSecrets(), true, err == errLineScanLimit)
 				r.provisional = provisional
 				r.ready.WriteString(masked)
 			}
@@ -99,15 +107,16 @@ func (r *multilineReader) Read(p []byte) (int, error) {
 		if n == 0 {
 			return 0, nil
 		}
-		used := r.stream.WriteWindow(&r.ready, r.pending, r.secrets, true)
+		used := r.stream.WriteWindow(&r.ready, r.pending, r.currentSecrets(), true)
 		r.pending = r.pending[:copy(r.pending, r.pending[used:])]
 	}
 	return r.ready.Read(p)
 }
 
 func (r *multilineReader) needsMask() bool {
+	scrubber := r.currentSecrets()
 	if r.grep {
-		return r.secrets.HasMultilineSecret()
+		return scrubber.HasMultilineSecret()
 	}
-	return r.secrets.MaxSecretLen() != 0
+	return scrubber.MaxSecretLen() != 0
 }

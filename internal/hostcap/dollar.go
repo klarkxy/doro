@@ -12,6 +12,16 @@ package hostcap
 //   - Non-zero exit or timeout rejects by default unless .nothrow() is called.
 const dollarModuleSource = `"use strict";
 const execMod = require("exec");
+const _ObjectAssign = Object.assign;
+const _ObjectCreate = Object.create;
+const _ObjectDefineProperties = Object.defineProperties;
+const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectKeys = Object.keys;
+let procHost = null;
+try {
+  procHost = require("doro/internal/process");
+} catch (_) {}
 
 function utf8Encode(str) {
   const bytes = [];
@@ -59,6 +69,15 @@ function parseJSONStripBOM(str) {
   return JSON.parse(s);
 }
 
+function makeHiddenMethodDesc(fn) {
+  const desc = _ObjectCreate(null);
+  desc.value = fn;
+  desc.enumerable = false;
+  desc.writable = false;
+  desc.configurable = false;
+  return desc;
+}
+
 function decorateOutput(res) {
   const out = {
     stdout: res.stdout,
@@ -69,24 +88,12 @@ function decorateOutput(res) {
     timedOut: !!res.timedOut,
     durationMs: res.durationMs
   };
-  Object.defineProperties(out, {
-    text: {
-      value() { return out.stdout; },
-      enumerable: false
-    },
-    json: {
-      value() { return parseJSONStripBOM(out.stdout); },
-      enumerable: false
-    },
-    lines: {
-      value() { return splitLinesCRLF(out.stdout); },
-      enumerable: false
-    },
-    bytes: {
-      value() { return utf8Encode(out.stdout); },
-      enumerable: false
-    }
-  });
+  const props = _ObjectCreate(null);
+  props.text = makeHiddenMethodDesc(function () { return out.stdout; });
+  props.json = makeHiddenMethodDesc(function () { return parseJSONStripBOM(out.stdout); });
+  props.lines = makeHiddenMethodDesc(function () { return splitLinesCRLF(out.stdout); });
+  props.bytes = makeHiddenMethodDesc(function () { return utf8Encode(out.stdout); });
+  _ObjectDefineProperties(out, props);
   return out;
 }
 
@@ -194,11 +201,12 @@ function runCommand(cmd, args, baseOpts) {
   let quiet = false;
   let timeoutMs = null;
   let stdinStr = null;
+  let envBatches = null;
   let started = null;
 
   function ensureStarted() {
     if (started) return started;
-    const opts = Object.assign({}, baseOpts || {});
+    const opts = _ObjectAssign(_ObjectCreate(null), baseOpts || {});
     if (quiet) {
       opts.quiet = true;
     }
@@ -207,6 +215,27 @@ function runCommand(cmd, args, baseOpts) {
     }
     if (stdinStr !== null) {
       opts.stdin = stdinStr;
+    }
+    if (envBatches !== null && envBatches.length > 0) {
+      if (envBatches.length === 1) {
+        opts.env = envBatches[0];
+      } else if (procHost && typeof procHost.mergeEnvBatches === "function") {
+        try {
+          opts.env = procHost.mergeEnvBatches(envBatches);
+        } catch (err) {
+          started = Promise.reject(err);
+          return started;
+        }
+      } else {
+        const merged = _ObjectCreate(null);
+        for (let b = 0; b < envBatches.length; b++) {
+          const ks = _ObjectKeys(envBatches[b]);
+          for (let i = 0; i < ks.length; i++) {
+            merged[ks[i]] = envBatches[b][ks[i]];
+          }
+        }
+        opts.env = merged;
+      }
     }
     started = Promise.resolve(execMod.run(cmd, args, opts)).then(function (res) {
       if (!allowNonZero && (res.exitCode !== 0 || res.timedOut)) {
@@ -232,6 +261,39 @@ function runCommand(cmd, args, baseOpts) {
     },
     stdin(text) {
       stdinStr = String(text);
+      return wrapper;
+    },
+    env(vars) {
+      if (vars === undefined || vars === null) {
+        envBatches = null;
+        return wrapper;
+      }
+      if (typeof vars !== "object" || Array.isArray(vars)) {
+        throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
+      }
+      const proto = _ObjectGetPrototypeOf(vars);
+      if (proto !== null && proto !== Object.prototype) {
+        throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
+      }
+      const keys = _ObjectKeys(vars);
+      const batch = _ObjectCreate(null);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = vars[k];
+        if (v !== null && typeof v !== "string") {
+          throw new TypeError("$.env() value must be a string or null (use null to delete)");
+        }
+        batch[k] = v;
+      }
+      if (envBatches === null) {
+        envBatches = [];
+      }
+      const desc = _ObjectCreate(null);
+      desc.value = batch;
+      desc.enumerable = true;
+      desc.writable = true;
+      desc.configurable = true;
+      _ObjectDefineProperty(envBatches, envBatches.length, desc);
       return wrapper;
     },
     then(onFulfilled, onRejected) {

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -107,4 +108,11 @@ func NewFunc(name string, handler HostFuncHandler) *HostFunc {
 // preempted by turn timeouts or cancellation; the host must bound duration itself.
 func NewSyncFunc(name string, handler HostFuncHandler) *HostFunc {
 	return engine.NewSyncFunc(name, handler)
+}
+
+// RequestExit signals a clean turn exit with status code from a synchronous
+// HostFunc (Sync: true), reusing the exact same immediate-stop and OnExit
+// lifecycle as the window builtin exit(code).
+func RequestExit(ctx context.Context, code int) error {
+	return engine.RequestExit(ctx, code)
 }

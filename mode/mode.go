@@ -77,6 +77,7 @@ type (
 	StackFrame            = session.StackFrame
 	Error                 = session.Error
 	LogEntry              = session.LogEntry
+	ConsoleEvent          = session.ConsoleEvent
 	BackgroundActivity    = session.BackgroundActivity
 	BorrowOptions         = session.BorrowOptions
 	FloorFrameInfo        = session.FloorFrameInfo

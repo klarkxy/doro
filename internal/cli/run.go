@@ -181,9 +181,21 @@ type runScriptOptions struct {
 type runControl struct {
 	mu       sync.Mutex
 	cancelFn context.CancelFunc
+	drainFn  func(time.Duration) bool
 	exited   bool
 	exitCode int
-	outMu    sync.Mutex
+
+	outMu     sync.Mutex
+	stdout    io.Writer
+	stderr    io.Writer
+	outClosed bool
+}
+
+func newRunControl(stdout, stderr io.Writer) *runControl {
+	return &runControl{
+		stdout: stdout,
+		stderr: stderr,
+	}
 }
 
 func (c *runControl) setCancel(fn context.CancelFunc) {
@@ -197,6 +209,15 @@ func (c *runControl) setCancel(fn context.CancelFunc) {
 	if alreadyExited && fn != nil {
 		fn()
 	}
+}
+
+func (c *runControl) setDrain(fn func(time.Duration) bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.drainFn = fn
+	c.mu.Unlock()
 }
 
 func (c *runControl) onExit(code int) {
@@ -226,13 +247,50 @@ func (c *runControl) hasExited() (int, bool) {
 	return code, exited
 }
 
-func (c *runControl) writeLocked(w io.Writer, s string) {
-	if w == nil || s == "" {
+func (c *runControl) writeStdout(s string) {
+	if c == nil || s == "" {
 		return
 	}
 	c.outMu.Lock()
-	_, _ = io.WriteString(w, s)
+	if !c.outClosed && c.stdout != nil {
+		_, _ = io.WriteString(c.stdout, s)
+	}
 	c.outMu.Unlock()
+}
+
+func (c *runControl) writeStderr(s string) {
+	if c == nil || s == "" {
+		return
+	}
+	c.outMu.Lock()
+	if !c.outClosed && c.stderr != nil {
+		_, _ = io.WriteString(c.stderr, s)
+	}
+	c.outMu.Unlock()
+}
+
+func (c *runControl) closeOutput() {
+	if c == nil {
+		return
+	}
+	c.outMu.Lock()
+	c.outClosed = true
+	c.outMu.Unlock()
+}
+
+const runOutputDrainTimeout = 250 * time.Millisecond
+
+func (c *runControl) drainAndCloseOutput(timeout time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	fn := c.drainFn
+	c.mu.Unlock()
+	if fn != nil {
+		fn(timeout)
+	}
+	c.closeOutput()
 }
 
 // stripShebang replaces a leading Unix shebang line (`#!...`) with a JS comment
@@ -279,6 +337,7 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 	code := stripShebang(string(src))
 
 	emitFailure := func(res mode.Result, runErr error) int {
+		opts.Control.drainAndCloseOutput(runOutputDrainTimeout)
 		res.SessionClosed = true
 		if res.Status == "" {
 			if ctx.Err() != nil {
@@ -375,6 +434,7 @@ waitLoop:
 	}
 
 	sess.Close()
+	opts.Control.drainAndCloseOutput(runOutputDrainTimeout)
 	res, runErr := out.res, out.err
 	// `doro run` executes in an ephemeral window that is always closed before returning.
 	res.SessionClosed = true

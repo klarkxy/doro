@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
@@ -19,13 +20,12 @@ const (
 )
 
 type builtinPackageRecord struct {
-	hasDollar      bool
-	dollarPkgJSON  string
-	dollarSource   string
-	hasProcess     bool
-	procPkgJSON    string
-	procSource     string
-	hasLiveConsole bool
+	hasDollar     bool
+	dollarPkgJSON string
+	dollarSource  string
+	hasProcess    bool
+	procPkgJSON   string
+	procSource    string
 }
 
 // IsReservedInternalModule reports whether name is a reserved internal hostcap
@@ -95,16 +95,9 @@ type ApplyOptions struct {
 	// Stdin optionally provides the readable stream backing process.stdin.text().
 	Stdin io.Reader
 
-	// OnExit is optionally invoked by process.exit(code) before unwinding execution.
-	OnExit func(code int)
-
 	// OnExecOutput is optionally invoked with real-time secret-redacted stdout/stderr
 	// chunks produced by exec.run / $ (when not called with .quiet()).
 	OnExecOutput func(stream, chunk string)
-
-	// OnConsoleOutput is optionally invoked with real-time secret-redacted console
-	// lines (level: "log"|"info"|"debug"|"warn"|"error") in streaming script runners.
-	OnConsoleOutput func(level, message string)
 
 	// WindowState optionally supplies an externally managed per-window cwd/env
 	// state (e.g. preserved across VM generations in a host pool).
@@ -174,8 +167,19 @@ type BuildResult struct {
 	// UnavailableCapabilities lists intentionally omitted capabilities (e.g. process.env in run --cap none).
 	UnavailableCapabilities []mode.UnavailableCapability
 
-	closeMu  sync.Mutex
-	cleanups []func() error
+	closeMu   sync.Mutex
+	cleanups  []func() error
+	drainExec func(time.Duration) bool
+}
+
+// DrainExec waits up to timeout for any in-flight exec.run calls on this
+// workspace to finish cleanup and live-output flushing. It returns true when
+// no exec.run calls remain active.
+func (r *BuildResult) DrainExec(timeout time.Duration) bool {
+	if r == nil || r.drainExec == nil {
+		return true
+	}
+	return r.drainExec(timeout)
 }
 
 // Close releases any resources registered during Build or added via AddCleanup /
@@ -334,12 +338,12 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		return nil, err
 	}
 
-	liveConsole := opts.RunMode && opts.OnConsoleOutput != nil
 	if needsHostModules {
 		ws, err := newWorkspace(applyOpts)
 		if err != nil {
 			return fail(err)
 		}
+		res.drainExec = ws.drainExec
 		ws.fsAccess = caps.FS
 		ws.bindRegistry(static)
 
@@ -398,10 +402,9 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			builtinRec.hasProcess = true
 			builtinRec.procPkgJSON = builtinHostPackageJSON
 			builtinRec.procSource = procSource
-			builtinRec.hasLiveConsole = liveConsole
 			res.Registry = &processOverlayRegistry{
 				base:    static,
-				exports: ws.processHostExports(caps.Env, opts.RunMode, liveConsole),
+				exports: ws.processHostExports(caps.Env, opts.RunMode),
 				builtin: builtinRec,
 			}
 		}
@@ -409,7 +412,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 
 	res.cleanups = cleanups
 	res.RefreshModules()
-	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess, liveConsole); script != "" {
+	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess); script != "" {
 		res.BootstrapScripts = []string{script}
 	}
 	return res, nil

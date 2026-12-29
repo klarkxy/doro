@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -47,10 +48,11 @@ func IsSecretEnvVar(key string) bool {
 }
 
 // IsProtectedInternalEnvVar reports whether key is a doro recursion-guard env var
-// that must never be stripped by value-based secret matching.
+// that must never be stripped by value-based secret matching. Matches exact
+// (non-trimmed) names so whitespace-padded ordinary env vars remain subject to
+// secret validation and scrubbing.
 func IsProtectedInternalEnvVar(key string) bool {
-	k := strings.TrimSpace(key)
-	return strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")
+	return strings.EqualFold(key, "DORO_NESTED") || strings.EqualFold(key, "DORO_NESTING_DEPTH")
 }
 
 // SecretScrubber strips doro's own model API keys from child process
@@ -58,10 +60,20 @@ func IsProtectedInternalEnvVar(key string) bool {
 // Unrelated environment variables are left intact.
 type SecretScrubber struct {
 	mu           sync.RWMutex
+	version      atomic.Uint64
 	values       map[string]struct{}
 	sorted       []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
 	sortedBytes  [][]byte // byte-slice view of sorted for zero-allocation scanning
 	hasMultiline bool
+}
+
+// Version returns a monotonically increasing counter incremented whenever a new
+// secret value is added to s. Returns 0 for a nil scrubber.
+func (s *SecretScrubber) Version() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.version.Load()
 }
 
 // NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
@@ -85,6 +97,58 @@ func NewSecretScrubberFromEnv(environ []string, extraValues ...string) *SecretSc
 	s := NewSecretScrubber(extraValues...)
 	s.AddFromEnv(environ)
 	return s
+}
+
+// Clone returns an independent deep copy of s so callers can add per-command
+// or per-window secrets without mutating a shared scrubber.
+func (s *SecretScrubber) Clone() *SecretScrubber {
+	out := &SecretScrubber{
+		values: make(map[string]struct{}),
+	}
+	if s == nil {
+		return out
+	}
+	s.mu.RLock()
+	for v := range s.values {
+		out.values[v] = struct{}{}
+	}
+	out.hasMultiline = s.hasMultiline
+	out.sorted = slices.Clone(s.sorted)
+	if len(s.sortedBytes) > 0 {
+		out.sortedBytes = make([][]byte, len(s.sortedBytes))
+		for i, b := range s.sortedBytes {
+			out.sortedBytes[i] = slices.Clone(b)
+		}
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+// Merge returns a fresh SecretScrubber containing all values from both s and
+// other without mutating either input scrubber.
+func (s *SecretScrubber) Merge(other *SecretScrubber) *SecretScrubber {
+	if s == nil && other == nil {
+		return NewSecretScrubber()
+	}
+	if s == other {
+		return s.Clone()
+	}
+	out := s.Clone()
+	if other == nil {
+		return out
+	}
+	other.mu.RLock()
+	changed := false
+	for v := range other.values {
+		if out.addValueLocked(v) {
+			changed = true
+		}
+	}
+	other.mu.RUnlock()
+	if changed {
+		out.rebuildSortedLocked()
+	}
+	return out
 }
 
 // AddValue registers a literal secret value for redaction and value-based env
@@ -207,6 +271,7 @@ func (s *SecretScrubber) rebuildSortedLocked() {
 	// releasing the lock without cloning it for each line or chunk.
 	s.sorted = out
 	s.sortedBytes = outBytes
+	s.version.Add(1)
 }
 
 // ScrubEnv returns a new environment slice derived from base with all

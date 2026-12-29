@@ -47,6 +47,10 @@ type workspace struct {
 	searchFieldWide             ui.Element
 	searchFieldNarrow           ui.Element
 	searchRev                   *ui.Signal[int]
+	searchThrottleInterval      time.Duration
+	searchThrottleMu            sync.Mutex
+	searchThrottleTimer         *time.Timer
+	searchThrottlePending       bool
 	ownedWindows                map[string]bool
 	removedWindows              map[string]bool
 	removedProjects             map[string]bool
@@ -311,6 +315,7 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 			}
 		}
 		s := newSheetShell(pw.ID, proj, pw.Title, pw.TitleSource, st)
+		s.ws = a
 		s.sessionKey = pw.SessionKey
 		if s.sessionKey.Name == "" {
 			s.sessionKey = expectedKey
@@ -355,6 +360,15 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 	}
 }
 
+type rowSearchCache struct {
+	valid     bool
+	frozen    bool
+	redactRev uint64
+	liveSnap  string
+	clean     string
+	lower     string
+}
+
 type row struct {
 	id                  int
 	kind, caption, text string
@@ -378,9 +392,11 @@ type row struct {
 	startedAt           time.Time
 	detached            bool
 	canceled            bool
+	searchCache         rowSearchCache
 }
 
 type sheet struct {
+	ws                      *workspace
 	id                      string
 	projectID               string
 	title                   *ui.Signal[string]
@@ -417,6 +433,7 @@ type sheet struct {
 	snapshot                *ui.Signal[*snapshot]
 	historical              *ui.Signal[*row]
 	redact                  func(string) string
+	redactRev               uint64
 	backend                 console.WindowBackend
 	release                 func()
 	model                   *ui.Signal[string]
@@ -731,6 +748,7 @@ func (a *workspace) addSheetInProject(projectID string) error {
 	}
 	name := fmt.Sprintf("窗口 %d", a.next)
 	s := newSheetShell(id, proj, name, titleDefault, stateHot)
+	s.ws = a
 	s.sessionKey = host.SessionKey{Namespace: proj.Boundary.namespace(), Name: id}
 	lease, err := tryAcquireSessionLease(archiveStoreDir(a.path), s.sessionKey)
 	if err != nil {
@@ -755,7 +773,7 @@ func (a *workspace) addSheetInProject(projectID string) error {
 	s.cwd.Set(s.project)
 	s.win.Renderer().LockColorOff()
 	s.snapshot.Set(takeSnapshot(context.Background(), s.win))
-	s.redact = s.win.DisplayRedactor()
+	s.setRedact(s.win.DisplayRedactor())
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editorLanguageJS())
 	} else {
@@ -842,6 +860,7 @@ func (a *workspace) close() {
 	if !a.closed.CompareAndSwap(false, true) {
 		return
 	}
+	a.cancelSearchRefresh()
 	for _, s := range a.sheets.Peek() {
 		if s.state.Peek() != stateHot {
 			continue
@@ -880,9 +899,111 @@ func (a *workspace) close() {
 	}
 }
 
+const defaultSearchThrottleInterval = 150 * time.Millisecond
+
+func (s *sheet) setRedact(fn func(string) string) {
+	s.redact = fn
+	s.redactRev++
+	if s.ws != nil {
+		s.ws.bumpSearchRevIfActive()
+	}
+}
+
+func (a *workspace) searchThrottleDelay() time.Duration {
+	if a.searchThrottleInterval > 0 {
+		return a.searchThrottleInterval
+	}
+	return defaultSearchThrottleInterval
+}
+
+func (a *workspace) bumpSearchRevIfActive() {
+	if a == nil || a.closed.Load() || a.searchQuery == nil || a.searchRev == nil {
+		return
+	}
+	if strings.TrimSpace(a.searchQuery.Peek()) != "" {
+		a.searchRev.Update(func(n int) int { return n + 1 })
+	}
+}
+
+func (a *workspace) scheduleSearchRefresh() {
+	if a == nil || a.closed.Load() || a.searchQuery == nil || a.searchRev == nil {
+		return
+	}
+	if strings.TrimSpace(a.searchQuery.Peek()) == "" {
+		return
+	}
+	a.searchThrottleMu.Lock()
+	a.searchThrottlePending = true
+	if a.searchThrottleTimer != nil {
+		a.searchThrottleMu.Unlock()
+		return
+	}
+	ctx := a.c
+	if ctx == nil {
+		a.searchThrottleMu.Unlock()
+		return
+	}
+	delay := a.searchThrottleDelay()
+	a.searchThrottleTimer = time.AfterFunc(delay, func() {
+		a.searchThrottleMu.Lock()
+		a.searchThrottleTimer = nil
+		pending := a.searchThrottlePending
+		a.searchThrottleMu.Unlock()
+		if !pending || a.closed.Load() {
+			return
+		}
+		ctx.Post(func() {
+			if a.closed.Load() {
+				return
+			}
+			a.searchThrottleMu.Lock()
+			shouldBump := a.searchThrottlePending
+			a.searchThrottlePending = false
+			a.searchThrottleMu.Unlock()
+			if shouldBump {
+				a.bumpSearchRevIfActive()
+			}
+		})
+	})
+	a.searchThrottleMu.Unlock()
+}
+
+func (a *workspace) flushSearchRefresh(force bool) {
+	if a == nil {
+		return
+	}
+	a.searchThrottleMu.Lock()
+	if a.searchThrottleTimer != nil {
+		a.searchThrottleTimer.Stop()
+		a.searchThrottleTimer = nil
+	}
+	pending := a.searchThrottlePending
+	a.searchThrottlePending = false
+	a.searchThrottleMu.Unlock()
+	if (pending || force) && !a.closed.Load() {
+		a.bumpSearchRevIfActive()
+	}
+}
+
+func (a *workspace) cancelSearchRefresh() {
+	if a == nil {
+		return
+	}
+	a.searchThrottleMu.Lock()
+	if a.searchThrottleTimer != nil {
+		a.searchThrottleTimer.Stop()
+		a.searchThrottleTimer = nil
+	}
+	a.searchThrottlePending = false
+	a.searchThrottleMu.Unlock()
+}
+
 func (s *sheet) append(kind, caption, text string) {
 	s.number++
 	s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: kind, caption: caption, text: text}))
+	if kind != "prompt" && kind != "busy" && s.ws != nil {
+		s.ws.bumpSearchRevIfActive()
+	}
 }
 
 func (s *sheet) recall(delta int) {
@@ -950,6 +1071,7 @@ func (a *workspace) submit(s *sheet) {
 		}
 		s.activeHumanExec = r
 		s.rows.Set(append(s.rows.Peek(), r))
+		a.bumpSearchRevIfActive()
 	}
 	s.append("busy", "", "")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1000,7 +1122,7 @@ func (a *workspace) submit(s *sheet) {
 					if a.closed.Load() || s.run.Peek() != e || !ok {
 						return
 					}
-					s.redact = redact
+					s.setRedact(redact)
 					if identity.Generation != s.generation.Peek() {
 						s.noteRebuild(identity.Generation)
 					}
@@ -1014,6 +1136,11 @@ func (a *workspace) submit(s *sheet) {
 			post(func() {
 				if !a.closed.Load() && s.state.Peek() == stateHot && s.run.Peek() == e {
 					before := len(s.rows.Peek())
+					prevStream := s.stream
+					prevStreamText := ""
+					if prevStream != nil && prevStream.live != nil {
+						prevStreamText = prevStream.live.Peek()
+					}
 					s.consume(ev)
 					if len(s.rows.Peek()) > before {
 						if ev.Type == console.EventTextDelta && a.current.Peek() != s.id {
@@ -1025,9 +1152,12 @@ func (a *workspace) submit(s *sheet) {
 							s.streamUnread = true
 							a.markUnreadIfInactive(s)
 						}
-						if strings.TrimSpace(a.searchQuery.Peek()) != "" {
-							a.searchRev.Update(func(n int) int { return n + 1 })
-						}
+					}
+					if ev.Type == console.EventTextDelta && ev.Text != "" {
+						a.scheduleSearchRefresh()
+					} else if prevStream != nil && s.stream == nil {
+						streamChanged := prevStream.live != nil && prevStream.live.Peek() != prevStreamText
+						a.flushSearchRefresh(streamChanged)
 					}
 				}
 			})
@@ -1079,6 +1209,7 @@ func (a *workspace) submit(s *sheet) {
 			}
 			s.snapshot.Set(captured)
 			s.finish(out, err)
+			a.flushSearchRefresh(false)
 			if s.unread.Peek() == 0 {
 				a.markUnreadIfInactive(s)
 			}
@@ -1125,6 +1256,9 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		safeErr := s.safeErrorMessage(err.Error())
 		s.number++
 		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true}))
+		if s.ws != nil {
+			s.ws.bumpSearchRevIfActive()
+		}
 		if s.comment && s.modelError.Peek() == "" {
 			s.modelError.Set(safeErr)
 		}
@@ -1236,6 +1370,9 @@ func (s *sheet) noteRebuild(generation int) {
 	note := &row{id: s.number, kind: "note", caption: "重建", text: "已创建新的执行环境。"}
 	next := append(rs[:i:i], note)
 	s.rows.Set(append(next, rs[i:]...))
+	if s.ws != nil {
+		s.ws.bumpSearchRevIfActive()
+	}
 }
 
 func (s *sheet) refreshStatus() {
@@ -1264,7 +1401,15 @@ func (s *sheet) refreshStatus() {
 
 func (s *sheet) endStream() {
 	if s.stream != nil {
-		s.stream.done.Set(true)
+		r := s.stream
+		r.done.Set(true)
+		if r.searchCache.valid {
+			if r.searchCache.redactRev == s.redactRev && r.live != nil && r.searchCache.liveSnap == r.live.Peek() {
+				r.searchCache.frozen = true
+			} else {
+				r.searchCache = rowSearchCache{}
+			}
+		}
 		s.stream = nil
 	}
 }
@@ -1517,6 +1662,9 @@ func (s *sheet) beforeBusy(r *row) {
 	} else {
 		s.rows.Set(append(rows, r))
 	}
+	if r != nil && r != s.stream && r.kind != "prompt" && r.kind != "busy" && s.ws != nil {
+		s.ws.bumpSearchRevIfActive()
+	}
 }
 
 // beforeTail keeps trailing active rows (busy indicator or active prompt) at
@@ -1528,5 +1676,8 @@ func (s *sheet) beforeTail(r *row) {
 		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
 	} else {
 		s.rows.Set(append(rows, r))
+	}
+	if r != nil && r.kind != "prompt" && r.kind != "busy" && s.ws != nil {
+		s.ws.bumpSearchRevIfActive()
 	}
 }

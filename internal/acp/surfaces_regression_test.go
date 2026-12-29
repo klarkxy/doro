@@ -13,8 +13,10 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/filediff"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 )
 
@@ -258,5 +260,47 @@ func TestExtractACPDiff_NeverTruncatesOrSynthesizesEllipsis(t *testing.T) {
 	}
 	if !fullHasExactDiff {
 		t.Fatalf("call_full did not emit exact 100-line OldText/NewText with trailing newline in ToolDiffContent")
+	}
+}
+
+// TestRecordReceiptState_PropagatesUnknownWriteToExternalHostManager verifies
+// #284: when an ACP runner records HasUnknownWrite on an externally injected
+// host.Manager (without SnapshotMetadataProvider), MarkUnknownReceipt propagates
+// HadUnknownReceipts into persisted archives.
+func TestRecordReceiptState_PropagatesUnknownWriteToExternalHostManager(t *testing.T) {
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+		Dir:            t.TempDir(),
+		SnapshotPolicy: host.DefaultSnapshotPolicy(),
+	})
+	if err != nil {
+		t.Fatalf("NewFileArchiveStore: %v", err)
+	}
+	wsDir := t.TempDir()
+	mgr, err := host.NewManager(host.Config{
+		ArchiveStore:  store,
+		DefaultCWD:    wsDir,
+		DisableReaper: true,
+	})
+	if err != nil {
+		t.Fatalf("host.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	key := host.SessionKey{Namespace: "acp-ext", Name: "s1"}
+	if _, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: wsDir}); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	runner := &hostSessionRunner{mgr: mgr, key: key}
+	runner.recordReceiptState(&receipts.TurnSummary{HasUnknownWrite: true})
+
+	if _, err := mgr.Archive(context.Background(), key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	persisted, err := store.Load(context.Background(), key)
+	if err != nil || persisted == nil {
+		t.Fatalf("store.Load = (%+v, %v)", persisted, err)
+	}
+	if !persisted.HadUnknownReceipts {
+		t.Fatalf("expected persisted.HadUnknownReceipts=true via MarkUnknownReceipt, got false")
 	}
 }

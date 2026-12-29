@@ -143,7 +143,6 @@ func (r *hostSessionRunner) recordReceiptState(sum *receipts.TurnSummary) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if sum.HasUnknownWrite {
 		r.hasUnknownWrite = true
 	}
@@ -163,6 +162,12 @@ func (r *hostSessionRunner) recordReceiptState(sum *receipts.TurnSummary) {
 		if len(r.recentFailures) > 5 {
 			r.recentFailures = append([]string(nil), r.recentFailures[len(r.recentFailures)-5:]...)
 		}
+	}
+	mgr := r.mgr
+	key := r.key
+	r.mu.Unlock()
+	if sum.HasUnknownWrite && mgr != nil {
+		mgr.MarkUnknownReceipt(key)
 	}
 }
 

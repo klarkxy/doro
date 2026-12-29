@@ -258,6 +258,74 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		}
 	})
 
+	// 2c. MCP `doro mcp --cap exec` (without fs) omits fs APIs from the execution boundary note.
+	t.Run("mcp_exec_without_fs_boundary_note_omits_fs", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		caps := hostcap.HostCaps{Exec: true}.Normalize()
+		buildRes, err := hostcap.Build(ctx, caps, hostcap.ApplyOptions{
+			WorkDir:   wsDir,
+			TrustMode: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("hostcap.Build: %v", err)
+		}
+		defer buildRes.Close()
+
+		srv, err := mcpserver.New(mcpserver.Config{
+			TrustMode:      true,
+			HostCaps:       caps,
+			Modules:        buildRes.Registry,
+			WorkDirs:       []string{wsDir},
+			DisableArchive: true,
+		})
+		if err != nil {
+			t.Fatalf("mcpserver.New: %v", err)
+		}
+		defer srv.Close()
+
+		tServer, tClient := mcp.NewInMemoryTransports()
+		srvErr := make(chan error, 1)
+		go func() { srvErr <- srv.ServeTransport(ctx, tServer) }()
+		client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+		cs, err := client.Connect(ctx, tClient, nil)
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		defer func() {
+			_ = cs.Close()
+			cancel()
+			<-srvErr
+		}()
+
+		list, err := cs.ListTools(ctx, nil)
+		if err != nil || len(list.Tools) != 1 {
+			t.Fatalf("ListTools: %v, %v", list, err)
+		}
+		for label, text := range map[string]string{
+			"tool.description":    list.Tools[0].Description,
+			"server.instructions": cs.InitializeResult().Instructions,
+		} {
+			for _, want := range []string{
+				"mounted modules (exec, workspace)",
+				"mounted packages ($, process)",
+				"PathGuard restricts exec cwd checks",
+				"OS sandbox",
+				"read or modify host files",
+			} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("%s missing %q:\n%s", label, want, text)
+				}
+			}
+			for _, forbidden := range []string{"fs APIs", "fs inspection"} {
+				if strings.Contains(text, forbidden) {
+					t.Fatalf("%s for --cap exec (without fs) must not mention %q:\n%s", label, forbidden, text)
+				}
+			}
+		}
+	})
+
 	// 3. MCP `doro mcp --cap env` advertises mounted package `process` cleanly.
 	t.Run("mcp_env_only_advertises_process", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

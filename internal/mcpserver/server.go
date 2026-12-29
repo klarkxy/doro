@@ -600,10 +600,13 @@ func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir boo
 	normCaps := hostCaps.Normalize()
 	boundaryNote := ""
 	if slices.Contains(native, "exec") {
-		if normCaps.FS == hostcap.FSRead {
+		switch {
+		case normCaps.FS == hostcap.FSRead && slices.Contains(native, "fs"):
 			boundaryNote = " Execution boundary: PathGuard restricts fs inspection APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
-		} else {
+		case slices.Contains(native, "fs"):
 			boundaryNote = " Execution boundary: PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
+		default:
+			boundaryNote = " Execution boundary: PathGuard restricts exec cwd checks, while launched exec subprocesses have no OS sandbox and may read or modify host files."
 		}
 	}
 

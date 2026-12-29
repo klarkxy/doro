@@ -477,6 +477,7 @@ func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
 	}
 	defer res.Close()
 
+	loaderCalls = 0
 	scripts := BootstrapScriptsForRegistry(res.Registry)
 	if loaderCalls != 0 {
 		t.Fatalf("BootstrapScriptsForRegistry invoked external SourceLoader %d times, want 0", loaderCalls)

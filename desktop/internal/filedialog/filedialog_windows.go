@@ -399,6 +399,9 @@ func pickFolderPlatform(ctx context.Context, opts Options) (string, bool, error)
 
 	select {
 	case <-ctx.Done():
+		// IFileOpenDialog is COM STA thread-affine, so we do not invoke
+		// IFileDialog.Close off-thread here; on Desktop app shutdown the OS
+		// reclaims the modal dialog and dedicated STA thread with the process.
 		return "", false, ctx.Err()
 	case res := <-resCh:
 		return res.path, res.cancelled, res.err

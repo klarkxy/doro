@@ -716,6 +716,136 @@ func TestPromptActionApprovalIMESafeAndDraftPreserving(t *testing.T) {
 	}
 }
 
+func TestPromptActionApproval_SplitBracketedPasteDoesNotEscapeOrLeak(t *testing.T) {
+	act := approval.Action{
+		RequestID: "act_split_paste",
+		Kind:      approval.ActionFSWrite,
+		Mutating:  true,
+		Target:    "notes.txt",
+	}
+
+	t.Run("auto_pilot_single_char_split_paste_and_standalone_esc", func(t *testing.T) {
+		// Adapter delivers "\x1b[200~y\r\x1b[201~" split into single-char keys
+		// during confirmation, followed by Enter (submitting the pasted text ->
+		// ignored), explicit "n" + Enter (denies), standalone Esc on a second
+		// confirmation prompt (denies via Esc), and a clean top-level submission.
+		pilot := &auto.Pilot{Text: []string{
+			keys.Escape, "[", "2", "0", "0", "~", "y", keys.Enter, keys.Escape, "[", "2", "0", "1", "~",
+			keys.Enter,      // submit pasted line -> ignored (literal=true)
+			"n", keys.Enter, // explicit deny on prompt 1
+			keys.Escape,                // standalone Esc -> denies prompt 2
+			"const ok = 1", keys.Enter, // top-level prompt sees zero leaked paste bytes
+		}}
+		var termOut, stdout, stderr bytes.Buffer
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &termOut, Tty: pilot, Color: false})
+		defer ed.Close()
+
+		ui := New(Config{
+			Editor:    ed,
+			HasModel:  true,
+			Stdout:    &stdout,
+			Stderr:    &stderr,
+			LookupEnv: func(k string) (string, bool) { return "1", k == "NO_COLOR" },
+		})
+		defer ui.Close()
+
+		rep1, err := ui.PromptActionApproval(t.Context(), act)
+		if err != nil || rep1.Decision != approval.DenyOnce || rep1.Reason != "denied by user" {
+			t.Fatalf("prompt 1 = (%+v, %v), want DenyOnce ('denied by user', not Esc abort)", rep1, err)
+		}
+		if !strings.Contains(stdout.String(), "pasted input ignored for confirmation") {
+			t.Fatalf("expected pasted-input notice in stdout:\n%s", stdout.String())
+		}
+
+		act2 := act
+		act2.RequestID = "act_split_paste_2"
+		rep2, err := ui.PromptActionApproval(t.Context(), act2)
+		if err != nil || rep2.Decision != approval.DenyOnce || !strings.Contains(rep2.Reason, "Esc") {
+			t.Fatalf("prompt 2 (standalone Esc) = (%+v, %v), want DenyOnce via Esc", rep2, err)
+		}
+
+		gotCode, _, err := ui.readSubmission(t.Context(), 0)
+		if err != nil {
+			t.Fatalf("readSubmission err: %v", err)
+		}
+		if gotCode != "const ok = 1" {
+			t.Fatalf("subsequent prompt leaked paste payload: got %q, want %q", gotCode, "const ok = 1")
+		}
+		if len(pilot.Text) != 0 {
+			t.Fatalf("unconsumed keys remaining: %q", pilot.Text)
+		}
+	})
+
+	t.Run("custom_async_tty_split_paste_and_standalone_esc_race_free", func(t *testing.T) {
+		ch := make(chan string, 32)
+		for _, k := range []string{
+			keys.Escape, "[", "2", "0", "0", "~", "y", keys.Enter, keys.Escape, "[", "2", "0", "1", "~",
+			keys.Enter,
+			"n", keys.Enter,
+			keys.Escape, // standalone Esc followed by pause > escPeekTimeout
+		} {
+			ch <- k
+		}
+		tty := &chanTestTty{ch: ch}
+		var termOut, stdout, stderr bytes.Buffer
+		ed := NewReadlineEditor(ReadlineConfig{Writer: &termOut, Tty: tty, Color: false})
+		defer func() {
+			close(ch)
+			_ = ed.Close()
+		}()
+
+		ui := New(Config{
+			Editor:    ed,
+			HasModel:  true,
+			Stdout:    &stdout,
+			Stderr:    &stderr,
+			LookupEnv: func(k string) (string, bool) { return "1", k == "NO_COLOR" },
+		})
+		defer ui.Close()
+
+		rep1, err := ui.PromptActionApproval(t.Context(), act)
+		if err != nil || rep1.Decision != approval.DenyOnce || rep1.Reason != "denied by user" {
+			t.Fatalf("async tty prompt 1 = (%+v, %v), want DenyOnce ('denied by user')", rep1, err)
+		}
+
+		act2 := act
+		act2.RequestID = "act_async_esc"
+		rep2, err := ui.PromptActionApproval(t.Context(), act2)
+		if err != nil || rep2.Decision != approval.DenyOnce || !strings.Contains(rep2.Reason, "Esc") {
+			t.Fatalf("async tty prompt 2 (standalone Esc) = (%+v, %v), want DenyOnce via Esc", rep2, err)
+		}
+
+		// After timed-out standalone Esc, the next key sent on the channel must
+		// still be delivered cleanly to the next prompt without being stolen.
+		ch <- "42"
+		ch <- keys.Enter
+		gotCode, _, err := ui.readSubmission(t.Context(), 0)
+		if err != nil {
+			t.Fatalf("async tty readSubmission err: %v", err)
+		}
+		if gotCode != "42" {
+			t.Fatalf("async tty readSubmission = %q, want %q", gotCode, "42")
+		}
+	})
+}
+
+type chanTestTty struct {
+	ch   <-chan string
+	open bool
+}
+
+func (c *chanTestTty) Open(func(int, int)) error { c.open = true; return nil }
+func (c *chanTestTty) IsOpen() bool              { return c.open }
+func (c *chanTestTty) Size() (int, int, error)   { return 80, 24, nil }
+func (c *chanTestTty) Close() error              { c.open = false; return nil }
+func (c *chanTestTty) GetKey() (string, error) {
+	k, ok := <-c.ch
+	if !ok {
+		return "", io.EOF
+	}
+	return k, nil
+}
+
 func TestPromptActionApprovalEOFFailsClosed(t *testing.T) {
 	ed := NewReaderEditor(strings.NewReader("\n是\n"), io.Discard, false, nil)
 	defer ed.Close()

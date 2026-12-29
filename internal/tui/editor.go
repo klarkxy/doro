@@ -70,6 +70,10 @@ type ReadlineEditor struct {
 	// A retry may expire before taking mu. Keep the in-flight key with
 	// the editor so a later reader cannot inherit just the buffered tail.
 	pending *pendingKey
+
+	// Unread keys peeked while checking for split bracketed-paste prefixes
+	// across editLine boundaries (guarded by mu).
+	unread []string
 }
 
 type pendingKey struct {
@@ -93,9 +97,10 @@ func DefaultJSHighlights(theme console.Theme) []readline.Highlight {
 // NewReadlineEditor constructs an interactive LineEditor backed by go-readline-ny.
 func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 	hist := simplehistory.New()
+	tty := wrapPeekableTty(cfg.Tty)
 	ed := &readline.Editor{
 		Writer:         cfg.Writer,
-		Tty:            cfg.Tty,
+		Tty:            tty,
 		History:        hist,
 		HistoryCycling: true,
 	}
@@ -280,20 +285,44 @@ type promptKeys struct {
 
 	started  bool
 	draining bool
-	unread   string
+	unread   []string
+}
+
+func (k *promptKeys) popUnread() (string, bool) {
+	if k.input != nil && k.input.readline != nil {
+		if len(k.input.readline.unread) > 0 {
+			key := k.input.readline.unread[0]
+			k.input.readline.unread = k.input.readline.unread[1:]
+			return key, true
+		}
+		return "", false
+	}
+	if len(k.unread) > 0 {
+		key := k.unread[0]
+		k.unread = k.unread[1:]
+		return key, true
+	}
+	return "", false
+}
+
+func (k *promptKeys) pushUnread(keysToKeep []string) {
+	if len(keysToKeep) == 0 {
+		return
+	}
+	if k.input != nil && k.input.readline != nil {
+		k.input.readline.unread = append(k.input.readline.unread, keysToKeep...)
+		return
+	}
+	k.unread = append(k.unread, keysToKeep...)
 }
 
 func (k *promptKeys) nextTerminalKey() (string, error) {
-	if k.unread != "" {
-		key := k.unread
-		k.unread = ""
+	if key, ok := k.popUnread(); ok {
 		return key, nil
 	}
 	allowStandaloneEsc := k.input != nil && k.input.confirm
 	key, unread, err := readTerminalKeyWithUnread(k.Tty, allowStandaloneEsc)
-	if unread != "" {
-		k.unread = unread
-	}
+	k.pushUnread(unread)
 	return key, err
 }
 

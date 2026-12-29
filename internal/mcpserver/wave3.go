@@ -30,6 +30,10 @@ const (
 
 // DiffFileSummary summarizes one file mutated during a run_code turn without
 // embedding full unified diff bodies in the MCP response envelope.
+// When a file is written or edited multiple times within the same turn,
+// Additions and Deletions report cumulative per-operation counts across the
+// turn's completed receipts; call `await fs.diff(path)` for net unified diff
+// line counts against the pre-task baseline.
 type DiffFileSummary struct {
 	Path       string `json:"path"`
 	ChangeType string `json:"change_type"` // "created" | "modified" | "deleted"

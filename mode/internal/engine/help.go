@@ -57,12 +57,18 @@ func (r *Runtime) formatGlobalHelp(vm *moejs.Runtime) string {
 		b.WriteString("  (none registered)\n")
 	}
 
-	// 2. Unavailable capabilities
-	if len(r.unavailableCapsList) > 0 {
+	// 2. Unavailable capabilities (never list a capability that is actually mounted)
+	var activeUnavailable []UnavailableCapability
+	for _, uc := range r.unavailableCapsList {
+		if !r.isUnavailableCapShadowed(uc) {
+			activeUnavailable = append(activeUnavailable, uc)
+		}
+	}
+	if len(activeUnavailable) > 0 {
 		b.WriteString("\nUnavailable capabilities:\n")
-		for i, uc := range r.unavailableCapsList {
+		for i, uc := range activeUnavailable {
 			if i == maxHelpItems || b.Len() >= 3*maxHelpBytes/4 {
-				fmt.Fprintf(&b, "  ... (%d more unavailable). Check help(name).\n", len(r.unavailableCapsList)-i)
+				fmt.Fprintf(&b, "  ... (%d more unavailable). Check help(name).\n", len(activeUnavailable)-i)
 				partial = true
 				break
 			}
@@ -127,6 +133,33 @@ func overviewText(text string) string {
 	return text
 }
 
+func (r *Runtime) isCatalogModuleVisible(name string) bool {
+	if _, _, visible := r.modLoader.catalogModule(name); visible {
+		return true
+	}
+	if _, direct := r.modLoader.reg.(*modules.StaticRegistry); direct &&
+		r.publicName(name) && !strings.Contains(name, ":") && modules.ValidCatalogName(name) && r.modLoader.resolvedPackage(name) {
+		return true
+	}
+	return false
+}
+
+// isUnavailableCapShadowed reports whether an unavailable-capability marker is
+// overridden by an actually mounted module in this window (exact name match,
+// or an explicit OwnerModule association such as "process.env" owned by an
+// omitted built-in "process" when an external/local "process" is mounted).
+// Independent dotted module names (e.g. "lib" vs "lib.v2") never shadow each
+// other unless OwnerModule is explicitly set.
+func (r *Runtime) isUnavailableCapShadowed(uc UnavailableCapability) bool {
+	if r.isCatalogModuleVisible(uc.Name) {
+		return true
+	}
+	if uc.OwnerModule != "" && r.isCatalogModuleVisible(uc.OwnerModule) {
+		return true
+	}
+	return false
+}
+
 func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 	if v.IsUndefined() || v.IsHole() {
 		return "undefined"
@@ -146,9 +179,6 @@ func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 		name := strings.TrimSpace(text)
 		if detail, found := r.describeCapability(js, text); found {
 			return detail
-		}
-		if reason, ok := r.unavailableCaps[name]; ok {
-			return boundedHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(reason)), "Try help.search(query) for alternatives.")
 		}
 		info, nm, visible := r.modLoader.catalogModule(name)
 		// A plain static registry may load a subpath or a file outside its
@@ -188,6 +218,9 @@ func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 		}
 		if obj := r.helpGlobal(vm, name); obj != nil {
 			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: name, Kind: "global"})
+		}
+		if uc, ok := r.unavailableCaps[name]; ok && !r.isUnavailableCapShadowed(uc) {
+			return boundedHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(uc.Reason)), "Try help.search(query) for alternatives.")
 		}
 		preview := r.helpText(text)
 		if len(preview) > 256 {
@@ -703,8 +736,8 @@ func (r *Runtime) requireHint(spec string) string {
 			return r.boundedHint(h.Message, maxRuntimeHintBytes)
 		}
 	}
-	if reason, ok := r.unavailableCaps[spec]; ok {
-		return "unavailable: " + r.boundedHint(reason, 192) + ". " + discoverHint
+	if uc, ok := r.unavailableCaps[spec]; ok && !r.isUnavailableCapShadowed(uc) {
+		return "unavailable: " + r.boundedHint(uc.Reason, 192) + ". " + discoverHint
 	}
 
 	var candidates []string

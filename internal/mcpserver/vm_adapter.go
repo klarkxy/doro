@@ -94,7 +94,7 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 }
 
 // mcpSessionVM adapts *host.ModeVM (*mode.Session) for MCP execution:
-//   - Binds one private, mutable preset window for all turns and timers of this VM.
+//   - Binds one private, mutable host window for all turns and timers of this VM.
 //   - Delegates SlotInspector and SlotRestorer directly to native *host.ModeVM (#76
 //     mode.Session.InspectBindings & RestoreBindingWithContext).
 //   - Installs a lightweight non-enumerable global `session` facade in named sessions
@@ -232,18 +232,18 @@ func (v *mcpSessionVM) RestoreSlots(ctx context.Context, values map[string]json.
 	return v.inner.RestoreSlots(ctx, values)
 }
 
-func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, presetScripts []string) error {
+func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, hostScripts []string) error {
 	if isNamed {
 		if err := v.runBootstrapScript(ctx, mcpSessionGlobalBootstrapJS); err != nil {
 			return fmt.Errorf("mcpserver: bootstrap session global: %w", err)
 		}
 	}
-	for _, script := range presetScripts {
+	for _, script := range hostScripts {
 		if strings.TrimSpace(script) == "" {
 			continue
 		}
 		if err := v.runBootstrapScript(ctx, script); err != nil {
-			return fmt.Errorf("mcpserver: bootstrap preset globals: %w", err)
+			return fmt.Errorf("mcpserver: bootstrap host globals: %w", err)
 		}
 	}
 	return nil

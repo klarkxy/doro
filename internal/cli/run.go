@@ -389,7 +389,7 @@ func (a *App) defaultRunScript(ctx context.Context, opts runScriptOptions) int {
 	bootstrapScripts = append(bootstrapScripts, runUserBootstrapJS)
 	bootstrapScripts = append(bootstrapScripts, opts.BootstrapScripts...)
 	if bootRes, err := bootstrapModeSession(ctx, sess, bootstrapScripts); err != nil {
-		return emitFailure(bootRes, fmt.Errorf("bootstrap preset globals: %w", err))
+		return emitFailure(bootRes, fmt.Errorf("bootstrap host globals: %w", err))
 	}
 
 	turnCtx, turnCancel := context.WithCancel(ctx)

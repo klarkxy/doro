@@ -51,23 +51,39 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 	}
 
 	var sb strings.Builder
-	if caps.IsReadOnlyFSOnly() {
+	switch {
+	case caps.IsReadOnlyFSOnly():
 		var boundary string
 		if ctx.HasOtherCaps {
-			boundary = "built-in read-only filesystem capability set (not an OS sandbox); other mounted modules/MCP tools below have their own capabilities and may have side effects"
+			boundary = "fs module exposes inspection methods only (PathGuard interface restriction, not an OS sandbox); other mounted modules/MCP tools below have their own capabilities and may have side effects"
 		} else {
-			boundary = "built-in read-only filesystem capability set (not an OS sandbox); no file-write, edit, remove, or command-execution modules are mounted"
+			boundary = "built-in read-only filesystem capability set (PathGuard interface restriction, not an OS sandbox); no file-write, edit, remove, or command-execution modules are mounted"
 		}
 		fmt.Fprintf(&sb, "Host capabilities [%s] (%s; %s; %s):\n", strings.Join(caps.Names(), ", "), boundary, accessHint, wsScope)
-	} else {
+	case caps.FS == FSRead && caps.Exec:
+		extra := ""
+		if ctx.HasOtherCaps {
+			extra = "; other mounted modules/MCP tools below may also have side effects"
+		}
+		fmt.Fprintf(&sb, "Host capabilities [%s] (fs API is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files%s; %s; %s):\n", strings.Join(caps.Names(), ", "), extra, accessHint, wsScope)
+	case caps.FS == FSRead && caps.Env:
+		extra := ""
+		if ctx.HasOtherCaps {
+			extra = "; other mounted modules/MCP tools below may also have side effects"
+		}
+		fmt.Fprintf(&sb, "Host capabilities [%s] (fs API is inspection-only via PathGuard, not an OS sandbox, plus host process.env access%s; %s; %s):\n", strings.Join(caps.Names(), ", "), extra, accessHint, wsScope)
+	default:
 		fmt.Fprintf(&sb, "Host capabilities [%s] (%s; %s):\n", strings.Join(caps.Names(), ", "), accessHint, wsScope)
 	}
 
 	if caps.HasFS() {
-		if caps.HasFSWrite() {
+		switch {
+		case caps.HasFSWrite():
 			sb.WriteString("- require(\"fs\") (all methods return Promises, use await):\n")
-		} else {
-			sb.WriteString("- require(\"fs\") (read-only; all methods return Promises, use await):\n")
+		case caps.Exec:
+			sb.WriteString("- require(\"fs\") (inspection methods only via PathGuard; exec subprocesses below are not OS-sandboxed and may modify files; all methods return Promises, use await):\n")
+		default:
+			sb.WriteString("- require(\"fs\") (inspection methods only via PathGuard; all methods return Promises, use await):\n")
 		}
 		writeReadOnlyFSGuidance(&sb)
 		if caps.HasFSWrite() {
@@ -98,7 +114,7 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 	}
 
 	if caps.HasFSWrite() || caps.Exec {
-		sb.WriteString("\n- Workspace hygiene: for read-only analysis, inspection, or review tasks, do not modify tracked files or leave temporary/untracked files in the workspace (keep scratch data in JS window memory; if an external tool must write temporary files, use the system temp directory when permitted or delete them before finishing).")
+		sb.WriteString("\n- Workspace hygiene: for analysis, inspection, or review tasks, do not modify tracked files or leave temporary/untracked files in the workspace (keep scratch data in JS window memory; if an external tool must write temporary files, use the system temp directory when permitted or delete them before finishing).")
 	}
 	writeReportingDisciplineGuidance(&sb)
 	return sb.String()

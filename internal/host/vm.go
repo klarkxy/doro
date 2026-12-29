@@ -203,7 +203,7 @@ func isReservedRuntimeBinding(name string) bool {
 
 // ModeVMFactory returns a VMFactory backed by *ModeVM (*mode.Session) using static opts.
 //
-// Shared presets use the logical window's cwd and environment on each generation.
+// Shared host modules use the logical window's cwd and environment on each generation.
 func ModeVMFactory(opts mode.Options) VMFactory {
 	return func(ctx context.Context, spec VMSpec) (VM, error) {
 		if ctx != nil {

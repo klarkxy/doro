@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -51,20 +53,112 @@ func TestModuleBuildCleanup(t *testing.T) {
 	for _, step := range []string{"preset error", "discovery error"} {
 		t.Run(step, func(t *testing.T) {
 			app, _, _ := newTestApp("", emptyEnv)
-			app.WorkDir = dir
-			flags := CommonFlags{ModulesDir: dir}
+			modDir := filepath.Join(t.TempDir(), "mods")
+			if err := os.Mkdir(modDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(modDir, "helper.js"), []byte(source), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			app.WorkDir = modDir
+			flags := CommonFlags{ModulesDir: modDir, TrustMode: true}
 			if step == "preset error" {
 				flags.Presets = []string{"nonexistent"}
 			} else {
 				flags.Presets = []string{"coding"}
 				flags.CLI = []CLIDeclaration{{Command: "invalid command"}}
 			}
-			res, err := app.buildModules(t.Context(), flags)
-			if err == nil || res != nil {
-				t.Fatalf("expected build failure, got %v, %v", res, err)
+			var reachedBuild bool
+			res, mount, err := app.buildModulesAndMount(t.Context(), flags, func(_ *hostcap.ApplyOptions) {
+				reachedBuild = true
+			})
+			if err == nil || res != nil || mount != nil {
+				t.Fatalf("expected build failure, got res=%v, mount=%v, err=%v", res, mount, err)
+			}
+			if errors.Is(err, hostcap.ErrHostCapRequiresTrustMode) {
+				t.Fatalf("unexpected trust-mode error: %v", err)
+			}
+			if step == "discovery error" {
+				if !reachedBuild {
+					t.Fatalf("expected discovery error subtest to open mount and reach hostcap.Build")
+				}
+				if !strings.Contains(err.Error(), "cli[0]") {
+					t.Fatalf("expected CLI discovery error, got: %v", err)
+				}
+			}
+			if err := os.RemoveAll(modDir); err != nil {
+				t.Fatalf("modules dir remained pinned after build failure: %v", err)
 			}
 		})
 	}
+}
+
+func TestExtraNativeModulesValidationAndReservedInternal(t *testing.T) {
+	t.Run("reserved_internal_rejected_in_build_and_effective_config", func(t *testing.T) {
+		modDir := filepath.Join(t.TempDir(), "mods")
+		if err := os.Mkdir(modDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "helper.js"), []byte("module.exports = 1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		app, _, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = t.TempDir()
+		app.ExtraNativeModules = []mode.NativeModule{{
+			Name:    "doro/internal/process",
+			Exports: map[string]any{"shadow": true},
+		}}
+
+		var reachedBuild bool
+		res, mount, err := app.buildModulesAndMount(t.Context(), CommonFlags{
+			ModulesDir: modDir,
+			Presets:    []string{"coding"},
+			TrustMode:  true,
+		}, func(_ *hostcap.ApplyOptions) {
+			reachedBuild = true
+		})
+		if !errors.Is(err, mode.ErrInvalidModuleName) || res != nil || mount != nil {
+			t.Fatalf("expected ErrInvalidModuleName, got res=%v mount=%v err=%v", res, mount, err)
+		}
+		if !reachedBuild {
+			t.Fatalf("expected buildModulesAndMount to open mount and reach hostcap.Build")
+		}
+		if err := os.RemoveAll(modDir); err != nil {
+			t.Fatalf("modules dir remained pinned after reserved module error: %v", err)
+		}
+
+		if _, err := app.EffectiveConfig(t.Context(), ModeRun, DefaultCommonFlagsForMode(ModeRun)); !errors.Is(err, mode.ErrInvalidModuleName) {
+			t.Fatalf("EffectiveConfig expected ErrInvalidModuleName, got: %v", err)
+		}
+		if code := app.Run([]string{"run", "--show-config"}); code == 0 || !strings.Contains(stderr.String(), "doro/internal/process") {
+			t.Fatalf("run --show-config expected non-zero with reserved module error, got code=%d stderr=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("invalid_extra_native_module_names_rejected_in_effective_config", func(t *testing.T) {
+		for _, badName := range []string{"", "   ", "../escape", "foo\\bar", "foo:bar", "a//b"} {
+			app, _, _ := newTestApp("", emptyEnv)
+			app.WorkDir = t.TempDir()
+			app.ExtraNativeModules = []mode.NativeModule{{Name: badName}}
+			if _, err := app.EffectiveConfig(t.Context(), ModeRun, DefaultCommonFlagsForMode(ModeRun)); !errors.Is(err, mode.ErrInvalidModuleName) {
+				t.Fatalf("EffectiveConfig(%q) = %v, want ErrInvalidModuleName", badName, err)
+			}
+		}
+	})
+
+	t.Run("valid_extra_native_module_trimmed_in_effective_config", func(t *testing.T) {
+		app, _, _ := newTestApp("", emptyEnv)
+		app.WorkDir = t.TempDir()
+		app.ExtraNativeModules = []mode.NativeModule{{Name: "  custom/store  "}}
+		eff, err := app.EffectiveConfig(t.Context(), ModeRun, DefaultCommonFlagsForMode(ModeRun))
+		if err != nil {
+			t.Fatalf("EffectiveConfig: %v", err)
+		}
+		if !slices.Contains(eff.RegisteredModules, "custom/store") {
+			t.Fatalf("RegisteredModules = %v, want custom/store", eff.RegisteredModules)
+		}
+	})
 }
 
 func TestSharedModuleMountOutlivesSessionBuilds(t *testing.T) {

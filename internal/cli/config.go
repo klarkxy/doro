@@ -449,17 +449,34 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		slices.Sort(registeredModules)
 		registeredModules = slices.Compact(registeredModules)
 	}
-	if len(a.ExtraNativeModules) > 0 {
-		for _, mod := range a.ExtraNativeModules {
-			if name := strings.TrimSpace(mod.Name); name != "" {
-				registeredModules = append(registeredModules, name)
-			}
-		}
+	if extraNames, err := validateExtraNativeModules(a.ExtraNativeModules); err != nil {
+		return EffectiveConfig{}, err
+	} else if len(extraNames) > 0 {
+		registeredModules = append(registeredModules, extraNames...)
 		slices.Sort(registeredModules)
 		registeredModules = slices.Compact(registeredModules)
 	}
 
 	return a.assembleEffectiveConfig(m, flags, caps, presetDetails, registeredModules), nil
+}
+
+func validateExtraNativeModules(mods []mode.NativeModule) ([]string, error) {
+	if len(mods) == 0 {
+		return nil, nil
+	}
+	probe := mode.NewStaticRegistry(nil)
+	names := make([]string, 0, len(mods))
+	for _, mod := range mods {
+		if hostcap.IsReservedInternalModule(mod.Name) {
+			return nil, fmt.Errorf("%w: %q is reserved for internal host bindings", mode.ErrInvalidModuleName, strings.TrimSpace(mod.Name))
+		}
+		if err := probe.RegisterModule(mode.NativeModule{Name: mod.Name}); err != nil {
+			return nil, err
+		}
+		names = append(names, strings.TrimSpace(mod.Name))
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
 }
 
 func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.HostCaps, presetDetails []PresetInfo, registeredModules []string) EffectiveConfig {

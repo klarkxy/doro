@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/doro/mode"
 )
 
 func writeDoctorModule(t *testing.T, dir, name, content string) {
@@ -129,4 +131,70 @@ func TestDoctorLocalConflictBudget(t *testing.T) {
 	if _, problem := app.readDoctorCapabilities(flags); !strings.Contains(problem, "Local module name conflict") {
 		t.Fatalf("lost listed conflict after probe exhaustion: %q", problem)
 	}
+}
+
+func TestDoctorReservedInternalAndExtraNativeModules(t *testing.T) {
+	t.Run("local_doro_internal_process_conflict_when_process_mounted", func(t *testing.T) {
+		app, out, stderr := doctorFixture(t)
+		modDir := filepath.Join(app.WorkDir, "private-modules")
+		writeDoctorModule(t, modDir, "doro/package.json", `{"exports":{"./internal/process":"./private-entry.js"}}`)
+		writeDoctorModule(t, modDir, "doro/private-entry.js", `throw new Error("private-script")`)
+
+		exit := app.Run([]string{"doctor", "--preset", "coding", "--modules-dir", modDir, "--no-archive"})
+		report := out.String()
+		if exit != 1 || stderr.Len() != 0 {
+			t.Fatalf("expected conflict exit 1, got exit=%d out=%s stderr=%s", exit, report, stderr.String())
+		}
+		if strings.Contains(report, "private") || strings.Contains(report, "doro/internal/process") {
+			t.Fatalf("doctor leaked private name in report: %s", report)
+		}
+		requireDoctorOutput(t, report, "FAIL  capabilities  Local module name conflict", "SKIP  summary")
+
+		// Without process mounted (readonly), doro/internal/process is not reserved for conflict.
+		app2, out2, stderr2 := doctorFixture(t)
+		modDir2 := filepath.Join(app2.WorkDir, "private-modules")
+		writeDoctorModule(t, modDir2, "doro/package.json", `{"exports":{"./internal/process":"./private-entry.js"}}`)
+		writeDoctorModule(t, modDir2, "doro/private-entry.js", `throw new Error("private-script")`)
+		if exit2 := app2.Run([]string{"doctor", "--preset", "readonly", "--modules-dir", modDir2, "--no-archive"}); exit2 != 0 || stderr2.Len() != 0 {
+			t.Fatalf("expected readonly without process to pass, got exit=%d out=%s stderr=%s", exit2, out2.String(), stderr2.String())
+		}
+	})
+
+	t.Run("extra_native_module_reserved_and_invalid_rejected", func(t *testing.T) {
+		for _, bad := range []string{"doro/internal/process", "../private-bad"} {
+			app, out, stderr := doctorFixture(t)
+			app.ExtraNativeModules = []mode.NativeModule{{Name: bad}}
+			exit := app.Run([]string{"doctor", "--no-archive"})
+			report := out.String()
+			if exit != 1 || stderr.Len() != 0 {
+				t.Fatalf("bad=%q: expected exit 1, got exit=%d out=%s stderr=%s", bad, exit, report, stderr.String())
+			}
+			if strings.Contains(report, "private") || strings.Contains(report, "doro/internal/process") {
+				t.Fatalf("bad=%q: leaked private name in report: %s", bad, report)
+			}
+			requireDoctorOutput(t, report, "FAIL  capabilities  Invalid extra native module name")
+		}
+	})
+
+	t.Run("extra_native_module_local_and_mcp_conflicts", func(t *testing.T) {
+		app, out, stderr := doctorFixture(t)
+		app.ExtraNativeModules = []mode.NativeModule{{Name: "private-ext"}}
+		modDir := filepath.Join(app.WorkDir, "mods")
+		writeDoctorModule(t, modDir, "private-ext.js", `throw new Error("private")`)
+		exit := app.Run([]string{"doctor", "--modules-dir", modDir, "--no-archive"})
+		report := out.String()
+		if exit != 1 || stderr.Len() != 0 || strings.Contains(report, "private") {
+			t.Fatalf("local extra conflict: exit=%d out=%s stderr=%s", exit, report, stderr.String())
+		}
+		requireDoctorOutput(t, report, "FAIL  capabilities  Local module name conflict")
+
+		app2, out2, stderr2 := doctorFixture(t)
+		app2.ExtraNativeModules = []mode.NativeModule{{Name: "mcp"}}
+		exit2 := app2.Run([]string{"doctor", "--mcp-server", "svc=stdio:private", "--no-archive"})
+		report2 := out2.String()
+		if exit2 != 1 || stderr2.Len() != 0 || strings.Contains(report2, "private") {
+			t.Fatalf("mcp extra conflict: exit=%d out=%s stderr=%s", exit2, report2, stderr2.String())
+		}
+		requireDoctorOutput(t, report2, "FAIL  capabilities")
+	})
 }

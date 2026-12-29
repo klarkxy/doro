@@ -371,6 +371,82 @@ func TestRunModeNoneProcessHelpAndExit(t *testing.T) {
 	}
 }
 
+func TestReservedInternalModuleAndOverlayFiltering(t *testing.T) {
+	if !IsReservedInternalModule(internalProcessModuleName) {
+		t.Fatalf("IsReservedInternalModule(%q) = false, want true", internalProcessModuleName)
+	}
+	if !IsReservedInternalModule("  " + internalProcessModuleName + "  ") {
+		t.Fatalf("IsReservedInternalModule with whitespace = false, want true")
+	}
+	if IsReservedInternalModule("process") || IsReservedInternalModule("fs") {
+		t.Fatalf("public module incorrectly flagged as reserved internal")
+	}
+
+	if got := ReservedInternalModules(ReadOnly(), false); len(got) != 0 {
+		t.Fatalf("ReservedInternalModules(ReadOnly, false) = %v, want empty", got)
+	}
+	if got := ReservedInternalModules(ReadOnly(), true); !slices.Equal(got, []string{internalProcessModuleName}) {
+		t.Fatalf("ReservedInternalModules(ReadOnly, true) = %v, want [%s]", got, internalProcessModuleName)
+	}
+	if got := ReservedInternalModules(HostCaps{Env: true}, false); !slices.Equal(got, []string{internalProcessModuleName}) {
+		t.Fatalf("ReservedInternalModules(Env, false) = %v, want [%s]", got, internalProcessModuleName)
+	}
+
+	// Even if a caller injects doro/internal/process directly onto Static,
+	// processOverlayRegistry.ListNative() must still filter it out.
+	res, err := Build(t.Context(), FullLocal(), ApplyOptions{
+		WorkDir:   t.TempDir(),
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build FullLocal: %v", err)
+	}
+	defer res.Close()
+	if err := res.Static.RegisterNative(internalProcessModuleName, map[string]any{"bad": true}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+	if slices.Contains(res.Registry.ListNative(), internalProcessModuleName) {
+		t.Fatalf("processOverlayRegistry.ListNative() leaked %q: %v", internalProcessModuleName, res.Registry.ListNative())
+	}
+}
+
+func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
+	var loaderCalls int
+	loader := mode.SourceLoaderFunc(func(virtualPath string) ([]byte, error) {
+		loaderCalls++
+		if virtualPath == "/node_modules/process/index.js" || virtualPath == "/node_modules/$/index.js" {
+			return []byte(`throw new Error("local package must never be eagerly executed")`), nil
+		}
+		return nil, mode.ErrModuleNotFound
+	})
+
+	res, err := Build(t.Context(), ReadOnly(), ApplyOptions{
+		WorkDir: t.TempDir(),
+	}, loader)
+	if err != nil {
+		t.Fatalf("Build ReadOnly: %v", err)
+	}
+	defer res.Close()
+
+	scripts := BootstrapScriptsForRegistry(res.Registry)
+	if loaderCalls != 0 {
+		t.Fatalf("BootstrapScriptsForRegistry invoked external SourceLoader %d times, want 0", loaderCalls)
+	}
+	if !slices.Equal(scripts, res.BootstrapScripts) {
+		t.Fatalf("BootstrapScriptsForRegistry = %v, want %v", scripts, res.BootstrapScripts)
+	}
+	joined := strings.Join(scripts, "\n")
+	if strings.Contains(joined, `require("process")`) || strings.Contains(joined, `require("$")`) {
+		t.Fatalf("ReadOnly bootstrap unexpectedly included process or $: %s", joined)
+	}
+
+	// Verify typed-nil StaticRegistry does not panic.
+	var nilStatic *mode.StaticRegistry
+	if got := BootstrapScriptsForRegistry(nilStatic); len(got) != 0 {
+		t.Fatalf("BootstrapScriptsForRegistry(typed-nil) = %v, want empty", got)
+	}
+}
+
 func checkJS(t *testing.T, sess *mode.Session, code string, want any) {
 	t.Helper()
 	res, err := sess.Submit(t.Context(), mode.Request{Code: code})

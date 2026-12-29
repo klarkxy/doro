@@ -56,6 +56,12 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 
 	builtinNative := caps.NativeModules()
 	builtinPackages := caps.PackageModules(false)
+	reservedInternal := hostcap.ReservedInternalModules(caps, false)
+
+	extraNames, err := validateExtraNativeModules(a.ExtraNativeModules)
+	if err != nil {
+		return c, "Invalid extra native module name. Check this build."
+	}
 
 	names := map[string]bool{"session": true}
 	for _, pkg := range builtinPackages {
@@ -64,6 +70,12 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 		names[pkg+"/index.js"] = true
 	}
 	for _, name := range builtinNative {
+		names[name] = true
+	}
+	for _, name := range reservedInternal {
+		names[name] = true
+	}
+	for _, name := range extraNames {
 		names[name] = true
 	}
 	if len(servers) > 0 {

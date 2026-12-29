@@ -14,8 +14,10 @@ import (
 func (spec VMSpec) BindWindow(opts *mode.Options) {
 	bind := hostcap.BindWindow(spec.CWD, spec.Env, spec.UnsetEnv, spec.onWindowChange)
 	if reg, ok := opts.Modules.(interface{ HostContextInitializer() func(context.Context) }); ok && reg != nil {
-		if init := reg.HostContextInitializer(); init != nil {
-			init(bind(context.Background()))
+		if typedNil, isStatic := reg.(*mode.StaticRegistry); !isStatic || typedNil != nil {
+			if init := reg.HostContextInitializer(); init != nil {
+				init(bind(context.Background()))
+			}
 		}
 	}
 	if prev := opts.WithHostContext; prev != nil {

@@ -1352,6 +1352,10 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	if len(a.ExtraNativeModules) > 0 {
 		reg := res.EnsureRegistry(loader)
 		for _, mod := range a.ExtraNativeModules {
+			if hostcap.IsReservedInternalModule(mod.Name) {
+				_ = res.Close()
+				return nil, nil, fmt.Errorf("%w: %q is reserved for internal host bindings", mode.ErrInvalidModuleName, strings.TrimSpace(mod.Name))
+			}
 			if err := reg.RegisterModule(mod); err != nil {
 				_ = res.Close()
 				return nil, nil, err

@@ -54,29 +54,46 @@ func firstDangerousBatchChar(s string) (rune, bool) {
 }
 
 // unixBuiltinHint returns a helpful cross-platform JS capability suggestion when
-// a common Unix shell utility is missing on the host (especially Windows).
-func unixBuiltinHint(cmdName string) string {
+// a common Unix shell utility is missing on the host (especially Windows),
+// gated by the window's active filesystem capability level so it never suggests
+// unavailable fs.* methods.
+func unixBuiltinHint(cmdName string, fsAccess FSAccess) string {
 	base := strings.ToLower(strings.TrimSpace(filepath.Base(cmdName)))
 	switch base {
-	case "ls", "dir":
-		return "use fs.list() or glob() instead"
-	case "cat", "head", "tail":
-		return "use fs.read(path, opts) instead"
-	case "grep", "egrep", "fgrep", "rg":
-		return "use fs.grep(pattern, opts) instead"
-	case "find":
-		return "use glob(pattern) or fs.list(dir, { recursive: true }) instead"
-	case "rm", "rmdir":
-		return "use fs.remove(path) instead"
 	case "pwd":
 		return "use pwd() or process.cwd() instead"
-	case "touch":
-		return "use fs.write(path, \"\") instead"
-	case "sed":
-		return "use fs.edit(path, target, replacement) instead"
+	case "ls", "dir":
+		if fsAccess >= FSRead {
+			return "use fs.list() or glob() instead"
+		}
+	case "cat", "head", "tail":
+		if fsAccess >= FSRead {
+			return "use fs.read(path, opts) instead"
+		}
+	case "grep", "egrep", "fgrep", "rg":
+		if fsAccess >= FSRead {
+			return "use fs.grep(pattern, opts) instead"
+		}
+	case "find":
+		if fsAccess >= FSRead {
+			return "use glob(pattern) or fs.list(dir, { recursive: true }) instead"
+		}
 	case "stat":
-		return "use fs.stat(path) instead"
-	default:
-		return ""
+		if fsAccess >= FSRead {
+			return "use fs.stat(path) instead"
+		}
+	case "rm", "rmdir":
+		if fsAccess >= FSReadWrite {
+			return "use fs.remove(path) instead"
+		}
+	case "touch":
+		if fsAccess >= FSReadWrite {
+			return "use fs.write(path, \"\") instead"
+		}
+	case "sed":
+		if fsAccess >= FSReadWrite {
+			return "use fs.edit(path, target, replacement) instead"
+		}
 	}
+	return ""
 }

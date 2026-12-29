@@ -15,6 +15,23 @@ import (
 
 const internalProcessModuleName = "doro/internal/process"
 
+// IsReservedInternalModule reports whether name is a reserved internal hostcap
+// module name (such as "doro/internal/process") that embedders and local
+// modules must not register or shadow.
+func IsReservedInternalModule(name string) bool {
+	return strings.TrimSpace(name) == internalProcessModuleName
+}
+
+// ReservedInternalModules returns the private internal hostcap module names
+// mounted for caps and runMode (e.g. "doro/internal/process" when process is
+// enabled). These names are hidden from public catalogs and listings.
+func ReservedInternalModules(caps HostCaps, runMode bool) []string {
+	if caps.Normalize().HasProcess(runMode) {
+		return []string{internalProcessModuleName}
+	}
+	return nil
+}
+
 // ApplyOptions supplies host context when building host capability modules.
 type ApplyOptions struct {
 	// WorkDir is the primary effective working directory for local file/command
@@ -310,6 +327,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		if err != nil {
 			return fail(err)
 		}
+		ws.fsAccess = caps.FS
 		ws.bindRegistry(static)
 
 		if caps.HasFS() {
@@ -519,15 +537,20 @@ func (o *processOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) 
 }
 
 func (o *processOverlayRegistry) ListNative() []string {
-	if o.base == nil {
+	if o == nil || o.base == nil {
 		return nil
 	}
-	names := slices.Clone(o.base.ListNative())
+	names := slices.DeleteFunc(slices.Clone(o.base.ListNative()), func(name string) bool {
+		return name == internalProcessModuleName
+	})
 	slices.Sort(names)
 	return names
 }
 
 func (o *processOverlayRegistry) ListAvailable() []mode.ModuleInfo {
+	if o == nil || o.base == nil {
+		return nil
+	}
 	return slices.DeleteFunc(mode.ModuleCandidates(o.base), func(info mode.ModuleInfo) bool {
 		return info.Name == internalProcessModuleName
 	})
@@ -536,7 +559,7 @@ func (o *processOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 // HostContextInitializer forwards StaticRegistry's Go-side context initializer
 // so host.VMSpec.BindWindow can initialize externally owned WindowState.
 func (o *processOverlayRegistry) HostContextInitializer() func(context.Context) {
-	if o.base == nil {
+	if o == nil || o.base == nil {
 		return nil
 	}
 	return o.base.HostContextInitializer()

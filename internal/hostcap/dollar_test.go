@@ -295,27 +295,70 @@ func TestWindowsBatchMetacharacterRejection(t *testing.T) {
 }
 
 func TestUnixBuiltinHints(t *testing.T) {
-	cases := map[string]string{
+	readCases := map[string]string{
 		"ls":   "fs.list()",
 		"cat":  "fs.read",
 		"grep": "fs.grep",
 		"find": "glob",
-		"rm":   "fs.remove",
-		"pwd":  "pwd()",
-		"sed":  "fs.edit",
 		"stat": "fs.stat",
 	}
-	for cmd, wantSubstr := range cases {
-		hint := unixBuiltinHint(cmd)
-		if !strings.Contains(hint, wantSubstr) {
-			t.Errorf("unixBuiltinHint(%q) = %q, want substring %q", cmd, hint, wantSubstr)
-		}
-	}
-	if unixBuiltinHint("git") != "" {
-		t.Errorf("unexpected hint for git: %q", unixBuiltinHint("git"))
+	writeCases := map[string]string{
+		"rm":    "fs.remove",
+		"rmdir": "fs.remove",
+		"touch": "fs.write",
+		"sed":   "fs.edit",
 	}
 
-	// Verify exec.run honors per-window PATH and attaches hint when a Unix builtin like `grep` is missing.
+	// FSReadWrite gets read, write, and pwd hints.
+	for cmd, wantSubstr := range readCases {
+		if hint := unixBuiltinHint(cmd, FSReadWrite); !strings.Contains(hint, wantSubstr) {
+			t.Errorf("unixBuiltinHint(%q, FSReadWrite) = %q, want substring %q", cmd, hint, wantSubstr)
+		}
+	}
+	for cmd, wantSubstr := range writeCases {
+		if hint := unixBuiltinHint(cmd, FSReadWrite); !strings.Contains(hint, wantSubstr) {
+			t.Errorf("unixBuiltinHint(%q, FSReadWrite) = %q, want substring %q", cmd, hint, wantSubstr)
+		}
+	}
+	if hint := unixBuiltinHint("pwd", FSReadWrite); !strings.Contains(hint, "pwd()") {
+		t.Errorf("unixBuiltinHint(pwd, FSReadWrite) = %q, want pwd()", hint)
+	}
+
+	// FSRead gets read and pwd hints, but NEVER write/edit/remove hints.
+	for cmd, wantSubstr := range readCases {
+		if hint := unixBuiltinHint(cmd, FSRead); !strings.Contains(hint, wantSubstr) {
+			t.Errorf("unixBuiltinHint(%q, FSRead) = %q, want substring %q", cmd, hint, wantSubstr)
+		}
+	}
+	for cmd := range writeCases {
+		if hint := unixBuiltinHint(cmd, FSRead); hint != "" {
+			t.Errorf("unixBuiltinHint(%q, FSRead) = %q, want empty (no write fs hint)", cmd, hint)
+		}
+	}
+	if hint := unixBuiltinHint("pwd", FSRead); !strings.Contains(hint, "pwd()") {
+		t.Errorf("unixBuiltinHint(pwd, FSRead) = %q, want pwd()", hint)
+	}
+
+	// FSNone (exec-only) gets ONLY pwd hint, NEVER any fs.* or glob() hint.
+	for cmd := range readCases {
+		if hint := unixBuiltinHint(cmd, FSNone); hint != "" {
+			t.Errorf("unixBuiltinHint(%q, FSNone) = %q, want empty (no fs hint)", cmd, hint)
+		}
+	}
+	for cmd := range writeCases {
+		if hint := unixBuiltinHint(cmd, FSNone); hint != "" {
+			t.Errorf("unixBuiltinHint(%q, FSNone) = %q, want empty (no fs hint)", cmd, hint)
+		}
+	}
+	if hint := unixBuiltinHint("pwd", FSNone); !strings.Contains(hint, "pwd()") {
+		t.Errorf("unixBuiltinHint(pwd, FSNone) = %q, want pwd()", hint)
+	}
+
+	if unixBuiltinHint("git", FSReadWrite) != "" {
+		t.Errorf("unexpected hint for git: %q", unixBuiltinHint("git", FSReadWrite))
+	}
+
+	// Verify exec.run honors per-window PATH and attaches hint when a Unix builtin like `grep` is missing under FullLocal.
 	wsDir := t.TempDir()
 	res, _ := runBootstrappedCodingScript(t, ApplyOptions{
 		WorkDir:    wsDir,
@@ -326,6 +369,56 @@ func TestUnixBuiltinHints(t *testing.T) {
 	}
 	if !strings.Contains(res.Error.Message, "fs.grep") {
 		t.Fatalf("missing grep error should include fs.grep hint, got: %s", res.Error.Message)
+	}
+
+	// Verify exec.run under exec-only (FSNone) does NOT suggest fs.grep or fs.remove, while pwd still suggests pwd().
+	runWithCaps := func(caps HostCaps, cmdName string) string {
+		t.Helper()
+		emptyPath := t.TempDir()
+		buildRes, err := Build(t.Context(), caps, ApplyOptions{
+			WorkDir:    emptyPath,
+			TrustMode:  true,
+			InitialEnv: []string{"PATH=" + emptyPath},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build(%s): %v", caps, err)
+		}
+		defer buildRes.Close()
+		sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{}))
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		if err := BootstrapSession(t.Context(), sess, buildRes.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession: %v", err)
+		}
+		r, _ := sess.Submit(t.Context(), mode.Request{Code: `await exec.run(` + `"` + cmdName + `"` + `, [])`})
+		if r.Status == mode.StatusCompleted || r.Error == nil {
+			t.Fatalf("expected missing %q under %s to fail, got status=%s", cmdName, caps, r.Status)
+		}
+		return r.Error.Message
+	}
+
+	execOnly := HostCaps{Exec: true}
+	if msg := runWithCaps(execOnly, "grep"); strings.Contains(msg, "fs.") || strings.Contains(msg, "hint:") {
+		t.Fatalf("exec-only missing grep unexpectedly suggested unavailable fs hint: %s", msg)
+	}
+	if msg := runWithCaps(execOnly, "rm"); strings.Contains(msg, "fs.") || strings.Contains(msg, "hint:") {
+		t.Fatalf("exec-only missing rm unexpectedly suggested unavailable fs hint: %s", msg)
+	}
+	if msg := runWithCaps(execOnly, "pwd"); !strings.Contains(msg, "pwd()") {
+		t.Fatalf("exec-only missing pwd should still suggest pwd(), got: %s", msg)
+	}
+
+	fsReadExec := HostCaps{FS: FSRead, Exec: true}
+	if msg := runWithCaps(fsReadExec, "grep"); !strings.Contains(msg, "fs.grep") {
+		t.Fatalf("fs:read,exec missing grep should suggest fs.grep, got: %s", msg)
+	}
+	if msg := runWithCaps(fsReadExec, "rm"); strings.Contains(msg, "fs.remove") || strings.Contains(msg, "hint:") {
+		t.Fatalf("fs:read,exec missing rm unexpectedly suggested unavailable fs.remove: %s", msg)
+	}
+	if msg := runWithCaps(fsReadExec, "sed"); strings.Contains(msg, "fs.edit") || strings.Contains(msg, "hint:") {
+		t.Fatalf("fs:read,exec missing sed unexpectedly suggested unavailable fs.edit: %s", msg)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -274,4 +275,56 @@ func TestMCPWindowInFlightPaths(t *testing.T) {
 				"true|mark.txt,second.txt|mark.txt,second.txt|top")
 		})
 	}
+}
+
+func TestMCPReadOnlyDoesNotEagerlyLoadLocalProcessOrDollar(t *testing.T) {
+	root := t.TempDir()
+	modDir := t.TempDir()
+	for _, rel := range []string{"process/index.js", "$/index.js"} {
+		if err := writeFileForTest(modDir, rel, `throw new Error("local package must not execute eagerly during bootstrap")`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mount, err := NewModuleMount(modDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	loader, err := mount.Loader([]string{root}, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDir:        root,
+		ConfineWorkDir: true,
+	}, loader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	// Omit BootstrapScripts deliberately so vm_adapter resolves them from res.Registry.
+	srv, err := New(Config{
+		TrustMode:               true,
+		Modules:                 res.Registry,
+		HasLocalModules:         true,
+		Presets:                 []string{"readonly"},
+		WorkDirs:                []string{root},
+		MisuseHints:             res.MisuseHints,
+		UnavailableCapabilities: res.UnavailableCapabilities,
+		DisableArchive:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, cleanup := connectTestClient(t, srv)
+	defer cleanup()
+	c := windowClient{srv: srv, cs: cs, close: cleanup}
+
+	out := c.run(t, "readonly-local", "1 + 1")
+	if out.Status != "completed" || out.Result != float64(2) {
+		t.Fatalf("1 + 1 = %+v, want 2", out)
+	}
+	c.want(t, "readonly-local", `String(typeof globalThis.process === "undefined" && typeof globalThis.$ === "undefined" && typeof globalThis.fs === "object")`, "true")
 }

@@ -138,3 +138,16 @@ func TestWindowInitialCWDThroughDiskRestart(t *testing.T) {
 	m = start()
 	check(m, "", `(await require("fs").read("root.txt")).content`, "root-tag")
 }
+
+func TestBindWindowTypedNilStaticRegistry(t *testing.T) {
+	var reg *mode.StaticRegistry
+	reg.SetHostContextInitializer(func(context.Context) {})
+	if got := reg.HostContextInitializer(); got != nil {
+		t.Fatalf("typed-nil HostContextInitializer() returned non-nil func")
+	}
+	opts := mode.Options{Modules: reg}
+	VMSpec{CWD: t.TempDir()}.BindWindow(&opts)
+	if opts.WithHostContext == nil {
+		t.Fatalf("BindWindow did not attach WithHostContext")
+	}
+}

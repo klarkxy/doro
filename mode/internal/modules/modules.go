@@ -311,6 +311,9 @@ func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 // SetHostContextInitializer installs an optional Go-side initializer for
 // the registry's shared host state. It is never exposed as a JS export.
 func (r *StaticRegistry) SetHostContextInitializer(init func(context.Context)) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	r.initHostContext = init
 	r.mu.Unlock()
@@ -318,9 +321,28 @@ func (r *StaticRegistry) SetHostContextInitializer(init func(context.Context)) {
 
 // HostContextInitializer snapshots the initializer when binding a VM.
 func (r *StaticRegistry) HostContextInitializer() func(context.Context) {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.initHostContext
+}
+
+// HasRegisteredSource reports whether virtualPath is registered directly in
+// memory on r, without invoking any external SourceLoader.
+func (r *StaticRegistry) HasRegisteredSource(virtualPath string) bool {
+	if r == nil {
+		return false
+	}
+	cleaned, err := cleanRegisteredVirtualPath(virtualPath)
+	if err != nil {
+		return false
+	}
+	r.mu.RLock()
+	_, ok := r.sources[cleaned]
+	r.mu.RUnlock()
+	return ok
 }
 
 // RegisterNative registers or replaces a host-provided native module by name.

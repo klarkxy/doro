@@ -129,7 +129,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
 		msg := secrets.Redact(notFoundErr.Error())
-		if hint := unixBuiltinHint(cmdName); hint != "" {
+		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
 		}
 		return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
@@ -238,7 +238,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		} else {
 			msg := secrets.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
-				if hint := unixBuiltinHint(cmdName); hint != "" {
+				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
 				}
 			}

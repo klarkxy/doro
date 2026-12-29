@@ -65,6 +65,7 @@ type workspace struct {
 	readDirs      singleflight.Group
 	state         *WindowState
 	externalState bool
+	fsAccess      FSAccess
 	childEnv      func([]string) []string
 	secrets       *secrets.SecretScrubber
 	onExecOutput  func(stream, chunk string)

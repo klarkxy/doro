@@ -930,25 +930,20 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 }
 
 func defaultUserConfigPathForEnv(getenv func(string) string, customEnv bool) string {
-	switch runtime.GOOS {
-	case "windows":
-		if appData := strings.TrimSpace(getenv("APPDATA")); appData != "" {
-			return filepath.Join(appData, "doro", "config.json")
-		}
-	case "darwin":
-		if home := strings.TrimSpace(getenv("HOME")); home != "" {
+	if !customEnv || getenv == nil {
+		return cli.DefaultConfigPath()
+	}
+	if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "doro", "config.json")
+	}
+	if appData := strings.TrimSpace(getenv("APPDATA")); appData != "" && filepath.IsAbs(appData) {
+		return filepath.Join(appData, "doro", "config.json")
+	}
+	if home := strings.TrimSpace(getenv("HOME")); home != "" && filepath.IsAbs(home) {
+		if runtime.GOOS == "darwin" {
 			return filepath.Join(home, "Library", "Application Support", "doro", "config.json")
 		}
-	default:
-		if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
-			return filepath.Join(xdg, "doro", "config.json")
-		}
-		if home := strings.TrimSpace(getenv("HOME")); home != "" {
-			return filepath.Join(home, ".config", "doro", "config.json")
-		}
-	}
-	if !customEnv {
-		return cli.DefaultConfigPath()
+		return filepath.Join(home, ".config", "doro", "config.json")
 	}
 	return ""
 }
@@ -1017,8 +1012,11 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath, wantProto, wantBa
 	}
 	verifyResolved := func(cfg cli.ModelConfig) error {
 		gotOrigin, gotAuth, okGot := canonicalEndpointOrigin(cfg.Protocol, cfg.BaseURL)
-		if !okGot || gotOrigin != wantOrigin || gotAuth != wantAuth {
-			return errors.New("最终合并配置解析到的目标协议或服务地址与向导选择不一致（可能被环境变量或更高优先级配置覆盖），已拒绝保存以防止密钥发往错误服务。")
+		gotBaseURL := effectiveProbeBaseURL(cfg.Protocol, cfg.BaseURL)
+		if !okGot || gotOrigin != wantOrigin || gotAuth != wantAuth ||
+			!strings.EqualFold(gotBaseURL, wantBaseURL) ||
+			strings.TrimSpace(cfg.APIKey) != effectiveKey {
+			return errors.New("最终合并配置解析到的目标协议、服务地址或凭据来源与向导选择不一致（可能被环境变量或更高优先级配置文件覆盖），已拒绝保存以防止凭据发往错误服务。")
 		}
 		if _, err := llm.NewClient(cfg.ToLLMConfig()); err != nil {
 			return err
@@ -1057,14 +1055,16 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath, wantProto, wantBa
 			}
 			defer os.RemoveAll(stageRoot)
 			stageHome := filepath.Join(stageRoot, "home")
-			stageAppData := filepath.Join(stageRoot, "appdata")
 			stageXDG := filepath.Join(stageRoot, "xdg")
+			// cli.ResolveModelConfigWithOptions with custom Getenv checks XDG_CONFIG_HOME
+			// first on all OSes, so pinning XDG_CONFIG_HOME=stageXDG and APPDATA=""
+			// deterministically exercises [stagedDefault, stagedUser] precedence everywhere.
 			stagedGetenv := func(k string) string {
 				switch k {
 				case "HOME", "USERPROFILE":
 					return stageHome
 				case "APPDATA":
-					return stageAppData
+					return ""
 				case "XDG_CONFIG_HOME":
 					return stageXDG
 				case cli.EnvConfigFile:
@@ -1073,10 +1073,10 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath, wantProto, wantBa
 					return getenv(k)
 				}
 			}
-			stagedDefault := defaultUserConfigPathForEnv(stagedGetenv, true)
+			stagedDefault := filepath.Join(stageXDG, "doro", "config.json")
 			stagedUser := cli.UserDoroConfigPath(stagedGetenv, true)
 
-			if realDefault != "" && !matchesDefault && stagedDefault != "" {
+			if realDefault != "" && !matchesDefault {
 				if err := copyFileIfExists(realDefault, stagedDefault); err != nil {
 					return err
 				}
@@ -1086,7 +1086,7 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath, wantProto, wantBa
 					return err
 				}
 			}
-			if matchesDefault && stagedDefault != "" {
+			if matchesDefault {
 				if err := writeJSONMapAtomic0600(stagedDefault, payload); err != nil {
 					return err
 				}
@@ -1109,7 +1109,6 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath, wantProto, wantBa
 			}
 		}
 	}
-	_ = effectiveKey
 	return nil
 }
 

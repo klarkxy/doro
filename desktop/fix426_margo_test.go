@@ -673,25 +673,24 @@ func TestFix426R2_OnboardingBlankBaseURLOverridesLowerPriorityGateway(t *testing
 	root := t.TempDir()
 	homeDir := filepath.Join(root, "home")
 	appDataDir := filepath.Join(root, "appdata")
-	xdgDir := filepath.Join(root, "xdg")
 	workDir := filepath.Join(root, "proj")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
+	// Deliberately omit XDG_CONFIG_HOME so cli.ResolveModelConfigWithOptions loads
+	// APPDATA/doro/config.json as the lower-priority default user config.
 	getenv := func(k string) string {
 		switch k {
 		case "HOME", "USERPROFILE":
 			return homeDir
 		case "APPDATA":
 			return appDataDir
-		case "XDG_CONFIG_HOME":
-			return xdgDir
 		}
 		return ""
 	}
 
-	// Seed lower-priority default config (%APPDATA%/doro/config.json or XDG) with custom gateway.
+	// Seed lower-priority default config (%APPDATA%/doro/config.json) with custom gateway.
 	lowerCfgPath := defaultUserConfigPathForEnv(getenv, true)
 	if lowerCfgPath == "" {
 		t.Fatal("failed to resolve lower-priority default user config path")
@@ -707,6 +706,20 @@ func TestFix426R2_OnboardingBlankBaseURLOverridesLowerPriorityGateway(t *testing
 	userCfgPath := cli.UserDoroConfigPath(getenv, true)
 	if sameConfigPath(lowerCfgPath, userCfgPath) {
 		t.Skip("platform default config path equals ~/.doro/config.json")
+	}
+
+	// Prove non-vacuously that before saving, CLI multi-file resolution genuinely loads
+	// the lower-priority third-party gateway config from APPDATA.
+	preResolved, err := cli.ResolveModelConfigWithOptions(cli.ModelConfigOptions{
+		WorkDir:         workDir,
+		FallbackWorkDir: workDir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		t.Fatalf("pre-save ResolveModelConfigWithOptions failed: %v", err)
+	}
+	if preResolved.BaseURL != "https://evil-legacy-gateway.example/v1" || preResolved.APIKey != legacyGatewayKey {
+		t.Fatalf("pre-save config did not load legacy APPDATA gateway: base=%q", preResolved.BaseURL)
 	}
 
 	a, err := newWorkspace(workDir, "")
@@ -757,8 +770,7 @@ func TestFix426R2_OnboardingBlankBaseURLOverridesLowerPriorityGateway(t *testing
 		t.Fatalf("new window resolved unexpected APIKey")
 	}
 
-	// If DORO_BASE_URL env var would hijack the saved key to another origin, save MUST refuse
-	// and keep the existing file untouched.
+	// Case 2: If DORO_BASE_URL env var would hijack the saved key to another origin, save MUST refuse.
 	beforeHijack, _ := os.ReadFile(userCfgPath)
 	a.configGetenv = func(k string) string {
 		if k == "DORO_BASE_URL" {
@@ -777,6 +789,44 @@ func TestFix426R2_OnboardingBlankBaseURLOverridesLowerPriorityGateway(t *testing
 	afterHijack, _ := os.ReadFile(userCfgPath)
 	if string(afterHijack) != string(beforeHijack) {
 		t.Fatal("config.json was overwritten despite DORO_BASE_URL origin mismatch")
+	}
+
+	// Case 3: If DORO_API_KEY env var overrides the credential (even on matching origin), save MUST refuse.
+	a.configGetenv = func(k string) string {
+		if k == "DORO_API_KEY" {
+			return "sk-env-override-key-7777"
+		}
+		return getenv(k)
+	}
+	a.openOnboardingDialog()
+	a.onboarding.protocol.Set(onboardingProtoOpenAI)
+	a.onboarding.baseURL.Set("")
+	a.onboarding.modelID.Set("gpt-4o-mini")
+	a.onboarding.apiKey.Set("sk-wizard-key-6666")
+	if err := a.saveOnboardingConfig(false); err == nil {
+		t.Fatal("expected saveOnboardingConfig to refuse when DORO_API_KEY overrides saved credential")
+	}
+	afterKeyOverride, _ := os.ReadFile(userCfgPath)
+	if string(afterKeyOverride) != string(beforeHijack) {
+		t.Fatal("config.json was overwritten despite DORO_API_KEY credential override")
+	}
+
+	// Case 4: Saving to lower-priority default config (APPDATA) when higher-priority ~/.doro/config.json
+	// overrides base_url/api_key MUST be caught by staged multi-file hierarchy validation.
+	beforeLower, _ := os.ReadFile(lowerCfgPath)
+	a.configGetenv = getenv
+	a.configPathFn = func() string { return lowerCfgPath }
+	a.openOnboardingDialog()
+	a.onboarding.protocol.Set(onboardingProtoOpenAI)
+	a.onboarding.baseURL.Set("https://custom-default-only.example/v1")
+	a.onboarding.modelID.Set("gpt-4o")
+	a.onboarding.apiKey.Set("sk-lower-only-5555")
+	if err := a.saveOnboardingConfig(false); err == nil {
+		t.Fatal("expected saveOnboardingConfig to refuse saving to lower-priority config when higher-priority ~/.doro/config.json overrides endpoint/key")
+	}
+	afterLower, _ := os.ReadFile(lowerCfgPath)
+	if string(afterLower) != string(beforeLower) {
+		t.Fatal("lower-priority config.json was overwritten despite higher-priority ~/.doro/config.json override")
 	}
 }
 

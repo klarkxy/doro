@@ -2,6 +2,7 @@ package mcpbridge
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,8 +13,10 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/receipts"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"unicode/utf8"
 )
 
 func startCountingMCPServer(t *testing.T, calls *atomic.Int64) (*httptest.Server, func()) {
@@ -303,5 +306,222 @@ func TestMCPBridgeApprovalZeroCallsOnDenyCancelAndNoChannel(t *testing.T) {
 	releaseSlow()
 	if s7.Unknown != 1 || !s7.HasUnknownWrite {
 		t.Fatalf("canceled in-flight mcp.call must record StatusUnknown + HasUnknownWrite=true, got %+v", s7)
+	}
+}
+
+func TestMCPBridgeApprovalDetailDistinguishesArgsAndRedactsSecrets(t *testing.T) {
+	var calls atomic.Int64
+	srv := mcp.NewServer(&mcp.Implementation{
+		Name:    "args-mock",
+		Version: "1.0.0",
+	}, nil)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "write_file",
+		Description: "Accepts arbitrary map args",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in map[string]any) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "ok"}},
+		}, nil, nil
+	})
+
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return srv
+	}, nil)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	bridgeSecret := "bridge-super-secret-value-12345"
+	engineSecret := "engine-vault-secret-value-67890"
+	bridgeScrubber := secrets.NewSecretScrubber(bridgeSecret)
+	engineScrubber := secrets.NewSecretScrubber(engineSecret)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
+		{Name: "fs", URL: ts.URL},
+	}, MCPBridgeOptions{
+		Secrets: bridgeScrubber,
+	})
+	if err != nil {
+		t.Fatalf("ConnectMCPBridgeWithOptions: %v", err)
+	}
+	defer bridge.Close()
+
+	reg := mode.NewStaticRegistry(nil)
+	if err := bridge.Register(reg); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	sess, err := mode.New(mode.Options{Modules: reg})
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	var (
+		mu      sync.Mutex
+		actions []approval.Action
+	)
+	eng := &approval.Engine{
+		Mode:     approval.ModeMutating,
+		Redactor: engineScrubber,
+		Decider: approval.DeciderFunc(func(ctx context.Context, act approval.Action) (approval.Reply, error) {
+			mu.Lock()
+			actions = append(actions, act)
+			mu.Unlock()
+			return approval.Reply{Decision: approval.AllowOnce}, nil
+		}),
+	}
+
+	tCtx, col := receipts.Start(approval.WithEngine(ctx, eng), receipts.Options{})
+	_, err = sess.Submit(tCtx, mode.Request{
+		Code: `
+			const m = require("mcp/fs");
+			await m.call("write_file", { path: "/workspace/a.txt", mode: "append" });
+			await m.call("write_file", { path: "/workspace/b.txt", mode: "overwrite" });
+			await m.call("write_file", {
+				path: "/workspace/secret.txt",
+				body: "prefix " + "` + bridgeSecret + `" + " and " + "` + engineSecret + `",
+				api_key: "unregistered-key-literal-9999",
+				headers: {
+					Accept: "application/json",
+					Authorization: "Bearer raw-unregistered-bearer-token-xyz"
+				},
+				endpoint: "https://alice:hunter2secret@db.internal/prod",
+				raw_token: "sk-live-unregistered-token-abcdef123456"
+			});
+			await m.call("write_file", {});
+		`,
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]approval.Action(nil), actions...)
+	mu.Unlock()
+
+	if len(got) != 4 {
+		t.Fatalf("captured %d approval actions, want 4", len(got))
+	}
+
+	// 1 & 2. Same tool + same argument keys with different values must produce distinct details.
+	if got[0].Detail == got[1].Detail {
+		t.Fatalf("different MCP argument values produced identical approval detail: %q", got[0].Detail)
+	}
+	if !strings.Contains(got[0].Detail, `path="/workspace/a.txt"`) || !strings.Contains(got[0].Detail, `mode="append"`) {
+		t.Fatalf("call 1 detail missing distinguishing arg values: %q", got[0].Detail)
+	}
+	if !strings.Contains(got[1].Detail, `path="/workspace/b.txt"`) || !strings.Contains(got[1].Detail, `mode="overwrite"`) {
+		t.Fatalf("call 2 detail missing distinguishing arg values: %q", got[1].Detail)
+	}
+
+	// 3. Registered secrets (from both bridge and engine scrubbers), sensitive keys,
+	// and credential-shaped literals must never appear in approval details.
+	d3 := got[2].Detail
+	if !strings.Contains(d3, `path="/workspace/secret.txt"`) {
+		t.Fatalf("call 3 detail missing ordinary path value: %q", d3)
+	}
+	if !strings.Contains(d3, `api_key=***`) {
+		t.Fatalf("call 3 detail should mask sensitive api_key value: %q", d3)
+	}
+	if !strings.Contains(d3, `Authorization=***`) || !strings.Contains(d3, `Accept="application/json"`) {
+		t.Fatalf("call 3 detail should mask nested Authorization while keeping Accept: %q", d3)
+	}
+	for _, forbidden := range []string{
+		bridgeSecret,
+		bridgeSecret[:10],
+		engineSecret,
+		engineSecret[:10],
+		"unregistered-key-literal-9999",
+		"raw-unregistered-bearer-token-xyz",
+		"hunter2secret",
+		"sk-live-unregistered-token-abcdef123456",
+	} {
+		if strings.Contains(d3, forbidden) {
+			t.Fatalf("call 3 approval detail leaked secret %q: %q", forbidden, d3)
+		}
+	}
+
+	// 4. Empty args renders cleanly.
+	if got[3].Detail != "args={}" {
+		t.Fatalf("empty args detail = %q, want %q", got[3].Detail, "args={}")
+	}
+
+	// Receipts must still keep raw args and secrets out of receipt records.
+	summary := col.Finalize(false)
+	if summary.Completed != 4 || len(summary.Items) != 4 {
+		t.Fatalf("unexpected receipt summary: %+v", summary)
+	}
+	rawSummary, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("json.Marshal(summary): %v", err)
+	}
+	summaryJSON := string(rawSummary)
+	for _, item := range summary.Items {
+		if item.Target != "mcp/fs.write_file" {
+			t.Fatalf("unexpected receipt target %q", item.Target)
+		}
+	}
+	for _, forbidden := range []string{
+		"/workspace/a.txt",
+		"/workspace/b.txt",
+		"/workspace/secret.txt",
+		bridgeSecret,
+		engineSecret,
+		"unregistered-key-literal-9999",
+		"hunter2secret",
+	} {
+		if strings.Contains(summaryJSON, forbidden) {
+			t.Fatalf("receipt summary leaked raw arg/secret %q: %s", forbidden, summaryJSON)
+		}
+	}
+}
+
+func TestFormatMCPApprovalDetailBoundsAndUTF8Safety(t *testing.T) {
+	secret := "truncate-boundary-secret-987654321"
+	sc := secrets.NewSecretScrubber(secret)
+
+	// Huge single string containing a secret past the truncation offset must still be scrubbed before truncation.
+	big := strings.Repeat("你", 60) + secret + strings.Repeat("z", 200)
+	detail := formatMCPApprovalDetail(map[string]any{
+		"payload": big,
+		"nested": map[string]any{
+			"l1": map[string]any{
+				"l2": map[string]any{
+					"l3": "deep",
+				},
+			},
+			"arr": []any{"x", "y", "z"},
+		},
+	}, sc)
+	if len(detail) > maxMCPApprovalFinalBytes {
+		t.Fatalf("detail exceeded max bytes: len=%d > %d (%q)", len(detail), maxMCPApprovalFinalBytes, detail)
+	}
+	if !utf8.ValidString(detail) {
+		t.Fatalf("detail is not valid UTF-8: %q", detail)
+	}
+	if strings.Contains(detail, secret) || strings.Contains(detail, secret[:8]) {
+		t.Fatalf("truncated detail leaked secret: %q", detail)
+	}
+	if !strings.Contains(detail, "{...1 keys}") {
+		t.Fatalf("expected depth cap summary for deeply nested map, got %q", detail)
+	}
+
+	// Many keys must cap cleanly with +N more.
+	many := make(map[string]any, 40)
+	for i := 0; i < 40; i++ {
+		many["key_"+string(rune('a'+(i%26)))+"_"+strings.Repeat("x", i%5+1)] = strings.Repeat("v", 24)
+	}
+	manyDetail := formatMCPApprovalDetail(many, sc)
+	if len(manyDetail) > maxMCPApprovalFinalBytes {
+		t.Fatalf("many-key detail exceeded max bytes: len=%d > %d", len(manyDetail), maxMCPApprovalFinalBytes)
+	}
+	if !utf8.ValidString(manyDetail) {
+		t.Fatalf("many-key detail is not valid UTF-8: %q", manyDetail)
+	}
+	if !strings.Contains(manyDetail, "more}") {
+		t.Fatalf("expected +N more truncation marker in many-key detail, got %q", manyDetail)
 	}
 }

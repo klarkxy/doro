@@ -557,18 +557,7 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindMCPCall, true, target)
 
 	if eng := b.approvalEngine(ctx); eng != nil {
-		argKeys := make([]string, 0, len(args))
-		for k := range args {
-			argKeys = append(argKeys, k)
-		}
-		slices.Sort(argKeys)
-		detail := fmt.Sprintf("args=[%s]", strings.Join(argKeys, ","))
-		if b.secrets != nil {
-			detail = b.secrets.RedactOverlapping(detail)
-		}
-		if len(detail) > 256 {
-			detail = secrets.TruncateUTF8Bytes(detail, 253) + "..."
-		}
+		detail := formatMCPApprovalDetail(args, b.secrets, eng.Redactor)
 		if err := eng.Check(ctx, approval.Action{
 			Kind:     approval.ActionMCPCall,
 			Mutating: true,
@@ -674,6 +663,260 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 	}
 	rh.MarkCompleted(nil, nil)
 	return capped, nil
+}
+
+const (
+	maxMCPApprovalDetailBytes = 448
+	maxMCPApprovalFinalBytes  = 512
+	maxMCPArgKeyBytes         = 48
+	maxMCPArgValueBytes       = 96
+	maxMCPNestedValueBytes    = 128
+	maxMCPArgDepth            = 3
+)
+
+func formatMCPApprovalDetail(args map[string]any, scrubbers ...*secrets.SecretScrubber) string {
+	if len(args) == 0 {
+		return "args={}"
+	}
+	scrub := func(s string) string {
+		return scrubMCPApprovalText(s, scrubbers...)
+	}
+	summary := formatMCPApprovalMap(args, 0, maxMCPApprovalDetailBytes-len("args="), scrub)
+	detail := scrub("args=" + summary)
+	if len(detail) > maxMCPApprovalFinalBytes {
+		detail = secrets.TruncateUTF8Bytes(detail, maxMCPApprovalFinalBytes-3) + "..."
+	}
+	return detail
+}
+
+func scrubMCPApprovalText(s string, scrubbers ...*secrets.SecretScrubber) string {
+	for pass := 0; pass < 4; pass++ {
+		next := s
+		for _, sc := range scrubbers {
+			if sc != nil {
+				next = sc.RedactOverlapping(next)
+			}
+		}
+		if next == s {
+			return s
+		}
+		s = next
+	}
+	return s
+}
+
+func formatMCPApprovalMap(m map[string]any, depth int, maxBytes int, scrub func(string) string) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	if depth >= maxMCPArgDepth {
+		return fmt.Sprintf("{...%d keys}", len(m))
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var buf strings.Builder
+	buf.WriteByte('{')
+	for i, k := range keys {
+		safeKey := formatMCPApprovalKey(k, scrub)
+		var valStr string
+		if isSensitiveMCPArgKey(k) {
+			valStr = secrets.SecretMask
+		} else {
+			valStr = formatMCPApprovalValue(m[k], depth+1, scrub)
+		}
+		entry := safeKey + "=" + valStr
+		sep := ""
+		if i > 0 {
+			sep = ", "
+		}
+		// Reserve space for closing "}" (and ", +N more}" when more keys follow).
+		remainingAfter := len(keys) - i - 1
+		reserve := 1
+		if remainingAfter > 0 {
+			reserve = len(fmt.Sprintf(", +%d more}", remainingAfter))
+		}
+		if buf.Len()+len(sep)+len(entry)+reserve > maxBytes {
+			if i > 0 {
+				buf.WriteString(fmt.Sprintf(", +%d more}", len(keys)-i))
+				return buf.String()
+			}
+			// Even the first entry exceeds maxBytes; bound it cleanly.
+			avail := maxBytes - buf.Len() - len("...}")
+			if remainingAfter > 0 {
+				avail = maxBytes - buf.Len() - len(fmt.Sprintf("..., +%d more}", remainingAfter))
+			}
+			if avail < 16 {
+				avail = 16
+			}
+			buf.WriteString(secrets.TruncateUTF8Bytes(entry, avail))
+			if remainingAfter > 0 {
+				buf.WriteString(fmt.Sprintf("..., +%d more}", remainingAfter))
+			} else {
+				buf.WriteString("...}")
+			}
+			return buf.String()
+		}
+		buf.WriteString(sep)
+		buf.WriteString(entry)
+	}
+	buf.WriteByte('}')
+	return buf.String()
+}
+
+func formatMCPApprovalSlice(items []any, depth int, maxBytes int, scrub func(string) string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	if depth >= maxMCPArgDepth {
+		return fmt.Sprintf("[...%d items]", len(items))
+	}
+	var buf strings.Builder
+	buf.WriteByte('[')
+	for i, item := range items {
+		valStr := formatMCPApprovalValue(item, depth+1, scrub)
+		sep := ""
+		if i > 0 {
+			sep = ", "
+		}
+		remainingAfter := len(items) - i - 1
+		reserve := 1
+		if remainingAfter > 0 {
+			reserve = len(fmt.Sprintf(", +%d more]", remainingAfter))
+		}
+		if buf.Len()+len(sep)+len(valStr)+reserve > maxBytes {
+			if i > 0 {
+				buf.WriteString(fmt.Sprintf(", +%d more]", len(items)-i))
+				return buf.String()
+			}
+			avail := maxBytes - buf.Len() - len("...]")
+			if remainingAfter > 0 {
+				avail = maxBytes - buf.Len() - len(fmt.Sprintf("..., +%d more]", remainingAfter))
+			}
+			if avail < 16 {
+				avail = 16
+			}
+			buf.WriteString(secrets.TruncateUTF8Bytes(valStr, avail))
+			if remainingAfter > 0 {
+				buf.WriteString(fmt.Sprintf("..., +%d more]", remainingAfter))
+			} else {
+				buf.WriteString("...]")
+			}
+			return buf.String()
+		}
+		buf.WriteString(sep)
+		buf.WriteString(valStr)
+	}
+	buf.WriteByte(']')
+	return buf.String()
+}
+
+func formatMCPApprovalValue(v any, depth int, scrub func(string) string) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return strconv.FormatBool(x)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case json.Number:
+		return scrub(x.String())
+	case string:
+		redacted := scrub(x)
+		if secrets.DetectSecretValue(redacted) {
+			return secrets.SecretMask
+		}
+		quoted := scrub(strconv.Quote(redacted))
+		return truncateQuotedSummary(quoted, maxMCPArgValueBytes)
+	case map[string]any:
+		return formatMCPApprovalMap(x, depth, maxMCPNestedValueBytes, scrub)
+	case []any:
+		return formatMCPApprovalSlice(x, depth, maxMCPNestedValueBytes, scrub)
+	default:
+		if depth < maxMCPArgDepth {
+			if norm, err := normalizeWireValue(v); err == nil {
+				switch norm.(type) {
+				case nil, bool, int64, float64, string, map[string]any, []any:
+					return formatMCPApprovalValue(norm, depth, scrub)
+				}
+			}
+		}
+		redacted := scrub(fmt.Sprint(v))
+		if secrets.DetectSecretValue(redacted) {
+			return secrets.SecretMask
+		}
+		quoted := scrub(strconv.Quote(redacted))
+		return truncateQuotedSummary(quoted, maxMCPArgValueBytes)
+	}
+}
+
+func formatMCPApprovalKey(key string, scrub func(string) string) string {
+	safe := scrub(key)
+	if isPlainMCPArgKey(safe) {
+		return safe
+	}
+	quoted := scrub(strconv.Quote(safe))
+	return truncateQuotedSummary(quoted, maxMCPArgKeyBytes)
+}
+
+func isPlainMCPArgKey(s string) bool {
+	if s == "" || len(s) > maxMCPArgKeyBytes {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSensitiveMCPArgKey(key string) bool {
+	norm := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(key), "-", "_"))
+	if norm == "" {
+		return false
+	}
+	if secrets.IsSecretEnvVar(norm) || secrets.DetectSecretEnvName(norm) {
+		return true
+	}
+	switch norm {
+	case "AUTHORIZATION", "AUTH", "COOKIE", "SET_COOKIE", "CREDENTIAL", "CREDENTIALS", "BEARER":
+		return true
+	}
+	for _, suffix := range []string{"_AUTHORIZATION", "_COOKIE", "_CREDENTIAL", "_CREDENTIALS", "_BEARER"} {
+		if strings.HasSuffix(norm, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncateQuotedSummary(quoted string, maxBytes int) string {
+	if len(quoted) <= maxBytes {
+		return quoted
+	}
+	if maxBytes <= 5 {
+		return `"..."`
+	}
+	prefix := secrets.TruncateUTF8Bytes(quoted, maxBytes-4)
+	backslashes := 0
+	for i := len(prefix) - 1; i >= 0 && prefix[i] == '\\'; i-- {
+		backslashes++
+	}
+	if backslashes%2 == 1 {
+		prefix = prefix[:len(prefix)-1]
+	}
+	return prefix + `..."`
 }
 
 func extractMCPText(content []mcp.Content) string {

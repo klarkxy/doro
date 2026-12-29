@@ -20,6 +20,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/secrets"
 )
 
 // TestConPTY_SecretTimeoutNoContentionAndStandaloneEsc verifies on a real Windows ConPTY:
@@ -151,6 +152,7 @@ func TestConPTY_SecretTimeoutNoContentionAndStandaloneEsc(t *testing.T) {
 
 	// 1. Secret prompt times out with no input -> child MUST exit PromptSecret promptly
 	// without leaking a reader, then collect the next secret cleanly.
+	waitForOut("LOCKED_EDITOR_TIMEOUT_NO_BANNER_OK", 10*time.Second)
 	waitForOut("SECRET_TIMEOUT_OK", 10*time.Second)
 	waitForOut("Enter retry token", 10*time.Second)
 	time.Sleep(50 * time.Millisecond)
@@ -173,6 +175,11 @@ func TestConPTY_SecretTimeoutNoContentionAndStandaloneEsc(t *testing.T) {
 	writeInput("y\r")
 	waitForOut("PASTE_SAFE_AND_EXPLICIT_ALLOW", 5*time.Second)
 
+	// 4. Redirected stdout (ReaderEditor on real TTY stdin) must fail closed without printing banner.
+	waitForOut("REDIRECTED_STDOUT_REJECTED_OK", 5*time.Second)
+	// Unblock uiRedirected's background ReaderEditor on CONIN$ so child's defer conIn.Close() exits immediately.
+	writeInput("\r")
+
 	waitRes, err := windows.WaitForSingleObject(pi.Process, 10_000)
 	if err != nil || waitRes != windows.WAIT_OBJECT_0 {
 		_ = windows.TerminateProcess(pi.Process, 1)
@@ -191,6 +198,9 @@ func TestConPTY_SecretTimeoutNoContentionAndStandaloneEsc(t *testing.T) {
 	}
 	if strings.Contains(rawOut, retrySecret) {
 		t.Fatalf("retry secret echoed on ConPTY output!\nraw=%q", rawOut)
+	}
+	if strings.Contains(rawOut, "Blocked while editor busy") {
+		t.Fatalf("PromptSecret printed banner while detached editor still held terminal!\nraw=%q", rawOut)
 	}
 }
 
@@ -216,6 +226,22 @@ func runSurfacesConPTYChild(t *testing.T) {
 		HasModel: true,
 	})
 	defer ui.Close()
+
+	// 0. Round-2 finding #6 (fad1caa8557c): while a detached ReadlineEditor holds
+	// terminal read ownership, a short-timeout PromptSecret must return DeadlineExceeded
+	// promptly WITHOUT printing "echo disabled" or the question banner.
+	ed := ui.editor.(*ReadlineEditor)
+	if err := ed.acquireTerminal(context.Background()); err != nil {
+		t.Fatalf("acquireTerminal: %v", err)
+	}
+	lockedCtx, lockedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	_, lockedErr := ui.PromptSecret(lockedCtx, "doro", 1, "Blocked while editor busy")
+	lockedCancel()
+	ed.releaseTerminal()
+	if !errors.Is(lockedErr, context.DeadlineExceeded) {
+		t.Fatalf("PromptSecret while editor locked err = %v, want context.DeadlineExceeded", lockedErr)
+	}
+	_, _ = io.WriteString(os.Stdout, "LOCKED_EDITOR_TIMEOUT_NO_BANNER_OK\n")
 
 	// 1. Timed-out PromptSecret must return promptly with DeadlineExceeded.
 	tCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -254,4 +280,28 @@ func runSurfacesConPTYChild(t *testing.T) {
 		t.Fatalf("paste-then-allow approval = (%+v, %v), want AllowOnce", rep2, err)
 	}
 	_, _ = io.WriteString(os.Stdout, "PASTE_SAFE_AND_EXPLICIT_ALLOW\n")
+
+	// 5. Round-2 finding #5 (f788e99e5693): real TTY stdin with redirected stdout
+	// constructs a pre-reading ReaderEditor -> must fail closed BEFORE printing any banner.
+	// Run last because ReaderEditor starts a background os.Stdin reader.
+	var redirOut, redirErr bytes.Buffer
+	uiRedirected := New(Config{
+		Stdin:    os.Stdin,
+		Stdout:   &redirOut,
+		Stderr:   &redirErr,
+		HasModel: true,
+	})
+	if uiRedirected.SupportsProtectedSecretInput() {
+		uiRedirected.Close()
+		t.Fatalf("expected SupportsProtectedSecretInput()==false when stdout is redirected (ReaderEditor active)")
+	}
+	_, redirSecretErr := uiRedirected.PromptSecret(context.Background(), "doro", 1, "Should never print")
+	_ = uiRedirected.Close()
+	if !errors.Is(redirSecretErr, secrets.ErrSecretInputUnavailable) {
+		t.Fatalf("redirected stdout PromptSecret err = %v, want ErrSecretInputUnavailable", redirSecretErr)
+	}
+	if strings.Contains(redirOut.String(), "Should never print") || strings.Contains(redirErr.String(), "Should never print") {
+		t.Fatalf("redirected stdout PromptSecret printed banner despite failing closed")
+	}
+	_, _ = io.WriteString(os.Stdout, "REDIRECTED_STDOUT_REJECTED_OK\n")
 }

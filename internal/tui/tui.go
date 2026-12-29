@@ -81,7 +81,8 @@ type TUI struct {
 	interactive       bool
 	inputMode         inputMode
 	inputMu           sync.Mutex
-	ttyReadMu         sync.Mutex
+	ttyReadSemMu      sync.Mutex
+	ttyReadSem        chan struct{}
 	draftMu           sync.Mutex
 	queuedDraft       string
 	queuedDraftCursor int
@@ -189,6 +190,7 @@ func New(cfg Config) *TUI {
 	return &TUI{
 		cfg:               cfg,
 		inputMode:         initialMode,
+		ttyReadSem:        make(chan struct{}, 1),
 		queuedDraftCursor: -1,
 		actor:             actor,
 		stdin:             stdin,
@@ -408,17 +410,20 @@ func (t *TUI) PromptAnswer(ctx context.Context, fromActor string, floorDepth int
 		return "", console.InputClassification{}, err
 	}
 	floorDepth = max(1, floorDepth)
-	if err := t.announceAsk(fromActor, floorDepth, question, secret); err != nil {
-		return "", console.InputClassification{}, err
-	}
 	if secret {
-		raw, err := t.readSecretLine(ctx, t.renderer.FormatPrompt(t.actor, floorDepth))
+		announce := func() error {
+			return t.announceAsk(fromActor, floorDepth, question, true)
+		}
+		raw, err := t.readSecretLineWithBanner(ctx, p, t.renderer.FormatPrompt(t.actor, floorDepth), announce)
 		t.inputMu.Lock()
 		defer t.inputMu.Unlock()
 		if err := t.promptErrorLocked(ctx, p, err); err != nil {
 			return "", console.InputClassification{}, err
 		}
 		return raw, console.InputClassification{}, nil
+	}
+	if err := t.announceAsk(fromActor, floorDepth, question, false); err != nil {
+		return "", console.InputClassification{}, err
 	}
 	p.replyReady.Store(true)
 	return t.readPrompt(ctx, p, floorDepth)
@@ -565,38 +570,83 @@ func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
 	return t.renderer.WriteLine(rendered)
 }
 
-func (t *TUI) withTerminalReadLock(fn func() (string, error)) (string, error) {
+func (t *TUI) acquireTTYReadLock(ctx context.Context) (func(), error) {
 	if ed, ok := t.editor.(*ReadlineEditor); ok && ed != nil {
-		ed.mu.Lock()
-		defer ed.mu.Unlock()
-		return fn()
+		if err := ed.acquireTerminal(ctx); err != nil {
+			return nil, err
+		}
+		return ed.releaseTerminal, nil
 	}
-	t.ttyReadMu.Lock()
-	defer t.ttyReadMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.ttyReadSemMu.Lock()
+	if t.ttyReadSem == nil {
+		t.ttyReadSem = make(chan struct{}, 1)
+	}
+	sem := t.ttyReadSem
+	t.ttyReadSemMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	default:
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (t *TUI) withTerminalReadLock(ctx context.Context, fn func() (string, error)) (string, error) {
+	release, err := t.acquireTTYReadLock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	return fn()
 }
 
-func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error) {
+func (t *TUI) readSecretLineWithBanner(ctx context.Context, p *inputPrompt, prompt string, announce func() error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if t.cfg.SecretReader != nil {
+		if announce != nil {
+			if err := announce(); err != nil {
+				return "", err
+			}
+		}
 		return t.cfg.SecretReader(ctx, prompt)
 	}
-	if f, ok := t.stdin.(*os.File); ok && IsTTYFile(f) {
+	if f, ok := t.hasExclusiveTTYSecretAccess(); ok {
 		pw := t.stdout
 		if t.plain {
 			pw = t.stderr
 		}
-		return t.withTerminalReadLock(func() (string, error) {
-			return readTTYPassword(ctx, f, pw, prompt)
+		return t.withTerminalReadLock(ctx, func() (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if p != nil && t.promptGeneration.Load() != p {
+				return "", errPromptSuperseded
+			}
+			return readTTYPasswordWithBanner(ctx, f, pw, prompt, announce)
 		})
 	}
 	if t.ownedEd {
-		// Fail closed on non-TTY streams without echoing plaintext (#412).
-		return "", fmt.Errorf("%w (tui): non-interactive stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
+		// Fail closed when exclusive non-echoing TTY ownership is unavailable
+		// (non-TTY pipe, redirected stdout / ReaderEditor, or PlainMode) (#412).
+		return "", fmt.Errorf("%w (tui): non-interactive or shared stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
 	}
 	// Fallback only when a caller/test explicitly injected a custom LineEditor
 	// (e.g. auto.Pilot or ReaderEditor in unit tests): read without adding to history.
+	if announce != nil {
+		if err := announce(); err != nil {
+			return "", err
+		}
+	}
 	return t.editor.ReadLine(ctx, prompt)
 }

@@ -287,11 +287,12 @@ func formatActionApprovalBody(act approval.Action) string {
 }
 
 type turnDiffArtifact struct {
-	diff        filediff.FileDiff
-	absPath     string
-	oldText     string
-	newText     string
-	hasFullText bool
+	diff               filediff.FileDiff
+	absPath            string
+	oldText            string
+	newText            string
+	hasFullText        bool
+	cumulativeFallback bool
 }
 
 // turnCallArtifacts carries per-call file diffs and path resolution context
@@ -451,7 +452,7 @@ func emitAgentEvent(
 						contents = append(contents, acpsdk.ToolDiffContent(absPath, newText, oldText))
 					}
 				} else if !fd.Binary {
-					if patchText := formatACPFallbackPatch(fd); patchText != "" {
+					if patchText := formatACPFallbackPatch(art); patchText != "" {
 						contents = append(contents, acpsdk.ToolContent(acpsdk.TextBlock(patchText)))
 					}
 				}
@@ -717,6 +718,11 @@ func resolveACPDiffContent(art turnDiffArtifact, absPath string, guard *pathguar
 	if art.hasFullText {
 		return art.oldText, art.newText, true
 	}
+	if art.cumulativeFallback {
+		// Consecutive edit without reliable per-call before/after texts: never
+		// reconstruct ToolDiffContent from cumulative task-start unified patch.
+		return "", "", false
+	}
 	// If the tracker does not supply full before/after texts (e.g. legacy tracker),
 	// ONLY allow ToolDiffContent when the unified patch is non-truncated, single-hunk,
 	// starts at line 1, and verifiably covers the entire file without omitting lines
@@ -774,12 +780,18 @@ func splitWholeFileLines(text string) []string {
 	return lines
 }
 
-func formatACPFallbackPatch(fd filediff.FileDiff) string {
+func formatACPFallbackPatch(art turnDiffArtifact) string {
+	fd := art.diff
 	patch := strings.TrimSpace(fd.Unified)
 	if patch == "" {
 		return ""
 	}
-	header := fmt.Sprintf("[diff excerpt: %s (%s, +%d/-%d) — full file content omitted/truncated]", fd.Path, fd.ChangeType, fd.Additions, fd.Deletions)
+	var header string
+	if art.cumulativeFallback {
+		header = fmt.Sprintf("[cumulative task diff summary: %s (%s, +%d/-%d) — per-call before/after text unavailable]", fd.Path, fd.ChangeType, fd.Additions, fd.Deletions)
+	} else {
+		header = fmt.Sprintf("[diff excerpt: %s (%s, +%d/-%d) — full file content omitted/truncated]", fd.Path, fd.ChangeType, fd.Additions, fd.Deletions)
+	}
 	if fd.Truncated && !strings.Contains(patch, "[diff truncated]") {
 		return header + "\n" + patch + "\n... [diff truncated]"
 	}

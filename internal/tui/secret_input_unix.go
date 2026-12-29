@@ -19,6 +19,10 @@ import (
 )
 
 func readTTYPassword(ctx context.Context, f *os.File, pw io.Writer, prompt string) (string, error) {
+	return readTTYPasswordWithBanner(ctx, f, pw, prompt, nil)
+}
+
+func readTTYPasswordWithBanner(ctx context.Context, f *os.File, pw io.Writer, prompt string, beforePrompt func() error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -71,6 +75,15 @@ func readTTYPassword(ctx context.Context, f *os.File, pw io.Writer, prompt strin
 		case <-stopWatch:
 		}
 	}()
+
+	if beforePrompt != nil {
+		if err := beforePrompt(); err != nil {
+			close(stopWatch)
+			<-watchDone
+			return "", err
+		}
+		_, _ = io.WriteString(pw, "\r")
+	}
 
 	rawPrompt := strings.ReplaceAll(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n", "\r\n")
 	if _, err := io.WriteString(pw, rawPrompt); err != nil {

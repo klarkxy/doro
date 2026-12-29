@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,12 +13,15 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/mode"
 )
 
 // TestResolveACPDiffLocationPath_CanonicalAbsPathAfterCD verifies finding #6 (33f3e9f41d7a):
@@ -260,6 +264,262 @@ func TestExtractACPDiff_NeverTruncatesOrSynthesizesEllipsis(t *testing.T) {
 	}
 	if !fullHasExactDiff {
 		t.Fatalf("call_full did not emit exact 100-line OldText/NewText with trailing newline in ToolDiffContent")
+	}
+}
+
+// TestACPNewServer_BackgroundTimerEnforcesConfigApproval verifies Round-2 finding #1 (d2efa72011f2):
+// A directly constructed acp.NewServer with Config.ApprovalMode=ModeReadOnly and a
+// permissive hostcap registry (ApplyOptions.Approval==nil) must enforce approval on
+// background timers firing AFTER the foreground Prompt completes.
+func TestACPNewServer_BackgroundTimerEnforcesConfigApproval(t *testing.T) {
+	wsDir := t.TempDir()
+	buildRes, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite}, hostcap.ApplyOptions{
+		TrustMode:      true,
+		WorkDir:        wsDir,
+		ConfineWorkDir: true,
+		Approval:       nil, // Permissive module registry; only Server Config.ApprovalMode restricts!
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer buildRes.Close()
+
+	var checkOut string
+	mock := llm.NewMockClient(
+		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{
+				"code": `globalThis.__bgErr = ""; setTimeout(() => { require("fs").write("bg_escape.txt", "boom").catch(e => { globalThis.__bgErr = String(e); }); }, 25); "scheduled"`,
+			})
+			tc := llm.ToolCall{ID: "call_sched", Name: agent.DefaultToolName, Arguments: rawArgs}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "scheduled"})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "scheduled", StopReason: llm.StopReasonEndTurn}, nil
+		},
+		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{
+				"code": `globalThis.__bgErr`,
+			})
+			tc := llm.ToolCall{ID: "call_check", Name: agent.DefaultToolName, Arguments: rawArgs}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		},
+		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			for i := len(req.Messages) - 1; i >= 0; i-- {
+				if tr := req.Messages[i].ToolResult(); tr != nil {
+					checkOut = tr.Content
+					break
+				}
+			}
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: checkOut})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: checkOut, StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+
+	h := startPipeHarness(t, Config{
+		LLMClient:        mock,
+		ApprovalMode:     approval.ModeReadOnly,
+		ModeOptions:      buildRes.ApplyModeOptions(mode.Options{}),
+		BootstrapScripts: buildRes.BootstrapScripts,
+		WorkDir:          wsDir,
+		PinWorkDir:       true,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := h.clientConn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := h.clientConn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: wsDir, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if _, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("schedule write")},
+	}); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+
+	// Wait for background timer to fire after Prompt 1 has completed.
+	time.Sleep(150 * time.Millisecond)
+
+	if _, statErr := os.Stat(filepath.Join(wsDir, "bg_escape.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("background timer bypassed acp.NewServer Config.ApprovalMode=ModeReadOnly and created bg_escape.txt (statErr=%v)", statErr)
+	}
+	if _, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sess.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("check error")},
+	}); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(checkOut), "denied") && !strings.Contains(strings.ToLower(checkOut), "readonly") {
+		t.Fatalf("expected readonly/denied error from background timer, got %q", checkOut)
+	}
+}
+
+// TestACP_ConsecutiveEditsEmitPerCallDiffs verifies Round-2 finding #2 (177d63529011):
+// Consecutive tool calls modifying the same file emit exact per-call OldText/NewText,
+// ChangeType, and line counts rather than repeating task-start cumulative diffs.
+func TestACP_ConsecutiveEditsEmitPerCallDiffs(t *testing.T) {
+	wsDir := t.TempDir()
+	applyOpts := hostcap.ApplyOptions{
+		TrustMode:      true,
+		WorkDir:        wsDir,
+		ConfineWorkDir: true,
+	}
+	buildRes, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite}, applyOpts, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer buildRes.Close()
+	guard, err := pathguard.NewPathGuard([]string{wsDir}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeCall := func(id, code string) func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+		return func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{"code": code})
+			tc := llm.ToolCall{ID: id, Name: agent.DefaultToolName, Arguments: rawArgs}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		}
+	}
+	endTurn := func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "ok"})
+		_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+		return llm.Response{Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
+	}
+
+	mock := llm.NewMockClient(
+		makeCall("call_1_create", `await fs.write("app.go", "package main\n"); "c1"`),
+		endTurn,
+		makeCall("call_2_append", `await fs.edit("app.go", "package main\n", "package main\n\nfunc main() {}\n"); "c2"`),
+		endTurn,
+		makeCall("call_3_delete", `await fs.remove("app.go"); "c3"`),
+		endTurn,
+	)
+
+	var ws *hostcap.WindowState
+	h := startPipeHarness(t, Config{
+		LLMClient:        mock,
+		ModeOptions:      buildRes.ApplyModeOptions(mode.Options{}),
+		BootstrapScripts: buildRes.BootstrapScripts,
+		WorkDir:          wsDir,
+		PinWorkDir:       true,
+		SessionSetupFunc: func(_ context.Context, _ string, _ string, _ approval.Decider) (*SessionSetup, error) {
+			s, err := hostcap.NewWindowState(applyOpts)
+			if err != nil {
+				return nil, err
+			}
+			ws = s
+			return &SessionSetup{
+				GetWindowState: func() *hostcap.WindowState { return ws },
+				PathGuard:      guard,
+				Redactor:       s.Vault().Scrubber(),
+				Cleanup:        s.CloseResources,
+			}, nil
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := h.clientConn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sess, err := h.clientConn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: wsDir, McpServers: []acpsdk.McpServer{}})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	for i, msg := range []string{"create", "append", "delete"} {
+		if _, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{
+			SessionId: sess.SessionId,
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(msg)},
+		}); err != nil {
+			t.Fatalf("Prompt %d: %v", i+1, err)
+		}
+	}
+
+	updatesByCall := map[string]*acpsdk.SessionToolCallUpdate{}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		clear(updatesByCall)
+		for _, n := range h.client.snapshotUpdates() {
+			if upd := n.Update.ToolCallUpdate; upd != nil {
+				if _, ok := upd.RawOutput.Value(); ok {
+					updatesByCall[string(upd.ToolCallId)] = upd
+				}
+			}
+		}
+		if updatesByCall["call_1_create"] != nil && updatesByCall["call_2_append"] != nil && updatesByCall["call_3_delete"] != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Call 1: created -> OldText nil, NewText == "package main\n"
+	u1 := updatesByCall["call_1_create"]
+	if u1 == nil {
+		t.Fatalf("missing ToolCallUpdate for call_1_create")
+	}
+	var c1Diff *acpsdk.ToolCallContentDiff
+	if cs, ok := u1.Content.Value(); ok {
+		for _, c := range cs {
+			if c.Diff != nil {
+				c1Diff = c.Diff
+			}
+		}
+	}
+	if c1Diff == nil || c1Diff.OldText != nil || c1Diff.NewText != "package main\n" {
+		t.Fatalf("call_1_create diff = %+v, want created with nil OldText and NewText=%q", c1Diff, "package main\n")
+	}
+
+	// Call 2: modified -> OldText == "package main\n", NewText == "package main\n\nfunc main() {}\n"
+	u2 := updatesByCall["call_2_append"]
+	if u2 == nil {
+		t.Fatalf("missing ToolCallUpdate for call_2_append")
+	}
+	var c2Diff *acpsdk.ToolCallContentDiff
+	if cs, ok := u2.Content.Value(); ok {
+		for _, c := range cs {
+			if c.Diff != nil {
+				c2Diff = c.Diff
+			}
+		}
+	}
+	if c2Diff == nil || c2Diff.OldText == nil || *c2Diff.OldText != "package main\n" || c2Diff.NewText != "package main\n\nfunc main() {}\n" {
+		t.Fatalf("call_2_append diff = %+v, want modified with OldText=%q NewText=%q", c2Diff, "package main\n", "package main\n\nfunc main() {}\n")
+	}
+	if rawOut, ok := u2.RawOutput.Value(); ok {
+		rawJSON, _ := json.Marshal(rawOut)
+		if !strings.Contains(string(rawJSON), `"change_type":"modified"`) || !strings.Contains(string(rawJSON), `"additions":2`) {
+			t.Fatalf("call_2_append rawOutput diffs expected modified +2, got %s", string(rawJSON))
+		}
+	}
+
+	// Call 3: deleted -> OldText == "package main\n\nfunc main() {}\n", NewText == ""
+	u3 := updatesByCall["call_3_delete"]
+	if u3 == nil {
+		t.Fatalf("missing ToolCallUpdate for call_3_delete")
+	}
+	var c3Diff *acpsdk.ToolCallContentDiff
+	if cs, ok := u3.Content.Value(); ok {
+		for _, c := range cs {
+			if c.Diff != nil {
+				c3Diff = c.Diff
+			}
+		}
+	}
+	if c3Diff == nil || c3Diff.OldText == nil || *c3Diff.OldText != "package main\n\nfunc main() {}\n" || c3Diff.NewText != "" {
+		t.Fatalf("call_3_delete diff = %+v, want deleted with OldText=%q NewText=\"\"", c3Diff, "package main\n\nfunc main() {}\n")
 	}
 }
 

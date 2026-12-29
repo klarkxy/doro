@@ -181,11 +181,12 @@ type Server struct {
 	ownedHost bool
 	stderr    io.Writer
 
-	mu         sync.RWMutex
-	conn       *acpsdk.AgentSideConnection
-	clientCaps acpsdk.ClientCapabilities
-	sessions   map[string]*acpSession
-	closed     bool
+	mu               sync.RWMutex
+	conn             *acpsdk.AgentSideConnection
+	clientCaps       acpsdk.ClientCapabilities
+	sessions         map[string]*acpSession
+	sessionApprovals sync.Map // sessionID -> func() *approval.Engine
+	closed           bool
 
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -268,6 +269,7 @@ func NewServer(cfg Config) (*Server, error) {
 				if mountUser {
 					opts.Modules = newOverlayRegistry(opts.Modules, "user", s.UserModuleExports(spec.Key.Name))
 				}
+				opts = s.bindSessionApproval(opts, spec.Key.Name)
 				return opts, cleanup, nil
 			})
 		case mountUser:
@@ -275,12 +277,16 @@ func NewServer(cfg Config) (*Server, error) {
 			baseFactory = host.ModeVMFactoryWithBuilder(func(_ context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 				opts := baseOpts
 				opts.Modules = newOverlayRegistry(baseOpts.Modules, "user", s.UserModuleExports(spec.Key.Name))
+				opts = s.bindSessionApproval(opts, spec.Key.Name)
 				return opts, nil, nil
 			})
-		case len(bootstrapScripts) > 0:
-			baseFactory = host.ModeVMFactory(cfg.ModeOptions)
 		default:
-			hostCfg.ModeOptions = cfg.ModeOptions
+			baseOpts := cfg.ModeOptions
+			baseFactory = host.ModeVMFactoryWithBuilder(func(_ context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+				opts := baseOpts
+				opts = s.bindSessionApproval(opts, spec.Key.Name)
+				return opts, nil, nil
+			})
 		}
 		if baseFactory != nil {
 			hostCfg.VMFactory = wrapVMFactoryWithBootstrap(baseFactory, bootstrapScripts)
@@ -322,6 +328,55 @@ func (s *Server) getConn() *acpsdk.AgentSideConnection {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.conn
+}
+
+func (s *Server) resolveSessionApproval(sessionID string) *approval.Engine {
+	if s == nil {
+		return nil
+	}
+	if sessionID != "" {
+		if raw, ok := s.sessionApprovals.Load(sessionID); ok {
+			if fn, ok := raw.(func() *approval.Engine); ok && fn != nil {
+				if eng := fn(); eng != nil {
+					return eng
+				}
+			}
+		}
+	}
+	effMode := s.cfg.ApprovalMode
+	if effMode == "" && s.cfg.Confirm {
+		effMode = approval.ModeMutating
+	}
+	if effMode == "" || effMode == approval.ModeYOLO {
+		return nil
+	}
+	dec := s.cfg.ActionDecider
+	if dec == nil {
+		dec = &acpActionDecider{
+			sessionID: acpsdk.SessionId(sessionID),
+			getConn:   s.getConn,
+		}
+	}
+	return &approval.Engine{
+		Mode:    effMode,
+		Decider: dec,
+	}
+}
+
+func (s *Server) bindSessionApproval(opts mode.Options, sessionID string) mode.Options {
+	prev := opts.WithHostContext
+	opts.WithHostContext = func(ctx context.Context) context.Context {
+		if prev != nil {
+			ctx = prev(ctx)
+		}
+		if approval.FromContext(ctx) == nil {
+			if eng := s.resolveSessionApproval(sessionID); eng != nil {
+				ctx = approval.WithEngine(ctx, eng)
+			}
+		}
+		return ctx
+	}
+	return opts
 }
 
 func (s *Server) beginSessionAsk(sessionID string) (string, func(), error) {
@@ -549,18 +604,6 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 			})
 		}
 	}
-	cleanupSetup := func() {
-		if setup != nil && setup.Cleanup != nil {
-			_ = setup.Cleanup()
-		}
-	}
-
-	if _, err := s.host.Acquire(ctx, key, host.AcquireOptions{CWD: cwd}); err != nil {
-		cleanupSetup()
-		return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{
-			"error": fmt.Sprintf("acquire session: %v", err),
-		})
-	}
 
 	var (
 		sessionSystem   = s.cfg.System
@@ -596,6 +639,40 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 				Redactor: sessionRedactor,
 			}
 		}
+	}
+
+	// Register session approval resolver BEFORE Acquire so default VM factory
+	// binds the session's approval policy onto mode.Options.WithHostContext for
+	// both foreground turns and background timers.
+	if sessionApproval != nil || getApproval != nil {
+		fixedEng := sessionApproval
+		dynGet := getApproval
+		s.sessionApprovals.Store(sessionID, func() *approval.Engine {
+			if dynGet != nil {
+				if eng := dynGet(); eng != nil {
+					return eng
+				}
+			}
+			return fixedEng
+		})
+	}
+	baseCleanup := cleanupFn
+	cleanupFn = func() error {
+		s.sessionApprovals.Delete(sessionID)
+		if baseCleanup != nil {
+			return baseCleanup()
+		}
+		return nil
+	}
+	cleanupSetup := func() {
+		_ = cleanupFn()
+	}
+
+	if _, err := s.host.Acquire(ctx, key, host.AcquireOptions{CWD: cwd}); err != nil {
+		cleanupSetup()
+		return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{
+			"error": fmt.Sprintf("acquire session: %v", err),
+		})
 	}
 
 	runner := newHostSessionRunnerWithOptions(s.host, key, cwd, s.cfg.DebugRecorder, hostSessionRunnerOptions{

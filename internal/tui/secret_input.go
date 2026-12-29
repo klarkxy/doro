@@ -8,8 +8,29 @@ import (
 	"github.com/klarkxy/doro/internal/secrets"
 )
 
+// hasExclusiveTTYSecretAccess reports whether stdin is a real TTY that is NOT
+// shared with a background pre-reading ReaderEditor (e.g., redirected stdout or
+// PlainMode), ensuring exclusive non-echoing ownership of terminal input.
+func (t *TUI) hasExclusiveTTYSecretAccess() (*os.File, bool) {
+	if t == nil {
+		return nil, false
+	}
+	f, ok := t.stdin.(*os.File)
+	if !ok || !IsTTYFile(f) {
+		return nil, false
+	}
+	if _, isReaderEd := t.editor.(*ReaderEditor); isReaderEd {
+		return nil, false
+	}
+	if !t.interactive && t.cfg.Editor == nil {
+		return nil, false
+	}
+	return f, true
+}
+
 // SupportsProtectedSecretInput reports whether this TUI can collect a secret
-// without terminal echo (either via an injected SecretReader or a real TTY stdin).
+// without terminal echo (either via an injected SecretReader or an exclusively
+// owned real TTY stdin).
 func (t *TUI) SupportsProtectedSecretInput() bool {
 	if t == nil {
 		return false
@@ -17,8 +38,8 @@ func (t *TUI) SupportsProtectedSecretInput() bool {
 	if t.cfg.SecretReader != nil {
 		return true
 	}
-	f, ok := t.stdin.(*os.File)
-	return ok && IsTTYFile(f)
+	_, ok := t.hasExclusiveTTYSecretAccess()
+	return ok
 }
 
 // PromptSecret collects a protected non-echoing secret for
@@ -26,11 +47,12 @@ func (t *TUI) SupportsProtectedSecretInput() bool {
 //
 // Security invariants:
 //   - Fails closed with secrets.ErrSecretInputUnavailable BEFORE printing or
-//     reading stdin when no non-echoing protected channel is available (non-TTY / pipe).
-//   - On a real TTY, reads with terminal echo disabled via a cancelable
-//     platform TTY reader that owns sole terminal restoration strictly after the
-//     read loop exits (including on SIGINT/SIGTERM/context timeout) and shares
-//     terminal read ownership with ReadlineEditor.
+//     reading stdin when no exclusively owned non-echoing protected channel is
+//     available (non-TTY / pipe / redirected stdout with ReaderEditor).
+//   - On a real TTY, acquires exclusive terminal ownership with ctx cancellation,
+//     re-checks prompt identity, disables terminal echo BEFORE announcing the
+//     prompt banner, and owns sole terminal restoration strictly after the read
+//     loop exits (including on SIGINT/SIGTERM/context timeout).
 //   - NEVER appends the entered secret to JS history, AI history, scrollback,
 //     or TranscriptSummary.
 func (t *TUI) PromptSecret(ctx context.Context, fromActor string, floorDepth int, question string) (string, error) {
@@ -38,7 +60,7 @@ func (t *TUI) PromptSecret(ctx context.Context, fromActor string, floorDepth int
 		return "", err
 	}
 	if !t.SupportsProtectedSecretInput() {
-		return "", fmt.Errorf("%w (tui): non-interactive stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
+		return "", fmt.Errorf("%w (tui): non-interactive or shared stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
 	}
 
 	p, err := t.beginPrompt(ctx, false)
@@ -46,12 +68,11 @@ func (t *TUI) PromptSecret(ctx context.Context, fromActor string, floorDepth int
 		return "", err
 	}
 	floorDepth = max(1, floorDepth)
-	if err := t.announceAsk(fromActor, floorDepth, question, true); err != nil {
-		return "", err
-	}
-
 	prompt := t.renderer.FormatPrompt(t.actor, floorDepth)
-	raw, readErr := t.readProtectedSecret(ctx, prompt)
+	announce := func() error {
+		return t.announceAsk(fromActor, floorDepth, question, true)
+	}
+	raw, readErr := t.readProtectedSecret(ctx, p, prompt, announce)
 
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
@@ -61,22 +82,33 @@ func (t *TUI) PromptSecret(ctx context.Context, fromActor string, floorDepth int
 	return raw, nil
 }
 
-func (t *TUI) readProtectedSecret(ctx context.Context, prompt string) (string, error) {
+func (t *TUI) readProtectedSecret(ctx context.Context, p *inputPrompt, prompt string, announce func() error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if t.cfg.SecretReader != nil {
+		if announce != nil {
+			if err := announce(); err != nil {
+				return "", err
+			}
+		}
 		return t.cfg.SecretReader(ctx, prompt)
 	}
-	f, ok := t.stdin.(*os.File)
-	if !ok || !IsTTYFile(f) {
-		return "", fmt.Errorf("%w (tui): non-interactive stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
+	f, ok := t.hasExclusiveTTYSecretAccess()
+	if !ok {
+		return "", fmt.Errorf("%w (tui): non-interactive or shared stdin cannot read secret without echo", secrets.ErrSecretInputUnavailable)
 	}
 	pw := t.stdout
 	if t.plain {
 		pw = t.stderr
 	}
-	return t.withTerminalReadLock(func() (string, error) {
-		return readTTYPassword(ctx, f, pw, prompt)
+	return t.withTerminalReadLock(ctx, func() (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if p != nil && t.promptGeneration.Load() != p {
+			return "", errPromptSuperseded
+		}
+		return readTTYPasswordWithBanner(ctx, f, pw, prompt, announce)
 	})
 }

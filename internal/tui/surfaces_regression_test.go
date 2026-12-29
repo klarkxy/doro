@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/nyaosorg/go-readline-ny/keys"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/secrets"
 )
 
 // TestDecodeStandardKey_StandaloneEscAndSplitSequences verifies finding #5 (1af011cd4e71):
@@ -119,9 +121,10 @@ func TestNewReadlineEditor_DefaultsToEscAwareStandardTty(t *testing.T) {
 	}
 }
 
-// TestWithTerminalReadLock_SerializesWithReadlineEditor verifies finding #2 (dd0cf7571ae2):
-// real-TTY secret reads share terminal read ownership with ReadlineEditor.mu so a
-// secret prompt and a normal editor prompt can never read the terminal concurrently.
+// TestWithTerminalReadLock_SerializesWithReadlineEditor verifies Round-1 #2 (dd0cf7571ae2)
+// and Round-2 #6 (fad1caa8557c):
+//   - real-TTY secret reads share terminal read ownership with ReadlineEditor.acquireTerminal
+//   - waiting for terminal read ownership honors ctx.Done() and returns promptly on timeout.
 func TestWithTerminalReadLock_SerializesWithReadlineEditor(t *testing.T) {
 	ed := NewReadlineEditor(ReadlineConfig{Writer: &bytes.Buffer{}})
 	ui := New(Config{
@@ -137,7 +140,7 @@ func TestWithTerminalReadLock_SerializesWithReadlineEditor(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, _ = ui.withTerminalReadLock(func() (string, error) {
+		_, _ = ui.withTerminalReadLock(context.Background(), func() (string, error) {
 			close(entered)
 			<-release
 			return "ok", nil
@@ -145,19 +148,54 @@ func TestWithTerminalReadLock_SerializesWithReadlineEditor(t *testing.T) {
 	}()
 
 	<-entered
-	// While withTerminalReadLock holds ed.mu, ed.mu.TryLock() must fail.
-	if ed.mu.TryLock() {
-		ed.mu.Unlock()
+	// While withTerminalReadLock holds terminal ownership, a timed-out acquireTerminal
+	// must fail promptly with context.DeadlineExceeded rather than blocking indefinitely.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	start := time.Now()
+	err := ed.acquireTerminal(shortCtx)
+	elapsed := time.Since(start)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
 		close(release)
 		wg.Wait()
-		t.Fatalf("ReadlineEditor.mu was not held during withTerminalReadLock")
+		t.Fatalf("acquireTerminal while held = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		close(release)
+		wg.Wait()
+		t.Fatalf("acquireTerminal blocked too long (%v)", elapsed)
 	}
 	close(release)
 	wg.Wait()
-	if !ed.mu.TryLock() {
-		t.Fatalf("ReadlineEditor.mu still locked after withTerminalReadLock returned")
+	if err := ed.acquireTerminal(context.Background()); err != nil {
+		t.Fatalf("acquireTerminal after release failed: %v", err)
 	}
-	ed.mu.Unlock()
+	ed.releaseTerminal()
+}
+
+// TestSupportsProtectedSecretInput_RejectsReaderEditor verifies Round-2 finding #5 (f788e99e5693):
+// When ReaderEditor is active (e.g. redirected stdout or PlainMode), SupportsProtectedSecretInput
+// returns false and PromptSecret fails closed with ErrSecretInputUnavailable without printing a banner.
+func TestSupportsProtectedSecretInput_RejectsReaderEditor(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	ed := NewReaderEditor(strings.NewReader("secret\n"), &errBuf, false, nil)
+	defer ed.Close()
+	ui := New(Config{
+		Stdin:  strings.NewReader(""),
+		Stdout: &out,
+		Stderr: &errBuf,
+		Editor: ed,
+	})
+	if ui.SupportsProtectedSecretInput() {
+		t.Fatalf("SupportsProtectedSecretInput() = true with ReaderEditor, want false")
+	}
+	_, err := ui.PromptSecret(context.Background(), "doro", 1, "Enter token")
+	if !errors.Is(err, secrets.ErrSecretInputUnavailable) {
+		t.Fatalf("PromptSecret err = %v, want ErrSecretInputUnavailable", err)
+	}
+	if strings.Contains(out.String(), "echo disabled") || strings.Contains(errBuf.String(), "echo disabled") {
+		t.Fatalf("PromptSecret printed banner despite failing closed: out=%q err=%q", out.String(), errBuf.String())
+	}
 }
 
 // TestConfirmationStandaloneEsc_WithFakeStandardChunkTty exercises PromptActionApproval

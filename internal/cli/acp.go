@@ -274,7 +274,9 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 	}
 
 	// 4. Protect explicit --config / DORO_CONFIG path and default cold archive
-	// directory (~/.doro/sessions), and wire resolved API key into SecretValues.
+	// directory (~/.doro/sessions), pin canonical workspace roots when --workdir
+	// is configured (so symlink retargeting before VM rebuild cannot switch projects),
+	// and wire resolved API key into SecretValues.
 	explicitCfgPath := strings.TrimSpace(common.ConfigPath)
 	if explicitCfgPath == "" {
 		explicitCfgPath = strings.TrimSpace(a.getenv(EnvConfigFile))
@@ -282,6 +284,16 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 	defaultArchiveDir, _ := host.DefaultArchiveDir()
 
 	baseGuardrails := clonePathGuardConfig(common.Guardrails)
+
+	unpinnedWD := common.PrimaryWorkDir("") == ""
+	if !unpinnedWD {
+		pinnedDirs := resolveCanonicalWorkDirs(common.EffectiveWorkDirs(effectiveWD))
+		if len(pinnedDirs) > 0 {
+			common.WorkDirs = pinnedDirs
+			common.WorkDir = pinnedDirs[0]
+			effectiveWD = pinnedDirs[0]
+		}
+	}
 
 	workDirs := common.EffectiveWorkDirs(a.workDir())
 	var protectedInternal []string
@@ -308,7 +320,6 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		return nil, nil, 1
 	}
 
-	unpinnedWD := common.PrimaryWorkDir("") == ""
 	dynamicSessionWD := unpinnedWD && (!hostCaps.IsEmpty() || mount != nil)
 	eff := a.assembleEffectiveConfig(ModeACP, common, hostCaps, buildRes.Modules)
 	if !dynamicSessionWD {
@@ -399,6 +410,12 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		} else {
 			if wd == "" {
 				wd = sessCommon.PrimaryWorkDir(effectiveWD)
+			}
+			pinnedDirs := resolveCanonicalWorkDirs(sessCommon.EffectiveWorkDirs(wd))
+			if len(pinnedDirs) > 0 {
+				sessCommon.WorkDirs = pinnedDirs
+				sessCommon.WorkDir = pinnedDirs[0]
+				wd = pinnedDirs[0]
 			}
 		}
 
@@ -548,8 +565,15 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 					if vmWS != nil {
 						// Restore logical session CWD and env additions/deletions from
 						// host.VMSpec while keeping original authorized workspace roots.
+						// Fail explicitly if CWD restoration is rejected so a woken VM
+						// never silently switches to a different workspace/directory.
 						if spec.CWD != "" && filepath.Clean(spec.CWD) != filepath.Clean(vmWS.CWD()) {
-							_, _ = vmWS.CD(buildCtx, spec.CWD)
+							if _, cdErr := vmWS.CD(buildCtx, spec.CWD); cdErr != nil {
+								if spec.VMGeneration > 1 {
+									_ = vmWS.CloseResources()
+								}
+								return mode.Options{}, nil, acpWorkspaceError(cdErr, "cannot restore workspace directory")
+							}
 						}
 						for _, k := range spec.UnsetEnv {
 							vmWS.EnvDelete(k)
@@ -701,6 +725,27 @@ func acpWorkspaceError(err error, fallback string) error {
 		}
 	}
 	return errors.New(fallback)
+}
+
+func resolveCanonicalWorkDirs(dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		resolved := host.ResolveWorkspaceDir(d)
+		if resolved == "" {
+			continue
+		}
+		if !slices.Contains(out, resolved) {
+			out = append(out, resolved)
+		}
+	}
+	return out
 }
 
 func normalizeACPApplyOpts(opts hostcap.ApplyOptions, caps hostcap.HostCaps) hostcap.ApplyOptions {

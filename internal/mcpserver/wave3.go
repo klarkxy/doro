@@ -273,6 +273,7 @@ func redactTurnSummary(in *receipts.TurnSummary, redact func(string) string) *re
 		for i, item := range in.Items {
 			rec := item
 			rec.Target = clean(rec.Target)
+			rec.ErrorCategory = clean(rec.ErrorCategory)
 			rec.ErrorBrief = clean(rec.ErrorBrief)
 			if item.Diff != nil {
 				d := *item.Diff
@@ -283,6 +284,7 @@ func redactTurnSummary(in *receipts.TurnSummary, redact func(string) string) *re
 			if item.Command != nil {
 				c := *item.Command
 				c.Command = clean(c.Command)
+				c.ProcessID = clean(c.ProcessID)
 				if item.Command.ExitCode != nil {
 					ec := *item.Command.ExitCode
 					c.ExitCode = &ec

@@ -392,19 +392,43 @@ func diffTrackKey(ch filediff.FileDiff) string {
 	return ch.Path
 }
 
-func snapshotDiffVersions(ws *hostcap.WindowState) map[string]string {
+type preCallFileSnapshot struct {
+	sig         string
+	existed     bool
+	text        string
+	hasFullText bool
+	binary      bool
+}
+
+func snapshotPreCallDiffs(ws *hostcap.WindowState) map[string]preCallFileSnapshot {
 	if ws == nil || ws.Tracker() == nil {
 		return nil
 	}
-	changes := ws.Tracker().ListChanges()
-	out := make(map[string]string, len(changes))
+	tracker := ws.Tracker()
+	changes := tracker.ListChanges()
+	if len(changes) == 0 {
+		return nil
+	}
+	textProvider, _ := any(tracker).(trackerRedactedTextsProvider)
+	out := make(map[string]preCallFileSnapshot, len(changes))
 	for _, ch := range changes {
-		out[diffTrackKey(ch)] = ch.ChangeType + ":" + ch.NewVersion
+		snap := preCallFileSnapshot{
+			sig:     ch.ChangeType + ":" + ch.NewVersion,
+			existed: ch.ChangeType != "deleted",
+			binary:  ch.Binary,
+		}
+		if !ch.Binary && ch.ID != "" && textProvider != nil {
+			if _, curText, complete := textProvider.RedactedTextsByID(ch.ID, maxACPDiffTextBytes); complete {
+				snap.text = curText
+				snap.hasFullText = true
+			}
+		}
+		out[diffTrackKey(ch)] = snap
 	}
 	return out
 }
 
-func collectTurnDiffs(ws *hostcap.WindowState, before map[string]string) []turnDiffArtifact {
+func collectTurnDiffs(ws *hostcap.WindowState, before map[string]preCallFileSnapshot, redactor *secrets.SecretScrubber) []turnDiffArtifact {
 	if ws == nil || ws.Tracker() == nil {
 		return nil
 	}
@@ -418,8 +442,10 @@ func collectTurnDiffs(ws *hostcap.WindowState, before map[string]string) []turnD
 
 	var out []turnDiffArtifact
 	for _, ch := range changes {
+		key := diffTrackKey(ch)
 		sig := ch.ChangeType + ":" + ch.NewVersion
-		if before != nil && before[diffTrackKey(ch)] == sig {
+		prev, hadPrev := before[key]
+		if hadPrev && prev.sig == sig {
 			continue
 		}
 		art := turnDiffArtifact{diff: ch}
@@ -428,12 +454,64 @@ func collectTurnDiffs(ws *hostcap.WindowState, before map[string]string) []turnD
 				art.absPath = filepath.Clean(absPath)
 			}
 		}
+
+		var afterOldText, afterNewText string
+		var afterHasFull bool
 		if textProvider != nil && ch.ID != "" && !ch.Binary {
-			if oldText, newText, complete := textProvider.RedactedTextsByID(ch.ID, maxACPDiffTextBytes); complete {
-				art.oldText = oldText
-				art.newText = newText
+			afterOldText, afterNewText, afterHasFull = textProvider.RedactedTextsByID(ch.ID, maxACPDiffTextBytes)
+		}
+
+		if !hadPrev {
+			// First mutation of this file in the current task: task baseline == call baseline.
+			if afterHasFull {
+				art.oldText = afterOldText
+				art.newText = afterNewText
 				art.hasFullText = true
 			}
+			out = append(out, art)
+			continue
+		}
+
+		// Consecutive tool call editing an already-tracked file: derive per-call
+		// changeType, before/after text, and line counts from the pre-call snapshot
+		// instead of re-emitting cumulative task-start diffs.
+		callChangeType := "modified"
+		switch {
+		case ch.ChangeType == "deleted":
+			callChangeType = "deleted"
+		case !prev.existed:
+			callChangeType = "created"
+		}
+		art.diff.ChangeType = callChangeType
+
+		if !ch.Binary && !prev.binary && prev.hasFullText && afterHasFull {
+			preText := prev.text
+			if !prev.existed {
+				preText = ""
+			}
+			postText := afterNewText
+			if callChangeType == "deleted" {
+				postText = ""
+			}
+			perCallRes := filediff.ComputeUnifiedDiff(ch.Path, []byte(preText), []byte(postText), filediff.DiffOptions{
+				Redactor: redactor,
+			})
+			art.diff.Additions = perCallRes.Additions
+			art.diff.Deletions = perCallRes.Deletions
+			art.diff.Binary = perCallRes.Binary
+			art.diff.Truncated = perCallRes.Truncated
+			art.diff.Unified = perCallRes.Unified
+			if !perCallRes.Binary {
+				art.oldText = preText
+				art.newText = postText
+				art.hasFullText = true
+			}
+		} else {
+			// Cannot reconstruct exact per-call before/after texts reliably (e.g.,
+			// oversized file, snapshot cap exceeded, binary, or external drift):
+			// never emit cumulative task-start content as a per-call ToolDiffContent.
+			art.hasFullText = false
+			art.cumulativeFallback = true
 		}
 		out = append(out, art)
 	}
@@ -500,7 +578,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	ws := r.windowState()
 	redactor := r.activeRedactor(ws)
-	beforeDiffs := snapshotDiffVersions(ws)
+	beforeDiffs := snapshotPreCallDiffs(ws)
 
 	execCtx := ctx
 	var col *receipts.Collector
@@ -571,7 +649,8 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	if wsAfter == nil {
 		wsAfter = ws
 	}
-	if turnDiffs := collectTurnDiffs(wsAfter, beforeDiffs); len(turnDiffs) > 0 && req.CallID != "" {
+	redactorAfter := r.activeRedactor(wsAfter)
+	if turnDiffs := collectTurnDiffs(wsAfter, beforeDiffs, redactorAfter); len(turnDiffs) > 0 && req.CallID != "" {
 		wsRoot := r.cwd
 		if r.guard != nil && strings.TrimSpace(r.guard.PrimaryRoot()) != "" {
 			wsRoot = r.guard.PrimaryRoot()
@@ -585,7 +664,7 @@ func (r *hostSessionRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 			wsRoot:    wsRoot,
 			activeCWD: activeCWD,
 			guard:     r.guard,
-			redactor:  r.activeRedactor(wsAfter),
+			redactor:  redactorAfter,
 		})
 	}
 	// The manager knows whether the VM was replaced after this turn. Avoid

@@ -344,3 +344,77 @@ await fs.remove("temp.txt");
 		t.Fatalf("expected create+remove stats (deleted +0/-0), got %+v", f2)
 	}
 }
+
+// TestMCPServer_CustomRedactScrubsProcessIDAndErrorCategory verifies Round-2 finding #4 (06c865f33645):
+// When an MCP server is configured with ONLY a custom Config.Redact function (no env scrubber),
+// failed exec.stop / exec.restart receipts must scrub CommandMeta.ProcessID and ErrorCategory.
+func TestMCPServer_CustomRedactScrubsProcessIDAndErrorCategory(t *testing.T) {
+	wsDir := t.TempDir()
+	const token = "private-token-123"
+	customRedact := func(s string) string {
+		return strings.ReplaceAll(s, token, "***")
+	}
+
+	buildRes, err := hostcap.Build(context.Background(), hostcap.HostCaps{Exec: true}, hostcap.ApplyOptions{
+		TrustMode:      true,
+		WorkDir:        wsDir,
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer buildRes.Close()
+
+	srv, err := New(Config{
+		TrustMode:      true,
+		Modules:        buildRes.Registry,
+		HostCaps:       hostcap.HostCaps{Exec: true},
+		WorkDirs:       []string{wsDir},
+		ConfineWorkDir: true,
+		DisableReaper:  true,
+		Redact:         customRedact,
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+	defer srv.Close()
+
+	_, out, err := srv.handleRunCode(context.Background(), nil, RunCodeInput{
+		Session: "redact-procid",
+		Code:    `await exec.stop("private-token-123")`,
+	})
+	if err != nil {
+		t.Fatalf("handleRunCode error: %v", err)
+	}
+	if out.Receipts == nil || len(out.Receipts.Items) == 0 {
+		t.Fatalf("expected failed exec.stop receipt, got %+v", out.Receipts)
+	}
+	item := out.Receipts.Items[0]
+	if strings.Contains(item.Target, token) {
+		t.Fatalf("receipt Target leaked secret token: %q", item.Target)
+	}
+	if item.Command == nil || strings.Contains(item.Command.ProcessID, token) || !strings.Contains(item.Command.ProcessID, "***") {
+		t.Fatalf("receipt Command.ProcessID leaked secret or was not redacted: %+v", item.Command)
+	}
+
+	// Unit-level check for ErrorCategory redaction as well.
+	redacted := redactTurnSummary(&receipts.TurnSummary{
+		Total:  1,
+		Failed: 1,
+		Items: []receipts.Receipt{{
+			Kind:          receipts.KindExecStop,
+			Status:        receipts.StatusFailed,
+			Target:        token,
+			ErrorCategory: "err_" + token,
+			ErrorBrief:    "failed " + token,
+			Command:       &receipts.CommandMeta{Command: "stop " + token, ProcessID: token},
+		}},
+	}, customRedact)
+	got := redacted.Items[0]
+	if strings.Contains(got.ErrorCategory, token) || !strings.Contains(got.ErrorCategory, "***") {
+		t.Fatalf("ErrorCategory not redacted: %q", got.ErrorCategory)
+	}
+	if strings.Contains(got.Command.ProcessID, token) || !strings.Contains(got.Command.ProcessID, "***") {
+		t.Fatalf("ProcessID not redacted: %q", got.Command.ProcessID)
+	}
+}

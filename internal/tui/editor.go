@@ -57,6 +57,7 @@ var readlineHighlightMu sync.Mutex
 // optional live JS syntax highlighting.
 type ReadlineEditor struct {
 	mu        sync.Mutex
+	readSem   chan struct{} // 1-buffered semaphore for context-cancelable terminal read ownership
 	editor    *readline.Editor
 	history   *simplehistory.Container
 	aiHistory *simplehistory.Container
@@ -120,10 +121,41 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		ed.DefaultColor = ""
 	}
 	return &ReadlineEditor{
+		readSem:   make(chan struct{}, 1),
 		editor:    ed,
 		history:   hist,
 		aiHistory: simplehistory.New(),
 		colored:   cfg.Color,
+	}
+}
+
+func (e *ReadlineEditor) acquireTerminal(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.readSem == nil {
+		e.mu.Lock()
+		if e.readSem == nil {
+			e.readSem = make(chan struct{}, 1)
+		}
+		e.mu.Unlock()
+	}
+	select {
+	case e.readSem <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case e.readSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *ReadlineEditor) releaseTerminal() {
+	if e != nil && e.readSem != nil {
+		<-e.readSem
 	}
 }
 
@@ -133,9 +165,11 @@ func (e *ReadlineEditor) ReadLine(ctx context.Context, prompt string) (string, e
 }
 
 func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode inputMode, first bool) (string, error) {
-	if err := ctx.Err(); err != nil {
+	if err := e.acquireTerminal(ctx); err != nil {
 		return "", err
 	}
+	defer e.releaseTerminal()
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 

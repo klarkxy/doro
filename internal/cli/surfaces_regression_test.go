@@ -398,3 +398,134 @@ func TestACPSession_PreservesCWDAndEnvAcrossArchiveWake(t *testing.T) {
 		})
 	}
 }
+
+// TestACPSession_PinnedSymlinkWorkdirSurvivesRetargetAcrossArchiveWake verifies Round-2
+// finding #3 (00621706b52c): When --workdir points to a symlink `current -> A`,
+// retargeting `current -> B` before archive/wake must NOT switch the woken VM to B.
+func TestACPSession_PinnedSymlinkWorkdirSurvivesRetargetAcrossArchiveWake(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "A")
+	dirB := filepath.Join(base, "B")
+	for _, d := range []struct {
+		path string
+		tag  string
+	}{
+		{dirA, "from-A"},
+		{dirB, "from-B"},
+	} {
+		if err := os.MkdirAll(d.path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d.path, "tag.txt"), []byte(d.tag), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(base, "current")
+	if err := os.Symlink(dirA, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	var (
+		resMu       sync.Mutex
+		toolResults []string
+	)
+	makeToolTurn := func(callID, code string) func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
+		return func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			rawArgs, _ := json.Marshal(map[string]any{"code": code})
+			tc := llm.ToolCall{ID: callID, Name: agent.DefaultToolName, Arguments: rawArgs}
+			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
+			return llm.Response{ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
+		}
+	}
+	captureResultTurn := func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if tr := req.Messages[i].ToolResult(); tr != nil {
+				resMu.Lock()
+				toolResults = append(toolResults, tr.Content)
+				resMu.Unlock()
+				break
+			}
+		}
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "done"})
+		_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+		return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
+	}
+	readTag := `(await fs.read("tag.txt")).content`
+	mockClient := llm.NewMockClient(
+		makeToolTurn("tc_1", readTag),
+		captureResultTurn,
+		makeToolTurn("tc_2", readTag),
+		captureResultTurn,
+		makeToolTurn("tc_3", readTag),
+		captureResultTurn,
+	)
+
+	app, _, stderr := newTestApp("", emptyEnv)
+	app.WorkDir = base
+	app.LLMClient = mockClient
+	srv, cleanup, code := app.buildACPServer(context.Background(), []string{
+		"--workdir", link,
+		"--confine-workdir",
+		"--trust-mode",
+		"--cap", "fs",
+	})
+	if code != 0 || srv == nil {
+		t.Fatalf("buildACPServer code=%d stderr=%s", code, stderr.String())
+	}
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sessResp, err := srv.NewSession(ctx, acpsdk.NewSessionRequest{
+		Cwd:        link,
+		McpServers: []acpsdk.McpServer{},
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if _, err := srv.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sessResp.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("read before retarget")},
+	}); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+
+	// Retarget the symlink `current` from A to B BEFORE archive and wake!
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dirB, link); err != nil {
+		t.Fatal(err)
+	}
+
+	key := host.SessionKey{Namespace: "acp", Name: string(sessResp.SessionId)}
+	if _, err := srv.HostManager().Archive(ctx, key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	// Turn 2 hits WakeTwoBeat; Turn 3 reads tag.txt in woken VMGeneration=2.
+	if _, err := srv.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sessResp.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("wake")},
+	}); err != nil {
+		t.Fatalf("Prompt 2: %v", err)
+	}
+	if _, err := srv.Prompt(ctx, acpsdk.PromptRequest{
+		SessionId: sessResp.SessionId,
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("read after wake")},
+	}); err != nil {
+		t.Fatalf("Prompt 3: %v", err)
+	}
+
+	resMu.Lock()
+	results := append([]string(nil), toolResults...)
+	resMu.Unlock()
+	joined := strings.Join(results, "\n")
+	if strings.Contains(joined, "from-B") {
+		t.Fatalf("woken ACP VM switched to retargeted symlink B! toolResults:\n%s", joined)
+	}
+	if strings.Count(joined, "from-A") < 2 {
+		t.Fatalf("expected both pre-archive and post-wake reads from pinned A, got:\n%s", joined)
+	}
+}

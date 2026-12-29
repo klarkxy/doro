@@ -168,16 +168,23 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		return nil, err
 	}
 
+	ok := false
 	vm := &mcpSessionVM{
-		inner:   host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay)),
+		inner:   host.NewModeVM(sess),
 		cleanup: cfg.Cleanup,
 	}
+	defer func() {
+		if !ok {
+			_ = vm.Close()
+		}
+	}()
 
+	vm.inner = host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay))
 	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
 	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
-		_ = vm.Close()
 		return nil, err
 	}
+	ok = true
 	return vm, nil
 }
 

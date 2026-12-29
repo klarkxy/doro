@@ -65,4 +65,19 @@ func TestDoctorScopePermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDoctorStorage(t, root, 1)
+
+	// Unreadable archive .json file inside a writable scope dir must fail storage
+	// without leaking the file path (#407-T10).
+	if err := os.Chmod(scope, 0700); err != nil {
+		t.Fatal(err)
+	}
+	archiveFile := filepath.Join(scope, "main.json")
+	if err := os.WriteFile(archiveFile, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(archiveFile, 0000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(archiveFile, 0600)
+	checkDoctorStorage(t, root, 1)
 }

@@ -180,7 +180,9 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		}
 		applyMCPConfigFile(cfg, &common, &pool, visited)
 	}
+	mcpConfigOK := true
 	if problem := a.doctorMCPSettings(common, pool); problem != "" {
+		mcpConfigOK = false
 		r.fail("mcp config", problem)
 	} else {
 		r.pass("mcp config", "Local settings parsed.")
@@ -194,8 +196,12 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		common.finalizeHostCaps(ModeMCP)
 		dirs := common.EffectiveWorkDirs(a.workDir())
 		r.workdirs("mcp workdir", dirs)
-		scope, archiveDir, protectedCommon := a.resolveMCPArchiveScope(common, pool)
-		r.storage(pool, archiveDir, scope)
+		scope, archiveDir, protectedCommon, scopeErr := a.resolveMCPArchiveScope(common, pool)
+		if !mcpConfigOK || scopeErr != nil {
+			r.skip("storage", "Fix MCP configuration to resolve the session archive scope.")
+		} else {
+			r.storage(pool, archiveDir, scope)
+		}
 		r.capabilities(a.readDoctorCapabilities(protectedCommon))
 	}
 	if CheckTrustMode(ModeMCP, common.TrustMode, hostcap.None()) != nil {

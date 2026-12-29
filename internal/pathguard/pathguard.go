@@ -1,6 +1,7 @@
 package pathguard
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -154,6 +155,7 @@ type PathGuardConfig struct {
 type PathGuard struct {
 	roots          []string // canonical workspace roots (roots[0] is primary)
 	normRoots      []string // normalizeForMatch(r) for each root
+	nestedViews    []*PathGuard
 	confineWorkDir bool
 
 	homeDir           string
@@ -200,7 +202,46 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 	if err != nil {
 		return nil, err
 	}
-	return newPathGuard(roots, confineWorkDir, cfg), nil
+	g := newPathGuard(roots, confineWorkDir, cfg)
+	g.initNestedViews()
+	return g, nil
+}
+
+// initNestedViews makes relative guardrail evaluation independent of workspace
+// root ordering when one workspace root is nested inside another. Like
+// ModuleReadGuard, it starts with a canonical outer-first root order and adds a
+// view putting each nested root first so relative protected/allowed rules are
+// evaluated for every containing workspace root without weakening protection.
+func (g *PathGuard) initNestedViews() {
+	if len(g.normRoots) <= 1 {
+		return
+	}
+	ordered := slices.Clone(g.normRoots)
+	slices.SortFunc(ordered, func(a, b string) int {
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	g.normRoots = ordered
+	if len(g.allowed) == 0 && len(g.protectedRead) == 0 && len(g.protectedWrite) == 0 {
+		return
+	}
+	for i, root := range ordered {
+		for _, parent := range ordered[:i] {
+			if _, nested := relativeToPreNorm(parent, root); nested {
+				view := *g // share immutable compiled rules
+				view.nestedViews = nil
+				viewNormRoots := make([]string, 0, len(ordered))
+				viewNormRoots = append(viewNormRoots, root)
+				viewNormRoots = append(viewNormRoots, ordered[:i]...)
+				viewNormRoots = append(viewNormRoots, ordered[i+1:]...)
+				view.normRoots = viewNormRoots
+				g.nestedViews = append(g.nestedViews, &view)
+				break
+			}
+		}
+	}
 }
 
 // newPathGuard compiles rules for already canonicalized roots.
@@ -642,6 +683,18 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 	if op == PathOpStat {
 		return nil
 	}
+	if err := g.checkOperationWithHopsSingle(op, rawPath, absPath, displayPath, hopPaths); err != nil {
+		return err
+	}
+	for _, view := range g.nestedViews {
+		if err := view.checkOperationWithHopsSingle(op, rawPath, absPath, displayPath, hopPaths); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *PathGuard) checkOperationWithHopsSingle(op PathOp, rawPath, absPath, displayPath string, hopPaths []string) error {
 	label := displayPath
 	if label == "" {
 		label = rawPath

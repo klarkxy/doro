@@ -255,12 +255,77 @@ type RunCodeOutput struct {
 	BackgroundSourceWarningsDropped int                            `json:"background_source_warnings_dropped,omitempty"`
 }
 
-// ResolveArchiveScope derives the canonical logical + physical archive scope for cfg
-// using the unified host.DeriveArchiveScope rule.
-func (cfg Config) ResolveArchiveScope() host.ArchiveScope {
-	if cfg.ArchiveBoundary != nil {
-		return host.DeriveArchiveScope(cfg.Namespace, *cfg.ArchiveBoundary)
+func extractHostCapBoundary(reg mode.ModuleRegistry) (hostcap.BoundaryMetadata, bool) {
+	cur := reg
+	for range 16 {
+		if cur == nil {
+			return hostcap.BoundaryMetadata{}, false
+		}
+		if provider, ok := cur.(interface {
+			HostCapBoundary() hostcap.BoundaryMetadata
+		}); ok {
+			return provider.HostCapBoundary(), true
+		}
+		unwrapper, ok := cur.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
+		if !ok {
+			return hostcap.BoundaryMetadata{}, false
+		}
+		next := unwrapper.UnwrapModuleSources()
+		if next == nil || next == cur {
+			return hostcap.BoundaryMetadata{}, false
+		}
+		cur = next
 	}
+	return hostcap.BoundaryMetadata{}, false
+}
+
+func mergeHostCaps(a, b hostcap.HostCaps) hostcap.HostCaps {
+	a = a.Normalize()
+	b = b.Normalize()
+	fsAccess := a.FS
+	if b.FS > fsAccess {
+		fsAccess = b.FS
+	}
+	return hostcap.HostCaps{
+		FS:   fsAccess,
+		Exec: a.Exec || b.Exec,
+		Env:  a.Env || b.Env,
+	}.Normalize()
+}
+
+func mergePathGuardConfigs(a, b pathguard.PathGuardConfig) pathguard.PathGuardConfig {
+	out := pathguard.PathGuardConfig{
+		ProtectedPaths:      append(slices.Clone(a.ProtectedPaths), b.ProtectedPaths...),
+		ProtectedWritePaths: append(slices.Clone(a.ProtectedWritePaths), b.ProtectedWritePaths...),
+		AllowedPaths:        append(slices.Clone(a.AllowedPaths), b.AllowedPaths...),
+		HomeDir:             a.HomeDir,
+		UserConfigDir:       a.UserConfigDir,
+	}
+	if out.HomeDir == "" {
+		out.HomeDir = b.HomeDir
+	}
+	if out.UserConfigDir == "" {
+		out.UserConfigDir = b.UserConfigDir
+	}
+	return out
+}
+
+func (cfg Config) effectiveBoundaryAndGuardrails() (host.ArchiveBoundary, pathguard.PathGuardConfig) {
+	meta, hasMeta := extractHostCapBoundary(cfg.Modules)
+
+	caps := cfg.HostCaps.Normalize()
+	workDirs := slices.Clone(cfg.WorkDirs)
+	confine := cfg.ConfineWorkDir
+	guardrails := cfg.Guardrails
+	if hasMeta {
+		caps = mergeHostCaps(caps, meta.Caps)
+		if len(workDirs) == 0 && len(meta.WorkDirs) > 0 {
+			workDirs = slices.Clone(meta.WorkDirs)
+		}
+		confine = confine || meta.ConfineWorkDir
+		guardrails = mergePathGuardConfigs(guardrails, meta.Guardrails)
+	}
+
 	servers := slices.Clone(cfg.MCPServerIdentities)
 	if len(servers) == 0 && len(cfg.MCPServerNames) > 0 {
 		servers = make([]host.MCPServerIdentity, 0, len(cfg.MCPServerNames))
@@ -270,15 +335,87 @@ func (cfg Config) ResolveArchiveScope() host.ArchiveScope {
 			}
 		}
 	}
+
+	var customModules []string
+	if cfg.ModuleFactory != nil {
+		customModules = append(customModules, "custom:module-factory")
+	}
+	if cfg.Modules != nil {
+		accountedNative := make(map[string]struct{}, 8)
+		if caps.HasFS() {
+			accountedNative["fs"] = struct{}{}
+		}
+		if caps.HasWorkspace() {
+			accountedNative["workspace"] = struct{}{}
+		}
+		if caps.Exec {
+			accountedNative["exec"] = struct{}{}
+		}
+		if len(servers) > 0 {
+			accountedNative["mcp"] = struct{}{}
+			for _, srv := range servers {
+				if name := strings.TrimSpace(srv.Name); name != "" {
+					accountedNative["mcp/"+name] = struct{}{}
+				}
+			}
+		}
+
+		accountedPkg := make(map[string]struct{}, 4)
+		if caps.Exec {
+			accountedPkg["$"] = struct{}{}
+		}
+		if caps.HasProcess(hasMeta && meta.RunMode) {
+			accountedPkg["process"] = struct{}{}
+		}
+		if strings.TrimSpace(cfg.ModulesDir) != "" {
+			if sr, ok := cfg.Modules.(interface{ ListSourcePackages() []string }); ok {
+				for _, name := range sr.ListSourcePackages() {
+					accountedPkg[name] = struct{}{}
+				}
+			}
+		} else if cfg.HasLocalModules || (hasMeta && meta.HasSourceLoader) {
+			customModules = append(customModules, "custom:local-modules")
+		}
+
+		for _, name := range cfg.Modules.ListNative() {
+			if _, ok := accountedNative[name]; !ok {
+				customModules = append(customModules, "native:"+name)
+			}
+		}
+		for _, info := range mode.ModuleCandidates(cfg.Modules) {
+			if info.Kind != "package" {
+				continue
+			}
+			if _, ok := accountedPkg[info.Name]; !ok {
+				customModules = append(customModules, "package:"+info.Name)
+			}
+		}
+
+		if len(customModules) == 0 && !hasMeta && strings.TrimSpace(cfg.ModulesDir) == "" {
+			customModules = append(customModules, "custom:modules-registry")
+		}
+	}
+
 	boundary := host.ArchiveBoundary{
 		Version:        host.ArchiveBoundaryVersion,
-		WorkDirs:       cfg.WorkDirs,
-		HostCaps:       cfg.HostCaps,
-		ConfineWorkDir: cfg.ConfineWorkDir,
-		Guardrails:     host.GuardrailBoundaryFromConfig(cfg.Guardrails),
+		WorkDirs:       workDirs,
+		HostCaps:       caps,
+		ConfineWorkDir: confine,
+		Guardrails:     host.GuardrailBoundaryFromConfig(guardrails),
 		ModulesDir:     cfg.ModulesDir,
 		MCPServers:     servers,
+		CustomModules:  customModules,
 	}
+	return boundary, guardrails
+}
+
+// ResolveArchiveScope derives the canonical logical + physical archive scope for cfg
+// using the unified host.DeriveArchiveScope rule.
+func (cfg Config) ResolveArchiveScope() host.ArchiveScope {
+	if cfg.ArchiveBoundary != nil {
+		return host.DeriveArchiveScope(cfg.Namespace, *cfg.ArchiveBoundary)
+	}
+	boundary, _ := cfg.effectiveBoundaryAndGuardrails()
 	return host.DeriveArchiveScope(cfg.Namespace, boundary)
 }
 
@@ -408,20 +545,26 @@ func New(cfg Config) (server *Server, err error) {
 
 	scope := cfg.ResolveArchiveScope()
 	ns := scope.PhysicalNamespace
+	_, effGuardrails := cfg.effectiveBoundaryAndGuardrails()
 
+	effWorkDirs := cfg.WorkDirs
+	if len(effWorkDirs) == 0 && len(scope.Boundary.WorkDirs) > 0 {
+		effWorkDirs = scope.Boundary.WorkDirs
+	}
 	defaultCWD := ""
-	if len(cfg.WorkDirs) > 0 {
-		defaultCWD = host.ResolveWorkspaceDir(strings.TrimSpace(cfg.WorkDirs[0]))
+	if len(effWorkDirs) > 0 && strings.TrimSpace(effWorkDirs[0]) != "" {
+		defaultCWD = host.ResolveWorkspaceDir(effWorkDirs[0])
 	}
 
-	caps := cfg.HostCaps.Normalize()
+	caps := scope.Boundary.HostCaps.Normalize()
+	effConfine := scope.Boundary.ConfineWorkDir
 	restorePolicy := &host.RestorePolicy{
 		ExpectedNamespace: ns,
 		FallbackCWD:       defaultCWD,
 		DiscardEnv:        !caps.Env,
 	}
-	if len(cfg.WorkDirs) > 0 || caps.HasFS() || caps.HasWorkspace() || cfg.ConfineWorkDir {
-		pg, err := pathguard.NewPathGuard(cfg.WorkDirs, cfg.ConfineWorkDir, cfg.Guardrails)
+	if len(effWorkDirs) > 0 || caps.HasFS() || caps.HasWorkspace() || effConfine {
+		pg, err := pathguard.NewPathGuard(effWorkDirs, effConfine, effGuardrails)
 		if err != nil {
 			return nil, err
 		}
@@ -1026,7 +1169,10 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 			return host.SessionKey{}, err
 		}
 		if found {
-			return key, nil
+			key = key.Normalize()
+			if key.Namespace == s.namespace && key.Validate() == nil {
+				return key, nil
+			}
 		}
 	} else if lister, ok := s.archiveStore.(interface {
 		List(ctx context.Context, namespace string) ([]host.PersistedSession, error)
@@ -1037,7 +1183,10 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 		if archived, err := lister.List(ctx, s.namespace); err == nil {
 			for _, ps := range archived {
 				if ps.SessionID == rawSession {
-					return ps.Key.Normalize(), nil
+					key := ps.Key.Normalize()
+					if key.Namespace == s.namespace && key.Validate() == nil {
+						return key, nil
+					}
 				}
 			}
 		}

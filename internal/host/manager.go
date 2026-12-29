@@ -678,7 +678,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			submitErr = errors.Join(submitErr, actErr)
 		}
 	case postTurnReset:
-		resetSnap, actErr := m.completeReset(ctx, s, actOldVM, nil, true)
+		resetSnap, actErr := m.completeReset(ctx, s, actOldVM, nil, true, false)
 		if resetSnap.State == StateHot {
 			finalState = resetSnap.State
 			finalVMGen = resetSnap.VMGeneration
@@ -921,11 +921,12 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 
 	for {
 		var (
-			waitCh chan struct{}
-			s      *logicalSession
-			oldVM  *managedVM
-			victim *archiveWork
-			retErr error
+			waitCh       chan struct{}
+			s            *logicalSession
+			oldVM        *managedVM
+			victim       *archiveWork
+			fromArchived bool
+			retErr       error
 		)
 		m.withLock(func() {
 			if m.closed {
@@ -950,6 +951,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			if s.state == StateHot {
 				oldVM = s.vm
 			} else {
+				fromArchived = true
 				var poolWait chan struct{}
 				var poolErr error
 				victim, poolWait, poolErr = m.ensureHotSlotForLocked(s, m.now())
@@ -980,7 +982,7 @@ func (m *Manager) Reset(ctx context.Context, key SessionKey) (SessionSnapshot, e
 			}
 		}
 
-		return m.completeReset(ctx, s, oldVM, victim, false)
+		return m.completeReset(ctx, s, oldVM, victim, false, fromArchived)
 	}
 }
 
@@ -1936,9 +1938,9 @@ func (m *Manager) loadPlaceholderFromStore(ctx context.Context, key SessionKey, 
 	return persisted, nil
 }
 
-func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
+func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string, err error) {
 	if m.restorePolicy == nil {
-		return false, ""
+		return false, "", nil
 	}
 	if m.restorePolicy.DiscardEnv && (len(spec.Env) > 0 || len(spec.UnsetEnv) > 0) {
 		spec.Env = nil
@@ -1947,14 +1949,31 @@ func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
 	}
 	pg := m.restorePolicy.PathGuard
 	if pg == nil {
-		return mutated, ""
+		return mutated, "", nil
 	}
-	fallback := strings.TrimSpace(m.restorePolicy.FallbackCWD)
-	if fallback == "" {
-		fallback = pg.PrimaryRoot()
+	fallbackRaw := m.restorePolicy.FallbackCWD
+	if strings.TrimSpace(fallbackRaw) == "" {
+		fallbackRaw = pg.PrimaryRoot()
 	}
-	if fallback == "" {
-		fallback = m.defaultCWD
+	if strings.TrimSpace(fallbackRaw) == "" {
+		fallbackRaw = m.defaultCWD
+	}
+
+	var (
+		fallbackChecked  bool
+		fallbackResolved string
+		fallbackReason   string
+		fallbackOK       bool
+	)
+	resolveFallback := func() (string, error) {
+		if !fallbackChecked {
+			fallbackChecked = true
+			fallbackResolved, fallbackReason, fallbackOK = validateRestoredDirectory(pg, fallbackRaw)
+		}
+		if !fallbackOK {
+			return "", fmt.Errorf("host: fallback working directory is no longer valid (%s)", fallbackReason)
+		}
+		return fallbackResolved, nil
 	}
 
 	var notices []string
@@ -1962,14 +1981,22 @@ func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
 	origInitial := spec.InitialCWD
 
 	if strings.TrimSpace(spec.CWD) == "" {
-		if fallback != "" && spec.CWD != fallback {
-			spec.CWD = fallback
+		fb, fbErr := resolveFallback()
+		if fbErr != nil {
+			return mutated, "", fbErr
+		}
+		if spec.CWD != fb {
+			spec.CWD = fb
 			mutated = true
 		}
 	} else {
 		resolved, reason, ok := validateRestoredDirectory(pg, spec.CWD)
 		if !ok {
-			spec.CWD = fallback
+			fb, fbErr := resolveFallback()
+			if fbErr != nil {
+				return mutated, "", fbErr
+			}
+			spec.CWD = fb
 			mutated = true
 			notices = append(notices, fmt.Sprintf("Archived working directory is no longer valid (%s); fell back to the current primary workspace.", reason))
 		} else if resolved != spec.CWD {
@@ -1979,8 +2006,12 @@ func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
 	}
 
 	if strings.TrimSpace(spec.InitialCWD) == "" {
-		if fallback != "" && spec.InitialCWD != fallback {
-			spec.InitialCWD = fallback
+		fb, fbErr := resolveFallback()
+		if fbErr != nil {
+			return mutated, "", fbErr
+		}
+		if spec.InitialCWD != fb {
+			spec.InitialCWD = fb
 			mutated = true
 		}
 	} else if origInitial == origCWD {
@@ -1991,7 +2022,11 @@ func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
 	} else {
 		resolved, reason, ok := validateRestoredDirectory(pg, spec.InitialCWD)
 		if !ok {
-			spec.InitialCWD = fallback
+			fb, fbErr := resolveFallback()
+			if fbErr != nil {
+				return mutated, "", fbErr
+			}
+			spec.InitialCWD = fb
 			mutated = true
 			if len(notices) == 0 {
 				notices = append(notices, fmt.Sprintf("Archived initial working directory is no longer valid (%s); fell back to the current primary workspace.", reason))
@@ -2002,7 +2037,7 @@ func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string) {
 		}
 	}
 
-	return mutated, strings.Join(notices, " ")
+	return mutated, strings.Join(notices, " "), nil
 }
 
 func (m *Manager) attachFreshVM(
@@ -2046,7 +2081,11 @@ func (m *Manager) attachFreshVM(
 		restoreNotice string
 	)
 	if isWoke && m.restorePolicy != nil {
-		specMutated, restoreNotice = m.sanitizeWakeSpec(&spec)
+		var sanitizeErr error
+		specMutated, restoreNotice, sanitizeErr = m.sanitizeWakeSpec(&spec)
+		if sanitizeErr != nil {
+			return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, sanitizeErr)
+		}
 	}
 
 	var createErr error
@@ -2219,7 +2258,7 @@ func (m *Manager) schedulePostTurnAction(key SessionKey, action postTurnAction) 
 // completeReset is shared by Reset and an in-turn session.reset(). The old
 // generation owns its slot and stays visible until it has stopped. Only then
 // may the replacement factory bind a new window.
-func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *managedVM, victim *archiveWork, scheduled bool) (snap SessionSnapshot, err error) {
+func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *managedVM, victim *archiveWork, scheduled, fromArchived bool) (snap SessionSnapshot, err error) {
 	var newVM *managedVM
 	published := false
 	defer func() {
@@ -2271,6 +2310,16 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 	if scheduled {
 		action = "scheduled reset"
 	}
+
+	var specMutated bool
+	if fromArchived && m.restorePolicy != nil {
+		var sanitizeErr error
+		specMutated, _, sanitizeErr = m.sanitizeWakeSpec(&spec)
+		if sanitizeErr != nil {
+			return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s working directory for session %q: %w", action, s.key, sanitizeErr))
+		}
+	}
+
 	newVM, err = m.createManagedVM(ctx, spec)
 	if err != nil {
 		return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s VM for session %q: %w", action, s.key, err))
@@ -2295,6 +2344,14 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		if s.closing || s.state == StateClosed {
 			err = ErrSessionClosed
 			return
+		}
+		if specMutated {
+			s.initialCWD = strings.Clone(spec.InitialCWD)
+			s.cwd = strings.Clone(spec.CWD)
+			if m.restorePolicy != nil && m.restorePolicy.DiscardEnv {
+				s.env = nil
+				s.unsetEnv = nil
+			}
 		}
 		s.publishVMLocked(newVM)
 		s.lastArchive = nil

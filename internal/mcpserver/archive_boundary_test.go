@@ -16,6 +16,7 @@ import (
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -544,4 +545,248 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 			t.Fatalf("downstream MCP server was re-initialized across LRU eviction/wake: before=%d after=%d", initialInits, gotInits)
 		}
 	})
+}
+
+type opaqueCustomRegistry struct{}
+
+func (opaqueCustomRegistry) LookupNative(string) (*mode.NativeModule, bool) { return nil, false }
+func (opaqueCustomRegistry) LoadSource(string) ([]byte, error)              { return nil, mode.ErrModuleNotFound }
+func (opaqueCustomRegistry) ListNative() []string                           { return nil }
+
+func TestMCPArchiveBoundary_EmbeddedModulesAndFactoryDoNotCollideWithZeroModuleServer(t *testing.T) {
+	ws := t.TempDir()
+	archiveDir := t.TempDir()
+
+	// 1. Embedder using hostcap.Build (like buildCodingServer) without duplicating
+	//    HostCaps/ConfineWorkDir/ArchiveBoundary onto Config must stay isolated from
+	//    both zero-module and narrower-cap servers while remaining deterministic across restarts.
+	newBuildCoding := func(t *testing.T) windowClient {
+		t.Helper()
+		res, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{
+			WorkDirs:       []string{ws},
+			ConfineWorkDir: true,
+			TrustMode:      true,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = res.Close() })
+		srv, err := New(Config{
+			TrustMode:        true,
+			Modules:          res.Registry,
+			BootstrapScripts: res.BootstrapScripts,
+			WorkDirs:         []string{ws},
+			ArchiveDir:       archiveDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs, _, cleanup := connectTestClient(t, srv)
+		return windowClient{srv: srv, cs: cs, close: cleanup}
+	}
+
+	cCoding1 := newBuildCoding(t)
+	seed := cCoding1.run(t, "shared", `const secret = "coding-only"; secret`)
+	cCoding1.close()
+
+	cZero := openBoundaryClient(t, Config{
+		WorkDirs:   []string{ws},
+		ArchiveDir: archiveDir,
+	})
+	if cZero.srv.Namespace() == cCoding1.srv.Namespace() {
+		t.Fatalf("embedded hostcap.Build server collided with zero-module server: %q", cZero.srv.Namespace())
+	}
+	zeroOut := cZero.run(t, "shared", `[typeof secret, (await session.history()).length].join("|")`)
+	if zeroOut.Status != "completed" || zeroOut.Result != "undefined|0" {
+		t.Fatalf("zero-module server unexpectedly loaded embedded coding archive: %+v", zeroOut)
+	}
+	cZero.close()
+
+	// Restarting embedded hostcap.Build server deterministically recovers its own archive.
+	cCoding2 := newBuildCoding(t)
+	if cCoding2.srv.Namespace() != cCoding1.srv.Namespace() {
+		t.Fatalf("embedded hostcap.Build namespace changed across restart: %q vs %q", cCoding2.srv.Namespace(), cCoding1.srv.Namespace())
+	}
+	wake := cCoding2.run(t, "shared", `1`)
+	if wake.Status != "session_archived" || wake.SessionID != seed.SessionID {
+		t.Fatalf("embedded hostcap.Build restart failed to wake its own archive: %+v", wake)
+	}
+	cCoding2.close()
+
+	// Narrower hostcap.Build(ReadOnly) without Config.HostCaps also gets its own distinct scope.
+	roRes, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDirs:       []string{ws},
+		ConfineWorkDir: true,
+		TrustMode:      true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roRes.Close()
+	roScope := (Config{Modules: roRes.Registry, WorkDirs: []string{ws}}).ResolveArchiveScope()
+	if roScope.PhysicalNamespace == cCoding1.srv.Namespace() || roScope.PhysicalNamespace == cZero.srv.Namespace() {
+		t.Fatalf("embedded ReadOnly registry collided with coding or zero scope: ro=%q coding=%q zero=%q",
+			roScope.PhysicalNamespace, cCoding1.srv.Namespace(), cZero.srv.Namespace())
+	}
+
+	// 2. Custom StaticRegistry modules and opaque registries must not collide with zero-module or each other.
+	regBilling := mode.NewStaticRegistry(nil)
+	if err := regBilling.RegisterNative("billing", map[string]any{"ok": true}); err != nil {
+		t.Fatal(err)
+	}
+	regAnalytics := mode.NewStaticRegistry(nil)
+	if err := regAnalytics.RegisterNative("analytics", map[string]any{"ok": true}); err != nil {
+		t.Fatal(err)
+	}
+	zeroScope := (Config{WorkDirs: []string{ws}}).ResolveArchiveScope()
+	billingScope := (Config{Modules: regBilling, WorkDirs: []string{ws}}).ResolveArchiveScope()
+	analyticsScope := (Config{Modules: regAnalytics, WorkDirs: []string{ws}}).ResolveArchiveScope()
+	opaqueScope := (Config{Modules: opaqueCustomRegistry{}, WorkDirs: []string{ws}}).ResolveArchiveScope()
+	factoryScope := (Config{
+		WorkDirs: []string{ws},
+		ModuleFactory: func(context.Context, host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			return regBilling, nil, nil
+		},
+	}).ResolveArchiveScope()
+
+	seen := map[string]string{
+		zeroScope.PhysicalNamespace:      "zero",
+		billingScope.PhysicalNamespace:   "billing",
+		analyticsScope.PhysicalNamespace: "analytics",
+		opaqueScope.PhysicalNamespace:    "opaque",
+		factoryScope.PhysicalNamespace:   "factory",
+	}
+	if len(seen) != 5 {
+		t.Fatalf("expected 5 distinct physical namespaces for zero/billing/analytics/opaque/factory, got %d: zero=%q billing=%q analytics=%q opaque=%q factory=%q",
+			len(seen), zeroScope.PhysicalNamespace, billingScope.PhysicalNamespace, analyticsScope.PhysicalNamespace, opaqueScope.PhysicalNamespace, factoryScope.PhysicalNamespace)
+	}
+}
+
+type foreignLookupArchiveStore struct {
+	foreignKey host.SessionKey
+	foreignID  string
+	deletes    []host.SessionKey
+}
+
+func (s *foreignLookupArchiveStore) Save(_ context.Context, snap host.PersistedSession, _ host.VM) (*host.ArchiveRecord, error) {
+	rec := snap.Archive
+	return &rec, nil
+}
+func (s *foreignLookupArchiveStore) Load(_ context.Context, _ host.SessionKey) (*host.PersistedSession, error) {
+	return nil, nil
+}
+func (s *foreignLookupArchiveStore) Delete(_ context.Context, key host.SessionKey) error {
+	s.deletes = append(s.deletes, key.Normalize())
+	return nil
+}
+func (s *foreignLookupArchiveStore) LookupSessionID(_ context.Context, _ string, id string) (host.SessionKey, bool, error) {
+	if id == s.foreignID {
+		return s.foreignKey, true, nil
+	}
+	return host.SessionKey{}, false, nil
+}
+
+type foreignListArchiveStore struct {
+	foreignKey host.SessionKey
+	foreignID  string
+	deletes    []host.SessionKey
+}
+
+func (s *foreignListArchiveStore) Save(_ context.Context, snap host.PersistedSession, _ host.VM) (*host.ArchiveRecord, error) {
+	rec := snap.Archive
+	return &rec, nil
+}
+func (s *foreignListArchiveStore) Load(_ context.Context, _ host.SessionKey) (*host.PersistedSession, error) {
+	return nil, nil
+}
+func (s *foreignListArchiveStore) Delete(_ context.Context, key host.SessionKey) error {
+	s.deletes = append(s.deletes, key.Normalize())
+	return nil
+}
+func (s *foreignListArchiveStore) List(_ context.Context, _ string) ([]host.PersistedSession, error) {
+	return []host.PersistedSession{{SessionID: s.foreignID, Key: s.foreignKey}}, nil
+}
+
+func TestMCPArchiveBoundary_ForeignStoreKeyNeverDeletedOnReset(t *testing.T) {
+	ws := t.TempDir()
+	foreignKey := host.SessionKey{Namespace: "other", Name: "main"}
+	const foreignID = "sess_foreign_123"
+
+	cases := []struct {
+		name      string
+		makeStore func() (host.ArchiveStore, func() []host.SessionKey)
+	}{
+		{
+			name: "LookupSessionID",
+			makeStore: func() (host.ArchiveStore, func() []host.SessionKey) {
+				st := &foreignLookupArchiveStore{foreignKey: foreignKey, foreignID: foreignID}
+				return st, func() []host.SessionKey { return st.deletes }
+			},
+		},
+		{
+			name: "List",
+			makeStore: func() (host.ArchiveStore, func() []host.SessionKey) {
+				st := &foreignListArchiveStore{foreignKey: foreignKey, foreignID: foreignID}
+				return st, func() []host.SessionKey { return st.deletes }
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, getDeletes := tc.makeStore()
+			c := openBoundaryClient(t, Config{
+				WorkDirs:     []string{ws},
+				ArchiveStore: store,
+			})
+			defer c.close()
+
+			out := c.run(t, foreignID, `await session.reset(); "ok"`)
+			if out.Status != "completed" {
+				t.Fatalf("run_code with session.reset() failed: %+v", out)
+			}
+			for _, delKey := range getDeletes() {
+				if delKey.Namespace != c.srv.Namespace() {
+					t.Fatalf("session.reset() deleted foreign archive key %+v (server namespace %q)", delKey, c.srv.Namespace())
+				}
+			}
+		})
+	}
+}
+
+type panickingProtectedGlobalsRegistry struct {
+	*mode.StaticRegistry
+}
+
+func (r panickingProtectedGlobalsRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	if virtualPath == "/node_modules/$/index.js" {
+		panic("boom in ProtectedGlobalsForRegistry")
+	}
+	return r.StaticRegistry.LoadSource(virtualPath)
+}
+
+func TestNewMCPSessionVM_PanicInProtectedGlobalsClosesVMAndRunsCleanup(t *testing.T) {
+	cleanupCalled := false
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+			}
+		}()
+		_, _ = newMCPSessionVM(t.Context(), mcpVMBuildConfig{
+			BaseRegistry: panickingProtectedGlobalsRegistry{StaticRegistry: mode.NewStaticRegistry(nil)},
+			Cleanup: func() error {
+				cleanupCalled = true
+				return nil
+			},
+			Spec: host.VMSpec{SessionID: "s-panic", VMGeneration: 1},
+		})
+	}()
+	if !panicked {
+		t.Fatalf("expected panic from ProtectedGlobalsForRegistry")
+	}
+	if !cleanupCalled {
+		t.Fatalf("expected vm.Close() / Cleanup to run when ProtectedGlobalsForRegistry panics after mode.New")
+	}
 }

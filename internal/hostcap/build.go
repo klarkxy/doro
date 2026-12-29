@@ -421,6 +421,16 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 
 	res.cleanups = cleanups
 	res.RefreshModules()
+	if res.Registry != nil {
+		res.Registry = wrapBoundaryRegistry(res.Registry, BoundaryMetadata{
+			Caps:            caps,
+			WorkDirs:        opts.EffectiveWorkDirs(),
+			ConfineWorkDir:  opts.ConfineWorkDir,
+			Guardrails:      opts.PathGuard,
+			RunMode:         opts.RunMode,
+			HasSourceLoader: sourceLoader != nil,
+		})
+	}
 	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess); script != "" {
 		res.BootstrapScripts = []string{script}
 	}

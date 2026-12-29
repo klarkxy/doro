@@ -270,7 +270,8 @@ var reservedRuntimeBindings = map[string]struct{}{
 	"undefined": {}, "NaN": {}, "Infinity": {},
 	"doro": {}, "user": {}, "show_view": {}, "ask_view": {},
 	"_": {}, "_error": {},
-	"setTimeout": {}, "clearTimeout": {}, "setInterval": {}, "clearInterval": {}, "queueMicrotask": {},
+	"setTimeout": {}, "clearTimeout": {}, "setInterval": {}, "clearInterval": {},
+	"setImmediate": {}, "clearImmediate": {}, "queueMicrotask": {},
 }
 
 // IsReservedRuntimeBinding reports whether name belongs to built-in JS/mode
@@ -373,7 +374,15 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 		if err != nil {
 			return nil, err
 		}
-		return NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(local.Modules)), nil
+		ok := false
+		defer func() {
+			if !ok {
+				_ = sess.Close()
+			}
+		}()
+		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(local.Modules))
+		ok = true
+		return mvm, nil
 	}
 }
 
@@ -410,11 +419,23 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 			}
 			return nil, err
 		}
+		ok := false
+		defer func() {
+			if !ok {
+				_ = sess.Close()
+				if cleanup != nil {
+					_ = cleanup()
+				}
+			}
+		}()
 		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(opts.Modules))
 		if cleanup == nil {
+			ok = true
 			return mvm, nil
 		}
-		return &cleanupVM{inner: mvm, closeRuntime: sync.OnceValue(mvm.Close), cleanup: retryCleanup(cleanup)}, nil
+		wrapped := &cleanupVM{inner: mvm, closeRuntime: sync.OnceValue(mvm.Close), cleanup: retryCleanup(cleanup)}
+		ok = true
+		return wrapped, nil
 	}
 }
 

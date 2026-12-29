@@ -1193,18 +1193,16 @@ func (a *App) runMCP(args []string) int {
 	defer stop()
 
 	if common.ShowConfig {
-		eff, err := a.EffectiveConfig(ctx, ModeMCP, common)
+		eff, resolvedCommon, err := a.effectiveConfigWithResolvedFlags(ctx, ModeMCP, common)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
 		}
-		scopeCommon := common
-		if err := a.applyWorkspaceConfig(ModeMCP, &scopeCommon); err != nil {
+		scope, _, _, err := a.resolveMCPArchiveScope(resolvedCommon, pool)
+		if err != nil {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
 		}
-		scopeCommon.finalizeHostCaps(ModeMCP)
-		scope, _, _ := a.resolveMCPArchiveScope(scopeCommon, pool)
 		eff.MaxSessions = pool.MaxHotVMs
 		eff.ArchiveScope = effectiveArchiveScopeFromHost(scope, pool.NoArchive)
 		return a.writeEffectiveConfig(eff)
@@ -1222,7 +1220,11 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	scope, archiveDir, common := a.resolveMCPArchiveScope(common, pool)
+	scope, archiveDir, common, err := a.resolveMCPArchiveScope(common, pool)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
 	workDirs := common.EffectiveWorkDirs(a.workDir())
 
 	buildRes, err := a.buildModules(ctx, common)

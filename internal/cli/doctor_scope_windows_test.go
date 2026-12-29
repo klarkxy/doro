@@ -35,4 +35,26 @@ func TestDoctorScopePermissions(t *testing.T) {
 	empty := t.TempDir()
 	denyWrite(empty)
 	checkDoctorStorage(t, empty, 1)
+
+	// Unreadable/locked archive .json file inside a writable scope dir must fail storage
+	// without leaking the file path (#407-T10).
+	lockedRoot := t.TempDir()
+	lockedScope := host.ArchiveScopeDir(lockedRoot, doctorTestScope().PhysicalNamespace)
+	if err := os.MkdirAll(lockedScope, 0700); err != nil {
+		t.Fatal(err)
+	}
+	archiveFile := lockedScope + `\main.json`
+	if err := os.WriteFile(archiveFile, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	filePtr, err := windows.UTF16PtrFromString(archiveFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, err := windows.CreateFile(filePtr, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(fh) })
+	checkDoctorStorage(t, lockedRoot, 1)
 }

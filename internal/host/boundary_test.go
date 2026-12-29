@@ -3,8 +3,12 @@ package host_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -487,7 +491,7 @@ func TestModeVM_RestoreSlotsProtectsMountedHostModulesAndControls(t *testing.T) 
 		"fs", "workspace", "exec", "$", "process", "cd", "pwd", "glob",
 		"session", "doro", "user", "show_view", "ask_view",
 		"require", "help", "dir", "exit", "sleep", "_", "_1", "_error",
-		"setTimeout", "__doro_internal",
+		"setTimeout", "setImmediate", "clearImmediate", "__doro_internal",
 	}
 	payload := map[string]json.RawMessage{
 		"safeData": json.RawMessage(`{"ok":true}`),
@@ -505,5 +509,488 @@ func TestModeVM_RestoreSlotsProtectsMountedHostModulesAndControls(t *testing.T) 
 	}
 	if len(rep.Skipped) != len(protectedNames) {
 		t.Fatalf("expected %d skipped protected globals, got %d: %+v", len(protectedNames), len(rep.Skipped), rep.Skipped)
+	}
+}
+
+func TestModeVM_RestoreSlotsProtectsSetImmediateAndClearImmediate(t *testing.T) {
+	for _, name := range []string{"setImmediate", "clearImmediate"} {
+		if !host.IsReservedRuntimeBinding(name) {
+			t.Fatalf("IsReservedRuntimeBinding(%q) = false, want true", name)
+		}
+	}
+	ctx := context.Background()
+	vm, err := host.ModeVMFactory(mode.Options{})(ctx, host.VMSpec{SessionID: "s-imm", VMGeneration: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+	mvm := vm.(*host.ModeVM)
+
+	rep, err := mvm.RestoreSlots(ctx, map[string]json.RawMessage{
+		"setImmediate":   json.RawMessage(`42`),
+		"clearImmediate": json.RawMessage(`43`),
+		"safe":           json.RawMessage(`99`),
+	})
+	if err != nil {
+		t.Fatalf("RestoreSlots: %v", err)
+	}
+	if len(rep.Restored) != 1 || rep.Restored[0] != "safe" {
+		t.Fatalf("expected only safe restored, got %+v", rep)
+	}
+	if len(rep.Skipped) != 2 {
+		t.Fatalf("expected 2 skipped bindings, got %+v", rep.Skipped)
+	}
+	res, err := mvm.Submit(ctx, mode.Request{Code: `[typeof setImmediate, typeof clearImmediate, safe].join("|")`})
+	if err != nil || res.Status != mode.StatusCompleted || res.Value != "function|function|99" {
+		t.Fatalf("setImmediate/clearImmediate overwritten: res=%+v err=%v", res, err)
+	}
+}
+
+func createDirAliasForTest(t *testing.T, target, alias string) {
+	t.Helper()
+	if err := os.Symlink(target, alias); err == nil {
+		return
+	} else if runtime.GOOS == "windows" {
+		if out, jErr := exec.Command("cmd", "/C", "mklink", "/J", alias, target).CombinedOutput(); jErr == nil {
+			return
+		} else {
+			t.Skipf("cannot create directory symlink or junction: symlink=%v junction=%v (%s)", err, jErr, string(out))
+		}
+	} else {
+		t.Fatalf("os.Symlink(%q, %q): %v", target, alias, err)
+	}
+}
+
+func TestArchiveBoundary_SymlinkedModulesDirAliasIsolated(t *testing.T) {
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	realMods := filepath.Join(root, "real-mods")
+	alias1 := filepath.Join(root, "mount-a")
+	alias2 := filepath.Join(root, "mount-b")
+	for _, d := range []string{ws, realMods} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createDirAliasForTest(t, realMods, alias1)
+	createDirAliasForTest(t, realMods, alias2)
+
+	guardrails := host.GuardrailBoundary{
+		ProtectedPaths: []string{filepath.Join(alias1, "private.js")},
+	}
+	bAlias1 := host.ArchiveBoundary{WorkDirs: []string{ws}, ModulesDir: alias1, Guardrails: guardrails}
+	bAlias1Dot := host.ArchiveBoundary{WorkDirs: []string{ws}, ModulesDir: alias1 + string(filepath.Separator) + ".", Guardrails: guardrails}
+	bAlias2 := host.ArchiveBoundary{WorkDirs: []string{ws}, ModulesDir: alias2, Guardrails: guardrails}
+	bReal := host.ArchiveBoundary{WorkDirs: []string{ws}, ModulesDir: realMods, Guardrails: guardrails}
+
+	sAlias1 := host.DeriveArchiveScope("", bAlias1)
+	sAlias1Dot := host.DeriveArchiveScope("", bAlias1Dot)
+	sAlias2 := host.DeriveArchiveScope("", bAlias2)
+	sReal := host.DeriveArchiveScope("", bReal)
+
+	if sAlias1.PhysicalNamespace == sReal.PhysicalNamespace || sAlias1.BoundaryID == sReal.BoundaryID {
+		t.Fatalf("symlinked modules-dir alias collided with real path: alias=%+v real=%+v", sAlias1, sReal)
+	}
+	if sAlias1.PhysicalNamespace == sAlias2.PhysicalNamespace || sAlias2.PhysicalNamespace == sReal.PhysicalNamespace {
+		t.Fatalf("distinct symlinked modules-dir aliases collided: a1=%+v a2=%+v real=%+v", sAlias1, sAlias2, sReal)
+	}
+	if sAlias1.PhysicalNamespace != sAlias1Dot.PhysicalNamespace {
+		t.Fatalf("lexically equivalent alias spelling changed scope: %+v vs %+v", sAlias1, sAlias1Dot)
+	}
+	norm1 := bAlias1.Normalize()
+	if evalAlias, err := filepath.EvalSymlinks(alias1); err == nil && filepath.Clean(evalAlias) != filepath.Clean(alias1) {
+		if norm1.ModulesDir == norm1.ModulesDirConfigured {
+			t.Fatalf("expected distinct real (%q) and configured (%q) modules_dir", norm1.ModulesDir, norm1.ModulesDirConfigured)
+		}
+	}
+	if norm2 := norm1.Normalize(); !reflect.DeepEqual(norm1, norm2) {
+		t.Fatalf("ArchiveBoundary.Normalize() is not idempotent for symlinked modules-dir:\npass1=%+v\npass2=%+v", norm1, norm2)
+	}
+
+	// Also verify directly (including on Windows without SeCreateSymbolicLinkPrivilege)
+	// that distinct ModulesDirConfigured with identical resolved ModulesDir isolates scopes.
+	bExplicitAlias := host.ArchiveBoundary{
+		WorkDirs:             []string{ws},
+		ModulesDir:           realMods,
+		ModulesDirConfigured: alias1,
+		Guardrails:           guardrails,
+	}
+	sExplicitAlias := host.DeriveArchiveScope("", bExplicitAlias)
+	if sExplicitAlias.PhysicalNamespace == sReal.PhysicalNamespace || sExplicitAlias.BoundaryID == sReal.BoundaryID {
+		t.Fatalf("configured modules-dir alias with identical real target collided: alias=%+v real=%+v", sExplicitAlias, sReal)
+	}
+	normExplicit := bExplicitAlias.Normalize()
+	if normExplicit.ModulesDir == normExplicit.ModulesDirConfigured {
+		t.Fatalf("expected distinct real (%q) and configured (%q) modules_dir", normExplicit.ModulesDir, normExplicit.ModulesDirConfigured)
+	}
+	if !reflect.DeepEqual(normExplicit, normExplicit.Normalize()) {
+		t.Fatalf("Normalize() not idempotent for explicit configured alias: %+v vs %+v", normExplicit, normExplicit.Normalize())
+	}
+}
+
+func TestHTTPMCPServerIdentity_PreservesIPv6ZoneIDCase(t *testing.T) {
+	upperZone := host.NewHTTPMCPServerIdentity("s", "http://[fe80::1%25LanA]:8000/mcp")
+	lowerZone := host.NewHTTPMCPServerIdentity("s", "http://[fe80::1%25lana]:8000/mcp")
+	if upperZone.TargetDigest == lowerZone.TargetDigest {
+		t.Fatalf("case-sensitive IPv6 zone IDs collapsed to identical TargetDigest: %+v vs %+v", upperZone, lowerZone)
+	}
+
+	upperNoPort := host.NewHTTPMCPServerIdentity("s", "http://[fe80::1%25LanA]/mcp")
+	lowerNoPort := host.NewHTTPMCPServerIdentity("s", "http://[fe80::1%25lana]/mcp")
+	if upperNoPort.TargetDigest == lowerNoPort.TargetDigest {
+		t.Fatalf("case-sensitive IPv6 zone IDs (no port) collapsed: %+v vs %+v", upperNoPort, lowerNoPort)
+	}
+
+	upperHex := host.NewHTTPMCPServerIdentity("s", "HTTP://[FE80::1%25LanA]:8000/mcp")
+	if upperHex.TargetDigest != upperZone.TargetDigest {
+		t.Fatalf("equivalent scheme/IPv6 hex casing with identical zone ID diverged: %+v vs %+v", upperHex, upperZone)
+	}
+}
+
+func TestStdioMCPServerIdentity_DistinguishesMultiCallSymlinks(t *testing.T) {
+	// 1. Directory alias / junction (runs without elevated symlink privileges on Windows too).
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	aliasA := filepath.Join(root, "admin-bin")
+	aliasB := filepath.Join(root, "review-bin")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binInReal := filepath.Join(realDir, "multicall")
+	if err := os.WriteFile(binInReal, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createDirAliasForTest(t, realDir, aliasA)
+	createDirAliasForTest(t, realDir, aliasB)
+
+	cmdA := filepath.Join(aliasA, "multicall")
+	cmdAClean := filepath.Join(aliasA, ".", "multicall")
+	cmdB := filepath.Join(aliasB, "multicall")
+
+	idA := host.NewStdioMCPServerIdentity("svc", cmdA, []string{"--serve"})
+	idAClean := host.NewStdioMCPServerIdentity("svc", cmdAClean, []string{"--serve"})
+	idB := host.NewStdioMCPServerIdentity("svc", cmdB, []string{"--serve"})
+	idReal := host.NewStdioMCPServerIdentity("svc", binInReal, []string{"--serve"})
+
+	if idA.TargetDigest == idB.TargetDigest {
+		t.Fatalf("aliased stdio binaries A vs B collapsed to identical TargetDigest: %+v vs %+v", idA, idB)
+	}
+	if idA.TargetDigest == idReal.TargetDigest {
+		t.Fatalf("aliased stdio binary A collapsed with direct target: %+v vs %+v", idA, idReal)
+	}
+	if idA.TargetDigest != idAClean.TargetDigest {
+		t.Fatalf("lexically equivalent aliased stdio path diverged: %+v vs %+v", idA, idAClean)
+	}
+
+	// 2. Direct file symlinks (multi-call argv[0] dispatch on Unix / symlink-capable Windows).
+	adminLink := filepath.Join(root, "admin")
+	reviewLink := filepath.Join(root, "review")
+	if err := os.Symlink(binInReal, adminLink); err == nil {
+		if err := os.Symlink(binInReal, reviewLink); err != nil {
+			t.Fatalf("os.Symlink review: %v", err)
+		}
+		idAdmin := host.NewStdioMCPServerIdentity("svc", adminLink, []string{"--serve"})
+		idAdminClean := host.NewStdioMCPServerIdentity("svc", filepath.Join(root, ".", "admin"), []string{"--serve"})
+		idReview := host.NewStdioMCPServerIdentity("svc", reviewLink, []string{"--serve"})
+
+		if idAdmin.TargetDigest == idReview.TargetDigest {
+			t.Fatalf("multi-call symlinks admin vs review collapsed to identical TargetDigest: %+v vs %+v", idAdmin, idReview)
+		}
+		if idAdmin.TargetDigest == idReal.TargetDigest {
+			t.Fatalf("multi-call symlink admin collapsed with direct binary target: %+v vs %+v", idAdmin, idReal)
+		}
+		if idAdmin.TargetDigest != idAdminClean.TargetDigest {
+			t.Fatalf("lexically equivalent symlink path diverged: %+v vs %+v", idAdmin, idAdminClean)
+		}
+	}
+}
+
+func TestArchiveBoundary_IdempotentNormalizeAndTrailingSpaces(t *testing.T) {
+	b1 := host.ArchiveBoundary{
+		WorkDirs: []string{filepath.Join(t.TempDir(), "data")},
+	}
+	b2 := host.ArchiveBoundary{
+		WorkDirs: []string{b1.WorkDirs[0] + " "},
+	}
+	n1 := b1.Normalize()
+	n2 := b2.Normalize()
+	if !reflect.DeepEqual(n1, n1.Normalize()) {
+		t.Fatalf("Normalize not idempotent for b1: %+v vs %+v", n1, n1.Normalize())
+	}
+	if !reflect.DeepEqual(n2, n2.Normalize()) {
+		t.Fatalf("Normalize not idempotent for b2: %+v vs %+v", n2, n2.Normalize())
+	}
+	// On POSIX, trailing spaces are legal filename bytes and must never be stripped.
+	// (On Windows, Win32 GetFullPathName strips trailing spaces in filepath.Abs by OS design.)
+	if runtime.GOOS != "windows" {
+		s1 := host.DeriveArchiveScope("", b1)
+		s2 := host.DeriveArchiveScope("", b2)
+		if s1.PhysicalNamespace == s2.PhysicalNamespace || s1.BoundaryID == s2.BoundaryID || s1.LogicalNamespace == s2.LogicalNamespace {
+			t.Fatalf("trailing-space path collided with trimmed path: s1=%+v s2=%+v", s1, s2)
+		}
+	}
+}
+
+func TestGuardrailBoundary_NormalizesBackslashesOnAllPlatforms(t *testing.T) {
+	ws := t.TempDir()
+	gSlash := host.GuardrailBoundary{
+		ProtectedPaths:      []string{"secrets/**"},
+		ProtectedWritePaths: []string{"deploy/prod/**"},
+		AllowedPaths:        []string{"public/.env.example"},
+	}.Normalize()
+	gBackslash := host.GuardrailBoundary{
+		ProtectedPaths:      []string{`secrets\**`},
+		ProtectedWritePaths: []string{`deploy\prod\**`},
+		AllowedPaths:        []string{`public\.env.example`},
+	}.Normalize()
+	if !reflect.DeepEqual(gSlash, gBackslash) {
+		t.Fatalf("backslash guardrail normalization mismatch:\nslash=%+v\nbackslash=%+v", gSlash, gBackslash)
+	}
+	s1 := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, Guardrails: gSlash})
+	s2 := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, Guardrails: gBackslash})
+	if s1.PhysicalNamespace != s2.PhysicalNamespace {
+		t.Fatalf("backslash guardrail produced different scope: %+v vs %+v", s1, s2)
+	}
+}
+
+func TestRestorePolicy_InvalidFallbackCWDReturnsErrorAndKeepsArchivedRetryable(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ws = host.ResolveWorkspaceDir(ws)
+	sub = host.ResolveWorkspaceDir(sub)
+
+	pg, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, HostCaps: hostcap.ReadOnly(), ConfineWorkDir: true})
+	key := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "fallback-gone"}
+
+	var vmCalls int
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		DefaultCWD:    ws,
+		ArchiveStore: &crossScopeStore{returned: &host.PersistedSession{
+			SessionID:    "sess_fallback_gone",
+			Key:          key,
+			VMGeneration: 1,
+			InitialCWD:   sub,
+			CWD:          sub,
+			Archive:      host.ArchiveRecord{ArchivedAt: time.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+		}},
+		VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+			vmCalls++
+			return host.ModeVMFactory(mode.Options{})(ctx, spec)
+		},
+		RestorePolicy: &host.RestorePolicy{
+			ExpectedNamespace: scope.PhysicalNamespace,
+			PathGuard:         pg,
+			FallbackCWD:       ws,
+			DiscardEnv:        true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Delete BOTH sub and primary fallback workspace ws at runtime.
+	if err := os.RemoveAll(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := mgr.Submit(ctx, key, mode.Request{Code: "1"}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat}); err == nil {
+		t.Fatalf("expected error waking archived session when FallbackCWD was deleted")
+	}
+	if vmCalls != 0 {
+		t.Fatalf("VMFactory was called %d times despite invalid FallbackCWD", vmCalls)
+	}
+	snap, ok := mgr.Get(key)
+	if !ok || snap.State != host.StateArchived {
+		t.Fatalf("archived session should remain StateArchived and retryable, got ok=%t snap=%+v", ok, snap)
+	}
+
+	// Restore primary workspace ws and retry wake -> must succeed cleanly!
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := mgr.Submit(ctx, key, mode.Request{Code: "1"}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil {
+		t.Fatalf("retry wake after recreating ws failed: %v", err)
+	}
+	if !res.WokeFromArchive || res.Result.Status != host.StatusSessionArchived || vmCalls != 1 {
+		t.Fatalf("unexpected retry wake result: res=%+v vmCalls=%d", res, vmCalls)
+	}
+	snapAfter, ok := mgr.Get(key)
+	if !ok || snapAfter.State != host.StateHot || snapAfter.CWD != ws {
+		t.Fatalf("unexpected session after retry wake: %+v", snapAfter)
+	}
+}
+
+type trackingArchiveStore struct {
+	persisted *host.PersistedSession
+	deletes   []host.SessionKey
+}
+
+func (s *trackingArchiveStore) Save(_ context.Context, snap host.PersistedSession, _ host.VM) (*host.ArchiveRecord, error) {
+	cp := snap
+	s.persisted = &cp
+	rec := snap.Archive
+	return &rec, nil
+}
+func (s *trackingArchiveStore) Load(_ context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	if s.persisted != nil && s.persisted.Key.Normalize() == key.Normalize() {
+		return s.persisted, nil
+	}
+	return nil, nil
+}
+func (s *trackingArchiveStore) Delete(_ context.Context, key host.SessionKey) error {
+	s.deletes = append(s.deletes, key.Normalize())
+	return nil
+}
+
+func TestManagerReset_FromArchivedSanitizesCWDAndDiscardsEnv(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ws = host.ResolveWorkspaceDir(ws)
+	sub = host.ResolveWorkspaceDir(sub)
+
+	pg, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, HostCaps: hostcap.ReadOnly(), ConfineWorkDir: true})
+	key := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "reset-archived"}
+	busyKey := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "busy-holder"}
+
+	store := &trackingArchiveStore{
+		persisted: &host.PersistedSession{
+			SessionID:    "sess_reset_archived",
+			Key:          key,
+			VMGeneration: 1,
+			InitialCWD:   sub,
+			CWD:          sub,
+			Env:          map[string]string{"STALE_KEY": "must-discard"},
+			UnsetEnv:     []string{"BASE_KEY"},
+			Archive:      host.ArchiveRecord{ArchivedAt: time.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+		},
+	}
+
+	var specs []host.VMSpec
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{})
+	mgr, err := host.NewManager(host.Config{
+		MaxHotVMs:     1,
+		DisableReaper: true,
+		DefaultCWD:    ws,
+		ArchiveStore:  store,
+		VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+			specs = append(specs, spec)
+			reg := mode.NewStaticRegistry(nil)
+			_ = reg.RegisterNative("gate", map[string]any{
+				"wait": mode.NewFunc("gate.wait", func(ctx context.Context, _ []any) (any, error) {
+					close(startedCh)
+					select {
+					case <-blockCh:
+						return "done", nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}),
+			})
+			return host.ModeVMFactory(mode.Options{Modules: reg})(ctx, spec)
+		},
+		RestorePolicy: &host.RestorePolicy{
+			ExpectedNamespace: scope.PhysicalNamespace,
+			PathGuard:         pg,
+			FallbackCWD:       ws,
+			DiscardEnv:        true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Occupy the single hot VM slot with busyKey so loading key hits ErrPoolBusy,
+	// leaving key hydrated in memory as StateArchived.
+	doneBusy := make(chan error, 1)
+	go func() {
+		_, err := mgr.Submit(ctx, busyKey, mode.Request{Code: `await require("gate").wait()`}, host.SubmitOptions{})
+		doneBusy <- err
+	}()
+	<-startedCh
+
+	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{}); !errors.Is(err, host.ErrPoolBusy) {
+		close(blockCh)
+		<-doneBusy
+		t.Fatalf("expected ErrPoolBusy while hot slot occupied, got %v", err)
+	}
+	close(blockCh)
+	if err := <-doneBusy; err != nil {
+		t.Fatalf("busyKey failed: %v", err)
+	}
+
+	// Verify key is now StateArchived in memory with the deleted CWD.
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	preSnap, ok := mgr.Get(key)
+	if !ok || preSnap.State != host.StateArchived {
+		t.Fatalf("expected StateArchived before Reset, got ok=%t snap=%+v", ok, preSnap)
+	}
+
+	// Subcase A: Invalid FallbackCWD during Reset from StateArchived returns error without deleting archive.
+	if err := os.RemoveAll(ws); err != nil {
+		t.Fatal(err)
+	}
+	specsBeforeBadReset := len(specs)
+	if _, err := mgr.Reset(ctx, key); err == nil {
+		t.Fatalf("expected Reset from StateArchived to fail when FallbackCWD is deleted")
+	}
+	if len(specs) != specsBeforeBadReset {
+		t.Fatalf("VMFactory was called despite invalid FallbackCWD on Reset")
+	}
+	if len(store.deletes) != 0 {
+		t.Fatalf("stale archive was deleted despite failed Reset sanitization: %+v", store.deletes)
+	}
+	if snap, ok := mgr.Get(key); !ok || snap.State != host.StateArchived {
+		t.Fatalf("session did not remain StateArchived after failed Reset: ok=%t snap=%+v", ok, snap)
+	}
+
+	// Subcase B: Recreate ws (sub remains deleted) -> Reset from StateArchived sanitizes CWD & discards Env.
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetSnap, err := mgr.Reset(ctx, key)
+	if err != nil {
+		t.Fatalf("Reset from StateArchived failed: %v", err)
+	}
+	lastSpec := specs[len(specs)-1]
+	if lastSpec.Key != key {
+		t.Fatalf("last VMFactory spec key = %v, want %v", lastSpec.Key, key)
+	}
+	if lastSpec.CWD != ws || lastSpec.InitialCWD != ws {
+		t.Fatalf("Reset VMFactory received unsanitized CWD=%q InitialCWD=%q, want %q", lastSpec.CWD, lastSpec.InitialCWD, ws)
+	}
+	if len(lastSpec.Env) != 0 || len(lastSpec.UnsetEnv) != 0 {
+		t.Fatalf("Reset VMFactory leaked archived env=%v unset=%v", lastSpec.Env, lastSpec.UnsetEnv)
+	}
+	if resetSnap.CWD != ws || len(resetSnap.Env) != 0 || len(resetSnap.UnsetEnv) != 0 {
+		t.Fatalf("Reset snapshot did not commit sanitized CWD/Env: %+v", resetSnap)
+	}
+	gotSnap, ok := mgr.Get(key)
+	if !ok || gotSnap.CWD != ws || len(gotSnap.Env) != 0 || len(gotSnap.UnsetEnv) != 0 {
+		t.Fatalf("mgr.Get after Reset did not commit sanitized CWD/Env: %+v", gotSnap)
 	}
 }

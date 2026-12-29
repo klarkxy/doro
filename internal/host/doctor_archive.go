@@ -38,12 +38,21 @@ func CountScopeArchives(root, namespace string, retention time.Duration, now tim
 		}
 		fullPath := filepath.Join(scopePath, entry.Name())
 		info, err := os.Lstat(fullPath)
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, true, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		raw, err := os.ReadFile(fullPath)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, true, err
 		}
 		var env diskArchiveEnvelope
 		if json.Unmarshal(raw, &env) != nil || env.Version != ArchiveSchemaVersion {

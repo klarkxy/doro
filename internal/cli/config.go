@@ -241,18 +241,18 @@ type EffectiveConfig struct {
 	MCPServers        []EffectiveMCPServer   `json:"mcp_servers,omitempty"`
 	ArchiveScope      *EffectiveArchiveScope `json:"archive_scope,omitempty"`
 	TrustMode         bool                   `json:"trust_mode"`
-	TrustModeRequired bool                 `json:"trust_mode_required"`
-	TrustModeReason   string               `json:"trust_mode_reason"`
-	Nesting           NestingState         `json:"nesting"`
-	AllowNested       bool                 `json:"allow_nested,omitempty"`
-	Timeout           string               `json:"timeout"`
-	TimeoutMS         int64                `json:"timeout_ms"`
-	MaxResultBytes    int                  `json:"max_result_bytes"`
-	MaxLogBytes       int                  `json:"max_log_bytes"`
-	MaxSummaryBytes   int                  `json:"max_summary_bytes"`
-	MaxSessions       int                  `json:"max_sessions,omitempty"`
-	JSONOutput        bool                 `json:"json_output,omitempty"`
-	ModelConfigUsed   bool                 `json:"model_config_used"`
+	TrustModeRequired bool                   `json:"trust_mode_required"`
+	TrustModeReason   string                 `json:"trust_mode_reason"`
+	Nesting           NestingState           `json:"nesting"`
+	AllowNested       bool                   `json:"allow_nested,omitempty"`
+	Timeout           string                 `json:"timeout"`
+	TimeoutMS         int64                  `json:"timeout_ms"`
+	MaxResultBytes    int                    `json:"max_result_bytes"`
+	MaxLogBytes       int                    `json:"max_log_bytes"`
+	MaxSummaryBytes   int                    `json:"max_summary_bytes"`
+	MaxSessions       int                    `json:"max_sessions,omitempty"`
+	JSONOutput        bool                   `json:"json_output,omitempty"`
+	ModelConfigUsed   bool                   `json:"model_config_used"`
 }
 
 // Validate checks shared numeric bounds and flag syntax across all modes.
@@ -662,7 +662,7 @@ func mcpServerIdentitiesFromSpecs(specs []mcpbridge.MCPServerSpec) []host.MCPSer
 // resolveMCPArchiveScope applies internal MCP path protections and derives the
 // canonical logical + physical archive scope shared by `doro mcp`, `doro mcp --show-config`,
 // and `doro doctor`.
-func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (host.ArchiveScope, string, CommonFlags) {
+func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (host.ArchiveScope, string, CommonFlags, error) {
 	protected := common
 	protected.Guardrails.ProtectedPaths = slices.Clone(common.Guardrails.ProtectedPaths)
 	protected.Guardrails.ProtectedWritePaths = slices.Clone(common.Guardrails.ProtectedWritePaths)
@@ -672,7 +672,16 @@ func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (hos
 	workDirs := protected.EffectiveWorkDirs(a.workDir())
 	primaryWD := protected.PrimaryWorkDir(a.workDir())
 
-	mcpSpecs, _ := mcpbridge.ParseMCPServerSpecs(protected.MCPServers)
+	mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(protected.MCPServers)
+	if err != nil {
+		return host.ArchiveScope{}, archiveDir, protected, err
+	}
+	var customModules []string
+	for _, mod := range a.ExtraNativeModules {
+		if name := strings.TrimSpace(mod.Name); name != "" {
+			customModules = append(customModules, "native:"+name)
+		}
+	}
 	boundary := host.ArchiveBoundary{
 		Version:        host.ArchiveBoundaryVersion,
 		WorkDirs:       workDirs,
@@ -682,9 +691,10 @@ func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (hos
 		Guardrails:     host.GuardrailBoundaryFromConfig(protected.Guardrails),
 		ModulesDir:     protected.ModulesDir,
 		MCPServers:     mcpServerIdentitiesFromSpecs(mcpSpecs),
+		CustomModules:  customModules,
 	}
 	scope := host.DeriveArchiveScope(pool.Namespace, boundary)
-	return scope, archiveDir, protected
+	return scope, archiveDir, protected, nil
 }
 
 func effectiveArchiveScopeFromHost(scope host.ArchiveScope, disabled bool) *EffectiveArchiveScope {
@@ -718,6 +728,11 @@ func validateModulesDir(dir string) error {
 
 // EffectiveConfig resolves the effective configuration for mode m and flags without starting execution.
 func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (EffectiveConfig, error) {
+	eff, _, err := a.effectiveConfigWithResolvedFlags(ctx, m, flags)
+	return eff, err
+}
+
+func (a *App) effectiveConfigWithResolvedFlags(ctx context.Context, m Mode, flags CommonFlags) (EffectiveConfig, CommonFlags, error) {
 	if flags.MaxResultBytes == 0 {
 		flags.MaxResultBytes = mode.DefaultMaxResultBytes
 	}
@@ -731,15 +746,15 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		flags.MaxSessions = mcpserver.DefaultMaxSessions
 	}
 	if err := flags.Validate(m); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	}
 
 	if err := validateModulesDir(flags.ModulesDir); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	}
 
 	if err := a.applyWorkspaceConfig(m, &flags); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	}
 	caps := flags.finalizeHostCaps(m)
 
@@ -749,7 +764,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		applyOpts.RunMode = m == ModeRun
 		buildRes, err := hostcap.Build(ctx, caps, applyOpts, nil)
 		if err != nil {
-			return EffectiveConfig{}, err
+			return EffectiveConfig{}, flags, err
 		}
 		registeredModules = slices.Clone(buildRes.Modules)
 		_ = buildRes.Close()
@@ -764,14 +779,14 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		registeredModules = slices.Compact(registeredModules)
 	}
 	if extraNames, err := validateExtraNativeModules(a.ExtraNativeModules); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	} else if len(extraNames) > 0 {
 		registeredModules = append(registeredModules, extraNames...)
 		slices.Sort(registeredModules)
 		registeredModules = slices.Compact(registeredModules)
 	}
 
-	return a.assembleEffectiveConfig(m, flags, caps, registeredModules), nil
+	return a.assembleEffectiveConfig(m, flags, caps, registeredModules), flags, nil
 }
 
 func validateExtraNativeModules(mods []mode.NativeModule) ([]string, error) {

@@ -89,7 +89,10 @@ func TestCLI_UnifiedArchiveScope_ShowConfigDoctorAndServerMatch(t *testing.T) {
 	}
 	applyMCPConfigFile(resolvedCfg, &common, &pool, map[string]bool{})
 	common.finalizeHostCaps(ModeMCP)
-	cliScope, resolvedArchDir, protectedCommon := showApp.resolveMCPArchiveScope(common, pool)
+	cliScope, resolvedArchDir, protectedCommon, err := showApp.resolveMCPArchiveScope(common, pool)
+	if err != nil {
+		t.Fatalf("resolveMCPArchiveScope: %v", err)
+	}
 	srvCfg := mcpserver.Config{
 		TrustMode:           true,
 		HostCaps:            protectedCommon.HostCaps,
@@ -216,11 +219,11 @@ func TestCLI_ShowConfig_ScopeInvariantsAndExclusions(t *testing.T) {
 	sNS := getScope("--workdir", wsA, "--cap", "fs,exec", "--namespace", "review")
 
 	for name, other := range map[string]EffectiveArchiveScope{
-		"fs:read":      sRO,
-		"confine":      sConfine,
-		"workdir A,B":  sAB,
-		"mcp added":    s3,
-		"explicit ns":  sNS,
+		"fs:read":     sRO,
+		"confine":     sConfine,
+		"workdir A,B": sAB,
+		"mcp added":   s3,
+		"explicit ns": sNS,
 	} {
 		if other.PhysicalNamespace == s1.PhysicalNamespace {
 			t.Fatalf("%s did not change scope vs base: %+v", name, other)
@@ -231,5 +234,147 @@ func TestCLI_ShowConfig_ScopeInvariantsAndExclusions(t *testing.T) {
 	}
 	if s3.PhysicalNamespace == sMCPQuery.PhysicalNamespace {
 		t.Fatalf("MCP URL query difference must produce distinct scopes: %+v vs %+v", s3, sMCPQuery)
+	}
+}
+
+func TestCLI_DoctorSkipsStorageOnInvalidMCPServers(t *testing.T) {
+	app, _, _ := doctorFixture(t)
+	archDir := t.TempDir()
+
+	// Seed an archive in the 0-MCP-server scope so a buggy fallback to 0 servers
+	// would falsely report "PASS  storage ... archives=1".
+	common0 := DefaultCommonFlagsForMode(ModeMCP)
+	pool0 := DefaultMCPPoolFlags()
+	pool0.ArchiveDir = archDir
+	common0.finalizeHostCaps(ModeMCP)
+	scope0, resolvedArchDir, _, err := app.resolveMCPArchiveScope(common0, pool0)
+	if err != nil {
+		t.Fatalf("resolveMCPArchiveScope(0 servers): %v", err)
+	}
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: resolvedArchDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID: "sess_zero_mcp",
+		Key:       host.SessionKey{Namespace: scope0.PhysicalNamespace, Name: "main"},
+		Archive:   host.ArchiveRecord{ArchivedAt: time.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct check: resolveMCPArchiveScope must return ParseMCPServerSpecs error.
+	badCommon := common0
+	badCommon.MCPServers = []string{"a=stdio:one", "a=stdio:two"}
+	if _, _, _, err := app.resolveMCPArchiveScope(badCommon, pool0); err == nil {
+		t.Fatalf("resolveMCPArchiveScope silently ignored duplicate --mcp-server error")
+	}
+
+	// Doctor check: must FAIL mcp config and SKIP storage (not PASS storage archives=1).
+	out := &strings.Builder{}
+	stderr := &strings.Builder{}
+	docApp := *app
+	docApp.Stdout = out
+	docApp.Stderr = stderr
+	code := docApp.Run([]string{
+		"doctor",
+		"--archive-dir", archDir,
+		"--mcp-server", "a=stdio:one",
+		"--mcp-server", "a=stdio:two",
+	})
+	report := out.String()
+	if code != 1 || stderr.Len() != 0 {
+		t.Fatalf("expected exit 1 with empty stderr, got code=%d stderr=%q\n%s", code, stderr.String(), report)
+	}
+	if !strings.Contains(report, "FAIL  mcp config") || !strings.Contains(report, "SKIP  storage") {
+		t.Fatalf("expected FAIL mcp config and SKIP storage, got:\n%s", report)
+	}
+	if strings.Contains(report, "PASS  storage") || strings.Contains(report, "archives=1") {
+		t.Fatalf("doctor emitted bogus PASS storage on failed MCP server config:\n%s", report)
+	}
+}
+
+func TestCLI_ShowConfigReusesSingleResolvedWorkspaceConfig(t *testing.T) {
+	ws := t.TempDir()
+	archDir := t.TempDir()
+	// Workspace .doro.json contributes protected_paths that must appear in both
+	// EffectiveConfig and ArchiveScope from a single workspace config resolution.
+	if err := os.WriteFile(filepath.Join(ws, ".doro.json"), []byte(`{"protected_paths":["vault/**"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Count workspace-config lookups during a single ResolveWorkspaceConfig call
+	// vs full `mcp --show-config` to prove applyWorkspaceConfig runs exactly once.
+	baseEnv := mapEnv(map[string]string{"HOME": ws, "USERPROFILE": ws})
+	singleCalls := 0
+	if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+		WorkDir:         ws,
+		WorkDirs:        []string{ws},
+		FallbackWorkDir: ws,
+		Getenv: func(k string) string {
+			if k == "XDG_CONFIG_HOME" {
+				singleCalls++
+			}
+			return baseEnv(k)
+		},
+	}); err != nil {
+		t.Fatalf("ResolveWorkspaceConfig: %v", err)
+	}
+	if singleCalls == 0 {
+		t.Fatalf("expected ResolveWorkspaceConfig to probe XDG_CONFIG_HOME at least once")
+	}
+
+	showConfigCalls := 0
+	app, out, stderr := newTestApp(ws, func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			showConfigCalls++
+		}
+		return baseEnv(k)
+	})
+	if code := app.Run([]string{"mcp", "--workdir", ws, "--archive-dir", archDir, "--cap", "fs:read", "--show-config"}); code != 0 {
+		t.Fatalf("mcp --show-config failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if showConfigCalls != singleCalls {
+		t.Fatalf("mcp --show-config resolved workspace config %d times (XDG_CONFIG_HOME reads=%d vs single=%d)", showConfigCalls/singleCalls, showConfigCalls, singleCalls)
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(out.Bytes(), &eff); err != nil {
+		t.Fatalf("decode EffectiveConfig: %v", err)
+	}
+	if eff.ArchiveScope == nil {
+		t.Fatalf("missing archive_scope")
+	}
+
+	// Verify ArchiveScope reflects the workspace protected_paths (distinct from a workspace without .doro.json).
+	wsClean := t.TempDir()
+	app2, out2, stderr2 := newTestApp(wsClean, mapEnv(map[string]string{"HOME": wsClean, "USERPROFILE": wsClean}))
+	if code := app2.Run([]string{"mcp", "--workdir", wsClean, "--archive-dir", archDir, "--cap", "fs:read", "--show-config"}); code != 0 {
+		t.Fatalf("mcp --show-config clean failed: code=%d stderr=%q", code, stderr2.String())
+	}
+	var eff2 EffectiveConfig
+	if err := json.Unmarshal(out2.Bytes(), &eff2); err != nil {
+		t.Fatalf("decode eff2: %v", err)
+	}
+	if eff.ArchiveScope.BoundaryID == eff2.ArchiveScope.BoundaryID {
+		t.Fatalf("workspace protected_paths did not affect --show-config archive_scope")
+	}
+
+	// Also verify effectiveConfigWithResolvedFlags resolves workspace config once and matches resolveMCPArchiveScope.
+	common := DefaultCommonFlagsForMode(ModeMCP)
+	common.WorkDir = ws
+	common.WorkDirs = []string{ws}
+	common.HostCaps = hostcap.ReadOnly()
+	pool := DefaultMCPPoolFlags()
+	pool.ArchiveDir = archDir
+	_, resolvedCommon, err := app.effectiveConfigWithResolvedFlags(context.Background(), ModeMCP, common)
+	if err != nil {
+		t.Fatalf("effectiveConfigWithResolvedFlags: %v", err)
+	}
+	scope, _, _, err := app.resolveMCPArchiveScope(resolvedCommon, pool)
+	if err != nil {
+		t.Fatalf("resolveMCPArchiveScope: %v", err)
+	}
+	if scope.PhysicalNamespace != eff.ArchiveScope.PhysicalNamespace || scope.BoundaryID != eff.ArchiveScope.BoundaryID {
+		t.Fatalf("single-pass resolved scope mismatch: %+v vs %+v", scope, eff.ArchiveScope)
 	}
 }

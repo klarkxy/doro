@@ -154,7 +154,10 @@ func TestDoctorArchiveNamespace(t *testing.T) {
 			}
 			applyMCPConfigFile(resolvedCfg, &common, &pool, map[string]bool{})
 			common.finalizeHostCaps(ModeMCP)
-			archiveScope, archiveDir, _ := app.resolveMCPArchiveScope(common, pool)
+			archiveScope, archiveDir, _, err := app.resolveMCPArchiveScope(common, pool)
+			if err != nil {
+				t.Fatalf("resolveMCPArchiveScope: %v", err)
+			}
 			scope := host.ArchiveScopeDir(archiveDir, archiveScope.PhysicalNamespace)
 			if tc.dangling {
 				if err := os.Symlink(filepath.Join(root, "missing"), scope); err != nil {

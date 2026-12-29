@@ -63,11 +63,10 @@ func NamespaceForWorkspaces(workspaces ...string) string {
 	var cleaned []string
 	seen := make(map[string]struct{}, len(workspaces))
 	for _, raw := range workspaces {
-		s := strings.TrimSpace(raw)
-		if s == "" {
+		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		s = filepath.ToSlash(ResolveWorkspaceDir(s))
+		s := filepath.ToSlash(ResolveWorkspaceDir(raw))
 		if runtime.GOOS == "windows" {
 			s = strings.ToLower(s)
 		}

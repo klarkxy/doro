@@ -750,7 +750,7 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, environment, or MCP modules are mounted). If the user asks to read/edit files, run commands, or inspect host environment variables, explain that those host capabilities are not enabled in this window and tell them to rerun with the needed `--cap` flag (for example `--cap fs:read`, `--cap fs`, `--cap exec`, `--cap fs,exec`, or `--cap env`).")
 	} else {
 		if caps.IsEmpty() && eff.Mode == ModePrompt {
-			capParts = append([]string{"Built-in host capabilities: none (no local filesystem, command, or environment modules are mounted; unless an already-mounted MCP or custom module below can handle the request, explain that local file, command, or host env access is not enabled and suggest rerunning with `--cap fs:read`, `--cap fs,exec`, or `--cap env`)."}, capParts...)
+			capParts = append([]string{zeroCapPromptNotice(customModules)}, capParts...)
 		}
 		sections = append(sections, strings.Join(capParts, "\n"))
 	}
@@ -759,6 +759,65 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 		sections = append(sections, trimmed)
 	}
 	return strings.Join(sections, "\n\n")
+}
+
+func zeroCapPromptNotice(customModules []string) string {
+	shadowFS := slices.Contains(customModules, "fs")
+	shadowExec := slices.Contains(customModules, "exec")
+	shadowProcess := slices.Contains(customModules, "process")
+
+	var shadowed []string
+	if shadowFS {
+		shadowed = append(shadowed, "fs")
+	}
+	if shadowExec {
+		shadowed = append(shadowed, "exec")
+	}
+	if shadowProcess {
+		shadowed = append(shadowed, "process")
+	}
+
+	if len(shadowed) == 0 {
+		return "Built-in host capabilities: none (no local filesystem, command, or environment modules are mounted; unless an already-mounted MCP or custom module below can handle the request, explain that local file, command, or host env access is not enabled and suggest rerunning with `--cap fs:read`, `--cap fs,exec`, or `--cap env`)."
+	}
+
+	var capHints []string
+	if !shadowFS {
+		capHints = append(capHints, "`--cap fs:read`")
+	}
+	if !shadowFS && !shadowExec {
+		capHints = append(capHints, "`--cap fs,exec`")
+	} else if !shadowExec {
+		capHints = append(capHints, "`--cap exec`")
+	}
+	if !shadowProcess {
+		capHints = append(capHints, "`--cap env`")
+	}
+
+	var b strings.Builder
+	b.WriteString("Built-in host capabilities: none (custom module")
+	if len(shadowed) > 1 {
+		b.WriteString("s")
+	}
+	b.WriteString(" ")
+	b.WriteString(strings.Join(shadowed, ", "))
+	b.WriteString(" already occupy the corresponding built-in module name")
+	if len(shadowed) > 1 {
+		b.WriteString("s")
+	}
+	b.WriteString(" and will not be replaced by enabling those built-in `--cap` flags; unless an already-mounted MCP or custom module below can handle the request, explain that the needed built-in host capability is not enabled")
+	if len(capHints) > 0 {
+		b.WriteString(" and, for non-shadowed capabilities, suggest rerunning with ")
+		if len(capHints) == 1 {
+			b.WriteString(capHints[0])
+		} else {
+			b.WriteString(strings.Join(capHints[:len(capHints)-1], ", "))
+			b.WriteString(" or ")
+			b.WriteString(capHints[len(capHints)-1])
+		}
+	}
+	b.WriteString(").")
+	return b.String()
 }
 
 // resolveInjectedHistoryProtocol determines the concrete wire protocol for

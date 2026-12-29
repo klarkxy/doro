@@ -240,11 +240,11 @@ func (r *BuildResult) PrependCleanup(fn func() error) {
 	r.closeMu.Unlock()
 }
 
-// RefreshModules recomputes BuildResult.Modules from Static.ListNative() and
-// prunes module-level unavailable/misuse markers for any module externally
-// mounted (for example a local --modules-dir process.js or ExtraNativeModules
-// "process") while preserving member-level hints (such as process.env when
-// built-in process is mounted in run mode without env).
+// RefreshModules recomputes BuildResult.Modules from Static.ListNative().
+// UnavailableCapabilities and MisuseHints are intentionally preserved intact so
+// runtime help() evaluates visibility per VM generation (and recovers hints if
+// an external --modules-dir package is later removed) without probing any
+// external SourceLoader at build time.
 func (r *BuildResult) RefreshModules() {
 	if r == nil {
 		return
@@ -258,20 +258,6 @@ func (r *BuildResult) RefreshModules() {
 		mods = []string{}
 	}
 	r.Modules = mods
-
-	if !r.Caps.HasProcess(r.RunMode) {
-		externalProcess := slices.Contains(mods, "process") ||
-			slices.Contains(r.Static.ListSourcePackages(), "process") ||
-			r.Static.CanResolvePackage("process")
-		if externalProcess {
-			r.UnavailableCapabilities = slices.DeleteFunc(slices.Clone(r.UnavailableCapabilities), func(u mode.UnavailableCapability) bool {
-				return u.Name == "process" || strings.HasPrefix(u.Name, "process.")
-			})
-			r.MisuseHints = slices.DeleteFunc(slices.Clone(r.MisuseHints), func(h mode.MisuseHint) bool {
-				return h.Module == "process"
-			})
-		}
-	}
 }
 
 // ApplyModeOptions populates opts.Modules and appends BuildResult's MisuseHints
@@ -428,6 +414,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 				base:    static,
 				exports: ws.processHostExports(caps.Env, opts.RunMode),
 				builtin: builtinRec,
+				caps:    caps,
 			}
 		}
 	}
@@ -491,7 +478,8 @@ func MisuseHints(caps HostCaps, runMode bool) []mode.MisuseHint {
 func UnavailableCapabilities(caps HostCaps, runMode bool) []mode.UnavailableCapability {
 	caps = caps.Normalize()
 	var out []mode.UnavailableCapability
-	if !caps.HasProcess(runMode) {
+	hasBuiltinProcess := caps.HasProcess(runMode)
+	if !hasBuiltinProcess {
 		procReason := "enable with --cap env or --cap exec"
 		if caps.HasWorkspace() {
 			procReason = `use pwd() from require("workspace") for the current directory; enable --cap env or --cap exec for process.env`
@@ -502,10 +490,17 @@ func UnavailableCapabilities(caps HostCaps, runMode bool) []mode.UnavailableCapa
 		})
 	}
 	if !caps.Env {
-		out = append(out, mode.UnavailableCapability{
+		uc := mode.UnavailableCapability{
 			Name:   "process.env",
 			Reason: "enable with --cap env or --cap exec",
-		})
+		}
+		if !hasBuiltinProcess {
+			// Associate process.env with omitted built-in process so an external
+			// local/embedder "process" module hides this stale built-in hint,
+			// while run --cap none (where built-in process IS mounted) keeps it.
+			uc.OwnerModule = "process"
+		}
+		out = append(out, uc)
 	}
 	return out
 }
@@ -550,6 +545,39 @@ func appendUnavailableCaps(existing, extra []mode.UnavailableCapability) []mode.
 	return out
 }
 
+type builtinHostCapsProvider interface {
+	builtinHostCaps() HostCaps
+}
+
+// BuiltinHostCapsForRegistry returns the authorized built-in HostCaps built
+// into reg by hostcap.Build (following UnwrapModuleSources up to 16 layers),
+// or (HostCaps{}, false) when reg does not originate from hostcap.Build with
+// built-in process/exec host capabilities.
+func BuiltinHostCapsForRegistry(reg mode.ModuleRegistry) (HostCaps, bool) {
+	cur := reg
+	for range 16 {
+		if cur == nil {
+			return HostCaps{}, false
+		}
+		if p, ok := cur.(builtinHostCapsProvider); ok {
+			return p.builtinHostCaps(), true
+		}
+		u, ok := cur.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
+		if !ok {
+			return HostCaps{}, false
+		}
+		next := u.UnwrapModuleSources()
+		if next == nil {
+			return HostCaps{}, false
+		}
+		cur = next
+	}
+	if p, ok := cur.(builtinHostCapsProvider); ok {
+		return p.builtinHostCaps(), true
+	}
+	return HostCaps{}, false
+}
+
 // processOverlayRegistry exposes the private internal process host binding
 // ("doro/internal/process") to the built-in "process" JS package while keeping
 // it completely hidden from ListNative, ListAvailable, help(), require.available(),
@@ -558,6 +586,14 @@ type processOverlayRegistry struct {
 	base    *mode.StaticRegistry
 	exports map[string]any
 	builtin builtinPackageRecord
+	caps    HostCaps
+}
+
+func (o *processOverlayRegistry) builtinHostCaps() HostCaps {
+	if o == nil {
+		return HostCaps{}
+	}
+	return o.caps.Normalize()
 }
 
 func (o *processOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {

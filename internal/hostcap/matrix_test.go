@@ -477,7 +477,13 @@ func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
 	}
 	defer res.Close()
 
-	loaderCalls = 0
+	if loaderCalls != 0 {
+		t.Fatalf("Build/RefreshModules invoked external SourceLoader %d times, want 0", loaderCalls)
+	}
+	res.RefreshModules()
+	if loaderCalls != 0 {
+		t.Fatalf("RefreshModules invoked external SourceLoader %d times, want 0", loaderCalls)
+	}
 	scripts := BootstrapScriptsForRegistry(res.Registry)
 	if loaderCalls != 0 {
 		t.Fatalf("BootstrapScriptsForRegistry invoked external SourceLoader %d times, want 0", loaderCalls)
@@ -844,4 +850,71 @@ func toStringSlice(t *testing.T, v any) []string {
 		out[i] = s
 	}
 	return out
+}
+
+type toggleProcessLoader struct {
+	present bool
+}
+
+func (l *toggleProcessLoader) Load(virtualPath string) ([]byte, error) {
+	if l.present && (virtualPath == "/node_modules/process.js" || virtualPath == "/node_modules/process/index.js") {
+		return []byte(`exports.tag = "dynamic-local-process";`), nil
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (l *toggleProcessLoader) ListPackages() []string {
+	if l.present {
+		return []string{"process"}
+	}
+	return nil
+}
+
+func TestRefreshModulesPreservesUnavailableHintsAcrossVMGenerations(t *testing.T) {
+	loader := &toggleProcessLoader{present: true}
+	res, err := Build(t.Context(), None(), ApplyOptions{WorkDir: t.TempDir()}, loader)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	defer res.Close()
+	res.RefreshModules()
+
+	// BuildResult must retain original unavailable hints even while local process exists.
+	if len(res.UnavailableCapabilities) < 2 {
+		t.Fatalf("RefreshModules prematurely pruned UnavailableCapabilities: %+v", res.UnavailableCapabilities)
+	}
+
+	// Gen 1: local process is present -> help() and help("process") show local module, not unavailable.
+	sess1, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("gen1 mode.New: %v", err)
+	}
+	defer sess1.Close()
+	top1Res, err := sess1.Submit(t.Context(), mode.Request{Code: `help()`})
+	if err != nil {
+		t.Fatalf("gen1 help(): %v", err)
+	}
+	if strings.Contains(top1Res.Value.(string), "Unavailable capabilities:") {
+		t.Fatalf("gen1 help() should hide process/process.env while local process is mounted:\n%s", top1Res.Value)
+	}
+
+	// Remove local process before Gen 2 -> unavailable hints MUST recover automatically.
+	loader.present = false
+	sess2, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("gen2 mode.New: %v", err)
+	}
+	defer sess2.Close()
+	top2Res, err := sess2.Submit(t.Context(), mode.Request{Code: `help()`})
+	if err != nil {
+		t.Fatalf("gen2 help(): %v", err)
+	}
+	top2 := top2Res.Value.(string)
+	if !strings.Contains(top2, "process: unavailable") || !strings.Contains(top2, "process.env: unavailable") {
+		t.Fatalf("gen2 help() lost unavailable hints after local process removal:\n%s", top2)
+	}
+	reqErr := expectRequireError(t, sess2, "process")
+	if !strings.Contains(reqErr, "--cap env") {
+		t.Fatalf("gen2 require(\"process\") lost misuse hint after local process removal: %q", reqErr)
+	}
 }

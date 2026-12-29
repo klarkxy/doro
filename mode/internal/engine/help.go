@@ -60,7 +60,7 @@ func (r *Runtime) formatGlobalHelp(vm *moejs.Runtime) string {
 	// 2. Unavailable capabilities (never list a capability that is actually mounted)
 	var activeUnavailable []UnavailableCapability
 	for _, uc := range r.unavailableCapsList {
-		if !r.isUnavailableCapShadowed(uc.Name) {
+		if !r.isUnavailableCapShadowed(uc) {
 			activeUnavailable = append(activeUnavailable, uc)
 		}
 	}
@@ -145,18 +145,17 @@ func (r *Runtime) isCatalogModuleVisible(name string) bool {
 }
 
 // isUnavailableCapShadowed reports whether an unavailable-capability marker is
-// overridden by an actually mounted module in this window (for example a local
-// --modules-dir process.js or ExtraNativeModules "process"). Member-level hints
-// such as "process.env" are preserved when built-in "process" is mounted in run
-// mode without env (where "process" itself is not in unavailableCaps).
-func (r *Runtime) isUnavailableCapShadowed(name string) bool {
-	if r.isCatalogModuleVisible(name) {
+// overridden by an actually mounted module in this window (exact name match,
+// or an explicit OwnerModule association such as "process.env" owned by an
+// omitted built-in "process" when an external/local "process" is mounted).
+// Independent dotted module names (e.g. "lib" vs "lib.v2") never shadow each
+// other unless OwnerModule is explicitly set.
+func (r *Runtime) isUnavailableCapShadowed(uc UnavailableCapability) bool {
+	if r.isCatalogModuleVisible(uc.Name) {
 		return true
 	}
-	if modName, _, hasDot := strings.Cut(name, "."); hasDot {
-		if _, parentUnavail := r.unavailableCaps[modName]; parentUnavail && r.isCatalogModuleVisible(modName) {
-			return true
-		}
+	if uc.OwnerModule != "" && r.isCatalogModuleVisible(uc.OwnerModule) {
+		return true
 	}
 	return false
 }
@@ -220,8 +219,8 @@ func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 		if obj := r.helpGlobal(vm, name); obj != nil {
 			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: name, Kind: "global"})
 		}
-		if reason, ok := r.unavailableCaps[name]; ok && !r.isUnavailableCapShadowed(name) {
-			return boundedHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(reason)), "Try help.search(query) for alternatives.")
+		if uc, ok := r.unavailableCaps[name]; ok && !r.isUnavailableCapShadowed(uc) {
+			return boundedHelp(fmt.Sprintf("%s: unavailable — %s", r.helpText(name), r.helpText(uc.Reason)), "Try help.search(query) for alternatives.")
 		}
 		preview := r.helpText(text)
 		if len(preview) > 256 {
@@ -737,8 +736,8 @@ func (r *Runtime) requireHint(spec string) string {
 			return r.boundedHint(h.Message, maxRuntimeHintBytes)
 		}
 	}
-	if reason, ok := r.unavailableCaps[spec]; ok {
-		return "unavailable: " + r.boundedHint(reason, 192) + ". " + discoverHint
+	if uc, ok := r.unavailableCaps[spec]; ok && !r.isUnavailableCapShadowed(uc) {
+		return "unavailable: " + r.boundedHint(uc.Reason, 192) + ". " + discoverHint
 	}
 
 	var candidates []string

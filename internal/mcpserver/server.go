@@ -498,7 +498,7 @@ func New(cfg Config) (server *Server, err error) {
 	var toolDesc, serverInstructions, summary string
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
-		toolDesc, serverInstructions = describeMCPCapabilities(nil, nil, false, nil, cfg.HostCaps)
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, nil, false, nil, hostcap.HostCaps{}, false)
 		summary = "Capabilities vary by window. Use help.search(query)."
 	} else {
 		var native, packages []string
@@ -519,7 +519,20 @@ func New(cfg Config) (server *Server, err error) {
 				builtinPackages = append(builtinPackages, pkg)
 			}
 		}
-		toolDesc, serverInstructions = describeMCPCapabilities(native, builtinPackages, hasLocalModules, local, cfg.HostCaps)
+		builtinCaps, hasBuiltinCaps := hostcap.BuiltinHostCapsForRegistry(reg)
+		if hasBuiltinCaps && !cfg.HostCaps.IsEmpty() {
+			reqCaps := cfg.HostCaps.Normalize()
+			if !reqCaps.Exec {
+				builtinCaps.Exec = false
+			}
+			if reqCaps.FS < builtinCaps.FS {
+				builtinCaps.FS = reqCaps.FS
+			}
+			if !reqCaps.Env {
+				builtinCaps.Env = false
+			}
+		}
+		toolDesc, serverInstructions = describeMCPCapabilities(native, builtinPackages, hasLocalModules, local, builtinCaps, hasBuiltinCaps)
 	}
 	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
@@ -564,7 +577,7 @@ func redactMCPDescriptions(description, instructions, summary string, budget int
 	return desc, inst
 }
 
-func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir bool, virtualModules []string, hostCaps hostcap.HostCaps) (toolDesc, serverInstructions string) {
+func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir bool, virtualModules []string, builtinCaps hostcap.HostCaps, hasBuiltinCaps bool) (toolDesc, serverInstructions string) {
 	var mountParts []string
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
@@ -597,13 +610,14 @@ func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir boo
 		}
 	}
 
-	normCaps := hostCaps.Normalize()
+	normCaps := builtinCaps.Normalize()
 	boundaryNote := ""
-	if slices.Contains(native, "exec") {
+	if hasBuiltinCaps && normCaps.Exec && slices.Contains(native, "exec") {
+		hasBuiltinFS := normCaps.HasFS() && slices.Contains(native, "fs")
 		switch {
-		case normCaps.FS == hostcap.FSRead && slices.Contains(native, "fs"):
+		case hasBuiltinFS && normCaps.FS == hostcap.FSRead:
 			boundaryNote = " Execution boundary: PathGuard restricts fs inspection APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
-		case slices.Contains(native, "fs"):
+		case hasBuiltinFS:
 			boundaryNote = " Execution boundary: PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
 		default:
 			boundaryNote = " Execution boundary: PathGuard restricts exec cwd checks, while launched exec subprocesses have no OS sandbox and may read or modify host files."

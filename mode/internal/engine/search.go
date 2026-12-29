@@ -248,7 +248,7 @@ func (r *Runtime) describeCapability(js *moejsengine.String, id string) (string,
 	}
 	if !ok {
 		// An unmounted capability may itself have an ID-shaped name.
-		if _, unavailable := r.unavailableCaps[strings.TrimSpace(id)]; unavailable {
+		if uc, unavailable := r.unavailableCaps[strings.TrimSpace(id)]; unavailable && !r.isUnavailableCapShadowed(uc) {
 			return "", false
 		}
 		// A stale ID is not a module specifier. Avoid a second, unscoped

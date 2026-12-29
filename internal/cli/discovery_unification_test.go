@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -326,6 +327,125 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		}
 	})
 
+	// 2d. Custom non-builtin "exec"/"fs" modules without built-in HostCaps MUST NOT advertise PathGuard/exec boundaries.
+	t.Run("mcp_custom_exec_module_without_builtin_hostcaps_omits_boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			caps hostcap.HostCaps
+		}{
+			{"zero_caps_custom_exec_and_fs", hostcap.None()},
+			{"declared_caps_but_non_builtin_registry", hostcap.FullLocal()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				reg := mode.NewStaticRegistry(nil)
+				if err := reg.RegisterNative("exec", map[string]any{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := reg.RegisterNative("fs", map[string]any{}); err != nil {
+					t.Fatal(err)
+				}
+				srv, err := mcpserver.New(mcpserver.Config{
+					TrustMode:      true,
+					HostCaps:       tc.caps,
+					Modules:        reg,
+					WorkDirs:       []string{wsDir},
+					DisableArchive: true,
+				})
+				if err != nil {
+					t.Fatalf("mcpserver.New: %v", err)
+				}
+				defer srv.Close()
+
+				tServer, tClient := mcp.NewInMemoryTransports()
+				srvErr := make(chan error, 1)
+				go func() { srvErr <- srv.ServeTransport(ctx, tServer) }()
+				client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+				cs, err := client.Connect(ctx, tClient, nil)
+				if err != nil {
+					t.Fatalf("Connect: %v", err)
+				}
+				defer func() {
+					_ = cs.Close()
+					cancel()
+					<-srvErr
+				}()
+
+				list, err := cs.ListTools(ctx, nil)
+				if err != nil || len(list.Tools) != 1 {
+					t.Fatalf("ListTools: %v, %v", list, err)
+				}
+				for label, text := range map[string]string{
+					"tool.description":    list.Tools[0].Description,
+					"server.instructions": cs.InitializeResult().Instructions,
+				} {
+					if strings.Contains(text, "Execution boundary:") || strings.Contains(text, "PathGuard") {
+						t.Fatalf("%s falsely advertised built-in PathGuard/exec boundary for custom non-builtin registry:\n%s", label, text)
+					}
+				}
+			})
+		}
+
+		// Built-in exec-only + extra custom "fs" module: boundary note must NOT claim PathGuard restricts custom fs APIs.
+		t.Run("builtin_exec_plus_custom_fs_omits_fs_apis_from_boundary", func(t *testing.T) {
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel2()
+
+			caps := hostcap.HostCaps{Exec: true}.Normalize()
+			buildRes, err := hostcap.Build(ctx2, caps, hostcap.ApplyOptions{WorkDir: wsDir, TrustMode: true}, nil)
+			if err != nil {
+				t.Fatalf("hostcap.Build: %v", err)
+			}
+			defer buildRes.Close()
+			if err := buildRes.Static.RegisterNative("fs", map[string]any{}); err != nil {
+				t.Fatalf("register custom fs: %v", err)
+			}
+
+			srv, err := mcpserver.New(mcpserver.Config{
+				TrustMode:      true,
+				HostCaps:       caps,
+				Modules:        buildRes.Registry,
+				WorkDirs:       []string{wsDir},
+				DisableArchive: true,
+			})
+			if err != nil {
+				t.Fatalf("mcpserver.New: %v", err)
+			}
+			defer srv.Close()
+
+			tServer, tClient := mcp.NewInMemoryTransports()
+			srvErr := make(chan error, 1)
+			go func() { srvErr <- srv.ServeTransport(ctx2, tServer) }()
+			client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+			cs, err := client.Connect(ctx2, tClient, nil)
+			if err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			defer func() {
+				_ = cs.Close()
+				cancel2()
+				<-srvErr
+			}()
+
+			list, err := cs.ListTools(ctx2, nil)
+			if err != nil || len(list.Tools) != 1 {
+				t.Fatalf("ListTools: %v, %v", list, err)
+			}
+			for label, text := range map[string]string{
+				"tool.description":    list.Tools[0].Description,
+				"server.instructions": cs.InitializeResult().Instructions,
+			} {
+				if !strings.Contains(text, "PathGuard restricts exec cwd checks") {
+					t.Fatalf("%s missing exec cwd boundary note:\n%s", label, text)
+				}
+				if strings.Contains(text, "fs APIs") || strings.Contains(text, "fs inspection") {
+					t.Fatalf("%s falsely claimed PathGuard restricts custom fs module:\n%s", label, text)
+				}
+			}
+		})
+	})
+
 	// 3. MCP `doro mcp --cap env` advertises mounted package `process` cleanly.
 	t.Run("mcp_env_only_advertises_process", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -609,6 +729,35 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		}
 	})
 
+	t.Run("prompt_zero_host_caps_with_shadowed_fs_does_not_suggest_fs_cap", func(t *testing.T) {
+		var capturedSystem string
+		app, _, stderr := newTestApp("", emptyEnv)
+		app.WorkDir = wsDir
+		app.ExtraNativeModules = []mode.NativeModule{{
+			Name:        "fs",
+			Description: "custom virtual fs",
+			Exports:     map[string]any{"tag": "custom-fs"},
+		}}
+		app.LLMClient = llm.ClientFunc(func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			capturedSystem = req.System
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "ok"})
+			return llm.Response{Model: "m1", Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
+		})
+		if code := app.Run([]string{"-p", "inspect files"}); code != ExitOK {
+			t.Fatalf("doro -p shadowed fs exit=%d stderr=%q", code, stderr.String())
+		}
+		for _, forbidden := range []string{"--cap fs:read", "--cap fs,exec"} {
+			if strings.Contains(capturedSystem, forbidden) {
+				t.Fatalf("-p with custom fs module must not suggest shadowed %q:\n%s", forbidden, capturedSystem)
+			}
+		}
+		for _, want := range []string{"Built-in host capabilities: none", "custom module fs", "--cap exec", "--cap env"} {
+			if !strings.Contains(capturedSystem, want) {
+				t.Fatalf("-p with custom fs module missing %q:\n%s", want, capturedSystem)
+			}
+		}
+	})
+
 	// 3. `run --cap none` mounts built-in process without env: help("process") describes built-in process
 	// while help("process.env") preserves the unavailable capability hint.
 	t.Run("run_none_process_and_env_guidance", func(t *testing.T) {
@@ -622,9 +771,30 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		if code := app.Run([]string{"run", "--cap", "none", script}); code != ExitOK {
 			t.Fatalf("doro run --cap none exit=%d stderr=%q", code, stderr.String())
 		}
-		out := stdout.String()
-		if !strings.Contains(out, "argv") || !strings.Contains(out, "process.env") || !strings.Contains(out, "--cap env") {
-			t.Fatalf("run --cap none help output unexpected: %s", out)
+		firstLine, _, _ := strings.Cut(strings.TrimSpace(stdout.String()), "\n")
+		var got struct {
+			Top  string `json:"top"`
+			Proc string `json:"proc"`
+			Env  string `json:"env"`
+		}
+		if err := json.Unmarshal([]byte(firstLine), &got); err != nil {
+			t.Fatalf("unmarshal run --cap none help JSON: %v\nraw=%q", err, stdout.String())
+		}
+		for _, want := range []string{"argv", "stdin", "cwd", "platform", "exit"} {
+			if !strings.Contains(got.Proc, want) {
+				t.Errorf("help(\"process\") missing %q: %q", want, got.Proc)
+			}
+		}
+		if strings.Contains(strings.ToLower(got.Proc), "process: unavailable") {
+			t.Errorf("help(\"process\") must not mark built-in process unavailable: %q", got.Proc)
+		}
+		for _, want := range []string{"process.env", "unavailable", "--cap env", "--cap exec"} {
+			if !strings.Contains(got.Env, want) {
+				t.Errorf("help(\"process.env\") missing %q: %q", want, got.Env)
+			}
+		}
+		if !strings.Contains(got.Top, "- process (") || !strings.Contains(got.Top, "- process.env: unavailable") {
+			t.Errorf("help() unexpected for run --cap none:\n%s", got.Top)
 		}
 	})
 

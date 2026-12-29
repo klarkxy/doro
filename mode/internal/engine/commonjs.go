@@ -738,19 +738,6 @@ func looksLikeESM(source string) bool {
 	isIdentChar := func(b byte) bool {
 		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 	}
-	isLineSep := func(pos int) (int, bool) {
-		if pos >= n {
-			return 0, false
-		}
-		if source[pos] == '\n' || source[pos] == '\r' {
-			return 1, true
-		}
-		// UTF-8 for U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
-		if pos+2 < n && source[pos] == 0xE2 && source[pos+1] == 0x80 && (source[pos+2] == 0xA8 || source[pos+2] == 0xA9) {
-			return 3, true
-		}
-		return 0, false
-	}
 	isWS := func(pos int) (int, bool) {
 		if pos >= n {
 			return 0, false
@@ -774,7 +761,7 @@ func looksLikeESM(source string) bool {
 				pos += step
 				continue
 			}
-			if step, ok := isLineSep(pos); ok {
+			if step, ok := lineTerminatorAt(source, pos); ok {
 				pos += step
 				continue
 			}
@@ -783,7 +770,7 @@ func looksLikeESM(source string) bool {
 				if source[pos+1] == '/' {
 					pos += 2
 					for pos < n {
-						if _, nl := isLineSep(pos); nl {
+						if _, nl := lineTerminatorAt(source, pos); nl {
 							break
 						}
 						pos++
@@ -816,7 +803,7 @@ func looksLikeESM(source string) bool {
 	for i < n {
 		c := source[i]
 		// Line breaks act as ASI statement boundaries outside parenthesized expressions.
-		if step, ok := isLineSep(i); ok {
+		if step, ok := lineTerminatorAt(source, i); ok {
 			if parenDepth == 0 {
 				atStmtStart = true
 			}
@@ -832,7 +819,7 @@ func looksLikeESM(source string) bool {
 			if i+1 < n && source[i+1] == '/' {
 				i += 2
 				for i < n {
-					if _, nl := isLineSep(i); nl {
+					if _, nl := lineTerminatorAt(source, i); nl {
 						break
 					}
 					i++
@@ -842,7 +829,7 @@ func looksLikeESM(source string) bool {
 			if i+1 < n && source[i+1] == '*' {
 				i += 2
 				for i+1 < n && !(source[i] == '*' && source[i+1] == '/') {
-					if step, nl := isLineSep(i); nl {
+					if step, nl := lineTerminatorAt(source, i); nl {
 						if parenDepth == 0 {
 							atStmtStart = true
 						}
@@ -862,7 +849,7 @@ func looksLikeESM(source string) bool {
 				i++
 				inClass := false
 				for i < n {
-					if _, nl := isLineSep(i); nl {
+					if _, nl := lineTerminatorAt(source, i); nl {
 						break
 					}
 					ch := source[i]

@@ -218,152 +218,58 @@ func (rw *evalRewriter) collectFuncEdits(fn *syntax.Function, edits *[]textEdit)
 }
 
 func (rw *evalRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) {
-	if cls == nil {
-		return
-	}
-	if cls.Super != nil {
-		rw.collectExprEdits(cls.Super, edits)
-	}
-	for _, m := range cls.Members {
-		if m.Computed && m.Key != nil {
-			rw.collectExprEdits(m.Key, edits)
-		}
-		if m.Value != nil {
-			rw.collectExprEdits(m.Value, edits)
-		}
-		if m.Body != nil {
-			prevAsync := rw.inAsync
-			rw.inAsync = false
-			rw.collectStmtEdits(m.Body, edits)
-			rw.inAsync = prevAsync
-		}
-	}
+	walkClassEdits(rw, cls, edits)
 }
 
 func (rw *evalRewriter) collectPatternEdits(pat syntax.Pattern, edits *[]textEdit) {
-	if pat == nil {
-		return
-	}
-	switch p := pat.(type) {
-	case *syntax.Ident:
-	case *syntax.MemberExpr:
-		rw.collectExprEdits(p, edits)
-	case *syntax.ArrayPattern:
-		for _, el := range p.Elems {
-			rw.collectPatternEdits(el, edits)
-		}
-		rw.collectPatternEdits(p.Rest, edits)
-	case *syntax.ObjectPattern:
-		for _, prop := range p.Props {
-			if prop.Computed {
-				rw.collectExprEdits(prop.Key, edits)
-			}
-			rw.collectPatternEdits(prop.Value, edits)
-		}
-		rw.collectPatternEdits(p.Rest, edits)
-	case *syntax.AssignPattern:
-		rw.collectPatternEdits(p.Target, edits)
-		rw.collectExprEdits(p.Default, edits)
-	}
+	walkPatternEdits(rw, pat, edits)
 }
 
 func (rw *evalRewriter) collectExprEdits(expr syntax.Expr, edits *[]textEdit) {
-	if expr == nil {
+	walkExprEdits(rw, expr, edits)
+}
+
+func (rw *evalRewriter) collectClassMemberBodyEdits(body syntax.Stmt, edits *[]textEdit) {
+	prevAsync := rw.inAsync
+	rw.inAsync = false
+	rw.collectStmtEdits(body, edits)
+	rw.inAsync = prevAsync
+}
+
+func (rw *evalRewriter) collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]textEdit) {
+	if isAlreadyGuardedAwait(expr) {
 		return
 	}
-	switch e := expr.(type) {
-	case *syntax.AwaitExpr:
-		if isAlreadyGuardedAwait(e) {
-			return
-		}
+	*edits = append(*edits, textEdit{
+		pos:  expr.Pos,
+		end:  expr.End,
+		text: rw.renderAwaitExpr(expr),
+		seq:  rw.nextSeq(),
+	})
+}
+
+func (rw *evalRewriter) collectFunctionEdits(fn *syntax.Function, edits *[]textEdit) {
+	rw.collectFuncEdits(fn, edits)
+}
+
+func (rw *evalRewriter) collectCallExprEdits(call *syntax.CallExpr, edits *[]textEdit) {
+	if !rw.inWith && isDirectEvalCall(call) {
+		arg0Pos, arg0End := call.Args[0].Range()
+		arg0Src := rw.renderRangeWithExpr(arg0Pos, arg0End, call.Args[0])
 		*edits = append(*edits, textEdit{
-			pos:  e.Pos,
-			end:  e.End,
-			text: rw.renderAwaitExpr(e),
+			pos:  arg0Pos,
+			end:  arg0End,
+			text: fmt.Sprintf("%s.rewriteEval(eval,(%s))", rw.guardRef(), arg0Src),
 			seq:  rw.nextSeq(),
 		})
-	case *syntax.Function:
-		rw.collectFuncEdits(e, edits)
-	case *syntax.Class:
-		rw.collectClassEdits(e, edits)
-	case *syntax.UnaryExpr:
-		rw.collectExprEdits(e.X, edits)
-	case *syntax.UpdateExpr:
-		rw.collectExprEdits(e.X, edits)
-	case *syntax.BinaryExpr:
-		rw.collectExprEdits(e.X, edits)
-		rw.collectExprEdits(e.Y, edits)
-	case *syntax.LogicalExpr:
-		rw.collectExprEdits(e.X, edits)
-		rw.collectExprEdits(e.Y, edits)
-	case *syntax.AssignExpr:
-		rw.collectPatternEdits(e.Target, edits)
-		rw.collectExprEdits(e.Value, edits)
-	case *syntax.CondExpr:
-		rw.collectExprEdits(e.Test, edits)
-		rw.collectExprEdits(e.Cons, edits)
-		rw.collectExprEdits(e.Alt, edits)
-	case *syntax.SeqExpr:
-		for _, x := range e.Exprs {
-			rw.collectExprEdits(x, edits)
+		for _, a := range call.Args[1:] {
+			walkExprEdits(rw, a, edits)
 		}
-	case *syntax.CallExpr:
-		if !rw.inWith && isDirectEvalCall(e) {
-			arg0Pos, arg0End := e.Args[0].Range()
-			arg0Src := rw.renderRangeWithExpr(arg0Pos, arg0End, e.Args[0])
-			*edits = append(*edits, textEdit{
-				pos:  arg0Pos,
-				end:  arg0End,
-				text: fmt.Sprintf("%s.rewriteEval(eval,(%s))", rw.guardRef(), arg0Src),
-				seq:  rw.nextSeq(),
-			})
-			for _, a := range e.Args[1:] {
-				rw.collectExprEdits(a, edits)
-			}
-			return
-		}
-		rw.collectExprEdits(e.Callee, edits)
-		for _, a := range e.Args {
-			rw.collectExprEdits(a, edits)
-		}
-	case *syntax.NewExpr:
-		rw.collectExprEdits(e.Callee, edits)
-		for _, a := range e.Args {
-			rw.collectExprEdits(a, edits)
-		}
-	case *syntax.MemberExpr:
-		rw.collectExprEdits(e.Object, edits)
-		if e.Computed {
-			rw.collectExprEdits(e.Prop, edits)
-		}
-	case *syntax.OptChain:
-		rw.collectExprEdits(e.X, edits)
-	case *syntax.SpreadElem:
-		rw.collectExprEdits(e.X, edits)
-	case *syntax.YieldExpr:
-		rw.collectExprEdits(e.X, edits)
-	case *syntax.ArrayLit:
-		for _, el := range e.Elems {
-			rw.collectExprEdits(el, edits)
-		}
-	case *syntax.ObjectLit:
-		for _, prop := range e.Props {
-			if prop.Computed && prop.Key != nil {
-				rw.collectExprEdits(prop.Key, edits)
-			}
-			rw.collectExprEdits(prop.Value, edits)
-		}
-	case *syntax.TemplateLit:
-		for _, x := range e.Exprs {
-			rw.collectExprEdits(x, edits)
-		}
-	case *syntax.TaggedTemplate:
-		rw.collectExprEdits(e.Tag, edits)
-		if e.Quasi != nil {
-			rw.collectExprEdits(e.Quasi, edits)
-		}
-	case *syntax.ImportCall:
-		rw.collectExprEdits(e.Source, edits)
+		return
+	}
+	walkExprEdits(rw, call.Callee, edits)
+	for _, a := range call.Args {
+		walkExprEdits(rw, a, edits)
 	}
 }
 

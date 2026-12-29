@@ -134,6 +134,12 @@ func (s *WindowState) CWD() string {
 	return cwd
 }
 
+func (s *WindowState) setCWD(dir string) {
+	s.mu.Lock()
+	s.cwd = dir
+	s.mu.Unlock()
+}
+
 // CurrentCWD implements pathguard.CWDProvider.
 func (s *WindowState) CurrentCWD() string {
 	return s.CWD()

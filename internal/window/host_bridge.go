@@ -468,9 +468,10 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		}
 
 		vm := &bridgedHostVM{
-			bridge:  b,
-			sess:    sess,
-			cleanup: cleanup,
+			bridge:           b,
+			sess:             sess,
+			cleanup:          cleanup,
+			protectedGlobals: host.ProtectedGlobalsForRegistry(opts.Modules),
 		}
 		b.mu.Lock()
 		b.sess = sess
@@ -530,11 +531,12 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 }
 
 type bridgedHostVM struct {
-	bridge    *HostBridge
-	sess      *mode.Session
-	cleanup   func() error
-	closeOnce sync.Once
-	closeErr  error
+	bridge           *HostBridge
+	sess             *mode.Session
+	cleanup          func() error
+	protectedGlobals []string
+	closeOnce        sync.Once
+	closeErr         error
 }
 
 var _ host.VM = (*bridgedHostVM)(nil)
@@ -657,6 +659,7 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 	}
 
 	isConstByName := host.RestoreConstMapFromContext(ctx)
+	ctxProtected := host.RestoreProtectedGlobalsFromContext(ctx)
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
@@ -672,10 +675,11 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 			return rep, err
 		}
 		raw := values[name]
-		if isReservedWindowGlobal(name) {
+		_, inCtxProtected := ctxProtected[name]
+		if host.IsReservedRuntimeBinding(name) || inCtxProtected || slices.Contains(v.protectedGlobals, name) {
 			rep.Skipped = append(rep.Skipped, host.SkippedBinding{
 				Name:   name,
-				Reason: "reserved window global cannot be overwritten",
+				Reason: "reserved window or host capability global cannot be overwritten",
 			})
 			continue
 		}
@@ -704,15 +708,6 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 		rep.Values = nil
 	}
 	return rep, nil
-}
-
-func isReservedWindowGlobal(name string) bool {
-	switch name {
-	case "session", "user", "doro", "_", "_error", "__proto__", "constructor", "prototype":
-		return true
-	default:
-		return false
-	}
 }
 
 type deferredWindowOverlayRegistry struct {

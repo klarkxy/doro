@@ -338,12 +338,19 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		return nil, err
 	}
 
+	effectiveWorkDirs := opts.EffectiveWorkDirs()
+	effectiveGuardrails := opts.PathGuard
 	if needsHostModules {
 		ws, err := newWorkspace(applyOpts)
 		if err != nil {
 			return fail(err)
 		}
 		res.drainExec = ws.drainExec
+		if ws.guard != nil {
+			effectiveWorkDirs = ws.guard.Roots()
+			effectiveGuardrails.HomeDir = ws.guard.HomeDir()
+			effectiveGuardrails.UserConfigDir = ws.guard.UserConfigDir()
+		}
 		ws.fsAccess = caps.FS
 		ws.bindRegistry(static)
 
@@ -417,6 +424,26 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 
 	res.cleanups = cleanups
 	res.RefreshModules()
+	if res.Registry != nil {
+		var modConfigured, modReal string
+		if mountInfo, ok := sourceLoader.(interface {
+			ConfiguredRoot() string
+			RealRoot() string
+		}); ok && mountInfo != nil {
+			modConfigured = mountInfo.ConfiguredRoot()
+			modReal = mountInfo.RealRoot()
+		}
+		res.AddCleanup(registerBoundaryMetadata(BoundaryMetadata{
+			Caps:                 caps,
+			WorkDirs:             effectiveWorkDirs,
+			ConfineWorkDir:       opts.ConfineWorkDir,
+			Guardrails:           effectiveGuardrails,
+			RunMode:              opts.RunMode,
+			HasSourceLoader:      sourceLoader != nil,
+			ModulesDirConfigured: modConfigured,
+			ModulesDirReal:       modReal,
+		}, static, res.Registry))
+	}
 	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess); script != "" {
 		res.BootstrapScripts = []string{script}
 	}

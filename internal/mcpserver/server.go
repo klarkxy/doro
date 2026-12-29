@@ -2,13 +2,17 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +23,7 @@ import (
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -76,6 +81,11 @@ type Config struct {
 	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
 	MCPServerNames []string
 
+	// MCPServerIdentities supplies secret-free opaque identities for configured
+	// downstream MCP servers (full HTTP target URL or stdio command + ordered args
+	// hashed into TargetDigest) used to derive the ArchiveBoundary scope.
+	MCPServerIdentities []host.MCPServerIdentity
+
 	// ModulesDir optionally mounts a local directory as read-only virtual CommonJS modules.
 	// When empty (and Modules is nil), no modules are available to require().
 	ModulesDir string
@@ -95,11 +105,25 @@ type Config struct {
 	HasLocalModules bool
 
 	// WorkDirs optionally supplies workspace root directories used to derive the
-	// default session Namespace (when Namespace is empty) and default session CWD.
+	// default session Namespace (when Namespace is empty), ArchiveBoundary, and default CWD.
 	WorkDirs []string
 
-	// Namespace optionally overrides the logical session namespace used for scope isolation.
+	// ConfineWorkDir reports whether workspace confinement (--confine-workdir) is active.
+	// Included in ArchiveBoundary and enforced when re-validating restored session CWDs.
+	ConfineWorkDir bool
+
+	// Guardrails configures effective path guardrails (user-configured plus internal
+	// host protections). Included in ArchiveBoundary and enforced on CWD restore.
+	Guardrails pathguard.PathGuardConfig
+
+	// Namespace optionally overrides the logical session namespace used for logical grouping.
+	// Physical archive isolation always combines this logical namespace with ArchiveBoundary.
 	Namespace string
+
+	// ArchiveBoundary optionally supplies a pre-assembled ArchiveBoundary; when nil,
+	// ResolveArchiveScope constructs it from WorkDirs, HostCaps, ConfineWorkDir,
+	// Guardrails, ModulesDir, and MCPServerIdentities (or MCPServerNames).
+	ArchiveBoundary *host.ArchiveBoundary
 
 	// MaxHotVMs bounds simultaneously live Hot VMs in the Host pool.
 	// Zero uses DefaultMaxHotVMs (64) unless UnlimitedHotVMs is true.
@@ -235,11 +259,353 @@ type RunCodeOutput struct {
 	BackgroundSourceWarningsDropped int                            `json:"background_source_warnings_dropped,omitempty"`
 }
 
+func extractHostCapBoundary(reg mode.ModuleRegistry) (hostcap.BoundaryMetadata, bool) {
+	return hostcap.BoundaryMetadataForRegistry(reg)
+}
+
+func randomBoundaryToken() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("%d", time.Now().UnixNano())
+}
+
+func mergeHostCaps(a, b hostcap.HostCaps) hostcap.HostCaps {
+	a = a.Normalize()
+	b = b.Normalize()
+	fsAccess := a.FS
+	if b.FS > fsAccess {
+		fsAccess = b.FS
+	}
+	return hostcap.HostCaps{
+		FS:   fsAccess,
+		Exec: a.Exec || b.Exec,
+		Env:  a.Env || b.Env,
+	}.Normalize()
+}
+
+func mergePathGuardConfigs(a, b pathguard.PathGuardConfig) pathguard.PathGuardConfig {
+	out := pathguard.PathGuardConfig{
+		ProtectedPaths:      append(slices.Clone(a.ProtectedPaths), b.ProtectedPaths...),
+		ProtectedWritePaths: append(slices.Clone(a.ProtectedWritePaths), b.ProtectedWritePaths...),
+		AllowedPaths:        append(slices.Clone(a.AllowedPaths), b.AllowedPaths...),
+		HomeDir:             a.HomeDir,
+		UserConfigDir:       a.UserConfigDir,
+	}
+	if out.HomeDir == "" {
+		out.HomeDir = b.HomeDir
+	}
+	if out.UserConfigDir == "" {
+		out.UserConfigDir = b.UserConfigDir
+	}
+	return out
+}
+
+func (cfg Config) effectiveBoundaryAndGuardrails() (host.ArchiveBoundary, pathguard.PathGuardConfig) {
+	return cfg.effectiveBoundaryAndGuardrailsWithRuntime(cfg.Modules, "", "", "")
+}
+
+func (cfg Config) effectiveBoundaryAndGuardrailsWithRuntime(reg mode.ModuleRegistry, pinnedModConfigured, pinnedModReal, factoryToken string) (host.ArchiveBoundary, pathguard.PathGuardConfig) {
+	meta, hasMeta := extractHostCapBoundary(reg)
+
+	caps := cfg.HostCaps.Normalize()
+	workDirs := slices.Clone(cfg.WorkDirs)
+	confine := cfg.ConfineWorkDir
+	guardrails := cfg.Guardrails
+	if hasMeta {
+		caps = mergeHostCaps(caps, meta.Caps)
+		if len(workDirs) == 0 && len(meta.WorkDirs) > 0 {
+			workDirs = slices.Clone(meta.WorkDirs)
+		}
+		confine = confine || meta.ConfineWorkDir
+		guardrails = mergePathGuardConfigs(guardrails, meta.Guardrails)
+		if pinnedModConfigured == "" {
+			pinnedModConfigured = meta.ModulesDirConfigured
+		}
+		if pinnedModReal == "" {
+			pinnedModReal = meta.ModulesDirReal
+		}
+	}
+
+	servers := slices.Clone(cfg.MCPServerIdentities)
+	if len(servers) == 0 && len(cfg.MCPServerNames) > 0 {
+		servers = make([]host.MCPServerIdentity, 0, len(cfg.MCPServerNames))
+		for _, name := range cfg.MCPServerNames {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				servers = append(servers, host.MCPServerIdentity{Name: trimmed})
+			}
+		}
+	}
+
+	hasModulesDir := strings.TrimSpace(cfg.ModulesDir) != "" || strings.TrimSpace(pinnedModReal) != "" || strings.TrimSpace(pinnedModConfigured) != ""
+
+	var customModules []string
+	if cfg.ModuleFactory != nil {
+		if factoryToken != "" {
+			customModules = append(customModules, factoryToken)
+		} else {
+			customModules = append(customModules, fmt.Sprintf("custom:module-factory:fn:%x", reflect.ValueOf(cfg.ModuleFactory).Pointer()))
+		}
+	}
+	if reg != nil {
+		accountedNative := make(map[string]struct{}, 8)
+		if caps.HasFS() {
+			accountedNative["fs"] = struct{}{}
+		}
+		if caps.HasWorkspace() {
+			accountedNative["workspace"] = struct{}{}
+		}
+		if caps.Exec {
+			accountedNative["exec"] = struct{}{}
+		}
+		if len(servers) > 0 {
+			accountedNative["mcp"] = struct{}{}
+			for _, srv := range servers {
+				if name := strings.TrimSpace(srv.Name); name != "" {
+					accountedNative["mcp/"+name] = struct{}{}
+				}
+			}
+		}
+
+		accountedPkg := make(map[string]struct{}, 4)
+		if caps.Exec {
+			accountedPkg["$"] = struct{}{}
+		}
+		if caps.HasProcess(hasMeta && meta.RunMode) {
+			accountedPkg["process"] = struct{}{}
+		}
+		if hasModulesDir {
+			if sr, ok := reg.(interface{ ListSourcePackages() []string }); ok {
+				for _, name := range sr.ListSourcePackages() {
+					accountedPkg[name] = struct{}{}
+				}
+			}
+		} else if cfg.HasLocalModules || (hasMeta && meta.HasSourceLoader) {
+			customModules = append(customModules, "custom:local-modules")
+		}
+
+		for _, name := range reg.ListNative() {
+			if _, ok := accountedNative[name]; !ok {
+				customModules = append(customModules, "native:"+name)
+			}
+		}
+		for _, info := range mode.ModuleCandidates(reg) {
+			if info.Kind != "package" {
+				continue
+			}
+			if _, ok := accountedPkg[info.Name]; !ok {
+				customModules = append(customModules, "package:"+info.Name)
+			}
+		}
+
+		if len(customModules) == 0 && !hasMeta && !hasModulesDir {
+			customModules = append(customModules, "custom:modules-registry")
+		}
+	}
+
+	modReal := cfg.ModulesDir
+	modConfigured := ""
+	if strings.TrimSpace(pinnedModReal) != "" || strings.TrimSpace(pinnedModConfigured) != "" {
+		modReal = pinnedModReal
+		modConfigured = pinnedModConfigured
+	}
+
+	boundary := host.ArchiveBoundary{
+		Version:              host.ArchiveBoundaryVersion,
+		WorkDirs:             workDirs,
+		HostCaps:             caps,
+		ConfineWorkDir:       confine,
+		Guardrails:           host.GuardrailBoundaryFromConfig(guardrails),
+		ModulesDir:           modReal,
+		ModulesDirConfigured: modConfigured,
+		MCPServers:           servers,
+		CustomModules:        customModules,
+	}
+	return boundary, guardrails
+}
+
+func guardrailBoundariesEqual(a, b host.GuardrailBoundary) bool {
+	return slices.Equal(a.ProtectedPaths, b.ProtectedPaths) &&
+		slices.Equal(a.ProtectedWritePaths, b.ProtectedWritePaths) &&
+		slices.Equal(a.AllowedPaths, b.AllowedPaths) &&
+		a.EffectiveHomeDir == b.EffectiveHomeDir &&
+		a.EffectiveUserConfigDir == b.EffectiveUserConfigDir
+}
+
+func validateExplicitArchiveBoundary(explicit host.ArchiveBoundary, cfg Config, reg mode.ModuleRegistry, derived host.ArchiveBoundary) error {
+	exp := explicit.Normalize()
+	der := derived.Normalize()
+	_, hasMeta := extractHostCapBoundary(reg)
+
+	if hasMeta || !cfg.HostCaps.IsEmpty() {
+		if exp.HostCaps != der.HostCaps {
+			return fmt.Errorf("mcpserver: explicit ArchiveBoundary host_caps (%s) does not match runtime host_caps (%s)", exp.HostCaps, der.HostCaps)
+		}
+	}
+	if hasMeta || cfg.ConfineWorkDir {
+		if exp.ConfineWorkDir != der.ConfineWorkDir {
+			return fmt.Errorf("mcpserver: explicit ArchiveBoundary confine_workdir (%t) does not match runtime (%t)", exp.ConfineWorkDir, der.ConfineWorkDir)
+		}
+	}
+	if len(der.WorkDirs) > 0 {
+		if exp.PrimaryWorkDir != der.PrimaryWorkDir || !slices.Equal(exp.WorkDirs, der.WorkDirs) {
+			return errors.New("mcpserver: explicit ArchiveBoundary workdirs do not match runtime workdirs")
+		}
+	}
+	if der.ModulesDir != "" || der.ModulesDirConfigured != "" {
+		if exp.ModulesDir != der.ModulesDir || exp.ModulesDirConfigured != der.ModulesDirConfigured {
+			return errors.New("mcpserver: explicit ArchiveBoundary modules_dir does not match mounted modules directory")
+		}
+	}
+	if hasMeta || !der.Guardrails.IsEmpty() || strings.TrimSpace(cfg.Guardrails.HomeDir) != "" || strings.TrimSpace(cfg.Guardrails.UserConfigDir) != "" {
+		if !guardrailBoundariesEqual(exp.Guardrails, der.Guardrails) {
+			return errors.New("mcpserver: explicit ArchiveBoundary guardrails do not match runtime guardrails")
+		}
+	}
+	if len(der.MCPServers) > 0 && !slices.Equal(exp.MCPServers, der.MCPServers) {
+		return errors.New("mcpserver: explicit ArchiveBoundary mcp_servers do not match runtime MCP servers")
+	}
+	if reg != nil {
+		// Verify mounted native/package modules are accounted for by explicit boundary.
+		expMCP := make(map[string]struct{}, len(exp.MCPServers))
+		for _, srv := range exp.MCPServers {
+			expMCP[srv.Name] = struct{}{}
+		}
+		for _, name := range reg.ListNative() {
+			switch name {
+			case "fs":
+				if !exp.HostCaps.HasFS() {
+					return errors.New("mcpserver: explicit ArchiveBoundary omits mounted fs capability")
+				}
+			case "workspace":
+				if !exp.HostCaps.HasWorkspace() {
+					return errors.New("mcpserver: explicit ArchiveBoundary omits mounted workspace capability")
+				}
+			case "exec":
+				if !exp.HostCaps.Exec {
+					return errors.New("mcpserver: explicit ArchiveBoundary omits mounted exec capability")
+				}
+			case "mcp":
+				if len(exp.MCPServers) == 0 && !slices.Contains(exp.CustomModules, "native:mcp") {
+					return errors.New("mcpserver: explicit ArchiveBoundary omits mounted mcp module")
+				}
+			default:
+				if srvName, isMCP := strings.CutPrefix(name, "mcp/"); isMCP && srvName != "" {
+					if _, ok := expMCP[srvName]; !ok && !slices.Contains(exp.CustomModules, "native:"+name) {
+						return fmt.Errorf("mcpserver: explicit ArchiveBoundary omits mounted downstream MCP server %q", srvName)
+					}
+					continue
+				}
+				if !slices.Contains(exp.CustomModules, "native:"+name) {
+					return fmt.Errorf("mcpserver: explicit ArchiveBoundary omits mounted native module %q", name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validatePerVMRegistryAgainstBoundary(perVMReg mode.ModuleRegistry, boundary host.ArchiveBoundary) error {
+	if perVMReg == nil {
+		return nil
+	}
+	exp := boundary.Normalize()
+	if meta, ok := extractHostCapBoundary(perVMReg); ok {
+		if meta.Caps.Normalize() != exp.HostCaps {
+			return fmt.Errorf("mcpserver: ModuleFactory registry host_caps (%s) does not match ArchiveBoundary (%s)", meta.Caps.Normalize(), exp.HostCaps)
+		}
+		if meta.ConfineWorkDir != exp.ConfineWorkDir {
+			return fmt.Errorf("mcpserver: ModuleFactory registry confine_workdir (%t) does not match ArchiveBoundary (%t)", meta.ConfineWorkDir, exp.ConfineWorkDir)
+		}
+		if len(meta.WorkDirs) > 0 {
+			metaBoundary := (host.ArchiveBoundary{WorkDirs: meta.WorkDirs}).Normalize()
+			if metaBoundary.PrimaryWorkDir != exp.PrimaryWorkDir || !slices.Equal(metaBoundary.WorkDirs, exp.WorkDirs) {
+				return errors.New("mcpserver: ModuleFactory registry workdirs do not match ArchiveBoundary")
+			}
+		}
+		if meta.ModulesDirReal != "" || meta.ModulesDirConfigured != "" {
+			metaMod := (host.ArchiveBoundary{
+				ModulesDir:           meta.ModulesDirReal,
+				ModulesDirConfigured: meta.ModulesDirConfigured,
+			}).Normalize()
+			if metaMod.ModulesDir != exp.ModulesDir || metaMod.ModulesDirConfigured != exp.ModulesDirConfigured {
+				return errors.New("mcpserver: ModuleFactory registry modules_dir does not match ArchiveBoundary")
+			}
+		}
+		metaGuard := host.GuardrailBoundaryFromConfig(meta.Guardrails)
+		if !guardrailBoundariesEqual(metaGuard, exp.Guardrails) {
+			return errors.New("mcpserver: ModuleFactory registry guardrails do not match ArchiveBoundary")
+		}
+		return nil
+	}
+
+	expMCP := make(map[string]struct{}, len(exp.MCPServers))
+	for _, srv := range exp.MCPServers {
+		expMCP[srv.Name] = struct{}{}
+	}
+	for _, name := range perVMReg.ListNative() {
+		switch name {
+		case "fs":
+			if !exp.HostCaps.HasFS() {
+				return errors.New("mcpserver: ModuleFactory mounted fs module outside ArchiveBoundary")
+			}
+		case "workspace":
+			if !exp.HostCaps.HasWorkspace() {
+				return errors.New("mcpserver: ModuleFactory mounted workspace module outside ArchiveBoundary")
+			}
+		case "exec":
+			if !exp.HostCaps.Exec {
+				return errors.New("mcpserver: ModuleFactory mounted exec module outside ArchiveBoundary")
+			}
+		case "mcp":
+			if len(exp.MCPServers) == 0 && !slices.Contains(exp.CustomModules, "native:mcp") {
+				return errors.New("mcpserver: ModuleFactory mounted mcp module outside ArchiveBoundary")
+			}
+		default:
+			if srvName, isMCP := strings.CutPrefix(name, "mcp/"); isMCP && srvName != "" {
+				if _, ok := expMCP[srvName]; !ok && !slices.Contains(exp.CustomModules, "native:"+name) {
+					return fmt.Errorf("mcpserver: ModuleFactory mounted downstream MCP server %q outside ArchiveBoundary", srvName)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func orderedWorkDirsFromBoundary(b host.ArchiveBoundary) []string {
+	if b.PrimaryWorkDir == "" && len(b.WorkDirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(b.WorkDirs)+1)
+	if b.PrimaryWorkDir != "" {
+		out = append(out, filepath.FromSlash(b.PrimaryWorkDir))
+	}
+	for _, dir := range b.WorkDirs {
+		if dir == "" || dir == b.PrimaryWorkDir {
+			continue
+		}
+		out = append(out, filepath.FromSlash(dir))
+	}
+	return out
+}
+
+// ResolveArchiveScope derives the canonical logical + physical archive scope for cfg
+// using the unified host.DeriveArchiveScope rule.
+func (cfg Config) ResolveArchiveScope() host.ArchiveScope {
+	if cfg.ArchiveBoundary != nil {
+		return host.DeriveArchiveScope(cfg.Namespace, *cfg.ArchiveBoundary)
+	}
+	boundary, _ := cfg.effectiveBoundaryAndGuardrails()
+	return host.DeriveArchiveScope(cfg.Namespace, boundary)
+}
+
 // Server exposes doro mode over MCP stdio with a single run_code tool backed by host.Manager.
 type Server struct {
 	cfg            Config
 	modeOpts       mode.Options
 	defaultTimeout time.Duration
+	scope          host.ArchiveScope
 	namespace      string
 	hostMgr        *host.Manager
 	closeModules   func() error
@@ -342,14 +708,32 @@ func New(cfg Config) (server *Server, err error) {
 		maxLogBytes = DefaultMaxLogBytes
 	}
 
+	persistentArchive := !cfg.DisableArchive && (cfg.ArchiveStore != nil || strings.TrimSpace(cfg.ArchiveDir) != "")
+	if cfg.ModuleFactory != nil && cfg.ArchiveBoundary == nil && persistentArchive {
+		return nil, errors.New("mcpserver: persistent archiving with ModuleFactory requires an explicit ArchiveBoundary describing the factory's effective capability boundary")
+	}
+
 	reg := cfg.Modules
 	hasLocalModules := cfg.HasLocalModules
-	var closeModules func() error
+	var (
+		closeModules        func() error
+		pinnedModConfigured string
+		pinnedModReal       string
+	)
 	if reg == nil && strings.TrimSpace(cfg.ModulesDir) != "" {
-		reg, closeModules, err = NewDirModuleRegistry(cfg.ModulesDir)
+		loader, err := NewDirSourceLoader(cfg.ModulesDir)
 		if err != nil {
 			return nil, err
 		}
+		if mi, ok := loader.(interface {
+			ConfiguredRoot() string
+			RealRoot() string
+		}); ok {
+			pinnedModConfigured = mi.ConfiguredRoot()
+			pinnedModReal = mi.RealRoot()
+		}
+		reg = mode.NewStaticRegistry(loader)
+		closeModules = loader.Close
 		defer func() {
 			if server == nil {
 				_ = closeModules()
@@ -358,14 +742,55 @@ func New(cfg Config) (server *Server, err error) {
 		hasLocalModules = true
 	}
 
-	ns := strings.TrimSpace(cfg.Namespace)
-	if ns == "" && len(cfg.WorkDirs) > 0 {
-		ns = host.NamespaceForWorkspaces(cfg.WorkDirs...)
+	factoryToken := ""
+	if cfg.ModuleFactory != nil && cfg.ArchiveBoundary == nil {
+		// In-memory-only ModuleFactory without explicit ArchiveBoundary receives an
+		// ephemeral per-server token so distinct factories never share scopes.
+		factoryToken = "custom:module-factory:ephemeral:" + randomBoundaryToken()
+	}
+	derivedBoundary, effGuardrails := cfg.effectiveBoundaryAndGuardrailsWithRuntime(reg, pinnedModConfigured, pinnedModReal, factoryToken)
+	var scope host.ArchiveScope
+	if cfg.ArchiveBoundary != nil {
+		if err := validateExplicitArchiveBoundary(*cfg.ArchiveBoundary, cfg, reg, derivedBoundary); err != nil {
+			return nil, err
+		}
+		scope = host.DeriveArchiveScope(cfg.Namespace, *cfg.ArchiveBoundary)
+	} else {
+		scope = host.DeriveArchiveScope(cfg.Namespace, derivedBoundary)
+	}
+	ns := scope.PhysicalNamespace
+
+	meta, hasMeta := extractHostCapBoundary(reg)
+	var effWorkDirs []string
+	switch {
+	case len(cfg.WorkDirs) > 0:
+		effWorkDirs = slices.Clone(cfg.WorkDirs)
+	case cfg.ArchiveBoundary == nil && hasMeta && len(meta.WorkDirs) > 0:
+		effWorkDirs = slices.Clone(meta.WorkDirs)
+	default:
+		effWorkDirs = orderedWorkDirsFromBoundary(scope.Boundary)
+	}
+	defaultCWD := ""
+	if len(effWorkDirs) > 0 && strings.TrimSpace(effWorkDirs[0]) != "" {
+		defaultCWD = host.ResolveWorkspaceDir(effWorkDirs[0])
 	}
 
-	defaultCWD := ""
-	if len(cfg.WorkDirs) > 0 {
-		defaultCWD = host.ResolveWorkspaceDir(strings.TrimSpace(cfg.WorkDirs[0]))
+	caps := scope.Boundary.HostCaps.Normalize()
+	effConfine := scope.Boundary.ConfineWorkDir
+	restorePolicy := &host.RestorePolicy{
+		ExpectedNamespace: ns,
+		FallbackCWD:       defaultCWD,
+		DiscardEnv:        !caps.Env,
+	}
+	if len(effWorkDirs) > 0 || caps.HasFS() || caps.HasWorkspace() || effConfine {
+		pg, err := pathguard.NewPathGuard(effWorkDirs, effConfine, effGuardrails)
+		if err != nil {
+			return nil, err
+		}
+		restorePolicy.PathGuard = pg
+		if restorePolicy.FallbackCWD == "" {
+			restorePolicy.FallbackCWD = pg.PrimaryRoot()
+		}
 	}
 
 	store := cfg.ArchiveStore
@@ -448,6 +873,14 @@ func New(cfg Config) (server *Server, err error) {
 				}
 				return nil, err
 			}
+			if cfg.ArchiveBoundary != nil {
+				if err := validatePerVMRegistryAgainstBoundary(perVMReg, scope.Boundary); err != nil {
+					if perVMCleanup != nil {
+						_ = perVMCleanup()
+					}
+					return nil, err
+				}
+			}
 			baseReg = perVMReg
 			cleanup = perVMCleanup
 		}
@@ -471,6 +904,7 @@ func New(cfg Config) (server *Server, err error) {
 		ModeOptions:   baseModeOpts,
 		VMFactory:     vmFactory,
 		ArchiveStore:  store,
+		RestorePolicy: restorePolicy,
 		Clock:         cfg.Clock,
 	})
 	if err != nil {
@@ -486,6 +920,7 @@ func New(cfg Config) (server *Server, err error) {
 		cfg:             cfg,
 		modeOpts:        baseModeOpts,
 		defaultTimeout:  timeout,
+		scope:           scope,
 		namespace:       ns,
 		hostMgr:         hostMgr,
 		closeModules:    closeModules,
@@ -695,9 +1130,14 @@ func (s *Server) HostManager() *host.Manager {
 	return s.hostMgr
 }
 
-// Namespace returns the resolved logical session namespace for this Server.
+// Namespace returns the resolved physical session archive namespace for this Server.
 func (s *Server) Namespace() string {
 	return s.namespace
+}
+
+// ArchiveScope returns the resolved logical and physical archive scope for this Server.
+func (s *Server) ArchiveScope() host.ArchiveScope {
+	return s.scope
 }
 
 // ActiveSessions returns the number of currently live Hot VMs in the Host pool.
@@ -956,7 +1396,10 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 			return host.SessionKey{}, err
 		}
 		if found {
-			return key, nil
+			key = key.Normalize()
+			if key.Namespace == s.namespace && key.Validate() == nil {
+				return key, nil
+			}
 		}
 	} else if lister, ok := s.archiveStore.(interface {
 		List(ctx context.Context, namespace string) ([]host.PersistedSession, error)
@@ -967,7 +1410,10 @@ func (s *Server) resolveSessionInput(ctx context.Context, rawSession string) (ho
 		if archived, err := lister.List(ctx, s.namespace); err == nil {
 			for _, ps := range archived {
 				if ps.SessionID == rawSession {
-					return ps.Key.Normalize(), nil
+					key := ps.Key.Normalize()
+					if key.Namespace == s.namespace && key.Validate() == nil {
+						return key, nil
+					}
 				}
 			}
 		}

@@ -211,30 +211,48 @@ type EffectiveMCPServer struct {
 	Endpoint string `json:"endpoint"`
 }
 
+// EffectiveArchiveScope is the secret-free resolved session archive scope shown by
+// `doro mcp --show-config`, derived via the unified host.DeriveArchiveScope rule.
+type EffectiveArchiveScope struct {
+	Version           int      `json:"version"`
+	LogicalNamespace  string   `json:"logical_namespace,omitempty"`
+	ExplicitNamespace bool     `json:"explicit_namespace,omitempty"`
+	BoundaryID        string   `json:"boundary_id"`
+	ScopeID           string   `json:"scope_id"`
+	PhysicalNamespace string   `json:"physical_namespace"`
+	HostCaps          []string `json:"host_caps"`
+	WorkDirsCount     int      `json:"workdirs_count"`
+	ConfineWorkDir    bool     `json:"confine_workdir"`
+	HasModulesDir     bool     `json:"has_modules_dir,omitempty"`
+	MCPServerCount    int      `json:"mcp_server_count,omitempty"`
+	Disabled          bool     `json:"disabled,omitempty"`
+}
+
 // EffectiveConfig is the queryable, secret-free effective configuration for any mode.
 type EffectiveConfig struct {
-	taskIndex         string               // derived from the runtime registry, omitted from --show-config
-	Mode              Mode                 `json:"mode"`
-	HostCaps          []string             `json:"host_caps"`
-	RegisteredModules []string             `json:"registered_modules"`
-	ModulesDir        string               `json:"modules_dir,omitempty"`
-	WorkDir           string               `json:"workdir,omitempty"`
-	WorkDirs          []string             `json:"workdirs,omitempty"`
-	ConfineWorkDir    bool                 `json:"confine_workdir,omitempty"`
-	MCPServers        []EffectiveMCPServer `json:"mcp_servers,omitempty"`
-	TrustMode         bool                 `json:"trust_mode"`
-	TrustModeRequired bool                 `json:"trust_mode_required"`
-	TrustModeReason   string               `json:"trust_mode_reason"`
-	Nesting           NestingState         `json:"nesting"`
-	AllowNested       bool                 `json:"allow_nested,omitempty"`
-	Timeout           string               `json:"timeout"`
-	TimeoutMS         int64                `json:"timeout_ms"`
-	MaxResultBytes    int                  `json:"max_result_bytes"`
-	MaxLogBytes       int                  `json:"max_log_bytes"`
-	MaxSummaryBytes   int                  `json:"max_summary_bytes"`
-	MaxSessions       int                  `json:"max_sessions,omitempty"`
-	JSONOutput        bool                 `json:"json_output,omitempty"`
-	ModelConfigUsed   bool                 `json:"model_config_used"`
+	taskIndex         string                 // derived from the runtime registry, omitted from --show-config
+	Mode              Mode                   `json:"mode"`
+	HostCaps          []string               `json:"host_caps"`
+	RegisteredModules []string               `json:"registered_modules"`
+	ModulesDir        string                 `json:"modules_dir,omitempty"`
+	WorkDir           string                 `json:"workdir,omitempty"`
+	WorkDirs          []string               `json:"workdirs,omitempty"`
+	ConfineWorkDir    bool                   `json:"confine_workdir,omitempty"`
+	MCPServers        []EffectiveMCPServer   `json:"mcp_servers,omitempty"`
+	ArchiveScope      *EffectiveArchiveScope `json:"archive_scope,omitempty"`
+	TrustMode         bool                   `json:"trust_mode"`
+	TrustModeRequired bool                   `json:"trust_mode_required"`
+	TrustModeReason   string                 `json:"trust_mode_reason"`
+	Nesting           NestingState           `json:"nesting"`
+	AllowNested       bool                   `json:"allow_nested,omitempty"`
+	Timeout           string                 `json:"timeout"`
+	TimeoutMS         int64                  `json:"timeout_ms"`
+	MaxResultBytes    int                    `json:"max_result_bytes"`
+	MaxLogBytes       int                    `json:"max_log_bytes"`
+	MaxSummaryBytes   int                    `json:"max_summary_bytes"`
+	MaxSessions       int                    `json:"max_sessions,omitempty"`
+	JSONOutput        bool                   `json:"json_output,omitempty"`
+	ModelConfigUsed   bool                   `json:"model_config_used"`
 }
 
 // Validate checks shared numeric bounds and flag syntax across all modes.
@@ -618,6 +636,95 @@ func (a *App) protectMCPPaths(common *CommonFlags, pool MCPPoolFlags) string {
 	return archiveDir
 }
 
+func mcpServerIdentitiesFromSpecs(specs []mcpbridge.MCPServerSpec) []host.MCPServerIdentity {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]host.MCPServerIdentity, 0, len(specs))
+	for _, spec := range specs {
+		if strings.TrimSpace(spec.URL) != "" {
+			out = append(out, host.NewHTTPMCPServerIdentity(spec.Name, spec.URL))
+		} else if strings.TrimSpace(spec.Command) != "" {
+			out = append(out, host.NewStdioMCPServerIdentity(spec.Name, spec.Command, spec.Args))
+		}
+	}
+	return out
+}
+
+func cloneCommonGuardrails(common CommonFlags) CommonFlags {
+	cp := common
+	cp.Guardrails.ProtectedPaths = slices.Clone(common.Guardrails.ProtectedPaths)
+	cp.Guardrails.ProtectedWritePaths = slices.Clone(common.Guardrails.ProtectedWritePaths)
+	cp.Guardrails.AllowedPaths = slices.Clone(common.Guardrails.AllowedPaths)
+	return cp
+}
+
+// resolveMCPArchiveScope applies internal MCP path protections and derives the
+// canonical logical + physical archive scope shared by `doro mcp`, `doro mcp --show-config`,
+// and `doro doctor`.
+func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (host.ArchiveScope, string, CommonFlags, error) {
+	return a.resolveMCPArchiveScopeWithMount(common, pool, nil)
+}
+
+// resolveMCPArchiveScopeWithMount derives the canonical archive scope using an
+// already pinned ModuleMount when available so runtime mount identity and
+// ArchiveBoundary can never diverge due to symlink swaps or whitespace trimming.
+func (a *App) resolveMCPArchiveScopeWithMount(common CommonFlags, pool MCPPoolFlags, mount *mcpserver.ModuleMount) (host.ArchiveScope, string, CommonFlags, error) {
+	protected := cloneCommonGuardrails(common)
+
+	archiveDir := a.protectMCPPaths(&protected, pool)
+	workDirs := protected.EffectiveWorkDirs(a.workDir())
+	primaryWD := protected.PrimaryWorkDir(a.workDir())
+
+	mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(protected.MCPServers)
+	if err != nil {
+		return host.ArchiveScope{}, archiveDir, protected, err
+	}
+	var customModules []string
+	for _, mod := range a.ExtraNativeModules {
+		if name := strings.TrimSpace(mod.Name); name != "" {
+			customModules = append(customModules, "native:"+name)
+		}
+	}
+	modReal := protected.ModulesDir
+	modConfigured := ""
+	if mount != nil {
+		modReal = mount.RealRoot()
+		modConfigured = mount.ConfiguredRoot()
+	}
+	boundary := host.ArchiveBoundary{
+		Version:              host.ArchiveBoundaryVersion,
+		WorkDirs:             workDirs,
+		PrimaryWorkDir:       primaryWD,
+		HostCaps:             protected.HostCaps.Normalize(),
+		ConfineWorkDir:       protected.ConfineWorkDir,
+		Guardrails:           host.GuardrailBoundaryFromConfig(protected.Guardrails),
+		ModulesDir:           modReal,
+		ModulesDirConfigured: modConfigured,
+		MCPServers:           mcpServerIdentitiesFromSpecs(mcpSpecs),
+		CustomModules:        customModules,
+	}
+	scope := host.DeriveArchiveScope(pool.Namespace, boundary)
+	return scope, archiveDir, protected, nil
+}
+
+func effectiveArchiveScopeFromHost(scope host.ArchiveScope, disabled bool) *EffectiveArchiveScope {
+	return &EffectiveArchiveScope{
+		Version:           scope.Version,
+		LogicalNamespace:  scope.LogicalNamespace,
+		ExplicitNamespace: scope.ExplicitNamespace,
+		BoundaryID:        scope.BoundaryID,
+		ScopeID:           scope.ScopeID,
+		PhysicalNamespace: scope.PhysicalNamespace,
+		HostCaps:          scope.Boundary.HostCaps.Names(),
+		WorkDirsCount:     len(scope.Boundary.WorkDirs),
+		ConfineWorkDir:    scope.Boundary.ConfineWorkDir,
+		HasModulesDir:     scope.Boundary.ModulesDir != "",
+		MCPServerCount:    len(scope.Boundary.MCPServers),
+		Disabled:          disabled,
+	}
+}
+
 // Diagnostic commands borrow no loader and must release the pin themselves.
 func validateModulesDir(dir string) error {
 	if strings.TrimSpace(dir) == "" {
@@ -632,6 +739,11 @@ func validateModulesDir(dir string) error {
 
 // EffectiveConfig resolves the effective configuration for mode m and flags without starting execution.
 func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (EffectiveConfig, error) {
+	eff, _, err := a.effectiveConfigWithResolvedFlags(ctx, m, flags)
+	return eff, err
+}
+
+func (a *App) effectiveConfigWithResolvedFlags(ctx context.Context, m Mode, flags CommonFlags) (EffectiveConfig, CommonFlags, error) {
 	if flags.MaxResultBytes == 0 {
 		flags.MaxResultBytes = mode.DefaultMaxResultBytes
 	}
@@ -645,15 +757,15 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		flags.MaxSessions = mcpserver.DefaultMaxSessions
 	}
 	if err := flags.Validate(m); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	}
 
 	if err := validateModulesDir(flags.ModulesDir); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	}
 
 	if err := a.applyWorkspaceConfig(m, &flags); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	}
 	caps := flags.finalizeHostCaps(m)
 
@@ -663,7 +775,7 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		applyOpts.RunMode = m == ModeRun
 		buildRes, err := hostcap.Build(ctx, caps, applyOpts, nil)
 		if err != nil {
-			return EffectiveConfig{}, err
+			return EffectiveConfig{}, flags, err
 		}
 		registeredModules = slices.Clone(buildRes.Modules)
 		_ = buildRes.Close()
@@ -678,14 +790,14 @@ func (a *App) EffectiveConfig(ctx context.Context, m Mode, flags CommonFlags) (E
 		registeredModules = slices.Compact(registeredModules)
 	}
 	if extraNames, err := validateExtraNativeModules(a.ExtraNativeModules); err != nil {
-		return EffectiveConfig{}, err
+		return EffectiveConfig{}, flags, err
 	} else if len(extraNames) > 0 {
 		registeredModules = append(registeredModules, extraNames...)
 		slices.Sort(registeredModules)
 		registeredModules = slices.Compact(registeredModules)
 	}
 
-	return a.assembleEffectiveConfig(m, flags, caps, registeredModules), nil
+	return a.assembleEffectiveConfig(m, flags, caps, registeredModules), flags, nil
 }
 
 func validateExtraNativeModules(mods []mode.NativeModule) ([]string, error) {

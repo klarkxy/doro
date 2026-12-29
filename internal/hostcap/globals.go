@@ -23,13 +23,17 @@ func GlobalsBootstrapJS(caps HostCaps, runMode bool) string {
 	)
 }
 
-// BootstrapScriptsForRegistry inspects actually mounted built-in neutral modules
-// on reg (strictly verifying hostcap.Build provenance reached via explicit source
-// delegation, never invoking external SourceLoaders or eagerly executing custom
-// embedder packages) and returns the matching convenience global shortcut script(s).
-func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
+type registryBuiltinGlobals struct {
+	hasFS        bool
+	hasWorkspace bool
+	hasExec      bool
+	hasDollar    bool
+	hasProcess   bool
+}
+
+func detectRegistryBuiltinGlobals(reg mode.ModuleRegistry) registryBuiltinGlobals {
 	if reg == nil {
-		return nil
+		return registryBuiltinGlobals{}
 	}
 	_, hasFS := reg.LookupNative("fs")
 	_, hasWorkspace := reg.LookupNative("workspace")
@@ -44,7 +48,49 @@ func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 		hasDollar = hasExec && rec.hasDollar && hasBuiltinPackage(reg, sr, "$", rec.dollarPkgJSON, rec.dollarSource)
 		hasProcess = hasInternalProc && rec.hasProcess && hasBuiltinPackage(reg, sr, "process", rec.procPkgJSON, rec.procSource)
 	}
-	script := generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess)
+	return registryBuiltinGlobals{
+		hasFS:        hasFS,
+		hasWorkspace: hasWorkspace,
+		hasExec:      hasExec,
+		hasDollar:    hasDollar,
+		hasProcess:   hasProcess,
+	}
+}
+
+// ProtectedGlobalsForRegistry returns the built-in convenience global names
+// installed for reg, strictly verifying hostcap.Build provenance reached via
+// explicit source delegation without invoking external SourceLoaders.
+func ProtectedGlobalsForRegistry(reg mode.ModuleRegistry) []string {
+	g := detectRegistryBuiltinGlobals(reg)
+	var out []string
+	if g.hasFS {
+		out = append(out, "fs", "glob")
+	}
+	if g.hasWorkspace {
+		out = append(out, "workspace", "cd", "pwd")
+	}
+	if g.hasExec {
+		out = append(out, "exec")
+	}
+	if g.hasDollar {
+		out = append(out, "$")
+	}
+	if g.hasProcess {
+		out = append(out, "process")
+	}
+	return out
+}
+
+// BootstrapScriptsForRegistry inspects actually mounted built-in neutral modules
+// on reg (strictly verifying hostcap.Build provenance reached via explicit source
+// delegation, never invoking external SourceLoaders or eagerly executing custom
+// embedder packages) and returns the matching convenience global shortcut script(s).
+func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
+	if reg == nil {
+		return nil
+	}
+	g := detectRegistryBuiltinGlobals(reg)
+	script := generateGlobalsBootstrapJS(g.hasFS, g.hasWorkspace, g.hasExec, g.hasDollar, g.hasProcess)
 	if script == "" {
 		return nil
 	}

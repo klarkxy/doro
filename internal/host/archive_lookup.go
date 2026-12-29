@@ -39,7 +39,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 		if err := ctx.Err(); err != nil {
 			return SessionKey{}, false, err
 		}
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
+		if !entry.Type().IsRegular() || !isArchiveFileName(entry.Name()) {
 			continue
 		}
 		raw, _, err := s.readArchiveFile(ctx, filepath.Join(dir, entry.Name()), probe)
@@ -51,6 +51,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 		}
 		var env diskArchiveEnvelope
 		if json.Unmarshal(raw, &env) != nil || env.Version != ArchiveSchemaVersion ||
+			!archiveBoundaryMatches(ns, env.BoundaryVersion) ||
 			env.Session.SessionID != id || s.isExpired(env.Session.Archive.ArchivedAt, now) {
 			continue
 		}

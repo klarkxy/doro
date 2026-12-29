@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -23,15 +23,6 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 		t.Fatal("unexpected model request")
 		return llm.Response{}, nil
 	})
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName: "private-custom",
-		ApplyFunc: func(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
-			t.Fatal("unexpected preset application")
-			return nil
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +54,7 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 	}))
 	defer endpoint.Close()
 	cfg := MCPConfigFile{
-		Presets: []string{"readonly", "private-custom"}, ModulesDir: "private-modules",
+		Presets: []string{"readonly"}, ModulesDir: "private-modules",
 		MCPServers: []string{
 			"private-stdio=stdio:" + filepath.Base(exe) + " doctor-downstream",
 			"private-http=" + endpoint.URL + "/private?key=private-query",
@@ -87,9 +78,9 @@ func TestDoctorCapabilitiesOffline(t *testing.T) {
 	if stderr.Len() != 0 || strings.Contains(out.String(), "private") || strings.Contains(out.String(), app.WorkDir) {
 		t.Fatal("sensitive name, key, URL or path in report")
 	}
-	requireDoctorOutput(t, out.String(), "PASS  capabilities", "presets=2, downstream=2, local modules=10",
-		"SKIP  preset names", "12 module names visible", "SKIP  downstream  Unverified", "PASS  summary",
-		fmt.Sprintf("of %d bytes", preset.SummaryBytes), "SKIP  live capabilities", "PASS  mcp reuse")
+	requireDoctorOutput(t, out.String(), "PASS  capabilities", "presets=1, downstream=2, local modules=10",
+		"12 module names visible", "SKIP  downstream  Unverified", "PASS  summary",
+		fmt.Sprintf("of %d bytes", catalog.SummaryBytes), "SKIP  live capabilities", "PASS  mcp reuse")
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a downstream command was launched")
 	}
@@ -111,6 +102,7 @@ func TestDoctorCapabilityConflictsAndPolicy(t *testing.T) {
 		{"conflict", []string{"--preset", "coding,readonly"}, "", 1, "Conflicting presets"},
 		{"reserved", nil, "session.js", 1, "Local module name conflict"},
 		{"native", []string{"--preset", "readonly"}, "fs.js", 1, "Local module name conflict"},
+		{"workspace", []string{"--preset", "readonly"}, "workspace.js", 1, "Local module name conflict"},
 		{"package", []string{"--preset", "coding"}, "process.js", 1, "Local module name conflict"},
 		{"bridge", []string{"--mcp-server", "a=stdio:private"}, "mcp.js", 1, "Local module name conflict"},
 		{"duplicate", []string{"--mcp-server", "a=stdio:private", "--mcp-server", "a=stdio:private"}, "", 1, "unique name"},
@@ -230,28 +222,6 @@ func TestDoctorCLIValidation(t *testing.T) {
 	}
 }
 
-// A host may supply its own preset with the same name and declared modules.
-// It must never be applied or used as proof of an executable exec.run.
-type doctorCustomCoding struct{ preset.CodingPreset }
-
-func (doctorCustomCoding) Apply(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
-	panic("doctor applied a host preset")
-}
-
-func TestDoctorCustomPresetNamedCoding(t *testing.T) {
-	app, out, stderr := doctorFixture(t)
-	app.Presets = preset.NewRegistry()
-	if err := app.Presets.Register(doctorCustomCoding{}); err != nil {
-		t.Fatal(err)
-	}
-	// The host replacement doesn't export the built-in CommonJS aliases.
-	registerDoctorPreset(t, app, "private-alias", []string{"process/index", "$/index.js"}, nil)
-	if code := app.Run([]string{"doctor", "--preset", "coding,private-alias", "--cli", "private=private-purpose"}); code != 0 || stderr.Len() != 0 {
-		t.Fatalf("unexpected exit %d or diagnostics", code)
-	}
-	requireDoctorOutput(t, out.String(), "SKIP  preset names", "SKIP  CLI visibility  1 restricted", "SKIP  summary")
-}
-
 func TestDoctorRejectsHintsForAbsentServers(t *testing.T) {
 	app, out, stderr := doctorFixture(t)
 	cfg := filepath.Join(app.WorkDir, "test.json")
@@ -323,7 +293,7 @@ func TestDoctorAndMCPAgreeOnProtectedModules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		names := build.Registry.ListSourcePackages()
+		names := build.Static.ListSourcePackages()
 		_ = build.Close()
 		c, problem := app.readDoctorCapabilities(flags)
 		if problem != "" || c.local != len(names) || (c.local == 0) != protected {
@@ -364,13 +334,13 @@ func TestDoctorSharedSummary(t *testing.T) {
 		defer ref.Close()
 		check := flags
 		check.MCPServers = []string{"private=stdio:private"}
-		for _, budget := range []int{preset.MinSummaryBytes, preset.SummaryBytes, preset.MaxSummaryBytes} {
+		for _, budget := range []int{catalog.MinSummaryBytes, catalog.SummaryBytes, catalog.MaxSummaryBytes} {
 			check.MaxSummaryBytes = budget
-			want := preset.CapabilitySummaryWithBudget(ref.Registry, app.buildSecretScrubber().Redact, budget)
-			if budget == preset.SummaryBytes && (!strings.Contains(want, "查询库存") || size == 64 && !strings.Contains(want, "omitted")) {
+			want := catalog.CapabilitySummaryWithBudget(ref.Registry, app.buildSecretScrubber().Redact, budget)
+			if budget == catalog.SummaryBytes && (!strings.Contains(want, "查询库存") || size == 64 && !strings.Contains(want, "omitted")) {
 				t.Fatal("fixture did not exercise CLI priority and summary truncation")
 			}
-			if size == 64 && budget == preset.MaxSummaryBytes && len(want) <= preset.SummaryBytes {
+			if size == 64 && budget == catalog.MaxSummaryBytes && len(want) <= catalog.SummaryBytes {
 				t.Fatal("fixture did not exceed the default summary budget")
 			}
 			got, problem := app.readDoctorCapabilities(check)
@@ -450,140 +420,25 @@ func TestDoctorSummaryLimit(t *testing.T) {
 	}
 }
 
-type doctorDeclaredPreset struct {
-	preset.FuncPreset
-	owned, conflicts []string
-}
-
-func (p doctorDeclaredPreset) OwnedModules() []string                    { return p.owned }
-func (p doctorDeclaredPreset) PromptSection(preset.PromptContext) string { return "" }
-func (p doctorDeclaredPreset) ConflictingPresets() []string              { return p.conflicts }
-
-func registerDoctorPreset(t *testing.T, app *App, name string, owned, conflicts []string) {
-	t.Helper()
-	p := doctorDeclaredPreset{
-		FuncPreset: preset.FuncPreset{
-			PresetName: name,
-			ApplyFunc: func(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
-				t.Fatal("doctor applied a custom preset")
-				return nil
-			},
-		},
-		owned: owned, conflicts: conflicts,
-	}
-	if err := app.Presets.Register(p); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDoctorDeclaredModuleNames(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		owned []string
-		want  string
-	}{
-		{"reserved", []string{"\u2003session\t"}, "Preset name conflict"},
-		{"builtin", []string{" fs "}, "Preset name conflict"},
-		{"same preset", []string{"private-x", " private-x "}, "Preset name conflict"},
-		{"other preset", []string{" private-other "}, "Preset name conflict"},
-		{"downstream root", []string{" mcp "}, "downstream MCP namespace"},
-		{"downstream module", []string{" mcp/private-svc "}, "downstream MCP module names conflict"},
-		{"local", []string{" private-local "}, "Local module name conflict"},
-		{"blank", []string{" \t "}, "Invalid preset module name"},
-		{"invalid segment", []string{" private/../bad "}, "Invalid preset module name"},
-		{"valid subpath", []string{" private/nested "}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			app, _, _ := doctorFixture(t)
-			registerDoctorPreset(t, app, "private-a", tc.owned, nil)
-			registerDoctorPreset(t, app, "private-b", []string{"private-other"}, nil)
-			flags := DefaultCommonFlagsForMode(ModeMCP)
-			flags.Presets = []string{"private-a", "readonly", "private-b"}
-			flags.MCPServers = []string{"private-svc=stdio:private"}
-			flags.ModulesDir = t.TempDir()
-			if err := os.WriteFile(filepath.Join(flags.ModulesDir, "private-local.js"), nil, 0600); err != nil {
-				t.Fatal(err)
-			}
-			for _, trusted := range []bool{true, false} {
-				flags.TrustMode = trusted
-				_, problem := app.readDoctorCapabilities(flags)
-				if (tc.want == "") != (problem == "") || !strings.Contains(problem, tc.want) || strings.Contains(problem, "private") {
-					t.Errorf("trust=%t: unexpected or sensitive diagnostic %q, want %q", trusted, problem, tc.want)
-				}
-			}
-		})
-	}
-}
-
-func TestDoctorCodingPackageExports(t *testing.T) {
-	for _, tc := range []struct {
-		presets, name string
-		conflict      bool
-	}{
-		{"coding,private-custom", "process", true},
-		{"coding,private-custom", "$", true},
-		{"coding,private-custom", "process/index", true},
-		{"private-custom,coding", "process/index.js", true},
-		{"coding,private-custom", "$/index", true},
-		{"private-custom,coding", "$/index.js", true},
-		{"coding,private-custom", "process/other", false},
-		{"coding,private-custom", "$/index.json", false},
-		{"readonly,private-custom", "process/index.js", false},
-	} {
-		t.Run(tc.presets+"/"+tc.name, func(t *testing.T) {
-			app, out, stderr := doctorFixture(t)
-			registerDoctorPreset(t, app, "private-custom", []string{"\u2003" + tc.name + "\t"}, nil)
-			for _, trust := range []bool{true, false} {
-				out.Reset()
-				exit := app.Run([]string{"doctor", "--preset", tc.presets, fmt.Sprintf("--trust-mode=%t", trust)})
-				report := out.String()
-				if stderr.Len() != 0 || strings.Contains(report, "private-custom") ||
-					(strings.Contains(tc.name, "/") && strings.Contains(report, tc.name)) {
-					t.Fatal("private declaration in diagnostics")
-				}
-				if tc.conflict {
-					if exit != 1 || strings.Contains(report, "PASS  capabilities") {
-						t.Fatalf("trust=%t: missed conflict, exit %d", trust, exit)
-					}
-					requireDoctorOutput(t, report, "FAIL  capabilities  Preset name conflict", "SKIP  summary")
-				} else if exit != 0 || !strings.Contains(report, "PASS  capabilities") {
-					t.Fatalf("trust=%t: unexpected conflict, exit %d: %s", trust, exit, report)
-				}
-			}
-		})
-	}
-}
-
 func TestDoctorMutuallyExclusivePresets(t *testing.T) {
-	for _, tc := range []struct {
-		first, second string
-		builtin       bool
-	}{
-		{"private-a", "private-b", false},
-		{"coding", "readonly", false}, // Host replacements can reuse built-in names.
-		{"readonly", "coding", true},
+	for _, pair := range [][]string{
+		{"coding", "readonly"},
+		{"readonly", "coding"},
 	} {
 		app, _, _ := doctorFixture(t)
-		if !tc.builtin {
-			app.Presets = preset.NewRegistry()
-			registerDoctorPreset(t, app, tc.first, nil, []string{tc.second})
-			registerDoctorPreset(t, app, tc.second, nil, nil)
-		}
 		flags := DefaultCommonFlagsForMode(ModeMCP)
-		flags.Presets = []string{tc.first, tc.second}
+		flags.Presets = pair
 		_, problem := app.readDoctorCapabilities(flags)
-		if !strings.Contains(problem, "Conflicting presets") || strings.Contains(problem, "private") ||
-			strings.Contains(problem, "filesystem") != tc.builtin || (!tc.builtin && !strings.Contains(problem, "mutually exclusive")) {
-			t.Errorf("builtin=%t: unexpected remedy %q", tc.builtin, problem)
+		if !strings.Contains(problem, "Conflicting presets") || !strings.Contains(problem, "filesystem") {
+			t.Errorf("pair=%v: unexpected remedy %q", pair, problem)
 		}
 	}
 }
 
 func TestDoctorTrustOnlyRestrictsCatalogNames(t *testing.T) {
 	app, out, _ := doctorFixture(t)
-	registerDoctorPreset(t, app, "private-custom", []string{" private-name "}, nil)
 	flags := DefaultCommonFlagsForMode(ModeMCP)
-	flags.Presets = []string{"coding", "private-custom"}
+	flags.Presets = []string{"coding"}
 	flags.MCPServers = []string{"private-svc=stdio:private"}
 	flags.ModulesDir = t.TempDir()
 	// The shared ID budget includes the source and two copies of the name.
@@ -595,7 +450,7 @@ func TestDoctorTrustOnlyRestrictsCatalogNames(t *testing.T) {
 		}
 	}
 	trusted, problem := app.readDoctorCapabilities(flags)
-	if problem != "" || trusted.local != 2 || trusted.visible != 6 || trusted.filtered != 1 || trusted.unverifiedNames != 3 {
+	if problem != "" || trusted.local != 2 || trusted.visible != 6 || trusted.filtered != 1 || trusted.unverifiedNames != 2 {
 		t.Fatalf("trusted snapshot: %+v, problem %q", trusted, problem)
 	}
 	flags.TrustMode = false
@@ -605,16 +460,17 @@ func TestDoctorTrustOnlyRestrictsCatalogNames(t *testing.T) {
 	}
 	report := doctorReport{out: out}
 	report.capabilities(restricted, problem)
-	requireDoctorOutput(t, out.String(), "0 visible, 6 restricted", "1 filtered", "3 unverified")
+	requireDoctorOutput(t, out.String(), "0 visible, 6 restricted", "1 filtered", "2 unverified")
 	if strings.Contains(out.String(), "private") || strings.Contains(out.String(), short) {
 		t.Fatal("private name in report")
 	}
 
-	// Filtering must not hide a real collision.
-	registerDoctorPreset(t, app, "private-shadow", []string{short + "c"}, nil)
-	flags.Presets = append(flags.Presets, "private-shadow")
+	// Colliding with a built-in module name must still fail even alongside filtered entries.
+	if err := os.WriteFile(filepath.Join(flags.ModulesDir, "workspace.js"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, problem := app.readDoctorCapabilities(flags); !strings.Contains(problem, "Local module name conflict") {
-		t.Fatalf("missed filtered name conflict: %q", problem)
+		t.Fatalf("missed local name conflict: %q", problem)
 	}
 }
 
@@ -678,7 +534,7 @@ func TestDoctorCLIInjectedCredentials(t *testing.T) {
 	if public.Summary != "List ***" || strings.Join(public.Keywords, ",") != "alias-***,tag-***" {
 		t.Fatal("registered CLI metadata was not scrubbed")
 	}
-	summary := preset.CapabilitySummary(res.Registry, app.buildSecretScrubber().Redact)
+	summary := catalog.CapabilitySummary(res.Registry, app.buildSecretScrubber().Redact)
 	if strings.Contains(summary, "injected-token") || strings.Contains(summary, "process-token") || !strings.Contains(summary, "demo.exe") {
 		t.Fatal("unexpected shared summary")
 	}

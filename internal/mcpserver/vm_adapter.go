@@ -10,7 +10,7 @@ import (
 	"sync"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -265,50 +265,7 @@ func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegist
 	if len(presets) == 0 || reg == nil {
 		return nil
 	}
-	var out []string
-	seenCoding, seenReadOnly := false, false
-	for _, p := range presets {
-		switch strings.TrimSpace(p) {
-		case preset.CodingPresetName:
-			if seenCoding {
-				continue
-			}
-			seenCoding = true
-			if hasCodingBootstrapModules(reg) {
-				out = append(out, preset.CodingGlobalsBootstrapJS)
-			}
-		case preset.ReadOnlyPresetName:
-			if seenReadOnly {
-				continue
-			}
-			seenReadOnly = true
-			ro, ok := reg.LookupNative(preset.ReadOnlyPresetName)
-			if !ok || ro == nil || ro.Exports["fs"] == nil || ro.Exports["cd"] == nil ||
-				ro.Exports["pwd"] == nil || ro.Exports["glob"] == nil {
-				continue
-			}
-			if _, ok := reg.LookupNative("fs"); ok {
-				out = append(out, preset.ReadOnlyGlobalsBootstrapJS)
-			}
-		}
-	}
-	return out
-}
-
-func hasCodingBootstrapModules(reg mode.ModuleRegistry) bool {
-	if reg == nil {
-		return false
-	}
-	if _, ok := reg.LookupNative(preset.CodingPresetName); !ok {
-		return false
-	}
-	if _, err := reg.LoadSource("/node_modules/$/index.js"); err != nil {
-		return false
-	}
-	if _, err := reg.LoadSource("/node_modules/process/index.js"); err != nil {
-		return false
-	}
-	return true
+	return hostcap.BootstrapScriptsForRegistry(reg)
 }
 
 // mcpSessionGlobalBootstrapJS installs a non-enumerable `globalThis.session` facade

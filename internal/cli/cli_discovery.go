@@ -7,7 +7,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -66,7 +67,7 @@ func (f *CommonFlags) declareCLI(arg string) error {
 	return nil
 }
 
-func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *preset.SecretScrubber) error {
+func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *secrets.SecretScrubber) error {
 	if len(flags.CLI) == 0 {
 		return nil
 	}
@@ -92,7 +93,7 @@ func addCLIMetadata(reg *mode.StaticRegistry, flags CommonFlags, scrubber *prese
 		// A single startup lookup per public name. Never enumerate PATH or run
 		// the program. Window state can change, so availability is not guaranteed.
 		status := "on_path"
-		if !preset.CommandOnStartupPath(d.Command) {
+		if !hostcap.CommandOnStartupPath(d.Command) {
 			status = "not_found"
 		}
 		op := mode.Operation{Source: "cli", Name: d.Command, Summary: scrubber.Redact(d.Description), Priority: d.Priority, Status: status}

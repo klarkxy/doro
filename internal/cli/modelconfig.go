@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 const (
@@ -568,7 +568,7 @@ type WorkspaceConfig struct {
 	WorkDirs          []string
 	ConfineWorkDir    bool
 	ConfineWorkDirSet bool
-	Guardrails        preset.PathGuardConfig
+	Guardrails        pathguard.PathGuardConfig
 }
 
 // WorkspaceConfigOptions configures resolution of non-secret workspace settings.
@@ -605,22 +605,22 @@ type ModelConfigOptions struct {
 }
 
 type fileModelConfig struct {
-	Provider       string                  `json:"provider"`
-	Protocol       string                  `json:"protocol"`
-	Model          string                  `json:"model"`
-	Models         []string                `json:"models"`
-	BaseURL        *string                 `json:"base_url"`
-	APIKey         *string                 `json:"api_key"`
-	MaxTokens      int                     `json:"max_tokens"`
-	ContextWindow  int                     `json:"context_window"`
-	Effort         llm.ReasoningEffort     `json:"effort"`
-	Capabilities   *llm.Capabilities       `json:"capabilities"`
-	Compat         *llm.CompatConfig       `json:"compat"`
-	ModelOptions   map[string]ModelOption  `json:"model_options"`
-	Timeout        string                  `json:"timeout"`
-	WorkDirs       []string                `json:"workdirs"`
-	ConfineWorkDir *bool                   `json:"confine_workdir"`
-	Guardrails     *preset.PathGuardConfig `json:"guardrails"`
+	Provider       string                     `json:"provider"`
+	Protocol       string                     `json:"protocol"`
+	Model          string                     `json:"model"`
+	Models         []string                   `json:"models"`
+	BaseURL        *string                    `json:"base_url"`
+	APIKey         *string                    `json:"api_key"`
+	MaxTokens      int                        `json:"max_tokens"`
+	ContextWindow  int                        `json:"context_window"`
+	Effort         llm.ReasoningEffort        `json:"effort"`
+	Capabilities   *llm.Capabilities          `json:"capabilities"`
+	Compat         *llm.CompatConfig          `json:"compat"`
+	ModelOptions   map[string]ModelOption     `json:"model_options"`
+	Timeout        string                     `json:"timeout"`
+	WorkDirs       []string                   `json:"workdirs"`
+	ConfineWorkDir *bool                      `json:"confine_workdir"`
+	Guardrails     *pathguard.PathGuardConfig `json:"guardrails"`
 }
 
 type loadedConfigFile struct {
@@ -1350,7 +1350,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 		wsCfg.ConfineWorkDirSet = true
 	}
 	if raw.Guardrails != nil {
-		wsCfg.Guardrails = preset.PathGuardConfig{
+		wsCfg.Guardrails = pathguard.PathGuardConfig{
 			ProtectedPaths:      appendUniqueStrings(nil, raw.Guardrails.ProtectedPaths...),
 			ProtectedWritePaths: appendUniqueStrings(nil, raw.Guardrails.ProtectedWritePaths...),
 			AllowedPaths:        appendUniqueStrings(nil, raw.Guardrails.AllowedPaths...),

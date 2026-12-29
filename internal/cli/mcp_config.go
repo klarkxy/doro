@@ -14,9 +14,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 // MCPConfigFile is the minimal JSON configuration schema accepted by `doro mcp --config <path>`.
@@ -90,7 +92,7 @@ type ResolvedMCPConfig struct {
 	Presets          []string
 	WorkDirs         []string
 	ConfineWorkDir   *bool
-	Guardrails       preset.PathGuardConfig
+	Guardrails       pathguard.PathGuardConfig
 	ModulesDir       string
 	MCPServers       []string
 	CLI              []CLIDeclaration
@@ -244,7 +246,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	res.TrustMode = file.TrustMode
 
 	if file.Guardrails != nil {
-		res.Guardrails = preset.PathGuardConfig{
+		res.Guardrails = pathguard.PathGuardConfig{
 			ProtectedPaths:      cleanStringList(file.Guardrails.ProtectedPaths),
 			ProtectedWritePaths: cleanStringList(file.Guardrails.ProtectedWritePaths),
 			AllowedPaths:        cleanStringList(file.Guardrails.AllowedPaths),
@@ -261,7 +263,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		if trimmed == "" {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q must not be empty", cleanPath, fmt.Sprintf("mcp_servers[%d]", i))
 		}
-		if _, err := preset.ParseMCPServerSpec(trimmed); err != nil {
+		if _, err := mcpbridge.ParseMCPServerSpec(trimmed); err != nil {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q: %s", cleanPath, fmt.Sprintf("mcp_servers[%d]", i), redactSecretErrorText(err.Error()))
 		}
 		res.MCPServers = append(res.MCPServers, trimmed)
@@ -296,7 +298,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		if err := json.Unmarshal(file.MaxSummaryBytes, &res.MaxSummaryBytes); err != nil || res.MaxSummaryBytes == nil {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_summary_bytes\" must be an integer", cleanPath)
 		}
-		if err := preset.ValidateSummaryBytes(*res.MaxSummaryBytes); err != nil {
+		if err := catalog.ValidateSummaryBytes(*res.MaxSummaryBytes); err != nil {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"max_summary_bytes\" %w", cleanPath, err)
 		}
 	}

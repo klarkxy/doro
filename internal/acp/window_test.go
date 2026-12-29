@@ -8,8 +8,8 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -18,14 +18,12 @@ func TestSharedRegistryACPWindow(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "sub"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	reg := preset.DefaultRegistry()
-	presets := []string{"coding"}
-	result, err := reg.Build(t.Context(), presets, preset.ApplyOptions{WorkDir: root, ConfineWorkDir: true, TrustMode: true, InitialEnv: []string{"FIXTURE=base"}}, nil)
+	result, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{WorkDir: root, ConfineWorkDir: true, TrustMode: true, InitialEnv: []string{"FIXTURE=base"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer result.Close()
-	srv, err := NewServer(Config{LLMClient: llm.NewMockClient(), Model: "fixture", ModeOptions: mode.Options{Modules: result.Registry}, BootstrapScripts: reg.BootstrapScripts(presets), WorkDir: root})
+	srv, err := NewServer(Config{LLMClient: llm.NewMockClient(), Model: "fixture", ModeOptions: mode.Options{Modules: result.Registry}, BootstrapScripts: result.BootstrapScripts, WorkDir: root})
 	if err != nil {
 		t.Fatal(err)
 	}

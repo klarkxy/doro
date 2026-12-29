@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -42,8 +42,8 @@ func TestWindowTimerDuringClose(t *testing.T) {
 				root := windowFixtureRoot(t)
 				key := SessionKey{Name: "timer"}
 				armed, changed := make(chan struct{}), make(chan struct{})
-				factory := PresetVMFactory(PresetVMConfig{
-					Registry: preset.DefaultRegistry(), Presets: []string{"coding"}, TrustMode: true,
+				factory := HostCapsVMFactory(HostCapsVMConfig{
+					Caps: hostcap.FullLocal(), TrustMode: true,
 					SharedNativeModules: map[string]map[string]any{
 						"probe": {
 							"ready": mode.NewSyncFunc("probe.ready", func(context.Context, []any) (any, error) {
@@ -70,12 +70,12 @@ func TestWindowTimerDuringClose(t *testing.T) {
 					return &timerCloseVM{vm, armed, changed, fail}, nil
 				}})
 				first, err := m.Submit(t.Context(), key, mode.Request{Code: `
-					const coding = require("coding"), probe = require("probe"), env = require("process").env
+					const ws = require("workspace"), probe = require("probe"), env = require("process").env
 					env.DORO_DROP = "before"
 					const tick = setInterval(() => {
 						if (!probe.ready()) return
 						clearInterval(tick)
-						coding.cd("sub")
+						ws.cd("sub")
 						env.DORO_TIMER = "after"
 						delete env.DORO_DROP
 						probe.changed()
@@ -124,7 +124,7 @@ func TestWindowTimerDuringClose(t *testing.T) {
 				if fail {
 					want = filepath.ToSlash(filepath.Join(root, "sub")) + "|after|"
 				}
-				next, err := m.Submit(t.Context(), key, mode.Request{Code: `[require("coding").pwd(),require("process").env.DORO_TIMER,require("process").env.DORO_DROP].join("|")`}, SubmitOptions{})
+				next, err := m.Submit(t.Context(), key, mode.Request{Code: `[require("workspace").pwd(),require("process").env.DORO_TIMER,require("process").env.DORO_DROP].join("|")`}, SubmitOptions{})
 				if err != nil || next.VMGeneration != 2 || next.Result.Value != want {
 					t.Fatalf("next window: got %+v err=%v want=%q", next, err, want)
 				}

@@ -11,7 +11,8 @@ import (
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -34,16 +35,14 @@ func TestMCPArticleRankingOutput(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "usage.jsonl")
 	rec := debuglog.Open(logPath, debuglog.Meta{Mode: "mcp"}, nil)
 	defer rec.Close()
-	reg := preset.DefaultRegistry()
-	presets := []string{"readonly"}
-	built, err := reg.Build(t.Context(), presets, preset.ApplyOptions{WorkDir: root, ConfineWorkDir: true}, nil)
+	built, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{WorkDir: root, ConfineWorkDir: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer built.Close()
 	srv, err := New(Config{
-		TrustMode: true, Modules: built.Registry, Presets: presets,
-		BootstrapScripts: reg.BootstrapScripts(presets), WorkDirs: []string{root},
+		TrustMode: true, Modules: built.Registry,
+		BootstrapScripts: built.BootstrapScripts, WorkDirs: []string{root},
 		ArchiveDir: t.TempDir(), DebugRecorder: rec, MaxResultBytes: 256,
 	})
 	if err != nil {
@@ -173,7 +172,7 @@ func TestMCPDebugRequestOutcomes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "outcomes.jsonl")
 	rec := debuglog.Open(path, debuglog.Meta{Mode: "mcp"}, nil)
 	defer rec.Close()
-	c := recordingClient(t, rec, preset.NewSecretScrubber(secret).Redact)
+	c := recordingClient(t, rec, secrets.NewSecretScrubber(secret).Redact)
 	invalid := int64(-1)
 	cases := []struct {
 		session, code, status string
@@ -210,10 +209,10 @@ func TestMCPDebugRequestOutcomes(t *testing.T) {
 	}
 	for i, tc := range cases {
 		var row debuglog.Record
-		wantCode := strings.ReplaceAll(tc.code, secret, preset.SecretMask)
+		wantCode := strings.ReplaceAll(tc.code, secret, secrets.SecretMask)
 		if err := json.Unmarshal(lines[i], &row); err != nil || row.Mode != "mcp" || row.PID <= 0 || row.Profile == nil ||
 			row.Status != tc.status || row.IsError != (tc.status != "completed") || row.DurationMS < 0 ||
-			row.Session != strings.ReplaceAll(tc.session, secret, preset.SecretMask) || row.Code != wantCode || row.CodeBytes != len(wantCode) {
+			row.Session != strings.ReplaceAll(tc.session, secret, secrets.SecretMask) || row.Code != wantCode || row.CodeBytes != len(wantCode) {
 			t.Fatalf("lost safe diagnostics for %s: %v", tc.status, err)
 		}
 		switch tc.status {

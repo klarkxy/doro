@@ -17,8 +17,10 @@ import (
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/mcpbridge"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
@@ -54,8 +56,8 @@ func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
 	}
 	var mcpDigest string
 	if len(opts.Common.MCPServers) > 0 {
-		if specs, err := preset.ParseMCPServerSpecs(opts.Common.MCPServers); err == nil && len(specs) > 0 {
-			slices.SortFunc(specs, func(a, b preset.MCPServerSpec) int {
+		if specs, err := mcpbridge.ParseMCPServerSpecs(opts.Common.MCPServers); err == nil && len(specs) > 0 {
+			slices.SortFunc(specs, func(a, b mcpbridge.MCPServerSpec) int {
 				return strings.Compare(a.Name, b.Name)
 			})
 			raw, _ := json.Marshal(specs)
@@ -241,7 +243,7 @@ type interactiveWindowOptions struct {
 	Editor         tui.LineEditor // Optional terminal adapter for scripted interactive sessions.
 	InterruptCh    <-chan struct{}
 	DebugRecorder  *debuglog.Recorder
-	InitialBuild   *preset.BuildResult
+	InitialBuild   *hostcap.BuildResult
 }
 
 // runInteractiveWindow runs the unified IPython-style scrolling terminal window
@@ -372,11 +374,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 		initialBuildMu.Unlock()
 	}
-	hasCoding := hasCodingPreset(opts.Effective.Presets)
+	resolvedCaps, _, _ := resolveLegacyPresets(opts.Effective.Presets)
 	var saveFunc func(context.Context, string, []byte) (string, error)
-	if hasCoding && opts.Common.TrustMode {
+	if resolvedCaps.HasFSWrite() && opts.Common.TrustMode {
 		workDirs := opts.Common.EffectiveWorkDirs(a.workDir())
-		guard, err := preset.NewPathGuard(workDirs, opts.Common.ConfineWorkDir, opts.Common.Guardrails)
+		guard, err := pathguard.NewPathGuard(workDirs, opts.Common.ConfineWorkDir, opts.Common.Guardrails)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: init path guard: %v\n", err)
 			return ExitRuntimeError
@@ -422,7 +424,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					return mode.Options{}, nil, err
 				}
 			}
-			mOpts := a.buildModeOptions(genCommon, buildRes.Registry, secretValues...)
+			mOpts := a.buildModeOptions(genCommon, buildRes, secretValues...)
 			return mOpts, buildRes.Close, nil
 		},
 	})
@@ -445,7 +447,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return ExitRuntimeError
 	}
 
-	onSessionReady := makeBootstrapSessionHook(a.presetRegistry().BootstrapScripts(opts.Effective.Presets))
+	var bootScripts []string
+	if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
+		bootScripts = []string{script}
+	}
+	onSessionReady := makeBootstrapSessionHook(bootScripts)
 
 	lookupEnv := func(key string) (string, bool) {
 		val := a.getenv(key)

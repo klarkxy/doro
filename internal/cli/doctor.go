@@ -11,9 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -75,7 +77,7 @@ func (a *App) runDoctor(args []string) int {
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
 	fs.IntVar(&common.MaxSummaryBytes, "max-summary-bytes", common.MaxSummaryBytes,
-		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", preset.MinSummaryBytes, preset.MaxSummaryBytes))
+		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", catalog.MinSummaryBytes, catalog.MaxSummaryBytes))
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
 	fs.BoolVar(&pool.NoArchive, "no-archive", false, "skip session storage as for doro mcp --no-archive")
 	r := &doctorReport{out: a.stdout()}
@@ -87,7 +89,7 @@ func (a *App) runDoctor(args []string) int {
 		fs.PrintDefaults()
 		return r.finish(a.stderr())
 	}
-	if err != nil || fs.NArg() != 0 || preset.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
+	if err != nil || fs.NArg() != 0 || catalog.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
 		(pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
 		fmt.Fprintln(a.stderr(), "doctor: invalid arguments. See doro doctor --help.")
 		return 2
@@ -172,7 +174,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		a.protectMCPPaths(&common, pool)
 		r.capabilities(a.readDoctorCapabilities(common))
 	}
-	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
+	if CheckTrustMode(ModeMCP, common.TrustMode, hostcap.None()) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
 	} else {
 		r.pass("trust", "Enabled. In-process MCP execution requires a trusted caller.")
@@ -186,7 +188,7 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if common.MaxSessions == 0 { // unlimited, but Validate requires a positive legacy limit
 		common.MaxSessions = mcpserver.DefaultMaxHotVMs
 	}
-	if _, err := preset.ParseMCPServerSpecs(common.MCPServers); err != nil {
+	if _, err := mcpbridge.ParseMCPServerSpecs(common.MCPServers); err != nil {
 		return "Check downstream declarations and use a unique name for each MCP server."
 	}
 	if err := validateMCPHints(common.MCPHints, common.MCPServers); err != nil {
@@ -195,7 +197,7 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if err := common.Validate(ModeMCP); err != nil {
 		return "Check limits, CLI declarations and unique downstream MCP names."
 	}
-	if _, err := a.presetRegistry().Resolve(common.Presets); err != nil {
+	if _, _, err := resolveLegacyPresets(common.Presets); err != nil {
 		return "Check for unknown or conflicting presets."
 	}
 	if err := validateModulesDir(common.ModulesDir); err != nil {

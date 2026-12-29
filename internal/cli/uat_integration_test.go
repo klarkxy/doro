@@ -203,7 +203,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 		srv, err := mcpserver.New(mcpserver.Config{
 			TrustMode:        true,
 			Presets:          []string{"coding"},
-			BootstrapScripts: helperApp.presetRegistry().BootstrapScripts([]string{"coding"}),
+			BootstrapScripts: buildRes.BootstrapScripts,
 			Modules:          buildRes.Registry,
 			WorkDirs:         []string{dir},
 		})

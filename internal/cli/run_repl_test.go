@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -302,39 +301,34 @@ func TestREPL_CtrlCSoftInterruptPreservesWindowAndSecondCtrlCDestroys(t *testing
 	app.Getenv = emptyEnv
 	app.REPLInterrupt = interruptCh
 
-	// Register a test preset exposing synchronous probes so the test triggers
+	// Register an extra native module exposing synchronous probes so the test triggers
 	// Ctrl+C deterministically during an infinite loop and during a stuck host call.
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName:        "probe",
-		PresetDescription: "test probe for deterministic Ctrl+C",
-		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("probe", map[string]any{
-				"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
-					select {
-					case <-entered:
-					default:
-						close(entered)
-					}
-					return nil, nil
-				}),
-				"stuck": mode.NewSyncFunc("probe.stuck", func(context.Context, []any) (any, error) {
-					select {
-					case <-stuckEntered:
-					default:
-						close(stuckEntered)
-					}
-					<-stuckRelease
-					return "never", nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "probe",
+		Exports: map[string]any{
+			"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				return nil, nil
+			}),
+			"stuck": mode.NewSyncFunc("probe.stuck", func(context.Context, []any) (any, error) {
+				select {
+				case <-stuckEntered:
+				default:
+					close(stuckEntered)
+				}
+				<-stuckRelease
+				return "never", nil
+			}),
 		},
-	}); err != nil {
-		t.Fatalf("register probe preset: %v", err)
-	}
+	}}
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"repl", "--preset", "probe"})
+		exitCh <- app.Run([]string{"repl"})
 	}()
 
 	writeLine := func(line string) {
@@ -875,10 +869,10 @@ const mods = require.available();
 	for _, tc := range []struct {
 		name     string
 		args     []string
-		wantMods int
+		wantMods []any
 	}{
 		{name: "default_coding", args: []string{"run", "--json", "-"}},
-		{name: "zero_module_no_trust", args: []string{"run", "--trust-mode=false", "--json", "-"}, wantMods: 0},
+		{name: "zero_module_no_trust", args: []string{"run", "--trust-mode=false", "--json", "-"}, wantMods: []any{"process"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, stdout, stderr := newTestApp(script, emptyEnv)
@@ -918,8 +912,8 @@ const mods = require.available();
 					t.Fatalf("internal module %q leaked into require.available(): %v", internalRunUserModuleName, mods)
 				}
 			}
-			if tc.name == "zero_module_no_trust" && len(mods) != tc.wantMods {
-				t.Fatalf("zero-module mode require.available() = %v, want empty", mods)
+			if tc.name == "zero_module_no_trust" && !reflect.DeepEqual(mods, tc.wantMods) {
+				t.Fatalf("zero-module run mode require.available() = %v, want %v", mods, tc.wantMods)
 			}
 		})
 	}

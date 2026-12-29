@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -566,7 +566,7 @@ func TestManager_ReaperShutdownRetryKeepsVMVisible(t *testing.T) {
 }
 
 func TestManager_RetryBuilderCleanup(t *testing.T) {
-	for _, path := range []string{"builder", "preset"} {
+	for _, path := range []string{"builder", "hostcap"} {
 		t.Run(path, func(t *testing.T) {
 			failure := errors.New("cleanup unavailable")
 			var attempts, released int
@@ -580,19 +580,16 @@ func TestManager_RetryBuilderCleanup(t *testing.T) {
 			factory := host.ModeVMFactoryWithBuilder(func(context.Context, host.VMSpec) (mode.Options, func() error, error) {
 				return mode.Options{}, cleanup, nil
 			})
-			if path == "preset" {
-				reg := preset.NewRegistry()
-				if err := reg.Register(preset.FuncPreset{
-					PresetName: "probe",
-					ApplyFunc: func(_ context.Context, opts preset.ApplyOptions, _ *mode.StaticRegistry) error {
-						opts.RegisterCleanup(cleanup)
-						opts.RegisterCleanup(func() error { released++; return nil })
-						return nil
-					},
-				}); err != nil {
-					t.Fatal(err)
-				}
-				factory = host.PresetVMFactory(host.PresetVMConfig{Registry: reg, Presets: []string{"probe"}})
+			if path == "hostcap" {
+				factory = host.ModeVMFactoryWithBuilder(func(ctx context.Context, _ host.VMSpec) (mode.Options, func() error, error) {
+					res, err := hostcap.Build(ctx, hostcap.None(), hostcap.ApplyOptions{}, nil)
+					if err != nil {
+						return mode.Options{}, nil, err
+					}
+					res.AddCleanup(cleanup)
+					res.AddCleanup(func() error { released++; return nil })
+					return res.ApplyModeOptions(mode.Options{}), res.Close, nil
+				})
 			}
 			var raw host.VM
 			mgr, err := host.NewManager(host.Config{MaxHotVMs: 1, VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
@@ -615,7 +612,7 @@ func TestManager_RetryBuilderCleanup(t *testing.T) {
 			if err := mgr.Close(); err != nil || attempts != 2 {
 				t.Fatalf("shutdown did not retry cleanup: err=%v attempts=%d", err, attempts)
 			}
-			if err := raw.Close(); err != nil || attempts != 2 || (path == "preset" && released != 1) {
+			if err := raw.Close(); err != nil || attempts != 2 || (path == "hostcap" && released != 1) {
 				t.Fatalf("successful cleanup repeated: err=%v attempts=%d released=%d", err, attempts, released)
 			}
 		})

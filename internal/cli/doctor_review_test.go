@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/mode"
 )
 
 func TestDoctorExplicitConfigWithoutKey(t *testing.T) {
@@ -105,19 +102,10 @@ func TestDoctorOfflineMCPValidation(t *testing.T) {
 		{"duplicate", `{"mcp_servers":["same=stdio:private-a","same=stdio:private-b"]}`, 1},
 		{"missing directory", `{"modules_dir":"private-missing"}`, 1},
 		{"regular file", `{"modules_dir":"private.json"}`, 1},
-		{"unlimited", `{"max_hot_vms":0,"presets":["private-probe"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
+		{"unlimited", `{"max_hot_vms":0,"presets":["readonly"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, out, stderr := doctorFixture(t)
-			if err := app.Presets.Register(preset.FuncPreset{
-				PresetName: "private-probe",
-				ApplyFunc: func(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
-					t.Fatal("diagnosis applied a preset")
-					return nil
-				},
-			}); err != nil {
-				t.Fatal(err)
-			}
 			file := filepath.Join(app.WorkDir, "private.json")
 			if err := os.WriteFile(file, []byte(tc.config), 0600); err != nil {
 				t.Fatal(err)

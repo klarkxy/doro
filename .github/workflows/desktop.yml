@@ -1,6 +1,18 @@
 name: Desktop
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'internal/**'
+      - 'assets/brand/**'
+      - 'mode/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'CLI.md'
+      - 'LICENSE'
+      - '.github/workflows/desktop.yml'
   pull_request:
     branches: [main]
     paths:
@@ -10,11 +22,17 @@ on:
       - 'mode/**'
       - 'go.mod'
       - 'go.sum'
+      - 'CLI.md'
+      - 'LICENSE'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows:
@@ -28,8 +46,41 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: desktop/go.mod
-          cache-dependency-path: desktop/go.sum
+          cache-dependency-path: |
+            desktop/go.sum
+            go.sum
+            mode/go.sum
       - run: go mod tidy -diff
       - run: go vet ./...
       - run: go test -count=1 -timeout=3m ./...
       - run: go build -trimpath -ldflags="-H windowsgui" -o "$env:RUNNER_TEMP/doro-desktop.exe" .
+      - name: Smoke-check portable Windows packager
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distDir = Join-Path $env:RUNNER_TEMP 'doro-desktop-dist'
+          if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -LiteralPath $distDir -Recurse -Force
+          }
+          pwsh -File scripts/pack-windows.ps1 -OutDir $distDir -SkipZip
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $bundleDir = Get-ChildItem -LiteralPath $distDir -Directory -Filter 'doro-desktop-windows-amd64-*' | Select-Object -First 1
+          if ($null -eq $bundleDir) {
+            throw "Expected bundle directory doro-desktop-windows-amd64-* under $distDir"
+          }
+          foreach ($required in @(
+            'doro Desktop.exe',
+            'doro.ico',
+            'CLI.md',
+            'LICENSE',
+            'desktop/README.md',
+            'desktop/NOTICES.md',
+            'BUILD.txt',
+            'SHA256SUMS'
+          )) {
+            $path = Join-Path $bundleDir.FullName $required
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing expected packager output: $path"
+            }
+          }

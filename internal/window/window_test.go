@@ -17,7 +17,7 @@ import (
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -326,7 +326,7 @@ func TestIncrementalFoldedContextAndSessionShowSaveReset(t *testing.T) {
 
 	renderer := console.NewRenderer(nil, console.RenderConfig{Color: false, ResultFoldLines: 3})
 	workDir := t.TempDir()
-	guard, err := preset.NewPathGuard([]string{workDir}, true, preset.PathGuardConfig{})
+	guard, err := pathguard.NewPathGuard([]string{workDir}, true, pathguard.PathGuardConfig{})
 	if err != nil {
 		t.Fatalf("NewPathGuard: %v", err)
 	}
@@ -961,7 +961,7 @@ func TestAskCycleRejectionSecretUnsupportedAndFrozenGlobals(t *testing.T) {
 func TestMargoRegressionFixes(t *testing.T) {
 	t.Run("save_pathguard_blocks_escape_and_sensitive_files", func(t *testing.T) {
 		workDir := t.TempDir()
-		guard, err := preset.NewPathGuard([]string{workDir}, true, preset.PathGuardConfig{})
+		guard, err := pathguard.NewPathGuard([]string{workDir}, true, pathguard.PathGuardConfig{})
 		if err != nil {
 			t.Fatalf("NewPathGuard: %v", err)
 		}

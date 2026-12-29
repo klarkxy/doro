@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -62,13 +62,13 @@ func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	snapshot := preset.CapabilitySummaryWithBudget(reg.Registry, nil, f.MaxSummaryBytes)
+	snapshot := catalog.CapabilitySummaryWithBudget(reg.Registry, nil, f.MaxSummaryBytes)
 	if len(snapshot) > 100 || !strings.HasPrefix(snapshot, "Task index: mcp/a [lookup, stock, inventory, 库存") || strings.Contains(snapshot, "private") {
 		t.Fatalf("unexpected startup hints: %s", snapshot)
 	}
 	// Both services fit here. The absence of a hint must not be an
 	// accidental consequence of dropping the second service.
-	full := preset.CapabilitySummary(reg.Registry, nil)
+	full := catalog.CapabilitySummary(reg.Registry, nil)
 	if !strings.Contains(full, "mcp/b") || strings.Contains(full, "absent") || strings.Contains(full, "private") {
 		t.Fatalf("unlisted operation changed the complete index: %q", full)
 	}
@@ -98,7 +98,7 @@ func TestMCPHintsOnlyDescribeListedOperations(t *testing.T) {
 	}
 	srv.RemoveTools("lookup")
 	check(`await require("mcp/a").tools(); help.search("stock").total`, int64(0))
-	if fresh := preset.CapabilitySummaryWithBudget(reg.Registry, nil, f.MaxSummaryBytes); strings.Contains(fresh, "stock") || strings.Contains(fresh, "库存") {
+	if fresh := catalog.CapabilitySummaryWithBudget(reg.Registry, nil, f.MaxSummaryBytes); strings.Contains(fresh, "stock") || strings.Contains(fresh, "库存") {
 		t.Fatalf("new snapshot kept removed operation: %s", fresh)
 	}
 }

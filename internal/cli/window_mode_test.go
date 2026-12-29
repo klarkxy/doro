@@ -14,7 +14,6 @@ import (
 	"github.com/nyaosorg/go-ttyadapter/auto"
 
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 )
@@ -25,19 +24,15 @@ func TestWindowInputModes(t *testing.T) {
 	app, stdout, stderr := newTestApp("", mapEnv(map[string]string{"NO_COLOR": "1"}))
 	app.WorkDir = t.TempDir()
 	interrupt := make(chan struct{}, 1)
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName: "probe",
-		ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("probe", map[string]any{
-				"interrupt": mode.NewSyncFunc("probe.interrupt", func(context.Context, []any) (any, error) {
-					interrupt <- struct{}{}
-					return nil, nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "probe",
+		Exports: map[string]any{
+			"interrupt": mode.NewSyncFunc("probe.interrupt", func(context.Context, []any) (any, error) {
+				interrupt <- struct{}{}
+				return nil, nil
+			}),
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}}
 	answer := func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "收到问题。"})
 		return llm.Response{Model: req.Model, Content: "收到问题。", StopReason: llm.StopReasonEndTurn}, nil
@@ -76,7 +71,6 @@ func TestWindowInputModes(t *testing.T) {
 	ed := tui.NewReadlineEditor(tui.ReadlineConfig{Writer: &terminal, Tty: pilot})
 	defer ed.Close()
 	flags := DefaultCommonFlagsForMode(ModeAgent)
-	flags.Presets = []string{"probe"}
 	eff, err := app.EffectiveConfig(t.Context(), ModeAgent, flags)
 	if err != nil {
 		t.Fatal(err)

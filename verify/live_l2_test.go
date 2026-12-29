@@ -20,8 +20,8 @@ import (
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/attribution"
@@ -49,14 +49,14 @@ func buildL2NativeSystemPrompt(withCoding bool, workDir string, customModules []
 	sections := []string{l2NativeCoreSystemPrompt}
 	var capParts []string
 	if withCoding {
-		pctx := preset.PromptContext{
+		pctx := hostcap.PromptContext{
 			WorkDir:             workDir,
 			WorkDirs:            []string{workDir},
 			ConfineWorkDir:      true,
 			GlobalsBootstrapped: true,
 			HasOtherCaps:        len(customModules) > 0,
 		}
-		if sec := strings.TrimSpace((preset.CodingPreset{}).PromptSection(pctx)); sec != "" {
+		if sec := strings.TrimSpace(hostcap.PromptSection(hostcap.FullLocal(), pctx)); sec != "" {
 			capParts = append(capParts, sec)
 		}
 	}
@@ -311,27 +311,33 @@ func compactCodeSummary(code string) string {
 
 func newCodingSessionForL2(t *testing.T, workDir string) (*mode.Session, func()) {
 	t.Helper()
-	reg := mode.NewStaticRegistry(nil)
-	cp := preset.NewCodingPreset()
-	if err := cp.Apply(context.Background(), preset.ApplyOptions{
+	buildRes, err := hostcap.Build(context.Background(), hostcap.FullLocal(), hostcap.ApplyOptions{
 		WorkDir:        workDir,
 		WorkDirs:       []string{workDir},
 		ConfineWorkDir: true,
 		TrustMode:      true,
-	}, reg); err != nil {
-		t.Fatalf("CodingPreset.Apply: %v", err)
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
 	}
 	sess, err := mode.New(mode.Options{
-		Modules: reg,
+		Modules: buildRes.Registry,
 	})
 	if err != nil {
+		_ = buildRes.Close()
 		t.Fatalf("mode.New: %v", err)
 	}
-	if err := sess.Bootstrap(context.Background(), cp.GlobalsBootstrapJS()); err != nil {
-		_ = sess.Close()
-		t.Fatalf("bootstrap coding globals: %v", err)
+	for _, js := range buildRes.BootstrapScripts {
+		if err := sess.Bootstrap(context.Background(), js); err != nil {
+			_ = sess.Close()
+			_ = buildRes.Close()
+			t.Fatalf("bootstrap host globals: %v", err)
+		}
 	}
-	return sess, func() { _ = sess.Close() }
+	return sess, func() {
+		_ = sess.Close()
+		_ = buildRes.Close()
+	}
 }
 
 func containsWord(text, token string) bool {

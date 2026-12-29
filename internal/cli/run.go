@@ -15,7 +15,6 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
@@ -427,10 +426,6 @@ waitLoop:
 		return ExitInterrupted
 	}
 	return exitCodeForResult(res, runErr)
-}
-
-func hasCodingPreset(presets []string) bool {
-	return slices.Contains(presets, preset.CodingPresetName)
 }
 
 // parseRunInputs parses --inputs as either an inline JSON object or @<file>.

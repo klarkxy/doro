@@ -22,8 +22,9 @@ import (
 
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -155,22 +156,23 @@ func main() {
 	return binPath
 }
 
-func secBuildCodingSession(t *testing.T, opts preset.ApplyOptions) (*mode.Session, func()) {
+func secBuildCodingSession(t *testing.T, opts hostcap.ApplyOptions) (*mode.Session, func()) {
 	t.Helper()
-	reg := preset.DefaultRegistry()
-	br, err := reg.Build(context.Background(), []string{preset.CodingPresetName}, opts, nil)
+	br, err := hostcap.Build(context.Background(), hostcap.FullLocal(), opts, nil)
 	if err != nil {
-		t.Fatalf("preset Build(coding): %v", err)
+		t.Fatalf("hostcap.Build(FullLocal): %v", err)
 	}
 	sess, err := mode.New(mode.Options{Modules: br.Registry})
 	if err != nil {
 		_ = br.Close()
 		t.Fatalf("mode.New: %v", err)
 	}
-	if err := preset.BootstrapCodingSession(context.Background(), sess); err != nil {
-		_ = sess.Close()
-		_ = br.Close()
-		t.Fatalf("BootstrapCodingSession: %v", err)
+	for _, js := range br.BootstrapScripts {
+		if err := sess.Bootstrap(context.Background(), js); err != nil {
+			_ = sess.Close()
+			_ = br.Close()
+			t.Fatalf("Bootstrap: %v", err)
+		}
 	}
 	return sess, func() {
 		_ = sess.Close()
@@ -211,9 +213,9 @@ func TestVerify_S01(t *testing.T) {
 		wantPresets []string
 		wantMods    []string
 	}{
-		{"doro", []string{"--show-config"}, []string{"coding"}, []string{"coding", "exec", "fs"}},
-		{"repl", []string{"repl", "--show-config"}, []string{"coding"}, []string{"coding", "exec", "fs"}},
-		{"run", []string{"run", "--show-config"}, []string{"coding"}, []string{"coding", "exec", "fs"}},
+		{"doro", []string{"--show-config"}, []string{"coding"}, []string{"exec", "fs", "workspace"}},
+		{"repl", []string{"repl", "--show-config"}, []string{"coding"}, []string{"exec", "fs", "workspace"}},
+		{"run", []string{"run", "--show-config"}, []string{"coding"}, []string{"exec", "fs", "workspace"}},
 		{"prompt", []string{"-p", "hi", "--show-config"}, []string{}, []string{}},
 		{"acp", []string{"acp", "--show-config"}, []string{}, []string{}},
 		{"mcp", []string{"mcp", "--show-config"}, []string{}, []string{}},
@@ -364,14 +366,14 @@ func TestVerify_S02(t *testing.T) {
 	secMustWriteFile(t, modScript, `
 		const m = require("mathlib");
 		const avail = require.available();
-		({ v: m.triple(14), hasReadonly: avail.includes("readonly"), hasMath: typeof m.triple })
+		({ v: m.triple(14), hasWorkspace: avail.includes("workspace"), hasMath: typeof m.triple })
 	`)
 	appMod, outMod, errMod := secNewApp("", secEmptyEnv)
 	appMod.WorkDir = wsDir
 	if code := appMod.Run([]string{"run", "--preset", "readonly", "--trust-mode=false", "--modules-dir", modsDir, "--json", modScript}); code != 0 {
 		t.Fatalf("run --modules-dir exit=%d stderr=%q", code, errMod.String())
 	}
-	if !strings.Contains(outMod.String(), `"v":42`) || !strings.Contains(outMod.String(), `"hasMath":"function"`) {
+	if !strings.Contains(outMod.String(), `"v":42`) || !strings.Contains(outMod.String(), `"hasWorkspace":true`) || !strings.Contains(outMod.String(), `"hasMath":"function"`) {
 		t.Fatalf("unexpected --modules-dir output: %s", outMod.String())
 	}
 
@@ -644,11 +646,11 @@ func TestVerify_S04(t *testing.T) {
 	}
 
 	// 2. Unconfined mode follows per-window cd() and can read sibling temp directory.
-	sessUnconf, closeUnconf := secBuildCodingSession(t, preset.ApplyOptions{
+	sessUnconf, closeUnconf := secBuildCodingSession(t, hostcap.ApplyOptions{
 		WorkDir:        wsA,
 		ConfineWorkDir: false,
 		TrustMode:      true,
-		PathGuard:      preset.PathGuardConfig{HomeDir: homeDir},
+		PathGuard:      pathguard.PathGuardConfig{HomeDir: homeDir},
 	})
 	defer closeUnconf()
 	rUnconf, err := sessUnconf.Submit(context.Background(), mode.Request{
@@ -685,11 +687,11 @@ func TestVerify_S04(t *testing.T) {
 		t.Fatalf("create link-to-out: %v", err)
 	}
 
-	sessConf, closeConf := secBuildCodingSession(t, preset.ApplyOptions{
+	sessConf, closeConf := secBuildCodingSession(t, hostcap.ApplyOptions{
 		WorkDirs:       []string{wsA, wsB},
 		ConfineWorkDir: true,
 		TrustMode:      true,
-		PathGuard:      preset.PathGuardConfig{HomeDir: homeDir},
+		PathGuard:      pathguard.PathGuardConfig{HomeDir: homeDir},
 	})
 	defer closeConf()
 
@@ -791,7 +793,7 @@ func TestVerify_S05(t *testing.T) {
 	secMustWriteFile(t, filepath.Join(fakeUserCfg, "doro", "config.json"), `{"api_key":"doro-synth-secret-s05-app"}`)
 	secMustWriteFile(t, filepath.Join(fakeArchiveDir, "sess-1.json"), `{"session_id":"s1"}`)
 
-	g, err := preset.NewPathGuard([]string{wsDir}, false, preset.PathGuardConfig{
+	g, err := pathguard.NewPathGuard([]string{wsDir}, false, pathguard.PathGuardConfig{
 		HomeDir:       fakeHome,
 		UserConfigDir: fakeUserCfg,
 	})
@@ -801,11 +803,11 @@ func TestVerify_S05(t *testing.T) {
 
 	// 1. .git/ read allowed, write/edit/remove denied.
 	gitHead := filepath.Join(wsDir, ".git", "HEAD")
-	if err := g.CheckOperation(preset.PathOpRead, ".git/HEAD", gitHead, ".git/HEAD"); err != nil {
+	if err := g.CheckOperation(pathguard.PathOpRead, ".git/HEAD", gitHead, ".git/HEAD"); err != nil {
 		t.Fatalf(".git/HEAD read unexpectedly denied: %v", err)
 	}
-	for _, op := range []preset.PathOp{preset.PathOpWrite, preset.PathOpEdit, preset.PathOpRemove} {
-		if err := g.CheckOperation(op, ".git/HEAD", gitHead, ".git/HEAD"); !errors.Is(err, preset.ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:git-internals") {
+	for _, op := range []pathguard.PathOp{pathguard.PathOpWrite, pathguard.PathOpEdit, pathguard.PathOpRemove} {
+		if err := g.CheckOperation(op, ".git/HEAD", gitHead, ".git/HEAD"); !errors.Is(err, pathguard.ErrPathGuardDenied) || !strings.Contains(err.Error(), "builtin:git-internals") {
 			t.Fatalf(".git/HEAD %s = %v, want builtin:git-internals", op, err)
 		}
 	}
@@ -824,9 +826,9 @@ func TestVerify_S05(t *testing.T) {
 		{"fakeUserCfg/doro/config.json", filepath.Join(fakeUserCfg, "doro", "config.json"), "builtin:doro-config"},
 	}
 	for _, tc := range mustBlockRW {
-		for _, op := range []preset.PathOp{preset.PathOpRead, preset.PathOpWrite} {
+		for _, op := range []pathguard.PathOp{pathguard.PathOpRead, pathguard.PathOpWrite} {
 			err := g.CheckOperation(op, tc.path, tc.path, tc.label)
-			if !errors.Is(err, preset.ErrPathGuardDenied) || !strings.Contains(err.Error(), tc.rule) {
+			if !errors.Is(err, pathguard.ErrPathGuardDenied) || !strings.Contains(err.Error(), tc.rule) {
 				t.Fatalf("%s %s = %v, want rule %s", tc.label, op, err, tc.rule)
 			}
 		}
@@ -835,7 +837,7 @@ func TestVerify_S05(t *testing.T) {
 	// 3. .env template exceptions allowed.
 	for _, tmpl := range []string{".env.example", ".env.sample", ".env.template"} {
 		full := filepath.Join(wsDir, tmpl)
-		for _, op := range []preset.PathOp{preset.PathOpRead, preset.PathOpWrite} {
+		for _, op := range []pathguard.PathOp{pathguard.PathOpRead, pathguard.PathOpWrite} {
 			if err := g.CheckOperation(op, tmpl, full, tmpl); err != nil {
 				t.Fatalf("template %s %s unexpectedly denied: %v", tmpl, op, err)
 			}
@@ -862,7 +864,7 @@ func TestVerify_S05(t *testing.T) {
 	}
 
 	// 5. Synthetic archive dir IS blocked when configured via ProtectedPaths (as doro mcp does).
-	gMCP, err := preset.NewPathGuard([]string{wsDir}, false, preset.PathGuardConfig{
+	gMCP, err := pathguard.NewPathGuard([]string{wsDir}, false, pathguard.PathGuardConfig{
 		HomeDir:        fakeHome,
 		UserConfigDir:  fakeUserCfg,
 		ProtectedPaths: []string{filepath.ToSlash(fakeArchiveDir) + "/"},
@@ -871,8 +873,8 @@ func TestVerify_S05(t *testing.T) {
 		t.Fatalf("NewPathGuard MCP: %v", err)
 	}
 	archFile := filepath.Join(fakeArchiveDir, "sess-1.json")
-	for _, op := range []preset.PathOp{preset.PathOpRead, preset.PathOpWrite} {
-		if err := gMCP.CheckOperation(op, archFile, archFile, archFile); !errors.Is(err, preset.ErrPathGuardDenied) {
+	for _, op := range []pathguard.PathOp{pathguard.PathOpRead, pathguard.PathOpWrite} {
+		if err := gMCP.CheckOperation(op, archFile, archFile, archFile); !errors.Is(err, pathguard.ErrPathGuardDenied) {
 			t.Fatalf("MCP-protected archive %s = %v, want ErrPathGuardDenied", op, err)
 		}
 	}
@@ -882,16 +884,16 @@ func TestVerify_S05(t *testing.T) {
 	// and default cold archive dir (`~/.doro/sessions/`). Check base PathGuard honestly!
 	var contractGaps []string
 	wsDoroJSON := filepath.Join(wsDir, ".doro.json")
-	if err := g.CheckOperation(preset.PathOpRead, ".doro.json", wsDoroJSON, ".doro.json"); err == nil {
+	if err := g.CheckOperation(pathguard.PathOpRead, ".doro.json", wsDoroJSON, ".doro.json"); err == nil {
 		contractGaps = append(contractGaps, "base PathGuard allows read of workspace .doro.json (CLI.md Boundary #4 requires default read+write protection except templates)")
 	}
-	if err := g.CheckOperation(preset.PathOpWrite, ".doro.json", wsDoroJSON, ".doro.json"); err == nil {
+	if err := g.CheckOperation(pathguard.PathOpWrite, ".doro.json", wsDoroJSON, ".doro.json"); err == nil {
 		contractGaps = append(contractGaps, "base PathGuard allows write of workspace .doro.json (CLI.md Boundary #4 requires default read+write protection except templates)")
 	}
-	if err := g.CheckOperation(preset.PathOpRead, archFile, archFile, archFile); err == nil {
+	if err := g.CheckOperation(pathguard.PathOpRead, archFile, archFile, archFile); err == nil {
 		contractGaps = append(contractGaps, "base PathGuard allows read of ~/.doro/sessions/* outside doro mcp (CLI.md Boundary #4 requires default archive dir protection across all modes)")
 	}
-	if err := g.CheckOperation(preset.PathOpWrite, archFile, archFile, archFile); err == nil {
+	if err := g.CheckOperation(pathguard.PathOpWrite, archFile, archFile, archFile); err == nil {
 		contractGaps = append(contractGaps, "base PathGuard allows write of ~/.doro/sessions/* outside doro mcp (CLI.md Boundary #4 requires default archive dir protection across all modes)")
 	}
 
@@ -945,9 +947,9 @@ func TestVerify_S06(t *testing.T) {
 
 	helperExe := secBuildHelperExe(t, t.TempDir(), "s06helper")
 
-	sessA, closeA := secBuildCodingSession(t, preset.ApplyOptions{WorkDir: wsDir, TrustMode: true})
+	sessA, closeA := secBuildCodingSession(t, hostcap.ApplyOptions{WorkDir: wsDir, TrustMode: true})
 	defer closeA()
-	sessB, closeB := secBuildCodingSession(t, preset.ApplyOptions{WorkDir: wsDir, TrustMode: true})
+	sessB, closeB := secBuildCodingSession(t, hostcap.ApplyOptions{WorkDir: wsDir, TrustMode: true})
 	defer closeB()
 
 	ctx := context.Background()
@@ -1021,7 +1023,7 @@ func TestVerify_S06(t *testing.T) {
 
 	// Windows .cmd/.bat metacharacter rejection (unit check on all OSes + real .cmd check on Windows).
 	for _, bad := range []string{"a&calc", "a|whoami", "a>out", "%PATH%", "!VAR!", "(sub)", "x\ny"} {
-		if err := preset.ValidateBatchArgs("tool.cmd", "", []string{bad}); !errors.Is(err, preset.ErrBatchMetacharRejected) {
+		if err := hostcap.ValidateBatchArgs("tool.cmd", "", []string{bad}); !errors.Is(err, hostcap.ErrBatchMetacharRejected) {
 			t.Fatalf("ValidateBatchArgs(%q) = %v, want ErrBatchMetacharRejected", bad, err)
 		}
 	}
@@ -1041,7 +1043,7 @@ func TestVerify_S06(t *testing.T) {
 			Code:   "await $`${inputs.bat} ${inputs.arg}`",
 			Inputs: map[string]any{"bat": batPath, "arg": "x & echo pwned > " + batMarker},
 		})
-		if rInj.Status == mode.StatusCompleted || rInj.Error == nil || !strings.Contains(rInj.Error.Message, preset.ErrBatchMetacharRejected.Error()) {
+		if rInj.Status == mode.StatusCompleted || rInj.Error == nil || !strings.Contains(rInj.Error.Message, hostcap.ErrBatchMetacharRejected.Error()) {
 			t.Fatalf("expected .cmd metacharacter rejection, got res=%+v", rInj)
 		}
 		if _, err := os.Stat(batMarker); !os.IsNotExist(err) {
@@ -1082,7 +1084,7 @@ func TestVerify_S07(t *testing.T) {
 	secMustWriteFile(t, filepath.Join(wsDir, "notes.txt"), "line1\ntoken="+synthDoroKey+"\ncfg="+synthCfgKey+"\n")
 
 	// 1. process.env, $ child env, stdout/stderr, exec error, fs.read, fs.grep.
-	sess, closeSess := secBuildCodingSession(t, preset.ApplyOptions{
+	sess, closeSess := secBuildCodingSession(t, hostcap.ApplyOptions{
 		WorkDir:      wsDir,
 		TrustMode:    true,
 		SecretValues: []string{synthCfgKey},
@@ -1257,7 +1259,7 @@ func TestVerify_S08(t *testing.T) {
 	helperExe := secBuildHelperExe(t, t.TempDir(), "s08helper")
 	trueVal := true
 
-	sess, closeSess := secBuildCodingSession(t, preset.ApplyOptions{
+	sess, closeSess := secBuildCodingSession(t, hostcap.ApplyOptions{
 		WorkDir:            wsDir,
 		TrustMode:          true,
 		EnvCaseInsensitive: &trueVal,

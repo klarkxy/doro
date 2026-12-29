@@ -95,8 +95,13 @@ func TestUserAskFallbackToUnderscoreWhenNumberedSlotLocked(t *testing.T) {
 
 func TestInspectionReflectsLiveGlobalsAndShortcuts(t *testing.T) {
 	reg := mode.NewStaticRegistry(nil)
-	if err := reg.RegisterNative("coding", map[string]any{
+	if err := reg.RegisterNative("workspace", map[string]any{
 		"pwd": mode.NewSyncFunc("pwd", func(context.Context, []any) (any, error) { return "/tmp", nil }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterNative("fs", map[string]any{
+		"glob": mode.NewSyncFunc("glob", func(context.Context, []any) (any, error) { return []any{}, nil }),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,8 +109,9 @@ func TestInspectionReflectsLiveGlobalsAndShortcuts(t *testing.T) {
 		ModeOptions: mode.Options{Modules: reg},
 		OnSessionReady: func(ctx context.Context, sess *mode.Session) error {
 			return sess.Bootstrap(ctx, `
-				globalThis.coding = require("coding");
-				globalThis.pwd = globalThis.coding.pwd;
+				globalThis.fs = require("fs");
+				globalThis.glob = globalThis.fs.glob;
+				globalThis.pwd = require("workspace").pwd;
 			`)
 		},
 	})
@@ -114,8 +120,8 @@ func TestInspectionReflectsLiveGlobalsAndShortcuts(t *testing.T) {
 	}
 	defer w.Close()
 
-	// Replace globalThis.coding with a primitive; globalThis.pwd must remain advertised!
-	_, err = w.Submit(context.Background(), console.SubmitRequest{Code: `globalThis.coding = 123; void 0`}, nil)
+	// Replace globalThis.fs with a primitive; globalThis.pwd and globalThis.glob must remain advertised!
+	_, err = w.Submit(context.Background(), console.SubmitRequest{Code: `globalThis.fs = 123; void 0`}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,14 +129,17 @@ func TestInspectionReflectsLiveGlobalsAndShortcuts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundPwd := false
+	foundPwd, foundGlob := false, false
 	for _, s := range info.Members[""] {
 		if s.Name == "pwd" {
 			foundPwd = true
 		}
+		if s.Name == "glob" {
+			foundGlob = true
+		}
 	}
-	if !foundPwd {
-		t.Fatalf("expected live global shortcut pwd to survive replacing globalThis.coding; globals=%+v", info.Members[""])
+	if !foundPwd || !foundGlob {
+		t.Fatalf("expected live global shortcuts pwd & glob to survive replacing globalThis.fs; globals=%+v", info.Members[""])
 	}
 }
 

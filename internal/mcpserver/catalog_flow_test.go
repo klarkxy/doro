@@ -8,7 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/mcpbridge"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -103,7 +104,7 @@ func TestRunCodeSearchToAuthorizedCallInOneTurn(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	defer httpServer.Close()
-	bridge, err := preset.ConnectMCPBridge(t.Context(), []preset.MCPServerSpec{{Name: "stock", URL: httpServer.URL}}, nil)
+	bridge, err := mcpbridge.ConnectMCPBridge(t.Context(), []mcpbridge.MCPServerSpec{{Name: "stock", URL: httpServer.URL}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +183,8 @@ func TestMCPToolHelpUsesServerWindowRedactor(t *testing.T) {
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return svc }, nil))
 	defer ts.Close()
 	// Bridge has an empty scrubber; only mcpserver.Config.Redact knows the tokens.
-	bridge, err := preset.ConnectMCPBridgeWithOptions(t.Context(), []preset.MCPServerSpec{{Name: "vault", URL: ts.URL}}, preset.MCPBridgeOptions{
-		Secrets: preset.NewSecretScrubber(),
+	bridge, err := mcpbridge.ConnectMCPBridgeWithOptions(t.Context(), []mcpbridge.MCPServerSpec{{Name: "vault", URL: ts.URL}}, mcpbridge.MCPBridgeOptions{
+		Secrets: secrets.NewSecretScrubber(),
 	})
 	if err != nil {
 		t.Fatal(err)

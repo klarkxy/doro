@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/cli"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,7 +33,7 @@ func shopHelp(path string, args []string) bool {
 	return len(args) == 0 || len(args) == 1 && (args[0] == "--help" || args[0] == "-h")
 }
 
-// Like internal/preset's parity helper, make the test binary itself usable
+// Like internal/hostcap's parity helper, make the test binary itself usable
 // as a local fixture. The same inputs can be mounted by an independent host
 // without an installed business CLI, an account, or a listening port.
 func TestMain(m *testing.M) {
@@ -131,9 +131,9 @@ func TestShopStdio(t *testing.T) {
 	exe, err := os.Executable()
 	check(t, err)
 	providers := shop()
-	var specs []preset.MCPServerSpec
+	var specs []mcpbridge.MCPServerSpec
 	for _, p := range providers {
-		specs = append(specs, preset.MCPServerSpec{Name: p.name, Command: exe, Args: []string{"serve", p.name}})
+		specs = append(specs, mcpbridge.MCPServerSpec{Name: p.name, Command: exe, Args: []string{"serve", p.name}})
 	}
 	s := newWindow(t, shopRegistry(t, ctx, specs))
 	equal(t, turn(t, s, `
@@ -198,7 +198,7 @@ func TestDiscoveryTasks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	providers := shop()
-	reg := shopRegistry(t, ctx, []preset.MCPServerSpec{providers[0].serve(t), providers[1].serve(t)})
+	reg := shopRegistry(t, ctx, []mcpbridge.MCPServerSpec{providers[0].serve(t), providers[1].serve(t)})
 	var cliCalls atomic.Int64
 	registerDiscovery(t, reg, providers, &cliCalls)
 	s := newWindow(t, reg)

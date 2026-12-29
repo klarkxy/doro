@@ -1058,11 +1058,13 @@ func TestFix426R3_DiffPanelUndoRejectsWrongIDAndSymlinkSwap(t *testing.T) {
 		if err := tt.Click("允许本次"); err != nil {
 			t.Fatalf("approve %s: %v", label, err)
 		}
+		awaitCondition(t, tt, 5*time.Second, "done "+label, func() bool { return p.run.Peek() == nil })
 	}
 
-	// Modify both a.txt and b.txt in the same task.
-	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "modA\n"); await require("fs").write("b.txt", "modB\n")`)
+	// Modify both a.txt and b.txt in the same task (separate turns so each approval settles cleanly).
+	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "modA\n")`)
 	approveOnce("write a.txt")
+	submitDraftAsync(tt, a, p, `await require("fs").write("b.txt", "modB\n")`)
 	approveOnce("write b.txt")
 	awaitCondition(t, tt, 5*time.Second, "two diffs tracked", func() bool {
 		return p.run.Peek() == nil && len(p.fileDiffs.Peek()) == 2

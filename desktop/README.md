@@ -139,6 +139,8 @@ go test -count=1 -run '^$' . -args -native-host
 pwsh -File scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist
 # 若本机已有预编译的 mygo.exe，可通过 -MyGoPath 指定以跳过构建工具编译：
 pwsh -File scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist -MyGoPath H:\Temp\doro-gui-365\mygo.exe
+# 仅验证目录打包流程（跳过 .zip 压缩，与 CI 冒烟检查一致）：
+pwsh -File scripts/pack-windows.ps1 -OutDir H:\Temp\doro-desktop-dist -SkipZip
 ```
 
 - **构建依赖与版本**：Go 1.27.3 或更高版本（windows/amd64，无需 CGO）、MyGo `v1.0.0-beta.15`、CrychicUI `v1.1.1`。产物不含密钥、自动启动项或已保存对话，未签名。

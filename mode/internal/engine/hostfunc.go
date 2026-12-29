@@ -284,17 +284,23 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 	if root == nil {
 		return nil
 	}
-	stack := []error{root}
+	const maxNonComparableBranchDepth = 1024
+	type errFrame struct {
+		err          error
+		nonCompDepth int
+	}
+	stack := []errFrame{{err: root}}
 	var seen map[any]struct{}
 	var stale *exitRequestError
-	nonCompSteps := 0
 	for len(stack) > 0 {
-		err := stack[len(stack)-1]
+		frame := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		err := frame.err
 		if err == nil {
 			continue
 		}
-		if reflect.ValueOf(err).Comparable() && err == err {
+		comparable := reflect.ValueOf(err).Comparable() && err == err
+		if comparable {
 			if seen == nil {
 				seen = make(map[any]struct{})
 			}
@@ -302,11 +308,6 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 				continue
 			}
 			seen[err] = struct{}{}
-		} else {
-			nonCompSteps++
-			if nonCompSteps > 65536 {
-				break
-			}
 		}
 		switch e := err.(type) {
 		case *exitRequestError:
@@ -320,15 +321,29 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 				stale = e
 			}
 		case interface{ Unwrap() []error }:
+			nextDepth := frame.nonCompDepth
+			if !comparable {
+				nextDepth++
+				if nextDepth > maxNonComparableBranchDepth {
+					continue
+				}
+			}
 			children := e.Unwrap()
 			for i := len(children) - 1; i >= 0; i-- {
 				if children[i] != nil {
-					stack = append(stack, children[i])
+					stack = append(stack, errFrame{err: children[i], nonCompDepth: nextDepth})
 				}
 			}
 		case interface{ Unwrap() error }:
+			nextDepth := frame.nonCompDepth
+			if !comparable {
+				nextDepth++
+				if nextDepth > maxNonComparableBranchDepth {
+					continue
+				}
+			}
 			if next := e.Unwrap(); next != nil {
-				stack = append(stack, next)
+				stack = append(stack, errFrame{err: next, nonCompDepth: nextDepth})
 			}
 		}
 	}

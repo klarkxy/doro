@@ -14,6 +14,7 @@ const dollarModuleSource = `"use strict";
 const execMod = require("exec");
 const _ObjectAssign = Object.assign;
 const _ObjectCreate = Object.create;
+const _ObjectDefineProperties = Object.defineProperties;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectKeys = Object.keys;
@@ -68,6 +69,15 @@ function parseJSONStripBOM(str) {
   return JSON.parse(s);
 }
 
+function makeHiddenMethodDesc(fn) {
+  const desc = _ObjectCreate(null);
+  desc.value = fn;
+  desc.enumerable = false;
+  desc.writable = false;
+  desc.configurable = false;
+  return desc;
+}
+
 function decorateOutput(res) {
   const out = {
     stdout: res.stdout,
@@ -78,24 +88,12 @@ function decorateOutput(res) {
     timedOut: !!res.timedOut,
     durationMs: res.durationMs
   };
-  Object.defineProperties(out, {
-    text: {
-      value() { return out.stdout; },
-      enumerable: false
-    },
-    json: {
-      value() { return parseJSONStripBOM(out.stdout); },
-      enumerable: false
-    },
-    lines: {
-      value() { return splitLinesCRLF(out.stdout); },
-      enumerable: false
-    },
-    bytes: {
-      value() { return utf8Encode(out.stdout); },
-      enumerable: false
-    }
-  });
+  const props = _ObjectCreate(null);
+  props.text = makeHiddenMethodDesc(function () { return out.stdout; });
+  props.json = makeHiddenMethodDesc(function () { return parseJSONStripBOM(out.stdout); });
+  props.lines = makeHiddenMethodDesc(function () { return splitLinesCRLF(out.stdout); });
+  props.bytes = makeHiddenMethodDesc(function () { return utf8Encode(out.stdout); });
+  _ObjectDefineProperties(out, props);
   return out;
 }
 

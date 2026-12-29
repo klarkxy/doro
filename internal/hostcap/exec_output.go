@@ -315,6 +315,12 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (b *limitedBuffer) hasOutput() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len() > 0 || b.truncated
+}
+
 func (b *limitedBuffer) decoded(interrupted bool) (string, bool) {
 	b.mu.Lock()
 	// Builder appends never modify bytes already returned by String.

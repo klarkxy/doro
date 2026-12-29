@@ -236,7 +236,6 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	// consistent up-to-date scrubber snapshot.
 	stopErr := runCtx.Err()
 	var (
-		finalScrubber   *secrets.SecretScrubber
 		stdoutStr       string
 		stdoutTruncated bool
 		stderrStr       string
@@ -246,6 +245,9 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	const maxFinalizeRedactionRetries = 16
 	stabilized := false
 	for range maxFinalizeRedactionRetries {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		sc, verBefore := liveScrubber.currentWithVersion()
 		stdoutStr, stdoutTruncated = finalizeExecStream(stdoutBuf, maxOutput, sc, stopErr != nil)
 		stderrStr, stderrTruncated = finalizeExecStream(stderrBuf, maxOutput, sc, stopErr != nil)
@@ -258,15 +260,22 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			}
 			flushed = true
 		}
-		finalScrubber = sc
 		if liveScrubber.sourceVersionSum() == verBefore {
 			stabilized = true
 			break
 		}
 	}
 	if !stabilized {
-		finalScrubber = liveScrubber.current()
-		return nil, fmt.Errorf("exec %q output redaction did not stabilize during concurrent secret updates", finalScrubber.Redact(cmdName))
+		// Fail closed on unconfirmed output while preserving the command's
+		// exit/timeout receipt semantics.
+		if stdoutBuf.hasOutput() {
+			stdoutStr = ""
+			stdoutTruncated = true
+		}
+		if stderrBuf.hasOutput() {
+			stderrStr = ""
+			stderrTruncated = true
+		}
 	}
 
 	if hasExplicitTimeout && errors.Is(stopErr, context.DeadlineExceeded) && ctx.Err() == nil {

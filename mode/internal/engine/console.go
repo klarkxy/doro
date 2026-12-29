@@ -257,7 +257,9 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 		var ok bool
 		out, ok = redactJSONStrings(out, redact)
 		if !ok {
-			return "", false, nil
+			// JSON.stringify already succeeded; avoid re-entering JS (e.g.
+			// Symbol.toPrimitive / Proxy traps) via realm.ToString on fallback.
+			return redact(safeValueString(v)), true, nil
 		}
 		out = redact(out)
 	}
@@ -360,19 +362,23 @@ func redactJSONStrings(raw string, redact func(string) string) (string, bool) {
 			}
 			cand := redacted
 			enc := encodeJSONString(cand)
-			if top.usedJSON[enc] {
+			if top.usedJSON[enc] || redact(enc) != enc {
 				base := redacted
 				found := false
 				mutatedAttempts := 0
-				for idx := max(2, top.baseCount[base]); ; idx++ {
+				maxAttempts := len(top.usedJSON) + 64
+				for idx, steps := max(2, top.baseCount[base]), 0; steps < maxAttempts; idx, steps = idx+1, steps+1 {
 					rawCand := fmt.Sprintf("%s [%d]", base, idx)
 					safeCand := redact(rawCand)
 					if safeCand != rawCand {
-						mutatedAttempts++
 						safeCand = redact(safeCand)
 					}
 					safeEnc := encodeJSONString(safeCand)
-					if !top.usedJSON[safeEnc] && redact(safeCand) == safeCand {
+					stable := safeCand == rawCand && redact(safeCand) == safeCand && redact(safeEnc) == safeEnc
+					if !stable {
+						mutatedAttempts++
+					}
+					if !top.usedJSON[safeEnc] && redact(safeCand) == safeCand && redact(safeEnc) == safeEnc {
 						top.baseCount[base] = idx + 1
 						cand = safeCand
 						enc = safeEnc
@@ -385,15 +391,18 @@ func redactJSONStrings(raw string, redact func(string) string) (string, bool) {
 				}
 				if !found {
 					fbMutated := 0
-					for idx := max(1, top.fbNext); ; idx++ {
+					for idx, steps := max(1, top.fbNext), 0; steps < maxAttempts; idx, steps = idx+1, steps+1 {
 						fb := fmt.Sprintf("redacted_key_%d", idx)
 						safeFB := redact(fb)
 						if safeFB != fb {
-							fbMutated++
 							safeFB = redact(safeFB)
 						}
 						fbEnc := encodeJSONString(safeFB)
-						if !top.usedJSON[fbEnc] && redact(safeFB) == safeFB {
+						stable := safeFB == fb && redact(safeFB) == safeFB && redact(fbEnc) == fbEnc
+						if !stable {
+							fbMutated++
+						}
+						if !top.usedJSON[fbEnc] && redact(safeFB) == safeFB && redact(fbEnc) == fbEnc {
 							top.fbNext = idx + 1
 							cand = safeFB
 							enc = fbEnc

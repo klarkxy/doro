@@ -1416,7 +1416,8 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 				"DEBUG=inherited",
 			},
 		}, `
-			const p = $`+"`${inputs.exe} env-multi DEBUG`"+`;
+			const p1 = $`+"`${inputs.exe} env-multi DEBUG`"+`;
+			const p2 = $`+"`${inputs.exe} env-multi DEBUG EXTRA`"+`;
 			Object.defineProperty(Array.prototype, "0", {
 				configurable: true,
 				set(_v) {}
@@ -1424,20 +1425,23 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 			Object.prototype.get = function () {};
 			Object.prototype.set = function () {};
 			try {
-				p.env({ DEBUG: null });
+				const r1 = await p1.env({ DEBUG: null }).json();
+				const r2 = await p2.env({ DEBUG: "a" }).env({ DEBUG: null, EXTRA: "ok" }).json();
+				return { r1, r2 };
 			} finally {
 				delete Array.prototype[0];
 				delete Object.prototype.get;
 				delete Object.prototype.set;
 			}
-			await p.json()
 		`, map[string]any{"exe": helperExe})
 		if err != nil || r.Status != mode.StatusCompleted {
 			t.Fatalf("prototype pollution test failed: err=%v resErr=%+v", err, r.Error)
 		}
 		got := r.Value.(map[string]any)
-		if got["DEBUG"] != nil {
-			t.Fatalf("DEBUG leaked through prototype pollution: %#v", got)
+		r1 := got["r1"].(map[string]any)
+		r2 := got["r2"].(map[string]any)
+		if r1["DEBUG"] != nil || r2["DEBUG"] != nil || r2["EXTRA"] != "ok" {
+			t.Fatalf("DEBUG leaked or chained env failed through prototype pollution: %#v", got)
 		}
 	})
 

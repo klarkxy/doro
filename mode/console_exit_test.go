@@ -1382,6 +1382,11 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		if strings.Contains(live[0], "[2]") {
 			t.Fatalf("distinct lone-surrogate/case keys were wrongly rewritten: %q", live[0])
 		}
+		for _, wantPair := range []string{`"A\ud800":1`, `"a\ud800":2`, `"A\ud801":3`, `"a\ud801":4`, `"a` + "\ufffd" + `":5`} {
+			if !strings.Contains(live[0], wantPair) {
+				t.Fatalf("expected verbatim pair %q in %q", wantPair, live[0])
+			}
+		}
 	})
 
 	// 6. b947e20912fb & 8dc959036ac3: Disambiguating colliding Proxy keys must
@@ -1452,7 +1457,45 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 			t.Fatalf("194-key proxy lost key: len=%d, *** [130]=%d", len(mMany), mMany["*** [130]"])
 		}
 
-		// Constant redactor must fall back safely without emitting duplicate JSON keys.
+		// JSON-escaped candidate matching a registered secret must be skipped so whole-log
+		// redact(out) never collapses it into a duplicate key.
+		const escapedSecret = `prefix\"*** [130]`
+		sessEsc, err := mode.New(mode.Options{
+			Redact: func(s string) string {
+				s = strings.ReplaceAll(s, "secret-one", "***")
+				s = strings.ReplaceAll(s, escapedSecret, "***")
+				return s
+			},
+			OnConsole: func(ev mode.ConsoleEvent) {
+				live = append(live, ev.Entry.Message)
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New esc: %v", err)
+		}
+		defer sessEsc.Close()
+		live = nil
+		resEsc, err := sessEsc.Submit(context.Background(), mode.Request{
+			Code: `
+				const o = { "***": 0, 'prefix"***': 1 };
+				for (let i = 2; i <= 129; i++) o['prefix"*** [' + i + ']'] = i;
+				o['prefix"secret-one'] = 9999;
+				console.log(new Proxy(o, {}));
+			`,
+		})
+		if err != nil || resEsc.Status != mode.StatusCompleted || len(live) != 1 {
+			t.Fatalf("escaped secret suffix submit = (%+v, %v) live=%v", resEsc, err, live)
+		}
+		var mEsc map[string]int
+		if err := json.Unmarshal([]byte(live[0]), &mEsc); err != nil {
+			t.Fatalf("escaped secret suffix invalid JSON %q: %v", live[0], err)
+		}
+		if len(mEsc) != 131 || mEsc[`prefix"*** [131]`] != 9999 {
+			t.Fatalf("escaped secret suffix collapsed key: len=%d, ***[131]=%d", len(mEsc), mEsc[`prefix"*** [131]`])
+		}
+
+		// Constant redactor must fall back safely without re-entering JS (Symbol.toPrimitive)
+		// or emitting duplicate JSON keys.
 		sessConst, err := mode.New(mode.Options{
 			Redact: func(string) string { return "CONSTANT" },
 		})
@@ -1461,10 +1504,14 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		}
 		defer sessConst.Close()
 		resConst, err := sessConst.Submit(context.Background(), mode.Request{
-			Code: `console.log(new Proxy({ a: 1, b: 2, c: 3 }, {})); "ok"`,
+			Code: `globalThis.__primRan = false; console.log(new Proxy({ a: 1, b: 2, [Symbol.toPrimitive]() { globalThis.__primRan = true; exit(9); } }, {})); 42`,
 		})
-		if err != nil || resConst.Status != mode.StatusCompleted || resConst.Value != "CONSTANT" {
-			t.Fatalf("constant redactor failed: (%+v, %v)", resConst, err)
+		if err != nil || resConst.Status != mode.StatusCompleted || resConst.ExitRequested {
+			t.Fatalf("constant redactor triggered Symbol.toPrimitive or failed: (%+v, %v)", resConst, err)
+		}
+		resPrim, err := sessConst.Submit(context.Background(), mode.Request{Code: `globalThis.__primRan`})
+		if err != nil || resPrim.Value != false {
+			t.Fatalf("Symbol.toPrimitive unexpectedly ran: (%+v, %v)", resPrim, err)
 		}
 		if len(resConst.Logs) != 1 || strings.Contains(resConst.Logs[0].Message, `"CONSTANT":1,"CONSTANT":2`) {
 			t.Fatalf("constant redactor emitted duplicate JSON keys: %+v", resConst.Logs)

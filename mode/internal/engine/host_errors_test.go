@@ -54,6 +54,10 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 }
 
+type batchSliceErr []byte
+
+func (batchSliceErr) Error() string { return "leaf" }
+
 type nilExitAsError struct{}
 
 func (nilExitAsError) Error() string { return "custom nil exit match" }
@@ -138,6 +142,20 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	mixedRes, err := r.Eval(ctx, `try { inputs.mixedExit() } catch (e) {} return "continued"`, moreInputs)
 	if err != nil || !mixedRes.ExitRequested || mixedRes.ExitCode != 31 {
 		t.Fatalf("mixed stale+active RequestExit = (%+v, %v), want ExitRequested=true ExitCode=31", mixedRes, err)
+	}
+
+	// Wide errors.Join with >65536 non-comparable leaf errors before a valid RequestExit must still exit.
+	wideExit := NewSyncFunc("wideExit", func(ctx context.Context, _ []any) (any, error) {
+		errs := make([]error, 65538)
+		for i := 0; i < 65537; i++ {
+			errs[i] = batchSliceErr(nil)
+		}
+		errs[65537] = RequestExit(ctx, 37)
+		return nil, errors.Join(errs...)
+	})
+	wideRes, err := r.Eval(ctx, `try { inputs.wideExit() } catch (e) {} return "continued"`, map[string]any{"wideExit": wideExit})
+	if err != nil || !wideRes.ExitRequested || wideRes.ExitCode != 37 {
+		t.Fatalf("wide non-comparable errors.Join RequestExit = (%+v, %v), want ExitRequested=true ExitCode=37", wideRes, err)
 	}
 }
 

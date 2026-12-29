@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/filediff"
@@ -174,6 +175,27 @@ func TestExtractACPDiff_NeverTruncatesOrSynthesizesEllipsis(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("emit full: %v", err)
+	}
+
+	// Wait deterministically for both asynchronous SessionUpdate JSON-RPC
+	// notifications to arrive at the client over the in-process pipe.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var gotFallback, gotFull bool
+		for _, n := range h.client.snapshotUpdates() {
+			if upd := n.Update.ToolCallUpdate; upd != nil {
+				switch upd.ToolCallId {
+				case "call_fallback":
+					gotFallback = true
+				case "call_full":
+					gotFull = true
+				}
+			}
+		}
+		if gotFallback && gotFull {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	var (

@@ -952,6 +952,28 @@ type cliWindowBackend struct {
 	getActiveState    func() (*hostcap.WindowState, *approval.Engine)
 }
 
+func (b *cliWindowBackend) ListFileDiffs() []filediff.FileDiff {
+	if b == nil || b.getActiveState == nil {
+		return nil
+	}
+	ws, _ := b.getActiveState()
+	if ws == nil || ws.Tracker() == nil {
+		return nil
+	}
+	return ws.Tracker().ListChanges()
+}
+
+func (b *cliWindowBackend) DiffAbsPath(id string) (string, bool) {
+	if b == nil || b.getActiveState == nil {
+		return "", false
+	}
+	ws, _ := b.getActiveState()
+	if ws == nil || ws.Tracker() == nil {
+		return "", false
+	}
+	return ws.Tracker().AbsPathByID(id)
+}
+
 func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
 	submitCtx := ctx
 	var cancel context.CancelFunc

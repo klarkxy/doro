@@ -880,11 +880,8 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	if savedProvider != "" && (slices.Contains(onboardingProtocols, savedProvider) || savedProto != proto) {
 		delete(nextRawMap, "provider")
 	}
-	if baseURL != "" {
-		nextRawMap["base_url"] = marshalField(baseURL)
-	} else {
-		delete(nextRawMap, "base_url")
-	}
+	effectiveBaseURL := effectiveProbeBaseURL(proto, baseURL)
+	nextRawMap["base_url"] = marshalField(effectiveBaseURL)
 	nextRawMap["model"] = marshalField(modelID)
 	nextRawMap["models"] = marshalField(mergedModels)
 	nextRawMap["api_key"] = marshalField(effectiveKey)
@@ -895,9 +892,10 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	}
 
 	// Validate the fully merged config through the shared CLI resolution pipeline
-	// (including model_options, workspace .doro.json, env overrides, and effort/capability
-	// validation) BEFORE replacing the working config on disk.
-	if err := a.validateMergedOnboardingConfig(cleanPath, nextRawMap, effectiveKey); err != nil {
+	// (including multi-file user config precedence, model_options, workspace .doro.json,
+	// env overrides, effort/capability validation, and final endpoint origin check)
+	// BEFORE replacing the working config on disk.
+	if err := a.validateMergedOnboardingConfig(cleanPath, proto, effectiveBaseURL, nextRawMap, effectiveKey); err != nil {
 		safeErr := redactOnboardingError(err.Error(), effectiveKey)
 		ob.errText.Set("配置校验未通过（未写入磁盘）：" + safeErr)
 		return errors.New(safeErr)
@@ -931,7 +929,50 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	return nil
 }
 
-func (a *workspace) validateMergedOnboardingConfig(targetPath string, payload map[string]json.RawMessage, effectiveKey string) error {
+func defaultUserConfigPathForEnv(getenv func(string) string, customEnv bool) string {
+	switch runtime.GOOS {
+	case "windows":
+		if appData := strings.TrimSpace(getenv("APPDATA")); appData != "" {
+			return filepath.Join(appData, "doro", "config.json")
+		}
+	case "darwin":
+		if home := strings.TrimSpace(getenv("HOME")); home != "" {
+			return filepath.Join(home, "Library", "Application Support", "doro", "config.json")
+		}
+	default:
+		if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
+			return filepath.Join(xdg, "doro", "config.json")
+		}
+		if home := strings.TrimSpace(getenv("HOME")); home != "" {
+			return filepath.Join(home, ".config", "doro", "config.json")
+		}
+	}
+	if !customEnv {
+		return cli.DefaultConfigPath()
+	}
+	return ""
+}
+
+func copyFileIfExists(src, dst string) error {
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, raw, 0o600)
+}
+
+func (a *workspace) validateMergedOnboardingConfig(targetPath, wantProto, wantBaseURL string, payload map[string]json.RawMessage, effectiveKey string) error {
+	wantOrigin, wantAuth, okWant := canonicalEndpointOrigin(wantProto, wantBaseURL)
+	if !okWant {
+		return errors.New("目标协议或服务地址无效")
+	}
+
 	var tmpPath string
 	var cleanup func()
 	targetDir := filepath.Dir(filepath.Clean(targetPath))
@@ -969,11 +1010,24 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath string, payload ma
 			}
 		}
 	}
+	customEnv := a.configGetenv != nil
 	getenv := a.configGetenv
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	resolved, err := cli.ResolveModelConfigWithOptions(cli.ModelConfigOptions{
+	verifyResolved := func(cfg cli.ModelConfig) error {
+		gotOrigin, gotAuth, okGot := canonicalEndpointOrigin(cfg.Protocol, cfg.BaseURL)
+		if !okGot || gotOrigin != wantOrigin || gotAuth != wantAuth {
+			return errors.New("最终合并配置解析到的目标协议或服务地址与向导选择不一致（可能被环境变量或更高优先级配置覆盖），已拒绝保存以防止密钥发往错误服务。")
+		}
+		if _, err := llm.NewClient(cfg.ToLLMConfig()); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// 1. Validate the candidate file directly with workspace .doro.json & env overrides.
+	directResolved, err := cli.ResolveModelConfigWithOptions(cli.ModelConfigOptions{
 		ConfigPath:      tmpPath,
 		WorkDir:         workDir,
 		WorkDirs:        workDirs,
@@ -983,8 +1037,77 @@ func (a *workspace) validateMergedOnboardingConfig(targetPath string, payload ma
 	if err != nil {
 		return err
 	}
-	if _, err := llm.NewClient(resolved.ToLLMConfig()); err != nil {
+	if err := verifyResolved(directResolved); err != nil {
 		return err
+	}
+
+	// 2. When no explicit DORO_CONFIG override is active, also validate the real
+	// multi-file user config precedence (%APPDATA%/XDG default config + ~/.doro/config.json
+	// + workspace .doro.json + env overrides) that new windows will load.
+	envCfgPath := strings.TrimSpace(getenv(cli.EnvConfigFile))
+	if envCfgPath == "" || isWorkspaceConfigPathTarget(envCfgPath, a.workspaceConfigDirs()) {
+		realDefault := defaultUserConfigPathForEnv(getenv, customEnv)
+		realUser := cli.UserDoroConfigPath(getenv, customEnv)
+		matchesDefault := realDefault != "" && sameConfigPath(targetPath, realDefault)
+		matchesUser := realUser != "" && sameConfigPath(targetPath, realUser)
+		if matchesDefault || matchesUser {
+			stageRoot, err := os.MkdirTemp("", "doro-onboarding-hierarchy-*")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(stageRoot)
+			stageHome := filepath.Join(stageRoot, "home")
+			stageAppData := filepath.Join(stageRoot, "appdata")
+			stageXDG := filepath.Join(stageRoot, "xdg")
+			stagedGetenv := func(k string) string {
+				switch k {
+				case "HOME", "USERPROFILE":
+					return stageHome
+				case "APPDATA":
+					return stageAppData
+				case "XDG_CONFIG_HOME":
+					return stageXDG
+				case cli.EnvConfigFile:
+					return ""
+				default:
+					return getenv(k)
+				}
+			}
+			stagedDefault := defaultUserConfigPathForEnv(stagedGetenv, true)
+			stagedUser := cli.UserDoroConfigPath(stagedGetenv, true)
+
+			if realDefault != "" && !matchesDefault && stagedDefault != "" {
+				if err := copyFileIfExists(realDefault, stagedDefault); err != nil {
+					return err
+				}
+			}
+			if realUser != "" && !matchesUser && stagedUser != "" {
+				if err := copyFileIfExists(realUser, stagedUser); err != nil {
+					return err
+				}
+			}
+			if matchesDefault && stagedDefault != "" {
+				if err := writeJSONMapAtomic0600(stagedDefault, payload); err != nil {
+					return err
+				}
+			} else if stagedUser != "" {
+				if err := writeJSONMapAtomic0600(stagedUser, payload); err != nil {
+					return err
+				}
+			}
+			mergedResolved, err := cli.ResolveModelConfigWithOptions(cli.ModelConfigOptions{
+				WorkDir:         workDir,
+				WorkDirs:        workDirs,
+				FallbackWorkDir: a.dir,
+				Getenv:          stagedGetenv,
+			})
+			if err != nil {
+				return err
+			}
+			if err := verifyResolved(mergedResolved); err != nil {
+				return err
+			}
+		}
 	}
 	_ = effectiveKey
 	return nil

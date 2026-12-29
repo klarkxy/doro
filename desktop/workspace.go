@@ -1428,6 +1428,7 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	s.endStream()
 	if !out.Exit {
 		s.refreshStatus()
+		s.syncFileDiffsFromTracker()
 	}
 	rs := s.rows.Peek()
 	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
@@ -1820,7 +1821,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if len(ev.FileDiffs) > 0 {
-			s.mergeFileDiffs(ev.FileDiffs)
+			if !s.syncFileDiffsFromTracker() {
+				s.mergeFileDiffs(ev.FileDiffs)
+			}
 		}
 		attachMeta := func(r *row) *row {
 			if r == nil {

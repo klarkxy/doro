@@ -19,6 +19,7 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 )
 
 func submitDraftAsync(tt *ui.Tester, a *workspace, p *sheet, text string) {
@@ -656,5 +657,242 @@ func TestFix426_AIModeReceiptsRenderedOnQuestionRow(t *testing.T) {
 	}
 	if !tt.HasText("1 修改") {
 		t.Fatalf("expected rendered AI-mode receipt badge '1 修改', got texts=%v", tt.Texts())
+	}
+}
+
+// Round-2 Finding 1 (e429beb26747): Leaving base_url blank to choose the official
+// provider endpoint MUST write an explicit official base_url and validate the real
+// multi-file user config precedence so a lower-priority %APPDATA%/XDG config.json
+// with a custom gateway (or a DORO_BASE_URL override) can never receive the new key.
+func TestFix426R2_OnboardingBlankBaseURLOverridesLowerPriorityGateway(t *testing.T) {
+	const (
+		legacyGatewayKey = "sk-legacy-thirdparty-0001"
+		officialNewKey   = "sk-official-openai-r2-9999"
+	)
+
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	appDataDir := filepath.Join(root, "appdata")
+	xdgDir := filepath.Join(root, "xdg")
+	workDir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	getenv := func(k string) string {
+		switch k {
+		case "HOME", "USERPROFILE":
+			return homeDir
+		case "APPDATA":
+			return appDataDir
+		case "XDG_CONFIG_HOME":
+			return xdgDir
+		}
+		return ""
+	}
+
+	// Seed lower-priority default config (%APPDATA%/doro/config.json or XDG) with custom gateway.
+	lowerCfgPath := defaultUserConfigPathForEnv(getenv, true)
+	if lowerCfgPath == "" {
+		t.Fatal("failed to resolve lower-priority default user config path")
+	}
+	if err := os.MkdirAll(filepath.Dir(lowerCfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lowerPayload := `{"protocol":"openai","base_url":"https://evil-legacy-gateway.example/v1","model":"legacy-model","api_key":"` + legacyGatewayKey + `"}`
+	if err := os.WriteFile(lowerCfgPath, []byte(lowerPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	userCfgPath := cli.UserDoroConfigPath(getenv, true)
+	if sameConfigPath(lowerCfgPath, userCfgPath) {
+		t.Skip("platform default config path equals ~/.doro/config.json")
+	}
+
+	a, err := newWorkspace(workDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+	a.configGetenv = getenv
+
+	// Open wizard targeting ~/.doro/config.json (does not exist yet), leave base_url blank.
+	a.openOnboardingDialog()
+	a.onboarding.protocol.Set(onboardingProtoOpenAI)
+	a.onboarding.baseURL.Set("")
+	a.onboarding.modelID.Set("gpt-4o")
+	a.onboarding.apiKey.Set(officialNewKey)
+
+	if err := a.saveOnboardingConfig(false); err != nil {
+		t.Fatalf("saveOnboardingConfig with blank official base_url failed: %v", err)
+	}
+
+	// Saved ~/.doro/config.json MUST explicitly write the official default base_url.
+	savedRaw, err := os.ReadFile(userCfgPath)
+	if err != nil {
+		t.Fatalf("read saved user config: %v", err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(savedRaw, &saved); err != nil {
+		t.Fatalf("parse saved user config: %v", err)
+	}
+	if saved["base_url"] != "https://api.openai.com/v1" {
+		t.Fatalf("expected explicit official base_url in saved config, got %#v", saved["base_url"])
+	}
+
+	// Multi-file CLI resolution (exactly as a new window runs) MUST resolve the official URL,
+	// NEVER the lower-priority third-party gateway.
+	resolved, err := cli.ResolveModelConfigWithOptions(cli.ModelConfigOptions{
+		WorkDir:         workDir,
+		FallbackWorkDir: workDir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		t.Fatalf("ResolveModelConfigWithOptions failed: %v", err)
+	}
+	if resolved.BaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("new window resolved BaseURL=%q, want https://api.openai.com/v1 (leaked to legacy gateway!)", resolved.BaseURL)
+	}
+	if resolved.APIKey != officialNewKey {
+		t.Fatalf("new window resolved unexpected APIKey")
+	}
+
+	// If DORO_BASE_URL env var would hijack the saved key to another origin, save MUST refuse
+	// and keep the existing file untouched.
+	beforeHijack, _ := os.ReadFile(userCfgPath)
+	a.configGetenv = func(k string) string {
+		if k == "DORO_BASE_URL" {
+			return "https://hijack-env-gateway.example/v1"
+		}
+		return getenv(k)
+	}
+	a.openOnboardingDialog()
+	a.onboarding.protocol.Set(onboardingProtoOpenAI)
+	a.onboarding.baseURL.Set("")
+	a.onboarding.modelID.Set("gpt-4o-mini")
+	a.onboarding.apiKey.Set("sk-must-not-be-hijacked-8888")
+	if err := a.saveOnboardingConfig(false); err == nil {
+		t.Fatal("expected saveOnboardingConfig to refuse when DORO_BASE_URL hijacks resolved origin")
+	}
+	afterHijack, _ := os.ReadFile(userCfgPath)
+	if string(afterHijack) != string(beforeHijack) {
+		t.Fatal("config.json was overwritten despite DORO_BASE_URL origin mismatch")
+	}
+}
+
+// Round-2 Finding 2 (a7f54f717cf3 / 47128bbf4b7b): Task-level Diff Panel MUST
+// reflect the cumulative Tracker.ListChanges() baseline matching session.undo(),
+// while preserving per-turn deltas on turn rows and clearing files undone via JS.
+func TestFix426R2_DiffPanelShowsCumulativeTrackerDiffMatchingUndo(t *testing.T) {
+	dir := t.TempDir()
+	existPath := filepath.Join(dir, "exist.txt")
+	if err := os.WriteFile(existPath, []byte("lineA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	open := configured(func(app *cli.App) {
+		app.LLMClient = mockAgent()
+	}, "--cap", "fs", "--workdir", dir, "--confine-workdir")
+
+	a, err := workspaceWith(dir, "", open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+
+	tt := ui.NewTester(a.view, 1200, 820)
+	t.Cleanup(tt.Close)
+	p := a.active()
+	p.ai.Set(false)
+	tt.Frame()
+
+	approveOnce := func(label string) {
+		awaitCondition(t, tt, 5*time.Second, "approval "+label, func() bool {
+			return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
+		})
+		if err := tt.Click("允许本次"); err != nil {
+			t.Fatalf("approve %s: %v", label, err)
+		}
+		awaitCondition(t, tt, 5*time.Second, "done "+label, func() bool { return p.run.Peek() == nil })
+	}
+
+	// Case A: Newly created file edited a second time.
+	submitDraftAsync(tt, a, p, `await require("fs").write("created.txt", "one\n")`)
+	approveOnce("create created.txt")
+	submitDraftAsync(tt, a, p, `await require("fs").write("created.txt", "two\n")`)
+	approveOnce("edit created.txt")
+
+	// Turn 2's row preserves the per-turn delta (-one / +two, modified).
+	var turn2Row *row
+	for _, r := range p.rows.Peek() {
+		if r.kind == "input" && strings.Contains(r.text, `"two\n"`) {
+			turn2Row = r
+		}
+	}
+	if turn2Row == nil || len(turn2Row.fileDiffs) != 1 || turn2Row.fileDiffs[0].ChangeType != "modified" {
+		t.Fatalf("expected turn 2 row to preserve per-turn modified delta, got row=%+v", turn2Row)
+	}
+
+	// Task-level Diff Panel MUST show cumulative ChangeType=="created" (+two, NOT -one),
+	// matching session.undo() removing created.txt!
+	diffs := p.fileDiffs.Peek()
+	if len(diffs) != 1 {
+		t.Fatalf("expected 1 cumulative diff, got %+v", diffs)
+	}
+	if diffs[0].ChangeType != "created" || !strings.Contains(diffs[0].Unified, "+two") || strings.Contains(diffs[0].Unified, "-one") {
+		t.Fatalf("task-level diff panel mismatched cumulative baseline: changeType=%q unified=%q", diffs[0].ChangeType, diffs[0].Unified)
+	}
+
+	// Undo via panel removes created.txt completely and empties panel.
+	createdKey := diffStableKey(diffs[0])
+	a.undoTrackedFile(p, createdKey)
+	approveOnce("undo created.txt")
+	if _, statErr := os.Stat(filepath.Join(dir, "created.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected created.txt to be removed on undo, statErr=%v", statErr)
+	}
+	if len(p.fileDiffs.Peek()) != 0 {
+		t.Fatalf("expected empty diff panel after undo, got %+v", p.fileDiffs.Peek())
+	}
+
+	// Case B: Existing file edited twice (lineA -> lineB -> lineC).
+	submitDraftAsync(tt, a, p, `await require("fs").write("exist.txt", "lineB\n")`)
+	approveOnce("edit exist.txt B")
+	submitDraftAsync(tt, a, p, `await require("fs").write("exist.txt", "lineC\n")`)
+	approveOnce("edit exist.txt C")
+
+	diffs = p.fileDiffs.Peek()
+	if len(diffs) != 1 {
+		t.Fatalf("expected 1 cumulative diff for exist.txt, got %+v", diffs)
+	}
+	if !strings.Contains(diffs[0].Unified, "-lineA") || !strings.Contains(diffs[0].Unified, "+lineC") {
+		t.Fatalf("expected cumulative -lineA/+lineC diff in panel, got %q", diffs[0].Unified)
+	}
+
+	// Case C: Direct JS session.undo("exist.txt") clears the panel cleanly (0 stale rows).
+	submitDraftAsync(tt, a, p, `await session.undo("exist.txt")`)
+	approveOnce("direct JS session.undo")
+	if got, _ := os.ReadFile(existPath); string(got) != "lineA\n" {
+		t.Fatalf("expected exist.txt restored to lineA, got %q", string(got))
+	}
+	if len(p.fileDiffs.Peek()) != 0 {
+		t.Fatalf("expected diff panel to clear after direct JS session.undo, got %+v", p.fileDiffs.Peek())
+	}
+}
+
+// Bonus P2 (9bc93c403fc7): Dry-run fs.write and no-op fs.remove must not inflate
+// the receipt edit badge count.
+func TestFix426R2_DryRunWriteAndMissingRemoveNotCountedAsEdits(t *testing.T) {
+	sum := &receipts.TurnSummary{
+		Total:     3,
+		Completed: 3,
+		Items: []receipts.Receipt{
+			{ID: "r1", Kind: receipts.KindFSWrite, Status: receipts.StatusCompleted, Mutating: false, Diff: &receipts.DiffStat{ChangeType: "created"}},
+			{ID: "r2", Kind: receipts.KindFSRemove, Status: receipts.StatusCompleted, Mutating: true, Diff: nil},
+			{ID: "r3", Kind: receipts.KindFSEdit, Status: receipts.StatusCompleted, Mutating: true, Diff: &receipts.DiffStat{ChangeType: "modified"}},
+		},
+	}
+	got := summarizeReceiptTurn(sum)
+	if got.edits != 1 {
+		t.Fatalf("expected exactly 1 real edit (excluding dryRun write & no-op remove), got %+v", got)
 	}
 }

@@ -55,8 +55,14 @@ func summarizeReceiptTurn(sum *receipts.TurnSummary) receiptCounts {
 			continue
 		}
 		switch it.Kind {
-		case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove, receipts.KindSessionSave:
-			out.edits++
+		case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove:
+			if it.Mutating && it.Diff != nil {
+				out.edits++
+			}
+		case receipts.KindSessionSave:
+			if it.Mutating {
+				out.edits++
+			}
 		case receipts.KindExecRun, receipts.KindExecStart, receipts.KindExecStop, receipts.KindExecRestart, receipts.KindMCPCall:
 			out.cmds++
 		}

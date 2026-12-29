@@ -40,6 +40,11 @@ type diffTargetInfo struct {
 	ambiguous bool
 }
 
+type cumulativeDiffBackend interface {
+	ListFileDiffs() []filediff.FileDiff
+	DiffAbsPath(id string) (string, bool)
+}
+
 func diffStableKey(d filediff.FileDiff) string {
 	if id := strings.TrimSpace(d.ID); id != "" {
 		return id
@@ -300,6 +305,66 @@ func (s *sheet) clearFileDiffs() {
 	s.bumpDiffRev()
 }
 
+// syncFileDiffsFromTracker refreshes the sheet's task-level diff panel directly
+// from the authoritative cumulative Tracker.ListChanges() snapshot so displayed
+// change types, unified patches, and external-drift flags always match the
+// exact baseline restored by session.undo(). Returns false when the backend
+// does not expose a live diff tracker (e.g. standalone/mock test backends).
+func (s *sheet) syncFileDiffsFromTracker() bool {
+	if s == nil || s.fileDiffs == nil || s.backend == nil {
+		return false
+	}
+	db, ok := s.backend.(cumulativeDiffBackend)
+	if !ok {
+		return false
+	}
+	changes := db.ListFileDiffs()
+	root := s.diffPreviewRoot()
+	nextTargets := make(map[string]diffTargetInfo, len(changes))
+	claimed := make(map[string]bool, len(changes))
+	for _, d := range changes {
+		k := diffStableKey(d)
+		if absPath, found := db.DiffAbsPath(d.ID); found && strings.TrimSpace(absPath) != "" {
+			clean := filepath.Clean(absPath)
+			rel, _ := previewRelPathForTarget(root, clean)
+			nextTargets[k] = diffTargetInfo{
+				absPath:   clean,
+				relToRoot: rel,
+			}
+			claimed[normalizeAbsPathKey(clean)] = true
+			continue
+		}
+		info := s.resolveDiffTarget(d, claimed)
+		nextTargets[k] = info
+		if info.absPath != "" && !info.ambiguous {
+			claimed[normalizeAbsPathKey(info.absPath)] = true
+		}
+	}
+	s.diffTargets = nextTargets
+	s.fileDiffs.Set(changes)
+	if s.diffSelectedPath != nil {
+		sel := s.diffSelectedPath.Peek()
+		stillPresent := false
+		if sel != "" {
+			for _, d := range changes {
+				if diffStableKey(d) == sel {
+					stillPresent = true
+					break
+				}
+			}
+		}
+		if !stillPresent {
+			if len(changes) > 0 {
+				s.diffSelectedPath.Set(diffStableKey(changes[0]))
+			} else {
+				s.diffSelectedPath.Set("")
+			}
+		}
+	}
+	s.bumpDiffRev()
+	return true
+}
+
 func (s *sheet) mergeFileDiffs(incoming []filediff.FileDiff) {
 	if s == nil || len(incoming) == 0 || s.fileDiffs == nil {
 		return
@@ -419,6 +484,7 @@ func (a *workspace) openDiffPanel(p *sheet, selectPath string) {
 	if a.preview == nil || a.preview.panel == nil || p == nil {
 		return
 	}
+	p.syncFileDiffsFromTracker()
 	st := a.previewState(p)
 	if st != nil && st.tab != nil {
 		st.tab.Set(previewTabDiff)
@@ -508,7 +574,9 @@ func (a *workspace) undoTrackedFile(p *sheet, targetKey string) {
 	a.runNoDraftJS(p, "撤销变更", code, func(errMsg string) {
 		p.diffUndoing.Set(false)
 		if errMsg == "" {
-			p.removeFileDiff(resolvedKey)
+			if !p.syncFileDiffsFromTracker() {
+				p.removeFileDiff(resolvedKey)
+			}
 			p.diffUndoErr.Set("")
 			p.diffUndoStatus.Set("已撤销对 " + safePath + " 的本次修改。")
 			if st := a.previewState(p); st != nil && st.doc != nil && st.doc.RootDir != "" && st.doc.RelPath != "" {
@@ -523,7 +591,9 @@ func (a *workspace) undoTrackedFile(p *sheet, targetKey string) {
 		lower := strings.ToLower(errMsg)
 		switch {
 		case strings.Contains(lower, "conflict") || strings.Contains(lower, "modified externally") || strings.Contains(lower, "external"):
-			p.markDiffExternalDrift(resolvedKey)
+			if !p.syncFileDiffsFromTracker() {
+				p.markDiffExternalDrift(resolvedKey)
+			}
 			p.diffUndoErr.Set(fmt.Sprintf("撤销受阻（外部冲突）：%s 在 doro 修改后被外部修改，已保留当前文件未覆盖。", safePath))
 		case strings.Contains(lower, "too large") || strings.Contains(lower, "snapshot"):
 			p.diffUndoErr.Set(fmt.Sprintf("无法撤销 %s：原始文件快照超出大小上限。", safePath))

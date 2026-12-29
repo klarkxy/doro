@@ -561,17 +561,20 @@ func (s *Session) appendBackground(entry LogEntry) {
 }
 
 func (s *Session) appendLog(entry LogEntry, scope int64, background, observe, alreadyRedacted bool) {
-	fromInternalScope := scope > engine.MaxSafeInteger
+	// Suppress OnConsole for both explicit internal/bootstrap scopes (> MaxSafeInteger)
+	// and unscoped (scope <= 0) async continuations (e.g. indirect eval / new Function
+	// continuations spawned during Bootstrap/Internal) while still buffering into bgLogs.
+	fromInternalOrUnscoped := scope <= 0 || scope > engine.MaxSafeInteger
 	effectiveScope := scope
 	if background {
 		effectiveScope = 0
 	}
-	wantObserve := observe && s.onConsole != nil && !fromInternalScope
+	wantObserve := observe && s.onConsole != nil && !fromInternalOrUnscoped
 
 	if !alreadyRedacted && s.redact != nil && entry.Message != "" {
 		s.mu.Lock()
 		sink := s.turnSink(effectiveScope)
-		isInternal := fromInternalScope || (sink != nil && sink.internal)
+		isInternal := fromInternalOrUnscoped || (sink != nil && sink.internal)
 		observeNow := wantObserve && !isInternal && !s.closed
 		if !observeNow {
 			// The message may shrink to nothing, but the entry overhead is
@@ -593,7 +596,7 @@ func (s *Session) appendLog(entry LogEntry, scope int64, background, observe, al
 	// Redactors run outside the lock. A turn may have detached meanwhile.
 	s.mu.Lock()
 	sink := s.turnSink(effectiveScope)
-	isInternal := fromInternalScope || (sink != nil && sink.internal)
+	isInternal := fromInternalOrUnscoped || (sink != nil && sink.internal)
 	buf := s.logBufferForSink(sink)
 	buffered := buf.append(entry)
 	var ev ConsoleEvent

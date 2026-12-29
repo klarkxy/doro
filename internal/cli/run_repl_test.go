@@ -1051,13 +1051,59 @@ process.exit(37);
 		t.Fatalf("receipt.Logs[0] = %+v, want redacted json-line-1 ***", receipt.Logs[0])
 	}
 
-	// 3. `process.exit("bad")` and `process.exit(null)` throw TypeError (consistent with builtin exit).
-	for _, expr := range []string{`process.exit("bad")`, `process.exit(null)`, `process.exit(1.5)`} {
+	// 3. `process.exit("bad")`, `process.exit(null)`, non-int, and out-of-range throw TypeError (consistent with builtin exit).
+	for _, expr := range []string{`process.exit("bad")`, `process.exit(null)`, `process.exit(1.5)`, `process.exit(NaN)`, `process.exit(2147483648)`} {
 		appBad, outBad, errBad := newTestApp(expr, envWithSecret)
 		appBad.WorkDir = wsDir
 		if code := appBad.Run([]string{"run", "--trust-mode=false", "--json", "-"}); code != ExitRuntimeError {
 			t.Fatalf("%s returned %d, want %d (out=%q err=%q)", expr, code, ExitRuntimeError, outBad.String(), errBad.String())
 		}
+		var badReceipt mode.Result
+		if err := json.Unmarshal(outBad.Bytes(), &badReceipt); err != nil {
+			t.Fatalf("%s JSON unmarshal: %v (raw=%q)", expr, err, outBad.String())
+		}
+		if badReceipt.Error == nil || !strings.Contains(badReceipt.Error.Message, "TypeError") {
+			t.Fatalf("%s expected TypeError in receipt, got: %+v", expr, badReceipt.Error)
+		}
+	}
+}
+
+func TestRunCascadingStarMaskSecretRedaction(t *testing.T) {
+	wsDir := t.TempDir()
+	const cascadingSecret = "***aaaaa"
+	env := mapEnv(map[string]string{
+		"DORO_API_KEY": cascadingSecret,
+	})
+	script := `console.log("***" + "a".repeat(15)); "ok"`
+
+	// 1. JSON mode (Result.Logs): cascading "***aaaaa" must never reappear.
+	appJSON, outJSON, errJSON := newTestApp(script, env)
+	appJSON.WorkDir = wsDir
+	if code := appJSON.Run([]string{"run", "--trust-mode=false", "--json", "-"}); code != ExitOK {
+		t.Fatalf("run --json returned %d (out=%q err=%q)", code, outJSON.String(), errJSON.String())
+	}
+	if strings.Contains(outJSON.String(), cascadingSecret) {
+		t.Fatalf("run --json leaked cascading secret %q: %s", cascadingSecret, outJSON.String())
+	}
+	var receipt mode.Result
+	if err := json.Unmarshal(outJSON.Bytes(), &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	if len(receipt.Logs) != 1 || strings.Contains(receipt.Logs[0].Message, cascadingSecret) || receipt.Logs[0].Message != "***" {
+		t.Fatalf("Result.Logs = %+v, want single redacted '***' entry", receipt.Logs)
+	}
+
+	// 2. Streaming mode (OnConsole -> stdout): cascading "***aaaaa" must never reappear.
+	appLive, outLive, errLive := newTestApp(script, env)
+	appLive.WorkDir = wsDir
+	if code := appLive.Run([]string{"run", "--trust-mode=false", "-"}); code != ExitOK {
+		t.Fatalf("run live returned %d (out=%q err=%q)", code, outLive.String(), errLive.String())
+	}
+	if strings.Contains(outLive.String(), cascadingSecret) {
+		t.Fatalf("run live stdout leaked cascading secret %q: %q", cascadingSecret, outLive.String())
+	}
+	if !strings.Contains(outLive.String(), "***") {
+		t.Fatalf("run live stdout missing mask: %q", outLive.String())
 	}
 }
 

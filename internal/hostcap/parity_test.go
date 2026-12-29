@@ -37,6 +37,9 @@ func runParityHelper(args []string) int {
 		b, _ := json.Marshal(args[1:])
 		_, _ = os.Stdout.Write(b)
 		return 0
+	case "stderr-echo":
+		_, _ = os.Stderr.WriteString(strings.Join(args[1:], " "))
+		return 0
 	case "print-crlf":
 		_, _ = os.Stdout.WriteString("alpha\r\nbeta\ngamma\r\n")
 		return 0

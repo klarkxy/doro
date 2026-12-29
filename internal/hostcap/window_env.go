@@ -230,7 +230,7 @@ func (s *WindowState) cloneForCommand() *WindowState {
 // It never mutates s or emits WindowChange archive notifications.
 func (s *WindowState) applyCommandEnvOverrides(overrides map[string]any, scrubber *secrets.SecretScrubber) (*WindowState, error) {
 	child := s.cloneForCommand()
-	if child.secrets == nil {
+	if scrubber != nil {
 		child.secrets = scrubber
 	}
 	if len(overrides) == 0 {
@@ -271,6 +271,10 @@ func (s *WindowState) applyCommandEnvOverrides(overrides map[string]any, scrubbe
 }
 
 func (s *WindowState) envSet(ctx context.Context, key, val string) error {
+	return s.envSetWithScrubber(ctx, key, val, s.secrets)
+}
+
+func (s *WindowState) envSetWithScrubber(ctx context.Context, key, val string, scrubber *secrets.SecretScrubber) error {
 	if err := validateEnvKey(key); err != nil {
 		return err
 	}
@@ -280,7 +284,7 @@ func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 	if secrets.IsSecretEnvVar(key) {
 		return fmt.Errorf("%w: refusing to set reserved secret environment variable", mode.ErrInvalidArgument)
 	}
-	if s.secrets != nil && !secrets.IsProtectedInternalEnvVar(key) && s.secrets.MatchesValue(val) {
+	if scrubber != nil && !secrets.IsProtectedInternalEnvVar(key) && scrubber.MatchesValue(val) {
 		return fmt.Errorf("%w: refusing to store registered secret value in environment variable", mode.ErrInvalidArgument)
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
@@ -414,7 +418,7 @@ func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 			if !ok {
 				return nil, fmt.Errorf("%w: env value must be a string", mode.ErrInvalidArgument)
 			}
-			return nil, w.activeState(ctx).envSet(ctx, k, v)
+			return nil, w.activeState(ctx).envSetWithScrubber(ctx, k, v, w.activeSecrets(ctx))
 		})
 		exports["envDelete"] = mode.NewSyncFunc("process.envDelete", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
@@ -444,7 +448,14 @@ func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 			return out, nil
 		})
 		exports["readStdin"] = mode.NewFunc("process.stdin.text", func(ctx context.Context, _ []any) (any, error) {
-			return w.activeState(ctx).ReadStdin(ctx)
+			text, err := w.activeState(ctx).ReadStdin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if sc := w.activeSecrets(ctx); sc != nil {
+				text = sc.Redact(text)
+			}
+			return text, nil
 		})
 		exports["exit"] = mode.NewSyncFunc("process.exit", func(ctx context.Context, args []any) (any, error) {
 			code := 0
@@ -593,6 +604,9 @@ proc.env = env;
 	}
 	if runMode {
 		sb.WriteString(`
+const _TypeError = TypeError;
+const _isFinite = Number.isFinite;
+const _trunc = Math.trunc;
 proc.stdin = {
   text() {
     return host.readStdin();
@@ -606,7 +620,13 @@ proc.exit = function exit(code) {
     host.exit(0);
     return;
   }
-  host.exit(code);
+  if (typeof code !== "number") {
+    throw new _TypeError("process.exit(code) expects an integer exit code");
+  }
+  if (!_isFinite(code) || _trunc(code) !== code || code < -2147483648 || code > 2147483647) {
+    throw new _TypeError("process.exit(code) expects a 32-bit integer exit code");
+  }
+  host.exit(code | 0);
 };
 Object.defineProperty(proc, "argv", {
   get() {

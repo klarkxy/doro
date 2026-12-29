@@ -1479,7 +1479,8 @@ func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
 		MaxBackgroundLogBytes: common.MaxLogBytes,
-		Redact:                scrubber.Redact,
+		Redact:                scrubber.RedactOverlapping,
+		RedactPreviewEdge:     scrubber.RedactPreviewEdge,
 	}
 	return buildRes.ApplyModeOptions(opts)
 }

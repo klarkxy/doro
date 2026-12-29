@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -574,14 +575,106 @@ func TestMode_OnConsoleNestedBorrowFloorAndCallbackSafety(t *testing.T) {
 		}
 	})
 
+	t.Run("interrupt_top_from_on_console_under_gomaxprocs_1", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		var sess *mode.Session
+		var err error
+		sess, err = mode.New(mode.Options{
+			OnConsole: func(ev mode.ConsoleEvent) {
+				if ev.Entry.Message == "stop" {
+					sess.InterruptTop()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `globalThis.after = false; console.log("stop"); globalThis.after = true; exit(7);`,
+		})
+		if !errors.Is(err, mode.ErrInterrupted) || res.Status != mode.StatusInterrupted || res.ExitRequested || res.ExitCode != 0 {
+			t.Fatalf("GOMAXPROCS=1 InterruptTop from OnConsole = (%+v, %v), want ErrInterrupted without exit", res, err)
+		}
+		chk, err := sess.Submit(context.Background(), mode.Request{Code: `globalThis.after`})
+		if err != nil || chk.Value != false {
+			t.Fatalf("trailing statement ran after OnConsole InterruptTop under GOMAXPROCS=1: (%+v, %v)", chk, err)
+		}
+	})
+
+	t.Run("unscoped_internal_continuation_suppressed_from_on_console", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			observed []mode.ConsoleEvent
+		)
+		sess, err := mode.New(mode.Options{
+			OnConsole: func(ev mode.ConsoleEvent) {
+				mu.Lock()
+				observed = append(observed, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		// Spawn an unrewritten async continuation via new Function inside Bootstrap
+		// whose microtask resumes after a Bootstrap timer pops execScope (scope == 0).
+		if err := sess.Bootstrap(context.Background(), `
+			globalThis.__bootResolve = null;
+			new Function('return (async () => { await new Promise(r => { globalThis.__bootResolve = r; }); console.log("boot-unscoped-after-timer"); })()')();
+			setTimeout(() => { globalThis.__bootResolve(); }, 5);
+		`); err != nil {
+			t.Fatalf("Bootstrap: %v", err)
+		}
+
+		var foundBg bool
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			r, err := sess.Submit(context.Background(), mode.Request{Code: `"poll"`})
+			if err != nil {
+				t.Fatalf("poll: %v", err)
+			}
+			for _, entry := range r.BackgroundLogs {
+				if entry.Message == "boot-unscoped-after-timer" {
+					foundBg = true
+					break
+				}
+			}
+			if foundBg {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !foundBg {
+			t.Fatalf("expected unscoped Bootstrap continuation log in BackgroundLogs")
+		}
+		mu.Lock()
+		gotObs := append([]mode.ConsoleEvent(nil), observed...)
+		mu.Unlock()
+		if len(gotObs) != 0 {
+			t.Fatalf("unscoped Bootstrap continuation leaked to OnConsole: %+v", gotObs)
+		}
+	})
+
 	t.Run("close_from_on_console_stops_immediately_without_stall", func(t *testing.T) {
 		var sess *mode.Session
 		var afterCloseSeen atomic.Int32
+		var closeElapsed atomic.Int64
+		closeDone := make(chan struct{})
+		var closeOnce sync.Once
 		var err error
 		sess, err = mode.New(mode.Options{
 			OnConsole: func(ev mode.ConsoleEvent) {
 				if ev.Entry.Message == "CLOSE_NOW" {
+					closeStart := time.Now()
 					_ = sess.Close()
+					closeElapsed.Store(int64(time.Since(closeStart)))
+					closeOnce.Do(func() { close(closeDone) })
 					return
 				}
 				afterCloseSeen.Add(1)
@@ -591,19 +684,27 @@ func TestMode_OnConsoleNestedBorrowFloorAndCallbackSafety(t *testing.T) {
 			t.Fatalf("mode.New: %v", err)
 		}
 
-		start := time.Now()
+		submitStart := time.Now()
 		res, err := sess.Submit(context.Background(), mode.Request{
 			Code: `console.log("CLOSE_NOW"); console.log("MUST_NOT_RUN"); 123`,
 		})
-		elapsed := time.Since(start)
+		submitElapsed := time.Since(submitStart)
+		select {
+		case <-closeDone:
+		case <-time.After(100 * time.Millisecond):
+			t.Fatalf("sess.Close() inside OnConsole did not complete promptly")
+		}
 		if !errors.Is(err, mode.ErrClosed) || !res.SessionClosed || !sess.Closed() {
 			t.Fatalf("Close from OnConsole = (%+v, %v) closed=%v", res, err, sess.Closed())
 		}
 		if afterCloseSeen.Load() != 0 {
 			t.Fatalf("code after Close in OnConsole emitted %d extra console events", afterCloseSeen.Load())
 		}
-		if elapsed > 100*time.Millisecond {
-			t.Fatalf("Close from OnConsole stalled for %s (should not wait for TerminateTimeout grace)", elapsed)
+		if gotClose := time.Duration(closeElapsed.Load()); gotClose > 100*time.Millisecond {
+			t.Fatalf("sess.Close() inside OnConsole stalled for %s (should not wait for TerminateTimeout grace)", gotClose)
+		}
+		if submitElapsed > 200*time.Millisecond {
+			t.Fatalf("Submit stalled for %s after Close in OnConsole", submitElapsed)
 		}
 	})
 
@@ -668,6 +769,7 @@ func TestMode_OnConsoleNestedBorrowFloorAndCallbackSafety(t *testing.T) {
 }
 
 func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
+	bgDoneCh := make(chan struct{}, 1)
 	makeExitReg := func() *mode.StaticRegistry {
 		reg := mode.NewStaticRegistry(nil)
 		if err := reg.RegisterNative("proc", map[string]any{
@@ -687,6 +789,13 @@ func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
 			}),
 			"asyncExit": mode.NewFunc("proc.asyncExit", func(ctx context.Context, _ []any) (any, error) {
 				return nil, mode.RequestExit(ctx, 1)
+			}),
+			"markBgDone": mode.NewSyncFunc("proc.markBgDone", func(context.Context, []any) (any, error) {
+				select {
+				case bgDoneCh <- struct{}{}:
+				default:
+				}
+				return nil, nil
 			}),
 		}); err != nil {
 			t.Fatalf("RegisterNative: %v", err)
@@ -796,13 +905,17 @@ func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
 			t.Fatalf("internal proc.exit(15) = (%+v, %v)", rInt, err)
 		}
 
-		// 6. Background timer calling proc.exit is a safe no-op.
+		// 6. Background timer calling proc.exit is a safe no-op (synchronized via Go probe).
 		if _, err := sess.Submit(ctx, mode.Request{
-			Code: `setTimeout(() => { require("proc").exit(99); }, 5); "armed"`,
+			Code: `setTimeout(() => { require("proc").exit(99); require("proc").markBgDone(); }, 5); "armed"`,
 		}); err != nil {
 			t.Fatalf("arm bg timer: %v", err)
 		}
-		time.Sleep(30 * time.Millisecond)
+		select {
+		case <-bgDoneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for background proc.exit(99) callback to execute")
+		}
 		rAlive, err := sess.Submit(ctx, mode.Request{Code: `"still-alive"`})
 		if err != nil || rAlive.ExitRequested || rAlive.Value != "still-alive" {
 			t.Fatalf("post-bg-exit submit = (%+v, %v)", rAlive, err)
@@ -819,10 +932,12 @@ func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
 			t.Fatalf("RequestExit outside sync host = %v, want ErrInvalidInput", err)
 		}
 		if math.MaxInt > math.MaxInt32 {
+			max32 := int(math.MaxInt32)
+			overflow := max32 + 1
 			regOverflow := mode.NewStaticRegistry(nil)
 			_ = regOverflow.RegisterNative("ovf", map[string]any{
 				"bad": mode.NewSyncFunc("ovf.bad", func(ctx context.Context, _ []any) (any, error) {
-					return nil, mode.RequestExit(ctx, int(math.MaxInt32)+1)
+					return nil, mode.RequestExit(ctx, overflow)
 				}),
 			})
 			resOvf, ovfErr := mode.Run(ctx, mode.Options{Modules: regOverflow}, mode.Request{Code: `require("ovf").bad()`})
@@ -892,6 +1007,71 @@ func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
 		rClose, err := sessClose.Submit(context.Background(), mode.Request{Code: `require("proc").exit(5)`})
 		if err != nil || !rClose.ExitRequested || rClose.ExitCode != 5 || !sessClose.Closed() {
 			t.Fatalf("OnExit Close with proc.exit = (%+v, %v) closed=%v", rClose, err, sessClose.Closed())
+		}
+	})
+
+	t.Run("stale_sync_ctx_and_exit_error_rejected", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			savedCtx context.Context
+			savedErr error
+			exited   bool
+		)
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("stale", map[string]any{
+			"capture": mode.NewSyncFunc("stale.capture", func(ctx context.Context, _ []any) (any, error) {
+				mu.Lock()
+				savedCtx = ctx
+				savedErr = mode.RequestExit(ctx, 17)
+				mu.Unlock()
+				return "captured", nil
+			}),
+			"replay": mode.NewSyncFunc("stale.replay", func(_ context.Context, _ []any) (any, error) {
+				mu.Lock()
+				err := savedErr
+				mu.Unlock()
+				return nil, err
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+
+		sess, err := mode.New(mode.Options{
+			Modules: reg,
+			OnExit: func(int) {
+				mu.Lock()
+				exited = true
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		r1, err := sess.Submit(context.Background(), mode.Request{Code: `require("stale").capture()`})
+		if err != nil || r1.ExitRequested || r1.Value != "captured" {
+			t.Fatalf("turn 1 capture = (%+v, %v)", r1, err)
+		}
+
+		// Calling RequestExit on the saved ctx after the sync invocation returned MUST fail.
+		mu.Lock()
+		capturedCtx := savedCtx
+		mu.Unlock()
+		if staleErr := mode.RequestExit(capturedCtx, 17); !errors.Is(staleErr, mode.ErrInvalidInput) {
+			t.Fatalf("RequestExit(savedCtx, 17) after return = %v, want ErrInvalidInput", staleErr)
+		}
+
+		// Returning the saved exitRequestError from a later turn's sync HostFunc MUST NOT exit turn 2.
+		r2, err := sess.Submit(context.Background(), mode.Request{Code: `require("stale").replay()`})
+		if !errors.Is(err, mode.ErrInvalidInput) || r2.ExitRequested || r2.ExitCode != 0 {
+			t.Fatalf("turn 2 replay stale exit error = (%+v, %v), want ErrInvalidInput without exit", r2, err)
+		}
+		mu.Lock()
+		gotExited := exited
+		mu.Unlock()
+		if gotExited {
+			t.Fatalf("OnExit unexpectedly fired for stale RequestExit error")
 		}
 	})
 

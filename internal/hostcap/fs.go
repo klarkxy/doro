@@ -118,10 +118,14 @@ func (w *workspace) activeState(ctx context.Context) *WindowState {
 }
 
 func (w *workspace) activeSecrets(ctx context.Context) *secrets.SecretScrubber {
-	if st := w.activeState(ctx); st != nil && st.secrets != nil {
+	st := w.activeState(ctx)
+	if st == nil || st.secrets == nil || st.secrets == w.secrets {
+		return w.secrets
+	}
+	if w.secrets == nil {
 		return st.secrets
 	}
-	return w.secrets
+	return w.secrets.Merge(st.secrets)
 }
 
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {

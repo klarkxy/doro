@@ -110,3 +110,34 @@ func TestLogRedactionWithConsoleObserver(t *testing.T) {
 		t.Fatalf("bgSnap = %+v", bgSnap)
 	}
 }
+
+func TestLogObserverSuppressesUnscopedAndInternalWhilePreservingBackgroundLogs(t *testing.T) {
+	var observed []ConsoleEvent
+	s := &Session{
+		id:          "sess-unscoped",
+		maxLogBytes: 256,
+		bgLogs:      newBoundedLogBuffer(256),
+		turnLogMap:  map[int64]*turnLogSink{},
+		onConsole: func(ev ConsoleEvent) {
+			observed = append(observed, ev)
+		},
+	}
+
+	// Unscoped (scope == 0) async continuation: MUST NOT emit OnConsole, MUST preserve bgLogs.
+	s.appendLog(LogEntry{Level: "log", Message: "unscoped-msg"}, 0, true, true, true)
+	// Internal scope (> MaxSafeInteger): MUST NOT emit OnConsole, MUST preserve bgLogs.
+	s.appendLog(LogEntry{Level: "warn", Message: "internal-bg"}, (1<<53)+1, true, true, true)
+	// Scoped background log (from public turn 1): MUST emit OnConsole with Background=true AND buffer in bgLogs.
+	s.appendLog(LogEntry{Level: "info", Message: "public-bg"}, 1, true, true, true)
+
+	if len(observed) != 1 || observed[0].Entry.Message != "public-bg" || !observed[0].Background {
+		t.Fatalf("observed = %+v, want only [public-bg]", observed)
+	}
+	bgSnap := s.bgLogs.drain()
+	if len(bgSnap.entries) != 3 ||
+		bgSnap.entries[0].Message != "unscoped-msg" ||
+		bgSnap.entries[1].Message != "internal-bg" ||
+		bgSnap.entries[2].Message != "public-bg" {
+		t.Fatalf("bgSnap = %+v, want all 3 messages preserved in BackgroundLogs", bgSnap)
+	}
+}

@@ -21,7 +21,7 @@ type ConsoleEntry struct {
 	Diagnostic bool
 }
 
-func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact func(string) string, sink func(ConsoleEntry)) {
+func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact func(string) string, sink func(ConsoleEntry), checkAbort func(*moejs.Realm) error) {
 	realm := vm.Realm()
 	consoleObj := realm.NewObject()
 	emit := func(level string) moejs.NativeFunc {
@@ -50,7 +50,11 @@ func installConsole(vm *moejs.Runtime, currentScope func() (int64, bool), redact
 					Scope:      scope,
 					Background: bg,
 				})
-				if err := r.CheckInterrupt(); err != nil {
+				if checkAbort != nil {
+					if err := checkAbort(r); err != nil {
+						return moejs.Undefined(), err
+					}
+				} else if err := r.CheckInterrupt(); err != nil {
 					return moejs.Undefined(), err
 				}
 			}

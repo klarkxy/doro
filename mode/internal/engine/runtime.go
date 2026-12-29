@@ -708,7 +708,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.logMu.Lock()
 			r.logs = append(r.logs, entry)
 			r.logMu.Unlock()
-		})
+		}, r.checkConsoleAbort)
 
 		r.goErrorCtor, r.goErrorProto = installGoError(realm)
 		r.rangeErrorCtor = realm.ErrorConstructorFor(moejsengine.KindRangeError)

@@ -16,7 +16,34 @@ import (
 	"github.com/klarkxy/doro/mode"
 )
 
+func filteredHostEnv(excludeKeys ...string) []string {
+	raw := os.Environ()
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		skip := false
+		for _, ex := range excludeKeys {
+			if strings.EqualFold(k, ex) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 func TestDollarAndExecEnvOverrideConcurrencyAndArchiveIsolation(t *testing.T) {
+	// Prove test isolation even when the runner environment exports GOOS/UNIQUE/EXTRA.
+	t.Setenv("GOOS", "host-leaked-goos")
+	t.Setenv("UNIQUE", "host-leaked-unique")
+	t.Setenv("EXTRA", "host-leaked-extra")
+
 	wsDir := t.TempDir()
 	helperExe := parityHelperExe(t)
 
@@ -35,7 +62,8 @@ func TestDollarAndExecEnvOverrideConcurrencyAndArchiveIsolation(t *testing.T) {
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
 		WorkDir:   wsDir,
 		TrustMode: true,
-		InitialEnv: append(os.Environ(),
+		InitialEnv: append(
+			filteredHostEnv("GOOS", "UNIQUE", "EXTRA", "BASE_KEEP", "DROP_ME", "SHARED", "SNAP_VAR", "EXTRA_TAG"),
 			parityHelperEnv+"=1",
 			"BASE_KEEP=from-window",
 			"DROP_ME=inherited-val",
@@ -251,7 +279,7 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 	t.Run("native_os_subprocess_case_semantics", func(t *testing.T) {
 		res, err := runBootstrappedCodingScript(t, ApplyOptions{
 			WorkDir:    wsDir,
-			InitialEnv: append(os.Environ(), "CASE_TEST_VAR=inherited-upper"),
+			InitialEnv: append(filteredHostEnv("CASE_TEST_VAR"), "CASE_TEST_VAR=inherited-upper"),
 		}, `
 			const rSet = await $`+"`${inputs.exe} env-multi CASE_TEST_VAR case_test_var`"+`.env({ case_test_var: "from-lower" }).json();
 			const rDel = await $`+"`${inputs.exe} env-multi CASE_TEST_VAR case_test_var`"+`.env({ case_test_var: null }).json();
@@ -450,7 +478,7 @@ func TestDollarAndExecEnvOverrideValidationSecretsAndNestingGuard(t *testing.T) 
 			res, _ := runBootstrappedCodingScript(t, ApplyOptions{
 				WorkDir:      wsDir,
 				SecretValues: []string{registeredSecret},
-				InitialEnv:   append(os.Environ(), "DORO_API_KEY="+envSecret),
+				InitialEnv:   append(filteredHostEnv("DORO_API_KEY", "DORO_NESTED", "DORO_NESTING_DEPTH"), "DORO_API_KEY="+envSecret),
 			}, tc.code, map[string]any{"exe": helperExe, "secret": registeredSecret})
 			if res.Status == mode.StatusCompleted || res.Error == nil {
 				t.Fatalf("%s unexpectedly succeeded: res=%+v", tc.name, res)
@@ -466,10 +494,11 @@ func TestDollarAndExecEnvOverrideValidationSecretsAndNestingGuard(t *testing.T) 
 
 	// 2. Protected secrets stay stripped & redacted, and DORO_NESTED / DORO_NESTING_DEPTH
 	//    cannot be cleared or lowered via { env } or $.env(...).
+	t.Setenv("DORO_NESTING_DEPTH", "99")
 	res, err := runBootstrappedCodingScript(t, ApplyOptions{
 		WorkDir:      wsDir,
 		SecretValues: []string{registeredSecret},
-		InitialEnv: append(os.Environ(),
+		InitialEnv: append(filteredHostEnv("DORO_API_KEY", "DORO_NESTED", "DORO_NESTING_DEPTH", "TEMP_OK", "EXTRA"),
 			"DORO_API_KEY="+envSecret,
 			"DORO_NESTED=1",
 			"DORO_NESTING_DEPTH=2",
@@ -509,5 +538,198 @@ func TestDollarAndExecEnvOverrideValidationSecretsAndNestingGuard(t *testing.T) 
 	}
 	if !reflect.DeepEqual(echoRedacted, `["***"]`) {
 		t.Fatalf("echoRedacted = %q, want [\"***\"]", echoRedacted)
+	}
+}
+
+func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.T) {
+	wsDir := t.TempDir()
+	helperExe := parityHelperExe(t)
+	const (
+		configSecret = "sk-shared-config-only-secret-404"
+		winASecret   = "sk-window-a-private-secret-404"
+	)
+
+	if err := os.WriteFile(filepath.Join(wsDir, "secrets.txt"), []byte("cfg="+configSecret+" winA="+winASecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		streamMu     sync.Mutex
+		streamChunks []string
+	)
+	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
+		WorkDir:      wsDir,
+		TrustMode:    true,
+		SecretValues: []string{configSecret},
+		OnExecOutput: func(stream, chunk string) {
+			streamMu.Lock()
+			streamChunks = append(streamChunks, stream+":"+chunk)
+			streamMu.Unlock()
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build shared registry: %v", err)
+	}
+	defer buildRes.Close()
+
+	baseEnv := append(filteredHostEnv("LEAKED_CFG", "ALIAS_CFG", "DORO_API_KEY"), parityHelperEnv+"=1")
+	// Window A has its own window-private secret and does NOT know about configSecret;
+	// it even starts with LEAKED_CFG carrying configSecret in its InitialEnv.
+	stA, err := NewWindowState(ApplyOptions{
+		WorkDir:      wsDir,
+		SecretValues: []string{winASecret},
+		InitialEnv:   append(slices.Clone(baseEnv), "LEAKED_CFG="+configSecret),
+	})
+	if err != nil {
+		t.Fatalf("NewWindowState A: %v", err)
+	}
+	// Window B shares the same registry and has NO window-private secret.
+	stB, err := NewWindowState(ApplyOptions{
+		WorkDir:    wsDir,
+		InitialEnv: slices.Clone(baseEnv),
+	})
+	if err != nil {
+		t.Fatalf("NewWindowState B: %v", err)
+	}
+
+	runInWindow := func(st *WindowState, code string) (mode.Result, error) {
+		t.Helper()
+		sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{
+			WithHostContext: func(ctx context.Context) context.Context {
+				return WithWindowState(ctx, st)
+			},
+		}))
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		if err := BootstrapSession(context.Background(), sess, buildRes.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession: %v", err)
+		}
+		return sess.Submit(context.Background(), mode.Request{
+			Code:   code,
+			Inputs: map[string]any{"exe": helperExe, "cfg": configSecret, "winA": winASecret},
+		})
+	}
+
+	// Window A: must enforce BOTH configSecret (from shared w.secrets) AND winASecret (from stA.secrets).
+	resA, err := runInWindow(stA, `
+		let overrideErr = "";
+		try {
+			await exec.run(inputs.exe, ["env", "ALIAS_CFG"], { env: { ALIAS_CFG: inputs.cfg } });
+		} catch (e) { overrideErr = String(e.message || e); }
+
+		let procEnvErr = "";
+		try {
+			process.env.ALIAS_CFG = inputs.cfg;
+		} catch (e) { procEnvErr = String(e.message || e); }
+
+		const childEnv = await $`+"`${inputs.exe} env-multi LEAKED_CFG`"+`.json();
+		const outEcho = await exec.run(inputs.exe, ["echo-args", inputs.cfg, inputs.winA]);
+		const errEcho = await exec.run(inputs.exe, ["stderr-echo", inputs.cfg + ":" + inputs.winA]);
+		const fileContent = (await fs.read("secrets.txt")).content;
+		let notFoundErr = "";
+		try {
+			await exec.run("missing-" + inputs.cfg, [], { env: { PATH: null } });
+		} catch (e) { notFoundErr = String(e.message || e); }
+		({ overrideErr, procEnvErr, childEnv, outEcho: outEcho.stdout, errEcho: errEcho.stderr, fileContent, notFoundErr })
+	`)
+	if err != nil || resA.Status != mode.StatusCompleted {
+		t.Fatalf("window A failed: status=%s err=%v resErr=%+v", resA.Status, err, resA.Error)
+	}
+	mA := resA.Value.(map[string]any)
+	if !strings.Contains(mA["overrideErr"].(string), "registered secret") {
+		t.Fatalf("Window A allowed configSecret via exec.run env override: %q", mA["overrideErr"])
+	}
+	if !strings.Contains(mA["procEnvErr"].(string), "registered secret") {
+		t.Fatalf("Window A allowed configSecret via process.env assignment: %q", mA["procEnvErr"])
+	}
+	if childEnv := mA["childEnv"].(map[string]any); childEnv["LEAKED_CFG"] != nil {
+		t.Fatalf("Window A leaked configSecret in child env: %#v", childEnv)
+	}
+	for _, field := range []string{"outEcho", "errEcho", "fileContent", "notFoundErr"} {
+		val := mA[field].(string)
+		if strings.Contains(val, configSecret) {
+			t.Fatalf("Window A %s leaked configSecret: %q", field, val)
+		}
+		if field != "notFoundErr" && strings.Contains(val, winASecret) {
+			t.Fatalf("Window A %s leaked winASecret: %q", field, val)
+		}
+	}
+	streamMu.Lock()
+	joinedStream := strings.Join(streamChunks, "\n")
+	streamMu.Unlock()
+	if strings.Contains(joinedStream, configSecret) || strings.Contains(joinedStream, winASecret) {
+		t.Fatalf("Window A OnExecOutput leaked secret: %q", joinedStream)
+	}
+
+	// Window B on the SAME shared registry: configSecret must still be redacted,
+	// while winASecret must NOT have leaked into shared w.secrets.
+	resB, err := runInWindow(stB, `
+		const outEcho = await exec.run(inputs.exe, ["echo-args", inputs.cfg, inputs.winA]);
+		outEcho.stdout
+	`)
+	if err != nil || resB.Status != mode.StatusCompleted {
+		t.Fatalf("window B failed: status=%s err=%v resErr=%+v", resB.Status, err, resB.Error)
+	}
+	outB := resB.Value.(string)
+	if strings.Contains(outB, configSecret) {
+		t.Fatalf("Window B leaked configSecret: %q", outB)
+	}
+	if !strings.Contains(outB, winASecret) {
+		t.Fatalf("Window A's private secret mutated shared registry scrubber (redacted in Window B): %q", outB)
+	}
+}
+
+func TestHasPathSeparatorAndUnixBackslashCommandLookup(t *testing.T) {
+	// Cross-platform unit verification of OS-aware separator classification.
+	if hasPathSeparatorForOS(`a\b`, "linux") || hasPathSeparatorForOS(`a\b`, "darwin") {
+		t.Fatalf("Unix must not treat backslash as a path separator")
+	}
+	if !hasPathSeparatorForOS(`a/b`, "linux") || !hasPathSeparatorForOS(`a/b`, "darwin") {
+		t.Fatalf("Unix must treat forward slash as a path separator")
+	}
+	if !hasPathSeparatorForOS(`a\b`, "windows") || !hasPathSeparatorForOS(`a/b`, "windows") {
+		t.Fatalf("Windows must treat both / and \\ as path separators")
+	}
+	if hasPathSeparatorForOS(`plain`, "windows") || hasPathSeparatorForOS(`plain`, "linux") {
+		t.Fatalf("plain command name must not have path separator")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// On Unix, a bare command name containing '\' (e.g. "a\b") must be resolved via
+	// PATH rather than executing ./a\b in the current working directory.
+	wsDir := t.TempDir()
+	optDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsDir, `a\b`), []byte("#!/bin/sh\necho FROM_CWD_HIJACK\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(optDir, `a\b`), []byte("#!/bin/sh\necho FROM_OPT_PATH\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := runBootstrappedCodingScript(t, ApplyOptions{
+		WorkDir:    wsDir,
+		InitialEnv: []string{"PATH=" + optDir},
+	}, `
+		const okRes = await exec.run("a\\b", [], { env: { PATH: inputs.optDir } });
+		let nullPathErr = "";
+		try {
+			await exec.run("a\\b", [], { env: { PATH: null } });
+		} catch (e) { nullPathErr = String(e.message || e); }
+		({ out: okRes.stdout.trim(), nullPathErr })
+	`, map[string]any{"optDir": optDir})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("Unix backslash command test failed: err=%v resErr=%+v", err, res.Error)
+	}
+	m := res.Value.(map[string]any)
+	if m["out"] != "FROM_OPT_PATH" {
+		t.Fatalf("exec.run(`a\\b`) executed wrong binary: %q, want FROM_OPT_PATH", m["out"])
+	}
+	if m["nullPathErr"] == "" {
+		t.Fatalf("exec.run(`a\\b`, {env:{PATH:null}}) unexpectedly succeeded instead of ErrNotFound")
 	}
 }

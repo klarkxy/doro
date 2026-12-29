@@ -87,6 +87,58 @@ func NewSecretScrubberFromEnv(environ []string, extraValues ...string) *SecretSc
 	return s
 }
 
+// Clone returns an independent deep copy of s so callers can add per-command
+// or per-window secrets without mutating a shared scrubber.
+func (s *SecretScrubber) Clone() *SecretScrubber {
+	out := &SecretScrubber{
+		values: make(map[string]struct{}),
+	}
+	if s == nil {
+		return out
+	}
+	s.mu.RLock()
+	for v := range s.values {
+		out.values[v] = struct{}{}
+	}
+	out.hasMultiline = s.hasMultiline
+	out.sorted = slices.Clone(s.sorted)
+	if len(s.sortedBytes) > 0 {
+		out.sortedBytes = make([][]byte, len(s.sortedBytes))
+		for i, b := range s.sortedBytes {
+			out.sortedBytes[i] = slices.Clone(b)
+		}
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+// Merge returns a fresh SecretScrubber containing all values from both s and
+// other without mutating either input scrubber.
+func (s *SecretScrubber) Merge(other *SecretScrubber) *SecretScrubber {
+	if s == nil && other == nil {
+		return NewSecretScrubber()
+	}
+	if s == other {
+		return s.Clone()
+	}
+	out := s.Clone()
+	if other == nil {
+		return out
+	}
+	other.mu.RLock()
+	changed := false
+	for v := range other.values {
+		if out.addValueLocked(v) {
+			changed = true
+		}
+	}
+	other.mu.RUnlock()
+	if changed {
+		out.rebuildSortedLocked()
+	}
+	return out
+}
+
 // AddValue registers a literal secret value for redaction and value-based env
 // stripping when its trimmed length is at least MinRedactSecretLen bytes.
 func (s *SecretScrubber) AddValue(val string) {

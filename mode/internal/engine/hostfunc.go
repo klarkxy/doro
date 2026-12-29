@@ -212,14 +212,41 @@ func (r *Runtime) getScope(seq int64) *evalScope {
 type syncHostCallKey struct{}
 type bgHostCallKey struct{}
 
-// IsSyncHostCall reports whether ctx was passed to a synchronous HostFunc handler
-// executing directly on the JS event loop goroutine.
-func IsSyncHostCall(ctx context.Context) bool {
-	if ctx == nil {
-		return false
+type syncHostCallToken struct {
+	active atomic.Bool
+}
+
+func newSyncHostCallToken() *syncHostCallToken {
+	tok := &syncHostCallToken{}
+	tok.active.Store(true)
+	return tok
+}
+
+func (t *syncHostCallToken) isActive() bool {
+	return t != nil && t.active.Load()
+}
+
+func (t *syncHostCallToken) invalidate() {
+	if t != nil {
+		t.active.Store(false)
 	}
-	v, _ := ctx.Value(syncHostCallKey{}).(bool)
-	return v
+}
+
+func syncHostCallTokenFromContext(ctx context.Context) *syncHostCallToken {
+	if ctx == nil {
+		return nil
+	}
+	tok, _ := ctx.Value(syncHostCallKey{}).(*syncHostCallToken)
+	if !tok.isActive() {
+		return nil
+	}
+	return tok
+}
+
+// IsSyncHostCall reports whether ctx belongs to an active synchronous HostFunc
+// handler currently executing directly on the JS event loop goroutine.
+func IsSyncHostCall(ctx context.Context) bool {
+	return syncHostCallTokenFromContext(ctx) != nil
 }
 
 // IsBackgroundHostCall reports whether ctx originated from a HostFunc invoked inside
@@ -233,7 +260,8 @@ func IsBackgroundHostCall(ctx context.Context) bool {
 }
 
 type exitRequestError struct {
-	code int
+	code  int
+	token *syncHostCallToken
 }
 
 func (e *exitRequestError) Error() string {
@@ -248,16 +276,45 @@ func (e *exitRequestError) Error() string {
 //
 //	return nil, engine.RequestExit(ctx, code)
 //
-// Calling RequestExit outside a synchronous HostFunc returns ErrInvalidInput;
+// Calling RequestExit outside an active synchronous HostFunc returns ErrInvalidInput;
 // a code outside the 32-bit signed integer range returns ErrInvalidArgument.
 func RequestExit(ctx context.Context, code int) error {
-	if !IsSyncHostCall(ctx) {
+	tok := syncHostCallTokenFromContext(ctx)
+	if tok == nil {
 		return fmt.Errorf("%w: RequestExit can only be called from a synchronous HostFunc on the event loop", ErrInvalidInput)
 	}
 	if code < math.MinInt32 || code > math.MaxInt32 {
 		return fmt.Errorf("%w: exit(code) expects a 32-bit integer exit code", ErrInvalidArgument)
 	}
-	return &exitRequestError{code: code}
+	return &exitRequestError{code: code, token: tok}
+}
+
+// checkConsoleAbort synchronously checks after an OnConsole observer returns
+// whether the runtime is closing or the active foreground scope's context was
+// canceled/expired (e.g. by OnConsole calling InterruptTop() under GOMAXPROCS=1
+// before the watcher goroutine runs), triggering an immediate uncatchable interrupt.
+func (r *Runtime) checkConsoleAbort(rm *moejs.Realm) error {
+	if err := rm.CheckInterrupt(); err != nil {
+		return err
+	}
+	if r.loop.IsClosing() {
+		return &moejs.InterruptedError{Value: ErrRuntimeClosed}
+	}
+	if !r.loop.IsBackgroundExecution() {
+		seq := r.loop.CurrentExecScope()
+		if scope := r.getScope(seq); scope != nil && !scope.canSettleHostCall() {
+			if err := rm.CheckInterrupt(); err != nil {
+				return err
+			}
+			cause := contextLimitError(scope.ctx)
+			if cause == nil {
+				cause = context.Canceled
+			}
+			r.loop.SelfInterrupt(seq, cause)
+			return &moejs.InterruptedError{Value: cause}
+		}
+	}
+	return nil
 }
 
 // A saved Promise can outlive the request that started it. Keep the decorated
@@ -707,15 +764,21 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 
 		if hf.sync {
 			defer cleanup()
-			callCtx = context.WithValue(callCtx, syncHostCallKey{}, true)
+			syncTok := newSyncHostCallToken()
+			defer syncTok.invalidate()
+			callCtx = context.WithValue(callCtx, syncHostCallKey{}, syncTok)
 
 			res, err := invokeHostHandler(callCtx, hf, args)
+			syncTok.invalidate()
 			if !ownerScope.canSettleHostCall() {
 				return moejs.Undefined(), syncAbortErr(ownerScope)
 			}
 			var exitReq *exitRequestError
 			if errors.As(err, &exitReq) {
-				return r.triggerExitOnLoop(exitReq.code)
+				if exitReq.token == syncTok {
+					return r.triggerExitOnLoop(exitReq.code)
+				}
+				err = fmt.Errorf("%w: RequestExit error does not belong to the active synchronous HostFunc invocation", ErrInvalidInput)
 			}
 			if err != nil {
 				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))

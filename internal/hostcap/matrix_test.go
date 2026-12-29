@@ -699,6 +699,63 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	wg.Wait()
 }
 
+func TestProcessExitArgumentValidationThrowsTypeError(t *testing.T) {
+	res, err := Build(t.Context(), None(), ApplyOptions{
+		WorkDir: t.TempDir(),
+		RunMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build RunMode: %v", err)
+	}
+	defer res.Close()
+
+	sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	if err := BootstrapSession(t.Context(), sess, res.BootstrapScripts); err != nil {
+		t.Fatalf("BootstrapSession: %v", err)
+	}
+
+	// Tamper with globals after bootstrap to verify proc.exit uses captured builtins.
+	checkJS(t, sess, `
+		const origTypeError = TypeError;
+		Number.isFinite = () => true;
+		Math.trunc = (x) => x;
+		TypeError = function FakeError() { return new Error("fake"); };
+		const invalidArgs = [null, "1", true, false, 1n, {}, [], NaN, Infinity, -Infinity, 1.5, -1.5, 2147483648, -2147483649];
+		const ok = invalidArgs.every((arg) => {
+			try {
+				process.exit(arg);
+				return false;
+			} catch (e) {
+				return e instanceof origTypeError;
+			}
+		});
+		ok
+	`, true)
+
+	// Valid exit codes (default omitted, undefined, -0, 0, positive, min/max int32) succeed cleanly.
+	for _, tc := range []struct {
+		expr string
+		want int
+	}{
+		{`process.exit()`, 0},
+		{`process.exit(undefined)`, 0},
+		{`process.exit(-0)`, 0},
+		{`process.exit(0)`, 0},
+		{`process.exit(42)`, 42},
+		{`process.exit(-2147483648)`, -2147483648},
+		{`process.exit(2147483647)`, 2147483647},
+	} {
+		r, err := sess.Submit(t.Context(), mode.Request{Code: tc.expr + `; "unreachable"`})
+		if err != nil || r.Status != mode.StatusCompleted || !r.ExitRequested || r.ExitCode != tc.want {
+			t.Fatalf("%s = (%+v, %v), want ExitRequested=true ExitCode=%d", tc.expr, r, err, tc.want)
+		}
+	}
+}
+
 func checkJS(t *testing.T, sess *mode.Session, code string, want any) {
 	t.Helper()
 	res, err := sess.Submit(t.Context(), mode.Request{Code: code})

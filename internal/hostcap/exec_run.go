@@ -133,20 +133,21 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
-	scrubber := w.activeSecrets(ctx)
+	scrubber := w.activeSecrets(ctx).Clone()
 	scrubber.AddFromEnv(os.Environ())
 	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
 	if err != nil {
 		return nil, err
 	}
 	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState)
-	if resolvedCmd == "" && !strings.ContainsAny(cmdName, `/\`) {
+	if resolvedCmd == "" && !hasPathSeparator(cmdName) {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
+		safeCmd := scrubber.Redact(cmdName)
 		msg := scrubber.Redact(notFoundErr.Error())
 		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
-			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
 		}
-		return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+		return nil, fmt.Errorf("exec %q failed: %s", safeCmd, msg)
 	}
 	if runtime.GOOS == "windows" {
 		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
@@ -249,13 +250,14 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
+			safeCmd := scrubber.Redact(cmdName)
 			msg := scrubber.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
-					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", cmdName, msg, hint)
+					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
 				}
 			}
-			return nil, fmt.Errorf("exec %q failed: %s", cmdName, msg)
+			return nil, fmt.Errorf("exec %q failed: %s", safeCmd, msg)
 		}
 	}
 
@@ -277,17 +279,31 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
 	return lookupCommand(cmdName, cwdAbs, state.EnvGet)
 }
 
+// hasPathSeparator reports whether name contains an OS path separator
+// ('/' on Unix; '/' or '\' on Windows). On Unix, '\' is a valid filename
+// character and must not bypass PATH lookup into the current working directory.
+func hasPathSeparator(name string) bool {
+	return hasPathSeparatorForOS(name, runtime.GOOS)
+}
+
+func hasPathSeparatorForOS(name, goos string) bool {
+	if goos == "windows" {
+		return strings.ContainsAny(name, `/\`)
+	}
+	return strings.ContainsRune(name, '/')
+}
+
 // CommandOnStartupPath checks a declared bare name with the same absolute
 // PATH entries and extension rules as exec.run, without starting a process.
 func CommandOnStartupPath(name string) bool {
-	return !strings.ContainsAny(name, `/\`) && lookupCommand(name, "", os.LookupEnv) != ""
+	return !hasPathSeparator(name) && lookupCommand(name, "", os.LookupEnv) != ""
 }
 
 func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) string {
 	if strings.TrimSpace(cmdName) == "" {
 		return ""
 	}
-	hasSep := strings.ContainsAny(cmdName, `/\`)
+	hasSep := hasPathSeparator(cmdName)
 	if runtime.GOOS == "windows" {
 		pathExt, _ := getenv("PATHEXT")
 		if strings.TrimSpace(pathExt) == "" {

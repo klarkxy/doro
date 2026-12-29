@@ -2,15 +2,28 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
+	"github.com/klarkxy/doro/internal/receipts"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -54,6 +67,13 @@ func (r *vmOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name 
 }
 
 func (r *vmOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return r.base }
+
+func (r *vmOverlayRegistry) HostContextInitializer() func(context.Context) {
+	if h, ok := r.base.(interface{ HostContextInitializer() func(context.Context) }); ok && h != nil {
+		return h.HostContextInitializer()
+	}
+	return nil
+}
 
 func (r *vmOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(r.base, virtualPath)
@@ -102,13 +122,28 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 //     and _ / _n entirely to mode's native #76 builtins).
 //   - Runs optional per-generation cleanup callbacks on Close with retry-safe tracking.
 type mcpSessionVM struct {
-	inner   *host.ModeVM
-	cleanup func() error
+	inner       *host.ModeVM
+	cleanup     func() error
+	baseReg     mode.ModuleRegistry
+	hostCtxWrap func(context.Context) context.Context
+	pathGuard   *pathguard.PathGuard
+	initialCWD  string
+	hasExecBG   bool
+	hasFSDiff   bool
+	bgCollector *receipts.Collector
+
+	submitted           atomic.Bool
+	mayHaveBGProcs      atomic.Bool
+	mayHaveTouchedFiles atomic.Bool
+	hadUnknownReceipt   atomic.Bool
 
 	closeMu     sync.Mutex
 	innerClosed bool
+	bgReaped    bool
 	cleanupDone bool
 }
+
+var _ host.ResumeMetadataProvider = (*mcpSessionVM)(nil)
 
 type mcpVMBuildConfig struct {
 	ModeOpts         mode.Options
@@ -118,14 +153,22 @@ type mcpVMBuildConfig struct {
 	Cleanup          func() error
 	HostMgr          *host.Manager
 	Spec             host.VMSpec
+	PathGuard        *pathguard.PathGuard
+	ProjectCtx       *projectctx.Context
+	ConfineWorkDir   bool
+	Scrubber         *secrets.SecretScrubber
+	Approval         *approval.Engine
 }
 
 func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, error) {
+	cleanup := cfg.Cleanup
+	defer func() {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+	}()
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			if cfg.Cleanup != nil {
-				_ = cfg.Cleanup()
-			}
 			return nil, err
 		}
 	}
@@ -145,13 +188,45 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 				modules = slices.Clone(native)
 			}
 		}
-		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExportsWithCapabilities(cfg.ModeOpts.InputLimits, hostCaps, modules)
+		ctrl := cfg.HostMgr.SessionControl(cfg.Spec.Key)
+		overlay.sessionExports = ctrl.ModuleExportsWithCapabilities(cfg.ModeOpts.InputLimits, hostCaps, modules)
+		if cfg.ProjectCtx != nil || hasPublicDownstreamMCPModules(cfg.BaseRegistry) {
+			overlay.sessionExports["status"] = wrapMCPSessionStatusFunc(
+				ctrl,
+				cfg.ModeOpts.InputLimits,
+				hostCaps,
+				modules,
+				cfg.BaseRegistry,
+				cfg.ProjectCtx,
+				cfg.ConfineWorkDir,
+				cfg.ModeOpts.Redact,
+			)
+		}
 	}
 
+	bgCollector := receipts.NewCollector(receipts.Options{
+		MaxItems: 64,
+		Redactor: cfg.Scrubber,
+	})
+
 	opts := cfg.ModeOpts
+	var baseHostCtxWrap func(context.Context) context.Context
 	if cfg.BaseRegistry != nil {
 		opts.Modules = cfg.BaseRegistry
 		cfg.Spec.BindWindow(&opts)
+		baseHostCtxWrap = opts.WithHostContext
+	}
+	opts.WithHostContext = func(hctx context.Context) context.Context {
+		if baseHostCtxWrap != nil {
+			hctx = baseHostCtxWrap(hctx)
+		}
+		if cfg.Approval != nil && approval.FromContext(hctx) == nil {
+			hctx = approval.WithEngine(hctx, cfg.Approval)
+		}
+		if receipts.FromContext(hctx) == nil {
+			hctx = receipts.WithCollector(hctx, bgCollector)
+		}
+		return hctx
 	}
 	opts.Modules = overlay
 	// Reserve 1 loaded-module slot for the built-in `session` control module so user code
@@ -162,17 +237,28 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 
 	sess, err := mode.New(opts)
 	if err != nil {
-		if cfg.Cleanup != nil {
-			_ = cfg.Cleanup()
-		}
 		return nil, err
+	}
+
+	initialCWD := strings.TrimSpace(cfg.Spec.CWD)
+	if initialCWD == "" {
+		initialCWD = strings.TrimSpace(cfg.Spec.InitialCWD)
+	}
+	if initialCWD == "" && cfg.PathGuard != nil {
+		initialCWD = cfg.PathGuard.PrimaryRoot()
 	}
 
 	ok := false
 	vm := &mcpSessionVM{
-		inner:   host.NewModeVM(sess),
-		cleanup: cfg.Cleanup,
+		inner:       host.NewModeVM(sess),
+		cleanup:     cleanup,
+		baseReg:     cfg.BaseRegistry,
+		hostCtxWrap: baseHostCtxWrap,
+		pathGuard:   cfg.PathGuard,
+		initialCWD:  initialCWD,
+		bgCollector: bgCollector,
 	}
+	cleanup = nil // ownership transferred to vm.Close()
 	defer func() {
 		if !ok {
 			_ = vm.Close()
@@ -180,6 +266,8 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}()
 
 	vm.inner = host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay))
+	vm.hasExecBG = registryHasHostFuncs(cfg.BaseRegistry, "exec", "list", "stop")
+	vm.hasFSDiff = registryHasHostFuncs(cfg.BaseRegistry, "fs", "diff")
 	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
 	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
 		return nil, err
@@ -212,6 +300,19 @@ func (v *mcpSessionVM) Close() error {
 			v.innerClosed = true
 		}
 	}
+	// After v.inner is closed (halting JS & timers so no new exec.start can fire),
+	// reap any running background process trees bound to this VM's WindowState.
+	if !v.bgReaped {
+		if v.shouldReapBGProcs() {
+			if err := v.reapBGProcs(); err != nil {
+				errs = append(errs, err)
+			} else {
+				v.bgReaped = true
+			}
+		} else {
+			v.bgReaped = true
+		}
+	}
 	if v.cleanup != nil && !v.cleanupDone {
 		if err := v.cleanup(); err != nil {
 			errs = append(errs, err)
@@ -226,7 +327,487 @@ func (v *mcpSessionVM) Submit(ctx context.Context, req mode.Request) (mode.Resul
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return v.inner.Submit(ctx, req)
+	v.submitted.Store(true)
+	res, err := v.inner.Submit(ctx, req)
+	v.observeTurnReceipts(ctx, res)
+	return res, err
+}
+
+func (v *mcpSessionVM) observeTurnReceipts(ctx context.Context, res mode.Result) {
+	if col := receipts.FromContext(ctx); col != nil {
+		snap := col.Snapshot()
+		if hasReceiptBGProcActivity(snap) {
+			v.mayHaveBGProcs.Store(true)
+		}
+		if hasReceiptFileMutation(snap) {
+			v.mayHaveTouchedFiles.Store(true)
+		}
+		if snap.Truncated || snap.Dropped > 0 {
+			if v.hasExecBG {
+				v.mayHaveBGProcs.Store(true)
+			}
+			if v.hasFSDiff {
+				v.mayHaveTouchedFiles.Store(true)
+			}
+		}
+		if snap.HasUnknownWrite {
+			v.hadUnknownReceipt.Store(true)
+		}
+		if res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted || res.Status == mode.StatusCanceled || res.StatePartial {
+			for _, item := range snap.Items {
+				if item.Mutating && (item.Status == receipts.StatusStarted || item.Status == receipts.StatusUnknown) {
+					v.hadUnknownReceipt.Store(true)
+					break
+				}
+			}
+		}
+	}
+	if res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted || res.Status == mode.StatusCanceled || res.StatePartial {
+		if v.hasExecBG {
+			v.mayHaveBGProcs.Store(true)
+		}
+		if v.hasFSDiff {
+			v.mayHaveTouchedFiles.Store(true)
+		}
+	}
+}
+
+func (v *mcpSessionVM) shouldReapBGProcs() bool {
+	if !v.hasExecBG || !v.submitted.Load() || v.hostCtxWrap == nil || v.baseReg == nil {
+		return false
+	}
+	if v.mayHaveBGProcs.Load() {
+		return true
+	}
+	if v.bgCollector != nil {
+		bgSnap := v.bgCollector.Snapshot()
+		if bgSnap.Truncated || bgSnap.Dropped > 0 || hasReceiptBGProcActivity(bgSnap) {
+			return true
+		}
+	}
+	return false
+}
+
+// reapBGProcs uses a tiny isolated throwaway mode.Session carrying ONLY this
+// VM's native exec module and hostCtxWrap (with ModeYOLO bypass) so user JS
+// mutations to globals/require or hard-interrupt closure of v.inner can never
+// prevent deterministic reaping of background process trees.
+func (v *mcpSessionVM) reapBGProcs() error {
+	execMod, ok := v.baseReg.LookupNative("exec")
+	if !ok || execMod == nil {
+		return nil
+	}
+	helperReg := mode.NewStaticRegistry(nil)
+	if err := helperReg.RegisterModule(mode.NativeModule{
+		Name:    "exec",
+		Exports: execMod.Exports,
+	}); err != nil {
+		return err
+	}
+	helperSess, err := mode.New(mode.Options{
+		Modules: helperReg,
+		WithHostContext: func(hctx context.Context) context.Context {
+			hctx = v.hostCtxWrap(hctx)
+			return approval.WithEngine(hctx, &approval.Engine{Mode: approval.ModeYOLO})
+		},
+	})
+	if err != nil {
+		return err
+	}
+	defer helperSess.Close()
+
+	reapCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const reapJS = `
+const exec = require("exec");
+if (typeof exec.list === "function" && typeof exec.stop === "function") {
+  const procs = await exec.list();
+  const running = Array.isArray(procs) ? procs.filter(p => p && p.id && p.status === "running") : [];
+  await Promise.all(running.map(p => exec.stop(p.id, { graceMs: 1500 }).catch(() => null)));
+  running.length;
+} else {
+  0;
+}
+`
+	_, err = helperSess.Submit(reapCtx, mode.Request{
+		Code:     reapJS,
+		Internal: true,
+		Timeout:  5 * time.Second,
+	})
+	return err
+}
+
+// ResumeMetadata implements host.ResumeMetadataProvider so archiving a named
+// MCP session captures TouchedFiles (for on-disk reconciliation), running
+// background process count (terminated at archive time), and unknown-write flags.
+func (v *mcpSessionVM) ResumeMetadata(ctx context.Context) host.ResumeMetadata {
+	if v == nil || !v.submitted.Load() {
+		return host.ResumeMetadata{}
+	}
+	var bgSnap receipts.TurnSummary
+	if v.bgCollector != nil {
+		bgSnap = v.bgCollector.Snapshot()
+	}
+	needDiff := v.hasFSDiff && v.hostCtxWrap != nil && v.baseReg != nil &&
+		(v.mayHaveTouchedFiles.Load() || bgSnap.Truncated || bgSnap.Dropped > 0 || hasReceiptFileMutation(bgSnap))
+	needBG := v.hasExecBG && v.hostCtxWrap != nil && v.baseReg != nil &&
+		(v.mayHaveBGProcs.Load() || bgSnap.Truncated || bgSnap.Dropped > 0 || hasReceiptBGProcActivity(bgSnap))
+	hadUnknown := v.hadUnknownReceipt.Load() || bgSnap.HasUnknownWrite
+
+	meta := host.ResumeMetadata{
+		HadUnknownReceipts: hadUnknown,
+	}
+	if !needDiff && !needBG {
+		return meta
+	}
+
+	// Prefer direct Go access to this VM's bound WindowState via host's shared
+	// canonical resume-metadata builder so archive reconciliation uses exact
+	// (HasRootIndex, RootIndex, Path, LastWrittenHash) identities matching
+	// host.Manager's vmWindow without duplicating entries or conflating cd()-relative
+	// display paths with PrimaryRoot.
+	if ws := hostcap.WindowStateFromContext(v.hostCtxWrap(context.Background())); ws != nil {
+		var visited []string
+		if strings.TrimSpace(v.initialCWD) != "" {
+			visited = []string{v.initialCWD}
+		}
+		wsMeta := host.ResumeMetadataFromWindowState(ctx, ws, v.pathGuard, visited)
+		if needDiff {
+			meta.TouchedFiles = wsMeta.TouchedFiles
+		}
+		if needBG {
+			meta.HadRunningBGProcs = wsMeta.HadRunningBGProcs
+		}
+		return meta
+	}
+
+	helperReg := mode.NewStaticRegistry(nil)
+	if needDiff {
+		if fsMod, ok := v.baseReg.LookupNative("fs"); ok && fsMod != nil {
+			_ = helperReg.RegisterModule(mode.NativeModule{Name: "fs", Exports: fsMod.Exports})
+		} else {
+			needDiff = false
+		}
+	}
+	if needBG {
+		if execMod, ok := v.baseReg.LookupNative("exec"); ok && execMod != nil {
+			_ = helperReg.RegisterModule(mode.NativeModule{Name: "exec", Exports: execMod.Exports})
+		} else {
+			needBG = false
+		}
+	}
+	if !needDiff && !needBG {
+		return meta
+	}
+
+	helperSess, err := mode.New(mode.Options{
+		Modules: helperReg,
+		WithHostContext: func(hctx context.Context) context.Context {
+			hctx = v.hostCtxWrap(hctx)
+			return approval.WithEngine(hctx, &approval.Engine{Mode: approval.ModeYOLO})
+		},
+	})
+	if err != nil {
+		return meta
+	}
+	defer helperSess.Close()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	res, err := helperSess.Submit(inspectCtx, mode.Request{
+		Code: `
+const out = { files: [], runningBG: 0 };
+if (inputs.needDiff) {
+  const diffs = await require("fs").diff();
+  if (Array.isArray(diffs)) {
+    for (const d of diffs) {
+      if (d && typeof d.path === "string") {
+        out.files.push({
+          path: d.path,
+          change_type: typeof d.change_type === "string" ? d.change_type : "modified",
+          external_drift: Boolean(d.external_drift),
+        });
+      }
+    }
+  }
+}
+if (inputs.needBG) {
+  const procs = await require("exec").list();
+  if (Array.isArray(procs)) {
+    for (const p of procs) {
+      if (p && p.status === "running") out.runningBG++;
+    }
+  }
+}
+out;
+`,
+		Inputs:   map[string]any{"needDiff": needDiff, "needBG": needBG},
+		Internal: true,
+		Timeout:  3 * time.Second,
+	})
+	if err != nil || res.Status != mode.StatusCompleted {
+		return meta
+	}
+
+	payload, ok := res.Value.(map[string]any)
+	if !ok {
+		return meta
+	}
+	if n, ok := toIntFromAny(payload["runningBG"]); ok && n > 0 {
+		meta.HadRunningBGProcs = n
+	}
+	if rawFiles, ok := payload["files"].([]any); ok && len(rawFiles) > 0 {
+		meta.TouchedFiles = make([]host.PersistedFileState, 0, len(rawFiles))
+		for _, elem := range rawFiles {
+			row, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			p, _ := row["path"].(string)
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			changeType, _ := row["change_type"].(string)
+			extDrift, _ := row["external_drift"].(bool)
+			lastHash := ""
+			if changeType != "deleted" && !extDrift {
+				if h, hErr := safeHashTouchedFile(p, v.initialCWD, v.pathGuard); hErr == nil {
+					lastHash = h
+				}
+			}
+			meta.TouchedFiles = append(meta.TouchedFiles, host.PersistedFileState{
+				Path:            p,
+				LastWrittenHash: lastHash,
+				ChangeType:      changeType,
+			})
+		}
+	}
+	return meta
+}
+
+// persistedArchivePath returns a stable, collision-free path identity for
+// host.PersistedFileState: PrimaryRoot-relative slash path when canonicalAbs
+// lies inside PrimaryRoot (preserving confinement privacy and avoiding cd()
+// ambiguity), or canonical absolute path for secondary/unconfined workdirs.
+func persistedArchivePath(canonicalAbs, displayPath, activeCWD string, guard *pathguard.PathGuard) string {
+	abs := strings.TrimSpace(canonicalAbs)
+	if abs == "" {
+		disp := strings.TrimSpace(displayPath)
+		if disp == "" {
+			return ""
+		}
+		if filepath.IsAbs(disp) {
+			abs = filepath.Clean(disp)
+		} else if base := strings.TrimSpace(activeCWD); base != "" {
+			if guard != nil {
+				if resolved, _, _, err := guard.ResolvePathFrom(base, disp, false); err == nil {
+					abs = filepath.Clean(resolved)
+				}
+			}
+			if abs == "" {
+				abs = filepath.Clean(filepath.Join(base, filepath.FromSlash(disp)))
+			}
+		} else {
+			return filepath.ToSlash(disp)
+		}
+	}
+	cleanAbs := filepath.Clean(abs)
+	if guard != nil {
+		if root := strings.TrimSpace(guard.PrimaryRoot()); root != "" {
+			if rel, err := filepath.Rel(root, cleanAbs); err == nil && rel != "" && rel != "." &&
+				rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+				return filepath.ToSlash(rel)
+			}
+		}
+	}
+	return filepath.ToSlash(cleanAbs)
+}
+
+func registryHasHostFuncs(reg mode.ModuleRegistry, modName string, fnNames ...string) bool {
+	if reg == nil {
+		return false
+	}
+	mod, ok := reg.LookupNative(modName)
+	if !ok || mod == nil || len(mod.Exports) == 0 {
+		return false
+	}
+	for _, fnName := range fnNames {
+		fn, ok := mod.Exports[fnName].(*mode.HostFunc)
+		if !ok || fn == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func wrapMCPSessionStatusFunc(
+	ctrl *host.SessionControl,
+	limits mode.InputLimits,
+	hostCaps []string,
+	modules []string,
+	baseReg mode.ModuleRegistry,
+	projectCtx *projectctx.Context,
+	confined bool,
+	redact func(string) string,
+) *mode.HostFunc {
+	summaryDoc, detailDoc := host.SessionHelp("status")
+	return mode.NewHostFunc(mode.HostFuncOptions{
+		Name:        "session.status",
+		Description: summaryDoc,
+		Detail:      detailDoc,
+	}, func(_ context.Context, _ []any) (any, error) {
+		st, err := ctrl.Status()
+		if err != nil {
+			return nil, err
+		}
+		raw, err := json.Marshal(st)
+		if err != nil {
+			return nil, err
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+		if limits.MaxDepth == 1 {
+			delete(out, "background_activity")
+			delete(out, "last_reconcile")
+		} else {
+			out["host_caps"] = slices.Clone(hostCaps)
+			out["modules"] = slices.Clone(modules)
+		}
+		allowNested := limits.MaxDepth <= 0 || limits.MaxDepth >= 3
+		if projectCtx != nil {
+			liveCtx := projectCtx
+			if strings.TrimSpace(st.CWD) != "" {
+				liveCtx = projectCtx.ForSubdir(st.CWD)
+			}
+			if hint := strings.TrimSpace(liveCtx.MCPSummary()); hint != "" {
+				if redact != nil {
+					hint = redact(hint)
+				}
+				out["project_context_hint"] = hint
+			}
+			if allowNested {
+				if compact := compactProjectContextForStatus(liveCtx, confined, redact); len(compact) > 0 {
+					out["project_context"] = compact
+				}
+			}
+		}
+		if allowNested {
+			if sources := inspectDownstreamSources(baseReg); len(sources) > 0 {
+				out["downstream_sources"] = downstreamSourcesToJSList(sources, redact)
+			}
+		}
+		return out, nil
+	})
+}
+
+func toIntFromAny(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+// safeHashTouchedFile computes a bounded SHA-256 hex digest of a regular file
+// while validating PathGuard read rules, rejecting symlink/reparse hops below
+// the workspace root, and checking os.SameFile against TOCTOU swaps.
+func safeHashTouchedFile(rawPath, baseDir string, guard *pathguard.PathGuard) (string, error) {
+	const maxHashBytes = 64 * 1024 * 1024
+	base := strings.TrimSpace(baseDir)
+	if guard != nil && strings.TrimSpace(guard.PrimaryRoot()) != "" {
+		base = guard.PrimaryRoot()
+	}
+
+	targetAbs := rawPath
+	if !filepath.IsAbs(targetAbs) && base != "" {
+		targetAbs = filepath.Join(base, filepath.FromSlash(rawPath))
+	}
+	if guard != nil {
+		absPath, dispPath, hops, err := guard.ResolvePathFrom(base, rawPath, false)
+		if err != nil {
+			return "", err
+		}
+		if hasDisallowedReconcileHop(hops, base) {
+			return "", errors.New("symlink rejected")
+		}
+		if err := guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, dispPath, hops); err != nil {
+			return "", err
+		}
+		targetAbs = absPath
+	}
+
+	lfi, err := os.Lstat(targetAbs)
+	if err != nil || !lfi.Mode().IsRegular() || lfi.Size() > maxHashBytes {
+		return "", errors.New("not a hashable regular file")
+	}
+	f, err := os.Open(targetAbs)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) || fi.Size() > maxHashBytes {
+		return "", errors.New("file changed during hash")
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxHashBytes+1))
+	if err != nil || n > maxHashBytes {
+		return "", errors.New("hash limit exceeded")
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func hasDisallowedReconcileHop(hops []string, canonBase string) bool {
+	if len(hops) == 0 {
+		return false
+	}
+	cleanBase := filepath.Clean(canonBase)
+	isStrictAncestor := func(ancestor, descendant string) bool {
+		if ancestor == "" || descendant == "" || samePathForHop(ancestor, descendant) {
+			return false
+		}
+		rel, err := filepath.Rel(ancestor, descendant)
+		return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+	}
+	for _, hop := range hops {
+		if cleanBase == "" {
+			return true
+		}
+		cleanHop := filepath.Clean(hop)
+		if isStrictAncestor(cleanHop, cleanBase) {
+			continue
+		}
+		if evalHop, err1 := filepath.EvalSymlinks(cleanHop); err1 == nil {
+			if evalParent, err2 := filepath.EvalSymlinks(filepath.Dir(cleanHop)); err2 == nil &&
+				isStrictAncestor(filepath.Clean(evalHop), cleanBase) &&
+				isStrictAncestor(filepath.Clean(evalParent), cleanBase) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func samePathForHop(a, b string) bool {
+	ca := filepath.ToSlash(filepath.Clean(a))
+	cb := filepath.ToSlash(filepath.Clean(b))
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // InspectSlots delegates directly to host.ModeVM (native mode.Session.InspectBindings).

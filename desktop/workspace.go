@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,10 +19,13 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
@@ -57,6 +61,15 @@ type workspace struct {
 	addProjectOpen              *ui.Signal[bool]
 	addProjectInput             *ui.Signal[string]
 	addProjectErr               *ui.Signal[string]
+	pickingFolder               *ui.Signal[bool]
+	onboardingOpen              *ui.Signal[bool]
+	onboardingBannerDismissed   *ui.Signal[bool]
+	onboardingDismissed         bool
+	onboarding                  *onboardingState
+	autoOfferOnboarding         bool
+	configPathFn                func() string
+	configGetenv                func(string) string
+	probeHTTPClient             *http.Client
 	renameOpen                  *ui.Signal[bool]
 	renameTargetID              string
 	renameInput                 *ui.Signal[string]
@@ -67,6 +80,8 @@ type workspace struct {
 	drawer, inspector           *ui.Signal[bool]
 	errorText                   *ui.Signal[string]
 	picker                      *ui.Signal[bool]
+	closeCtx                    context.Context
+	closeCancel                 context.CancelFunc
 	closed                      atomic.Bool
 	restoringState              bool
 	stateReadOnly               bool
@@ -145,16 +160,22 @@ func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptio
 	}
 
 	canonDir := canonicalProjectDir(dir)
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	a := &workspace{
 		dir: canonDir, path: path, statePath: workspaceStatePath(path),
 		open: open, archiveStore: store,
+		closeCtx: closeCtx, closeCancel: closeCancel,
 		panels: ui.NewSignalFunc([]*panel{}, nil), panel: ui.NewSignal[*panel](nil),
 		projects: ui.NewSignalFunc([]*projectRecord{}, nil), selectedProject: ui.NewSignal(""),
 		sheets: ui.NewSignalFunc([]*sheet{}, nil), current: ui.NewSignal(""),
 		searchQuery: ui.NewSignal(""), searchScope: ui.NewSignal(searchScopeProject), searchRev: ui.NewSignal(0),
 		ownedWindows: make(map[string]bool), removedWindows: make(map[string]bool), removedProjects: make(map[string]bool),
 		addProjectOpen: ui.NewSignal(false), addProjectInput: ui.NewSignal(""), addProjectErr: ui.NewSignal(""),
-		renameOpen: ui.NewSignal(false), renameInput: ui.NewSignal(""), renameErr: ui.NewSignal(""),
+		pickingFolder:             ui.NewSignal(false),
+		onboardingOpen:            ui.NewSignal(false),
+		onboardingBannerDismissed: ui.NewSignal(false),
+		onboarding:                newOnboardingState(),
+		renameOpen:                ui.NewSignal(false), renameInput: ui.NewSignal(""), renameErr: ui.NewSignal(""),
 		left: ui.NewSignal(l.Left), right: ui.NewSignal(l.Right),
 		leftWidth: ui.NewSignal(l.LeftWidth), rightWidth: ui.NewSignal(l.RightWidth),
 		font: ui.NewSignal(l.Font), zoom: ui.NewSignal(l.Zoom),
@@ -455,99 +476,115 @@ type row struct {
 	detached            bool
 	canceled            bool
 	searchCache         rowSearchCache
+	receipts            *receipts.TurnSummary
+	fileDiffs           []filediff.FileDiff
 }
 
 type sheet struct {
-	ws                      *workspace
-	id                      string
-	projectID               string
-	title                   *ui.Signal[string]
-	titleSource             titleSource
-	state                   *ui.Signal[windowState]
-	unread                  *ui.Signal[int]
-	sessionKey              host.SessionKey
-	legacyArchiveKey        host.SessionKey
-	legacyPresets           []string
-	boundary                capabilityBoundary
-	boundaryChanged         *ui.Signal[bool]
-	boundaryDiff            []string
-	identityCorrupt         bool
-	wokeFromArchive         bool
-	wokeArchive             *host.ArchiveRecord
-	wokeHistory             []host.TurnRecord
-	reopenCWDNotice         string
-	probeOnly               bool
-	reopening               bool
-	mgr                     *host.Manager
-	ctrl                    *host.SessionControl
-	sessionLease            *sessionLease
-	legacySessionLease      *sessionLease
-	archiveHook             func(host.ArchiveReason) (bool, error)
-	closeHook               func() error
-	recovery                *ui.Signal[*archiveRecoveryState]
-	totalTurns              int
-	streamUnread            bool
-	archiveSaveFailed       bool
-	lastActiveAt            time.Time
-	archivedAt              time.Time
-	archiveReason           host.ArchiveReason
-	archivedBindings        []host.BindingSummary
-	filteredEnvKeys         []string
-	archivedHistory         []host.TurnRecord
-	win                     *window.Window
-	snapshot                *ui.Signal[*snapshot]
-	historical              *ui.Signal[*row]
-	redact                  func(string) string
-	redactRev               uint64
-	backend                 console.WindowBackend
-	release                 func()
-	model                   *ui.Signal[string]
-	modelRevision           *ui.Signal[int]
-	modelInfo               *ui.Signal[cli.WindowModelInfo]
-	modelState              *ui.Signal[modelAvailability]
-	modelError              *ui.Signal[string]
-	pendingModel            *ui.Signal[string]
-	pendingEffort           *ui.Signal[llm.ReasoningEffort]
-	pendingEffortSet        *ui.Signal[bool]
-	pendingEffortTarget     string
-	ai                      *ui.Signal[bool]
-	alternate               *editor.Buffer
-	otherHistory            []string
-	otherPos                int
-	otherSaved              string
-	project                 string
-	cwd                     *ui.Signal[string]
-	lastEnd                 *agent.TurnEndEvent
-	answerDisplayed         bool
-	comment                 bool
-	waiting                 *ui.Signal[*interaction]
-	forms                   map[string]*formState
-	pendingFollowups        *ui.Signal[[]string]
-	stream                  *row
-	editors                 map[*editor.Buffer]*editor.State
-	live                    *ui.Signal[bool]
-	list                    *ui.ListElement[docItem, string]
-	rows                    *ui.Signal[[]*row]
-	draft                   *editor.Buffer
-	field                   ui.Element
-	history                 []string
-	pos                     int
-	saved                   string
-	run                     *ui.Signal[*execution]
-	number                  int
-	generation              *ui.Signal[int]
-	ended                   *ui.Signal[bool]
-	traceExpanded           map[string]bool
-	traceRev                *ui.Signal[int]
-	focusedFailure          *ui.Signal[string]
-	activeExecs             map[string]*row
-	activeHumanExec         *row
-	cachedRows              []*row
-	cachedTraceRev          int
-	cachedItems             []docItem
-	cachedGroups            map[string]*traceGroup
-	cachedFailures          []failureTarget
-	suppressPromptAutoFocus bool
+	ws                         *workspace
+	id                         string
+	projectID                  string
+	title                      *ui.Signal[string]
+	titleSource                titleSource
+	state                      *ui.Signal[windowState]
+	unread                     *ui.Signal[int]
+	sessionKey                 host.SessionKey
+	legacyArchiveKey           host.SessionKey
+	legacyPresets              []string
+	boundary                   capabilityBoundary
+	boundaryChanged            *ui.Signal[bool]
+	boundaryDiff               []string
+	identityCorrupt            bool
+	wokeFromArchive            bool
+	wokeArchive                *host.ArchiveRecord
+	wokeHistory                []host.TurnRecord
+	wokeReconcile              *host.ReconcileReport
+	reopenCWDNotice            string
+	probeOnly                  bool
+	reopening                  bool
+	mgr                        *host.Manager
+	ctrl                       *host.SessionControl
+	sessionLease               *sessionLease
+	legacySessionLease         *sessionLease
+	archiveHook                func(host.ArchiveReason) (bool, error)
+	closeHook                  func() error
+	recovery                   *ui.Signal[*archiveRecoveryState]
+	totalTurns                 int
+	streamUnread               bool
+	archiveSaveFailed          bool
+	lastActiveAt               time.Time
+	archivedAt                 time.Time
+	archiveReason              host.ArchiveReason
+	archivedBindings           []host.BindingSummary
+	filteredEnvKeys            []string
+	archivedHistory            []host.TurnRecord
+	win                        *window.Window
+	snapshot                   *ui.Signal[*snapshot]
+	historical                 *ui.Signal[*row]
+	redact                     func(string) string
+	redactRev                  uint64
+	backend                    console.WindowBackend
+	release                    func()
+	model                      *ui.Signal[string]
+	modelRevision              *ui.Signal[int]
+	modelInfo                  *ui.Signal[cli.WindowModelInfo]
+	modelState                 *ui.Signal[modelAvailability]
+	modelError                 *ui.Signal[string]
+	pendingModel               *ui.Signal[string]
+	pendingEffort              *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet           *ui.Signal[bool]
+	pendingEffortTarget        string
+	ai                         *ui.Signal[bool]
+	alternate                  *editor.Buffer
+	otherHistory               []string
+	otherPos                   int
+	otherSaved                 string
+	project                    string
+	cwd                        *ui.Signal[string]
+	lastEnd                    *agent.TurnEndEvent
+	answerDisplayed            bool
+	comment                    bool
+	waiting                    *ui.Signal[*interaction]
+	waitingQueue               []*interaction
+	forms                      map[string]*formState
+	pendingFollowups           *ui.Signal[[]string]
+	stream                     *row
+	editors                    map[*editor.Buffer]*editor.State
+	live                       *ui.Signal[bool]
+	list                       *ui.ListElement[docItem, string]
+	rows                       *ui.Signal[[]*row]
+	draft                      *editor.Buffer
+	field                      ui.Element
+	history                    []string
+	pos                        int
+	saved                      string
+	run                        *ui.Signal[*execution]
+	number                     int
+	generation                 *ui.Signal[int]
+	ended                      *ui.Signal[bool]
+	traceExpanded              map[string]bool
+	traceRev                   *ui.Signal[int]
+	focusedFailure             *ui.Signal[string]
+	activeExecs                map[string]*row
+	activeHumanExec            *row
+	activeQuestion             *row
+	activeQuestionToolReceipts bool
+	turnStartCWD               string
+	cachedRows                 []*row
+	cachedTraceRev             int
+	cachedItems                []docItem
+	cachedGroups               map[string]*traceGroup
+	cachedFailures             []failureTarget
+	fileDiffs                  *ui.Signal[[]filediff.FileDiff]
+	diffRev                    *ui.Signal[int]
+	diffTargets                map[string]diffTargetInfo
+	diffSelectedPath           *ui.Signal[string]
+	diffUndoStatus             *ui.Signal[string]
+	diffUndoErr                *ui.Signal[string]
+	diffUndoing                *ui.Signal[bool]
+	projectCtxSummary          *ui.Signal[string]
+	approvalSummary            *ui.Signal[string]
+	suppressPromptAutoFocus    bool
 }
 
 func editorLanguageJS() *editor.Language {
@@ -567,44 +604,53 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		src = titleDefault
 	}
 	return &sheet{
-		id:               id,
-		projectID:        projID,
-		project:          dir,
-		title:            ui.NewSignal(title),
-		titleSource:      src,
-		state:            ui.NewSignal(st),
-		unread:           ui.NewSignal(0),
-		boundary:         boundary,
-		boundaryChanged:  ui.NewSignal(false),
-		recovery:         ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
-		editors:          make(map[*editor.Buffer]*editor.State),
-		live:             ui.NewSignal(st == stateHot),
-		model:            ui.NewSignal(""),
-		modelRevision:    ui.NewSignal(0),
-		modelInfo:        ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
-		modelState:       ui.NewSignal(modelStateMissing),
-		modelError:       ui.NewSignal(""),
-		pendingModel:     ui.NewSignal(""),
-		pendingEffort:    ui.NewSignal(llm.ReasoningEffort("")),
-		pendingEffortSet: ui.NewSignal(false),
-		ai:               ui.NewSignal(false),
-		waiting:          ui.NewSignal[*interaction](nil),
-		forms:            map[string]*formState{},
-		pendingFollowups: ui.NewSignalFunc([]string(nil), slices.Equal),
-		alternate:        editor.NewBuffer(""),
-		cwd:              ui.NewSignal(dir),
-		snapshot:         ui.NewSignal[*snapshot](nil),
-		historical:       ui.NewSignal[*row](nil),
-		rows:             ui.NewSignalFunc([]*row{}, nil),
-		draft:            editor.NewBuffer(""),
-		run:              ui.NewSignal[*execution](nil),
-		generation:       ui.NewSignal(1),
-		ended:            ui.NewSignal(st == stateClosed),
-		lastActiveAt:     time.Now(),
-		traceExpanded:    map[string]bool{},
-		traceRev:         ui.NewSignal(0),
-		focusedFailure:   ui.NewSignal(""),
-		activeExecs:      map[string]*row{},
+		id:                id,
+		projectID:         projID,
+		project:           dir,
+		title:             ui.NewSignal(title),
+		titleSource:       src,
+		state:             ui.NewSignal(st),
+		unread:            ui.NewSignal(0),
+		boundary:          boundary,
+		boundaryChanged:   ui.NewSignal(false),
+		recovery:          ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
+		editors:           make(map[*editor.Buffer]*editor.State),
+		live:              ui.NewSignal(st == stateHot),
+		model:             ui.NewSignal(""),
+		modelRevision:     ui.NewSignal(0),
+		modelInfo:         ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
+		modelState:        ui.NewSignal(modelStateMissing),
+		modelError:        ui.NewSignal(""),
+		pendingModel:      ui.NewSignal(""),
+		pendingEffort:     ui.NewSignal(llm.ReasoningEffort("")),
+		pendingEffortSet:  ui.NewSignal(false),
+		ai:                ui.NewSignal(false),
+		waiting:           ui.NewSignal[*interaction](nil),
+		forms:             map[string]*formState{},
+		pendingFollowups:  ui.NewSignalFunc([]string(nil), slices.Equal),
+		alternate:         editor.NewBuffer(""),
+		cwd:               ui.NewSignal(dir),
+		snapshot:          ui.NewSignal[*snapshot](nil),
+		historical:        ui.NewSignal[*row](nil),
+		rows:              ui.NewSignalFunc([]*row{}, nil),
+		draft:             editor.NewBuffer(""),
+		run:               ui.NewSignal[*execution](nil),
+		generation:        ui.NewSignal(1),
+		ended:             ui.NewSignal(st == stateClosed),
+		lastActiveAt:      time.Now(),
+		traceExpanded:     map[string]bool{},
+		traceRev:          ui.NewSignal(0),
+		focusedFailure:    ui.NewSignal(""),
+		activeExecs:       map[string]*row{},
+		fileDiffs:         ui.NewSignalFunc([]filediff.FileDiff(nil), nil),
+		diffRev:           ui.NewSignal(0),
+		diffTargets:       map[string]diffTargetInfo{},
+		diffSelectedPath:  ui.NewSignal(""),
+		diffUndoStatus:    ui.NewSignal(""),
+		diffUndoErr:       ui.NewSignal(""),
+		diffUndoing:       ui.NewSignal(false),
+		projectCtxSummary: ui.NewSignal(""),
+		approvalSummary:   ui.NewSignal(""),
 	}
 }
 
@@ -983,7 +1029,12 @@ func (a *workspace) close() {
 		return
 	}
 	a.cancelSearchRefresh()
+	if a.closeCancel != nil {
+		a.closeCancel()
+	}
+	a.closeOnboarding()
 	for _, s := range a.sheets.Peek() {
+		s.clearAllInteractions()
 		if s.state.Peek() != stateHot {
 			continue
 		}
@@ -1163,6 +1214,7 @@ func (a *workspace) submit(s *sheet) {
 	s.totalTurns++
 	a.applyAutoTitle(s, text, s.ai.Peek())
 	s.lastActiveAt = time.Now()
+	s.turnStartCWD = s.cwd.Peek()
 	s.streamUnread = false
 	s.lastEnd = nil
 	s.suppressPromptAutoFocus = false
@@ -1178,9 +1230,16 @@ func (a *workspace) submit(s *sheet) {
 		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
 	}
 	if s.ai.Peek() {
-		s.append("question", "user", text)
+		s.number++
+		q := &row{id: s.number, kind: "question", caption: "user", text: text}
+		s.rows.Set(append(s.rows.Peek(), q))
+		a.bumpSearchRevIfActive()
+		s.activeQuestion = q
+		s.activeQuestionToolReceipts = false
 		s.activeHumanExec = nil
 	} else {
+		s.activeQuestion = nil
+		s.activeQuestionToolReceipts = false
 		s.number++
 		r := &row{
 			id:        s.number,
@@ -1365,10 +1424,11 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.live.Set(false)
 	}
 	s.run.Set(nil)
-	s.waiting.Set(nil)
+	s.clearAllInteractions()
 	s.endStream()
 	if !out.Exit {
 		s.refreshStatus()
+		s.syncFileDiffsFromTracker()
 	}
 	rs := s.rows.Peek()
 	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
@@ -1412,6 +1472,8 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		}
 		s.activeHumanExec = nil
 	}
+	s.activeQuestion = nil
+	s.activeQuestionToolReceipts = false
 	if s.traceRev != nil {
 		s.traceRev.Update(func(n int) int { return n + 1 })
 	}
@@ -1515,6 +1577,13 @@ func (s *sheet) refreshStatus() {
 	}
 	if dir := s.win.WorkDir(); dir != "" {
 		s.cwd.Set(dir)
+		s.win.RefreshProjectContext(dir)
+	}
+	if s.projectCtxSummary != nil {
+		s.projectCtxSummary.Set(formatProjectContextSummary(s.win))
+	}
+	if s.approvalSummary != nil && s.approvalSummary.Peek() == "" {
+		s.approvalSummary.Set(formatApprovalSummary(s.boundary, false))
 	}
 	if d := s.win.Doro(); d != nil {
 		model := d.Status().Model
@@ -1649,7 +1718,27 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 	case console.EventAskPrompt:
 		if ev.AskPrompt != nil {
-			r := write("note", "追问", ev.AskPrompt.Question)
+			caption := "追问"
+			if ev.AskPrompt.Secret {
+				caption = "密文追问"
+			}
+			qText := ev.AskPrompt.Question
+			if s.redact != nil {
+				qText = s.redact(qText)
+			}
+			r := write("note", caption, qText)
+			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+				r.parentEventID = s.activeHumanExec.eventID
+			}
+		}
+	case console.EventActionApprovalReply:
+		if ev.ActionApprovalReply != nil && ev.ActionApprovalReply.Decision == approval.DenyOnce {
+			reason := strings.TrimSpace(ev.ActionApprovalReply.Reason)
+			msg := "已拒绝该宿主操作。"
+			if reason != "" {
+				msg = fmt.Sprintf("已拒绝该宿主操作（%s）。", s.safeErrorMessage(reason))
+			}
+			r := write("note", "授权", msg)
 			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
 				r.parentEventID = s.activeHumanExec.eventID
 			}
@@ -1713,8 +1802,27 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if ev.ShowIndex > 0 {
 				owner.turn = int64(ev.ShowIndex)
 			}
+			if ev.Receipts != nil && ev.Receipts.Total > 0 {
+				owner.receipts = ev.Receipts
+				if callID != "" && s.activeQuestion != nil {
+					s.activeQuestionToolReceipts = true
+				}
+			}
+			if len(ev.FileDiffs) > 0 {
+				owner.fileDiffs = slices.Clone(ev.FileDiffs)
+			}
 			if s.traceRev != nil {
 				s.traceRev.Update(func(n int) int { return n + 1 })
+			}
+		} else if callID == "" && ev.FloorDepth == 0 && ev.Actor == "user" && s.activeQuestion != nil && ev.Receipts != nil && ev.Receipts.Total > 0 && !s.activeQuestionToolReceipts {
+			s.activeQuestion.receipts = ev.Receipts
+			if s.traceRev != nil {
+				s.traceRev.Update(func(n int) int { return n + 1 })
+			}
+		}
+		if len(ev.FileDiffs) > 0 {
+			if !s.syncFileDiffsFromTracker() {
+				s.mergeFileDiffs(ev.FileDiffs)
 			}
 		}
 		attachMeta := func(r *row) *row {

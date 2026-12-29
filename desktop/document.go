@@ -132,6 +132,14 @@ func (a *workspace) line(p *sheet, r *row) {
 			}
 		}
 		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
+			ui.DynamicOn(func() receiptCounts {
+				if p.traceRev != nil {
+					p.traceRev.Get()
+				}
+				return summarizeReceiptTurn(r.receipts)
+			}, func(rc receiptCounts) {
+				a.renderReceiptBadges(p, rc)
+			})
 			action("pencil-line", "复制到提示符", "", func() {
 				a.copyRowToDraft(p, r)
 			}).KeepFocus().Unselectable()

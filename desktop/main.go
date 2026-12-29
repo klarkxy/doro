@@ -25,6 +25,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		app.autoOfferOnboarding = true
 		w := mygo.NewWindow(mygo.WindowOptions{
 			Title: "doro", Width: 1160, Height: 780, MinWidth: 480, MinHeight: 360, StateKey: "doro-desktop",
 			Content: ui.View(app.view),

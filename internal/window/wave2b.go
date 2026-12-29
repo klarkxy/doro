@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -819,14 +820,22 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 	// paths preserve original leading/trailing whitespace verbatim.
 	if len(args) >= 1 {
 		if args[0] == nil {
-			return nil, fmt.Errorf("%w: session.undo(path?) expects a non-empty string path (omit argument to undo all)", mode.ErrInvalidArgument)
+			return nil, fmt.Errorf("%w: session.undo(path?, expectedID?) expects a non-empty string path (omit argument to undo all)", mode.ErrInvalidArgument)
 		}
 		rawPath, ok := args[0].(string)
 		if !ok {
-			return nil, fmt.Errorf("%w: session.undo(path?) expects a string path", mode.ErrInvalidArgument)
+			return nil, fmt.Errorf("%w: session.undo(path?, expectedID?) expects a string path", mode.ErrInvalidArgument)
 		}
 		if strings.TrimSpace(rawPath) == "" {
-			return nil, fmt.Errorf("%w: session.undo(path?) path must not be empty", mode.ErrInvalidArgument)
+			return nil, fmt.Errorf("%w: session.undo(path?, expectedID?) path must not be empty", mode.ErrInvalidArgument)
+		}
+		var expectedID string
+		if len(args) >= 2 && args[1] != nil {
+			idStr, ok := args[1].(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: session.undo(path?, expectedID?) expectedID must be a string", mode.ErrInvalidArgument)
+			}
+			expectedID = strings.TrimSpace(idStr)
 		}
 
 		// Ensure standalone windows without BindWindow still resolve relative to live WindowState CWD.
@@ -836,6 +845,33 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 					ctx = pathguard.WithCWD(ctx, dir)
 				}
 			}
+		}
+
+		// Reject symlink swaps at the requested path BEFORE ResolvePathWithHopsCtx
+		// follows the link onto another tracked file (e.g. a.txt -> b.txt).
+		checkRawSymlink := func() error {
+			cand := rawPath
+			if !filepath.IsAbs(cand) {
+				if cwd := pathguard.CWDFromContext(ctx); cwd != "" {
+					cand = filepath.Join(cwd, cand)
+				}
+			}
+			if !filepath.IsAbs(cand) {
+				return nil
+			}
+			if fi, lerr := os.Lstat(cand); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				_, directTracked := tracker.GetDiff(cand)
+				if expectedID != "" || directTracked {
+					return fmt.Errorf("%w: %s was replaced by a symbolic link", filediff.ErrUndoConflict, w.redactTarget(ctx, rawPath))
+				}
+			}
+			return nil
+		}
+		if err := checkRawSymlink(); err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, w.redactTarget(ctx, rawPath)); rh != nil {
+				rh.MarkFailed("undo_error", err.Error(), nil)
+			}
+			return nil, err
 		}
 
 		absPath := rawPath
@@ -856,8 +892,30 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		}
 
 		trackedDiff, hasTracked := tracker.GetDiff(absPath)
-		actKind, rcptKind, pathOp, detail := classifyUndoAction(trackedDiff, hasTracked)
 		safeDisplay := w.redactTarget(ctx, displayPath)
+		if expectedID != "" {
+			if !hasTracked {
+				var err error
+				if tracker.HasID(expectedID) {
+					err = fmt.Errorf("%w: %s was redirected away from tracked record", filediff.ErrUndoConflict, safeDisplay)
+				} else {
+					err = fmt.Errorf("%w: %s", filediff.ErrUndoNotTracked, safeDisplay)
+				}
+				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, safeDisplay); rh != nil {
+					rh.MarkFailed("undo_error", err.Error(), nil)
+				}
+				return nil, err
+			}
+			if trackedDiff.ID != expectedID {
+				err := fmt.Errorf("%w: %s resolved to a different tracked file", filediff.ErrUndoConflict, safeDisplay)
+				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, safeDisplay); rh != nil {
+					rh.MarkFailed("undo_error", err.Error(), nil)
+				}
+				return nil, err
+			}
+		}
+
+		actKind, rcptKind, pathOp, detail := classifyUndoAction(trackedDiff, hasTracked)
 
 		if guard != nil {
 			if err := guard.CheckOperationWithHops(pathOp, rawPath, absPath, displayPath, resolvedHops); err != nil {
@@ -881,8 +939,13 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			}
 		}
 
+		if err := checkRawSymlink(); err != nil {
+			rh.MarkFailed("undo_error", err.Error(), nil)
+			return nil, err
+		}
+
 		rh.MarkStarted(nil)
-		res, err := tracker.Undo(ctx, absPath)
+		res, err := tracker.UndoExpected(ctx, absPath, expectedID)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				rh.MarkFailed("undo_error", err.Error(), nil)

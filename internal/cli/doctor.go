@@ -11,11 +11,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -77,6 +80,23 @@ func (a *App) runDoctor(args []string) int {
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
 	fs.BoolVar(&common.ConfineWorkDir, "confine-workdir", false, "check confined workspace boundary as for doro mcp --confine-workdir")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
+	fs.Func("approval", "inspect dispatch-time approval mode: yolo | mutating | all | readonly", func(raw string) error {
+		parsed, err := approval.ParseMode(raw)
+		if err != nil {
+			return approval.ErrInvalidMode
+		}
+		common.ApprovalMode = parsed
+		common.ApprovalModeSet = true
+		return nil
+	})
+	fs.Func("secret-env", "validate additional secret env var name without echoing it (repeatable)", func(raw string) error {
+		name := strings.TrimSpace(raw)
+		if name == "" || strings.ContainsRune(name, '=') || strings.ContainsRune(name, '\x00') {
+			return errors.New("invalid secret env var name")
+		}
+		common.ExtraSecretEnvVars = appendUniqueStrings(common.ExtraSecretEnvVars, name)
+		return nil
+	})
 	fs.IntVar(&common.MaxSummaryBytes, "max-summary-bytes", common.MaxSummaryBytes,
 		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", catalog.MinSummaryBytes, catalog.MaxSummaryBytes))
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
@@ -167,8 +187,8 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
 			switch {
-			case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed), errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
-				r.fail("mcp config", "Do not pass workspace .doro.json with host_caps, trust_mode, external services, workdir confinement, or local modules to --mcp-config.")
+			case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceApprovalNotAllowed), errors.Is(err, ErrWorkspaceSecretEnvNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed), errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
+				r.fail("mcp config", "Do not pass workspace .doro.json with host_caps, trust_mode, approval, extra_secret_env_vars, external services, workdir confinement, or local modules to --mcp-config.")
 			case errors.Is(err, ErrLegacyPresetsConfig):
 				r.fail("mcp config", `Field "presets" was removed. Replace "presets" with "host_caps" in the MCP config file (e.g. "host_caps": ["fs", "exec"] or ["fs:read"]).`)
 			default:
@@ -192,6 +212,7 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		r.skip("storage", "Resolve workspace settings to select the session namespace.")
 		r.skip("capabilities", "Resolve workspace settings before inspecting module visibility.")
 		r.skip("summary", "Resolve workspace settings first.")
+		r.skip("project context", "Resolve workspace settings first.")
 	} else {
 		common.finalizeHostCaps(ModeMCP)
 		dirs := common.EffectiveWorkDirs(a.workDir())
@@ -212,12 +233,14 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 			r.storage(pool, archiveDir, scope)
 		}
 		r.capabilities(a.readDoctorCapabilities(protectedCommon))
+		a.doctorProjectContext(r, protectedCommon)
 	}
 	if CheckTrustMode(ModeMCP, common.TrustMode, hostcap.None()) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
 	} else {
 		r.pass("trust", "Enabled. In-process MCP execution requires a trusted caller.")
 	}
+	r.approvalPolicy(common.ApprovalMode)
 }
 
 // Use the same side-effect-free checks as runMCP. EffectiveConfig and
@@ -267,6 +290,61 @@ func (r *doctorReport) workdirs(check string, dirs []string) bool {
 	}
 	r.pass(check, fmt.Sprintf("%d accessible.", len(dirs)))
 	return true
+}
+
+func (r *doctorReport) approvalPolicy(mode approval.Mode) {
+	if mode == "" {
+		mode = approval.ModeYOLO
+	}
+	switch mode {
+	case approval.ModeYOLO:
+		r.pass("approval", "Policy=yolo (dispatch-time confirmation disabled).")
+	case approval.ModeMutating:
+		r.pass("approval", "Policy=mutating (doro mcp has no interactive channel; mutating, exec, out-of-workspace, and downstream MCP actions return approval_required with 0 side effects).")
+	case approval.ModeAll:
+		r.pass("approval", "Policy=all (doro mcp has no interactive channel; all host actions return approval_required with 0 side effects).")
+	case approval.ModeReadOnly:
+		r.pass("approval", "Policy=readonly (in-workspace reads allowed; mutating, exec, and downstream MCP actions denied with 0 side effects).")
+	default:
+		r.fail("approval", "Check --approval or MCP config approval value (valid: yolo, mutating, all, readonly).")
+	}
+}
+
+func (a *App) doctorProjectContext(r *doctorReport, common CommonFlags) {
+	dirs := common.EffectiveWorkDirs(a.workDir())
+	if len(dirs) == 0 {
+		r.skip("project context", "No workspace directory configured.")
+		return
+	}
+	pg, err := pathguard.NewPathGuard(dirs, common.ConfineWorkDir, common.Guardrails)
+	if err != nil {
+		r.skip("project context", "Fix workspace guardrails to inspect static project hints.")
+		return
+	}
+	pc := projectctx.Resolve(projectctx.ResolveOptions{
+		ActiveDir:         dirs[0],
+		WorkDirs:          dirs,
+		ConfineWorkDir:    common.ConfineWorkDir,
+		Guard:             pg,
+		DisableUserGlobal: true,
+	})
+	if pc == nil {
+		r.skip("project context", "No project metadata discovered.")
+		return
+	}
+	langs := "none"
+	if len(pc.Tooling.Languages) > 0 {
+		langs = strings.Join(pc.Tooling.Languages, ",")
+	}
+	r.pass("project context", fmt.Sprintf(
+		"git=%t, languages=%s, instructions=%d, omitted=%d, diagnostics=%d, test_hints=%d (static discovery; no scripts executed).",
+		pc.IsGitRepo,
+		langs,
+		len(pc.Instructions),
+		len(pc.Omitted),
+		len(pc.Diagnostics),
+		len(pc.Tooling.TestHints),
+	))
 }
 
 func formatDoctorArchiveScope(scope host.ArchiveScope) string {

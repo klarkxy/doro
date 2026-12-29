@@ -9,8 +9,11 @@ import (
 
 	ccagent "github.com/ELY-Open-Source/CrychicUI/agent"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
+	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/klarkxy/doro/internal/receipts"
 )
 
 const (
@@ -33,6 +36,86 @@ const (
 	docItemTraceStep
 )
 
+type receiptCounts struct {
+	edits           int
+	cmds            int
+	denied          int
+	hasUnknownWrite bool
+}
+
+func summarizeReceiptTurn(sum *receipts.TurnSummary) receiptCounts {
+	var out receiptCounts
+	if sum == nil {
+		return out
+	}
+	out.denied = sum.Denied
+	out.hasUnknownWrite = sum.HasUnknownWrite
+	for _, it := range sum.Items {
+		if it.Status != receipts.StatusCompleted {
+			continue
+		}
+		switch it.Kind {
+		case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove:
+			if it.Mutating && it.Diff != nil {
+				out.edits++
+			}
+		case receipts.KindSessionSave:
+			if it.Mutating {
+				out.edits++
+			}
+		case receipts.KindExecRun, receipts.KindExecStart, receipts.KindExecStop, receipts.KindExecRestart, receipts.KindMCPCall:
+			out.cmds++
+		}
+	}
+	return out
+}
+
+func (c receiptCounts) add(other receiptCounts) receiptCounts {
+	return receiptCounts{
+		edits:           c.edits + other.edits,
+		cmds:            c.cmds + other.cmds,
+		denied:          c.denied + other.denied,
+		hasUnknownWrite: c.hasUnknownWrite || other.hasUnknownWrite,
+	}
+}
+
+func (c receiptCounts) empty() bool {
+	return c.edits == 0 && c.cmds == 0 && c.denied == 0 && !c.hasUnknownWrite
+}
+
+func (a *workspace) renderReceiptBadges(p *sheet, c receiptCounts) {
+	if c.empty() {
+		return
+	}
+	ui.Row().Unselectable().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+		var parts []string
+		if c.edits > 0 {
+			parts = append(parts, fmt.Sprintf("%d 修改", c.edits))
+		}
+		if c.cmds > 0 {
+			parts = append(parts, fmt.Sprintf("%d 命令", c.cmds))
+		}
+		if len(parts) > 0 {
+			label := strings.Join(parts, " · ")
+			if c.edits > 0 {
+				ui.ButtonBase().KeepFocus().Label("查看变更 "+label).Tooltip("打开本次变更与撤销面板").OnClick(func() {
+					a.openDiffPanel(p, "")
+				}).Style(s.Padding(2, 6), s.Radius(999), s.Background(ink.Alpha(0.12)), s.Hover(s.Background(ink.Alpha(0.20)))).Children(func() {
+					ui.Text(label).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(ink), s.NoWrap(true))
+				})
+			} else {
+				kit.Chip(label, ink)
+			}
+		}
+		if c.denied > 0 {
+			kit.Chip(fmt.Sprintf("%d 拒绝", c.denied), s.Palette.Warning)
+		}
+		if c.hasUnknownWrite {
+			kit.Chip("含未知写入", s.Palette.Danger)
+		}
+	})
+}
+
 type traceStep struct {
 	eventID       string
 	callID        string
@@ -47,6 +130,7 @@ type traceStep struct {
 	lastResultRow *row
 	hasError      bool
 	hasCard       bool
+	receiptCounts receiptCounts
 }
 
 type traceGroup struct {
@@ -60,6 +144,7 @@ type traceGroup struct {
 	executors     string
 	status        string
 	defaultOpen   bool
+	receiptCounts receiptCounts
 }
 
 type docItem struct {
@@ -175,15 +260,16 @@ func buildStepFromStart(r *row) *traceStep {
 		status = traceStatusDone
 	}
 	return &traceStep{
-		eventID:   rowEventID(r),
-		callID:    r.callID,
-		actor:     actor,
-		code:      r.text,
-		status:    status,
-		duration:  r.duration,
-		turnLabel: r.turnLabel,
-		showIndex: r.turn,
-		startRow:  r,
+		eventID:       rowEventID(r),
+		callID:        r.callID,
+		actor:         actor,
+		code:          r.text,
+		status:        status,
+		duration:      r.duration,
+		turnLabel:     r.turnLabel,
+		showIndex:     r.turn,
+		startRow:      r,
+		receiptCounts: summarizeReceiptTurn(r.receipts),
 	}
 }
 
@@ -245,6 +331,7 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 			anyCard = true
 		}
 		g.totalDuration += st.duration
+		g.receiptCounts = g.receiptCounts.add(st.receiptCounts)
 		if st.turnLabel != "" {
 			g.resultLabels = append(g.resultLabels, st.turnLabel)
 		}
@@ -694,6 +781,14 @@ func (a *workspace) traceSummaryRow(p *sheet, groupID string) {
 						return strings.Join(refs, ", ")
 					}).Style(s.Font(mono), s.FontSize(12), s.TextColor(pink), s.NoWrap(true))
 				})
+				ui.DynamicOn(func() receiptCounts {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					return currentGroup().receiptCounts
+				}, func(rc receiptCounts) {
+					a.renderReceiptBadges(p, rc)
+				})
 				ui.Show(func() bool { return len(currentGroup().failedIndices) > 0 }, func() {
 					action("alert-circle", "定位失败步骤", "定位失败步骤", func() {
 						a.jumpToFailedStep(p, groupID)
@@ -853,6 +948,15 @@ func (a *workspace) traceStepRow(p *sheet, groupID, eventID string) {
 						st, _ := currentStep()
 						return st.turnLabel
 					}).Style(s.Font(mono), s.FontSize(12), s.TextColor(pink), s.NoWrap(true))
+				})
+				ui.DynamicOn(func() receiptCounts {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					st, _ := currentStep()
+					return st.receiptCounts
+				}, func(rc receiptCounts) {
+					a.renderReceiptBadges(p, rc)
 				})
 				action("pencil-line", "复制到提示符", "", func() {
 					st, _ := currentStep()

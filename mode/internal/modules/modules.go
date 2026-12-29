@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -406,6 +407,34 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 	}
 	r.mu.Unlock()
 	return nil
+}
+
+// MatchRegisteredSources reports whether every virtual path in want is currently
+// registered in memory on r with exact matching bytes (never invoking any
+// external SourceLoader) and none of excludedNatives is registered as a native
+// module — evaluated atomically under a single read lock.
+func (r *StaticRegistry) MatchRegisteredSources(want map[string][]byte, excludedNatives ...string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, name := range excludedNatives {
+		if _, shadowed := r.native[name]; shadowed {
+			return false
+		}
+	}
+	for vp, expected := range want {
+		cleaned, err := cleanRegisteredVirtualPath(vp)
+		if err != nil {
+			return false
+		}
+		src := r.sources[cleaned]
+		if src == nil || !bytes.Equal(src.data, expected) {
+			return false
+		}
+	}
+	return true
 }
 
 // LookupNative returns a shallow copy of the registered native module's exports.

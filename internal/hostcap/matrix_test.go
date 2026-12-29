@@ -3,10 +3,12 @@ package hostcap
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klarkxy/doro/mode"
@@ -499,6 +501,24 @@ func (w *loadSourceOverrideEmbed) LoadSource(vp string) ([]byte, error) {
 	return w.StaticRegistry.LoadSource(vp)
 }
 
+type selfCyclicNonComparableOverlay struct {
+	mode.ModuleRegistry
+	tags []string
+}
+
+func (o selfCyclicNonComparableOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o
+}
+
+type selfCyclicNaNOverlay struct {
+	mode.ModuleRegistry
+	score float64
+}
+
+func (o selfCyclicNaNOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o
+}
+
 func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	res, err := Build(t.Context(), FullLocal(), ApplyOptions{
 		WorkDir:   t.TempDir(),
@@ -540,12 +560,20 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 		t.Fatalf("LoadSource-overriding embedded wrapper should still bootstrap native exec/fs: %s", gotOverride)
 	}
 
-	// 4. Cyclic pointer overlay must terminate safely without infinite loop.
+	// 4. Cyclic pointer, non-comparable, and NaN-containing overlays must terminate safely.
 	cycA := &ptrSourceOverlay{}
 	cycB := &ptrSourceOverlay{base: cycA}
 	cycA.base = cycB
-	if got := unwrapStaticRegistry(cycA); got != nil {
-		t.Fatalf("cyclic overlay unexpectedly returned %v", got)
+	if sr, _ := unwrapBuiltinHost(cycA); sr != nil {
+		t.Fatalf("cyclic pointer overlay unexpectedly returned %v", sr)
+	}
+	selfNC := selfCyclicNonComparableOverlay{ModuleRegistry: res.Registry, tags: []string{"loop"}}
+	if got := strings.Join(BootstrapScriptsForRegistry(selfNC), "\n"); strings.Contains(got, `require("$")`) || strings.Contains(got, `require("process")`) {
+		t.Fatalf("self-cyclic non-comparable overlay unexpectedly bootstrapped $ or process: %s", got)
+	}
+	selfNaN := selfCyclicNaNOverlay{ModuleRegistry: res.Registry, score: math.NaN()}
+	if got := strings.Join(BootstrapScriptsForRegistry(selfNaN), "\n"); strings.Contains(got, `require("$")`) || strings.Contains(got, `require("process")`) {
+		t.Fatalf("self-cyclic NaN overlay unexpectedly bootstrapped $ or process: %s", got)
 	}
 
 	// 5. Embedder adding custom exec + custom in-memory $ package onto a ReadOnly()
@@ -600,6 +628,62 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	if got := strings.Join(BootstrapScriptsForRegistry(resMut.Registry), "\n"); strings.Contains(got, `require("$")`) {
 		t.Fatalf("overwritten builtin $ unexpectedly bootstrapped: %s", got)
 	}
+
+	// 8. Concurrent atomic RegisterPackage swaps where neither version is a valid builtin $
+	//    must NEVER produce a torn read that bootstraps $.
+	resConc, err := Build(t.Context(), FullLocal(), ApplyOptions{WorkDir: t.TempDir(), TrustMode: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resConc.Close()
+	origPkgJSON, err := resConc.Static.LoadSource("/node_modules/$/package.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origIndexJS, err := resConc.Static.LoadSource("/node_modules/$/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resConc.Static.RegisterPackage("$", map[string]string{
+		"package.json": string(origPkgJSON),
+		"index.js":     `throw new Error("custom v1")`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stopSwap := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopSwap:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				_ = resConc.Static.RegisterPackage("$", map[string]string{
+					"package.json": `{"exports":{".":"./custom.js"}}`,
+					"index.js":     string(origIndexJS),
+					"custom.js":    `globalThis.eager = true; module.exports = 42`,
+				})
+			} else {
+				_ = resConc.Static.RegisterPackage("$", map[string]string{
+					"package.json": string(origPkgJSON),
+					"index.js":     `throw new Error("custom v1")`,
+				})
+			}
+		}
+	}()
+	for range 500 {
+		if got := strings.Join(BootstrapScriptsForRegistry(resConc.Registry), "\n"); strings.Contains(got, `require("$")`) {
+			close(stopSwap)
+			wg.Wait()
+			t.Fatalf("torn read during concurrent RegisterPackage swap bootstrapped $: %s", got)
+		}
+	}
+	close(stopSwap)
+	wg.Wait()
 }
 
 func checkJS(t *testing.T, sess *mode.Session, code string, want any) {

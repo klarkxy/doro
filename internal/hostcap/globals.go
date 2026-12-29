@@ -35,12 +35,18 @@ func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 	_, hasFS := reg.LookupNative("fs")
 	_, hasWorkspace := reg.LookupNative("workspace")
 	_, hasExec := reg.LookupNative("exec")
-	sr := unwrapStaticRegistry(reg)
-	rec, _ := lookupBuiltinPackages(sr)
-	hasDollar := hasExec && rec.hasDollar && hasBuiltinPackage(reg, sr, "$", rec.dollarPkgJSON, rec.dollarSource)
 	procMod, hasInternalProc := reg.LookupNative(internalProcessModuleName)
-	hasProcess := hasInternalProc && rec.hasProcess && hasBuiltinPackage(reg, sr, "process", rec.procPkgJSON, rec.procSource)
-	hasLiveConsole := rec.hasLiveConsole && hasInternalProc && procMod != nil && procMod.Exports["emitLog"] != nil
+	var (
+		hasDollar      bool
+		hasProcess     bool
+		hasLiveConsole bool
+	)
+	if hasExec || hasInternalProc {
+		sr, rec := unwrapBuiltinHost(reg)
+		hasDollar = hasExec && rec.hasDollar && hasBuiltinPackage(reg, sr, "$", rec.dollarPkgJSON, rec.dollarSource)
+		hasProcess = hasInternalProc && rec.hasProcess && hasBuiltinPackage(reg, sr, "process", rec.procPkgJSON, rec.procSource)
+		hasLiveConsole = rec.hasLiveConsole && hasInternalProc && procMod != nil && procMod.Exports["emitLog"] != nil
+	}
 	script := generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess, hasLiveConsole)
 	if script == "" {
 		return nil
@@ -48,38 +54,48 @@ func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 	return []string{script}
 }
 
-// unwrapStaticRegistry follows explicit UnwrapModuleSources() delegation to an
-// exact *mode.StaticRegistry without trusting wrappers that embed *StaticRegistry
-// and override LoadSource, and without panicking on non-comparable wrapper values
-// (including structs with interface fields holding non-comparable values).
-func unwrapStaticRegistry(reg mode.ModuleRegistry) *mode.StaticRegistry {
+const maxUnwrapOverlayDepth = 4096
+
+// unwrapBuiltinHost follows explicit UnwrapModuleSources() delegation to the
+// hostcap.Build-created *processOverlayRegistry and its underlying
+// *mode.StaticRegistry. It rejects wrappers that embed *StaticRegistry or
+// *processOverlayRegistry to override LoadSource, avoids panicking on
+// non-comparable values, and bounds non-comparable / NaN-containing cycles.
+func unwrapBuiltinHost(reg mode.ModuleRegistry) (*mode.StaticRegistry, builtinPackageRecord) {
 	var seen map[any]struct{}
-	for cur := reg; cur != nil; {
+	var owner *processOverlayRegistry
+	for cur, steps := reg, 0; cur != nil && steps < maxUnwrapOverlayDepth; steps++ {
 		if sr, ok := cur.(*mode.StaticRegistry); ok {
-			return sr
+			if owner != nil && owner.base == sr {
+				return sr, owner.builtin
+			}
+			return nil, builtinPackageRecord{}
+		}
+		if prov, ok := cur.(*processOverlayRegistry); ok && prov != nil {
+			owner = prov
 		}
 		overlay, ok := cur.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
 		if !ok {
-			return nil
+			return nil, builtinPackageRecord{}
 		}
-		if reflect.ValueOf(cur).Comparable() {
+		if reflect.ValueOf(cur).Comparable() && cur == cur {
 			if seen == nil {
 				seen = make(map[any]struct{})
 			}
 			if _, dup := seen[cur]; dup {
-				return nil
+				return nil, builtinPackageRecord{}
 			}
 			seen[cur] = struct{}{}
 		}
 		cur = overlay.UnwrapModuleSources()
 	}
-	return nil
+	return nil, builtinPackageRecord{}
 }
 
-// hasBuiltinPackage verifies that pkgName on sr still holds the exact manifest
-// and entry source registered by hostcap.Build (reading strictly in-memory
-// sources because StaticRegistry never deletes registered keys) and is not
-// shadowed by a native module of the same name.
+// hasBuiltinPackage verifies atomically under StaticRegistry's read lock that
+// pkgName on sr still holds the exact manifest and entry source registered by
+// hostcap.Build (never invoking external SourceLoaders) and is not shadowed by
+// a native module on either reg or sr.
 func hasBuiltinPackage(reg mode.ModuleRegistry, sr *mode.StaticRegistry, pkgName, wantPkgJSON, wantSource string) bool {
 	if sr == nil || wantPkgJSON == "" || wantSource == "" {
 		return false
@@ -87,12 +103,11 @@ func hasBuiltinPackage(reg mode.ModuleRegistry, sr *mode.StaticRegistry, pkgName
 	if _, shadowed := reg.LookupNative(pkgName); shadowed {
 		return false
 	}
-	pkgJSON, err := sr.LoadSource("/node_modules/" + pkgName + "/package.json")
-	if err != nil || string(pkgJSON) != wantPkgJSON {
-		return false
+	want := map[string][]byte{
+		"/node_modules/" + pkgName + "/package.json": []byte(wantPkgJSON),
+		"/node_modules/" + pkgName + "/index.js":     []byte(wantSource),
 	}
-	src, err := sr.LoadSource("/node_modules/" + pkgName + "/index.js")
-	if err != nil || string(src) != wantSource {
+	if !sr.MatchRegisteredSources(want, pkgName) {
 		return false
 	}
 	if _, shadowed := reg.LookupNative(pkgName); shadowed {

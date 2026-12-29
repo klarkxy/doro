@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"weak"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
@@ -28,37 +26,6 @@ type builtinPackageRecord struct {
 	procPkgJSON    string
 	procSource     string
 	hasLiveConsole bool
-}
-
-var (
-	builtinPkgMu sync.RWMutex
-	builtinPkgs  = make(map[weak.Pointer[mode.StaticRegistry]]builtinPackageRecord)
-)
-
-func recordBuiltinPackages(static *mode.StaticRegistry, rec builtinPackageRecord) {
-	if static == nil || (!rec.hasDollar && !rec.hasProcess) {
-		return
-	}
-	wp := weak.Make(static)
-	builtinPkgMu.Lock()
-	builtinPkgs[wp] = rec
-	builtinPkgMu.Unlock()
-	runtime.AddCleanup(static, func(key weak.Pointer[mode.StaticRegistry]) {
-		builtinPkgMu.Lock()
-		delete(builtinPkgs, key)
-		builtinPkgMu.Unlock()
-	}, wp)
-}
-
-func lookupBuiltinPackages(static *mode.StaticRegistry) (builtinPackageRecord, bool) {
-	if static == nil {
-		return builtinPackageRecord{}, false
-	}
-	wp := weak.Make(static)
-	builtinPkgMu.RLock()
-	rec, ok := builtinPkgs[wp]
-	builtinPkgMu.RUnlock()
-	return rec, ok
 }
 
 // IsReservedInternalModule reports whether name is a reserved internal hostcap
@@ -435,9 +402,9 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			res.Registry = &processOverlayRegistry{
 				base:    static,
 				exports: ws.processHostExports(caps.Env, opts.RunMode, liveConsole),
+				builtin: builtinRec,
 			}
 		}
-		recordBuiltinPackages(static, builtinRec)
 	}
 
 	res.cleanups = cleanups
@@ -555,6 +522,7 @@ func appendUnavailableCaps(existing, extra []mode.UnavailableCapability) []mode.
 type processOverlayRegistry struct {
 	base    *mode.StaticRegistry
 	exports map[string]any
+	builtin builtinPackageRecord
 }
 
 func (o *processOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {

@@ -1,8 +1,20 @@
 # `doro` Harness Integration Templates
 
-`doro mcp` works with any MCP-compatible Agent Harness. Use the portable **Agent Plugins 1.1.0** bundle ([`doro-plugin/`](./doro-plugin/README.md)), inline CLI flags, or a minimal JSON config file (`doro mcp --config doro.json`, see [`doro.mcp.example.json`](./doro.mcp.example.json)).
+`doro mcp` works with any MCP-compatible Agent Harness. Use the portable **Agent Plugins 1.1.0** bundle ([`doro-plugin/`](./doro-plugin/README.md)), inline CLI flags, or a minimal JSON config file (`doro mcp --config doro.json`: dev [`doro.mcp.example.json`](./doro.mcp.example.json) or read-only [`doro.mcp.readonly.example.json`](./doro.mcp.readonly.example.json)).
 
-For standalone MCP setups (without a plugin loader), install the universal doro mode Skill [`doro-mode/SKILL.md`](./doro-mode/SKILL.md) alongside the MCP server so the model knows how to discover mounted capabilities (`help()`, `require.available()`), avoid common evaluation pitfalls, use `session: "new"` in parallel swarms, and handle two-beat `session_archived` wake-ups.
+For standalone MCP setups (without a plugin loader), install the universal doro mode Skill [`doro-mode/SKILL.md`](./doro-mode/SKILL.md) alongside the MCP server so the model knows how to discover mounted capabilities (`help()`, `require.available()`), use `fs.diff()` and background process controls (`exec.start`/`waitReady`/`logs`/`stop`), read structured `receipts` / `diff_summary`, use `session: "new"` in parallel swarms, and handle two-beat `session_archived` wake-ups with disk reconciliation.
+
+## Capability Profiles (Read-Only vs Dev)
+
+`doro mcp` mounts **zero host capabilities by default** (`host_caps: []`). Choose one explicit profile per host registration:
+
+| Profile | Launch Args / Config | Mounted Capabilities | Intended Use |
+| --- | --- | --- | --- |
+| **Read-only inspection** | `doro mcp --cap fs:read --workdir . --confine-workdir --approval readonly` (or [`doro.mcp.readonly.example.json`](./doro.mcp.readonly.example.json)) | Read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`, `diff`) + `workspace` (`cd`, `pwd`) | Safe log/codebase analysis, auditing, zero writes/subprocesses |
+| **Dev workflow** | `doro mcp --cap fs,exec --workdir .` (or [`doro.mcp.example.json`](./doro.mcp.example.json)) | Full `fs` (+ `write`, `edit`, `remove`), `workspace`, `exec` (`run` + `start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`), `$`, `process` (`exec` implies `env`) | Full coding, builds, tests, local dev servers, diff inspection |
+| **Unattended approval guard** | Add `--approval mutating` or `--approval all` | Same modules, but prompted host/MCP actions fail closed with `status: "approval_required"` (`ErrNoChannel`) and `0` side effects | Strict guard when `doro mcp` has no interactive human approval channel |
+
+Run `doro doctor --mcp-config <path>` (or `doro mcp --config <path> --show-config`) before reloading your host: both verify `host_caps`, `approval`, `archive_scope`, and read-only `project_context` hints offline without spawning unauthorized commands.
 
 ---
 
@@ -60,15 +72,25 @@ Add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 ## 3. Codex CLI
 
 Install the [Skill](./doro-mode/SKILL.md) once, for example at `$CODEX_HOME/skills/doro-mode/SKILL.md`.
-Check `codex mcp list --json` for duplicate registrations. A connected server can still have `run_code` filtered by `disabled_tools`.
+Check `codex mcp list --json` for duplicate registrations (never keep an alias copy alongside `doro`). A connected server can still have `run_code` filtered by `disabled_tools`.
 
-Add to `~/.codex/config.toml`:
+Add to `~/.codex/config.toml` (dev profile):
 
 ```toml
 [mcp_servers.doro]
 command = "doro"
 args = ["mcp", "--cap", "fs,exec"]
 ```
+
+Or read-only inspection profile:
+
+```toml
+[mcp_servers.doro]
+command = "doro"
+args = ["mcp", "--cap", "fs:read", "--confine-workdir", "--approval", "readonly"]
+```
+
+To disable temporarily without deleting settings, set `enabled = false` under `[mcp_servers.doro]` (or remove duplicates with `codex mcp remove <alias>`). See [HOSTS.md](./HOSTS.md) and [MIGRATION.md](./MIGRATION.md) for upgrade and rollback checklists.
 
 ## 4. Antigravity
 
@@ -117,15 +139,18 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 
 ## Common CLI Flags (`doro mcp`)
 
-- `--config <path>`: load `host_caps`, `workdirs`, `confine_workdir`, `guardrails`, `modules_dir`, `mcp_servers`, hot VM pool, archive, and egress budget settings from JSON (explicit CLI flags override config values).
-- `--cap fs:read` mounts read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`) and `workspace` (`cd`, `pwd`) along with global shortcuts `fs`, `glob`, `cd`, `pwd`. Use `help(require("fs").grep)` to check search options.
-- `--cap fs,exec` mounts full `fs` (including `write`, `edit`, `remove`), `workspace`, `exec`, `$`, and `process` (`exec` automatically implies `env`). Other canonical combinations (`none`, `env`, `exec`, `fs:read,env`, `fs:read,exec`, `fs`, `fs,env`) are supported via repeatable or comma-separated `--cap` flags. No host capability is mounted by default. (`PathGuard` is not an OS sandbox; whenever `exec` is enabled — including `fs:read,exec` — the window is not read-only.)
+- `--config <path>`: load `host_caps`, `workdirs`, `confine_workdir`, `approval`, `extra_secret_env_vars`, `guardrails`, `modules_dir`, `mcp_servers`, hot VM pool, archive, and egress budget settings from JSON (strict schema: unknown fields, duplicate `mcp_servers`, legacy `presets`, and workspace `.doro.json` escalation are rejected with field-level secret-redacted errors; explicit CLI flags override config values).
+- `--cap fs:read` mounts read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`, `diff`) and `workspace` (`cd`, `pwd`) along with global shortcuts `fs`, `glob`, `cd`, `pwd`. Use `help(require("fs").grep)` to check search options.
+- `--cap fs,exec` mounts full `fs` (including `write`, `edit`, `remove`, `diff`), `workspace`, `exec` (`exec.run` and background process lifecycle `exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list` — all reaped on `session.close()`, `session.reset()`, archive eviction, and server shutdown), `$`, and `process` (`exec` automatically implies `env`). Other canonical combinations (`none`, `env`, `exec`, `fs:read,env`, `fs:read,exec`, `fs`, `fs,env`) are supported via repeatable or comma-separated `--cap` flags. No host capability is mounted by default. (`PathGuard` is not an OS sandbox; whenever `exec` is enabled — including `fs:read,exec` — the window is not read-only.)
+- `--approval <yolo|mutating|all|readonly>`: dispatch-time per-action confirmation policy (default `yolo` on explicitly trusted `doro mcp`; under `mutating`/`all`, `doro mcp` has no interactive channel so prompted actions return structured `status: "approval_required"` / `ErrNoChannel` with `0` side effects).
+- `--secret-env <VAR>` (repeatable): hide additional developer secret environment variables from `process.env` into the per-window Vault for explicit `secretEnv` passing.
 - `--workdir <dir>` (repeatable) & `--confine-workdir`: configure one or more workspace directories.
 - `--max-summary-bytes <n>` limits the startup task index in each of the tool description and server instructions (64–16384 UTF-8 bytes, default 1024). The flag overrides `max_summary_bytes` in the MCP config. Use `help.search(query)` for the live catalog. Restart the server and refresh the client's tool list to update the index.
 - `--max-hot-vms <n>`: max live Hot VMs (default `64`, `0` = unlimited).
 - `--idle-ttl <dur>`: idle demotion TTL (default `30m`, `0` = disabled).
 - `--archive-dir <dir>` / `--no-archive` / `--archive-retention <dur>`: cold session archive persistence (default `~/.doro/sessions`, 7-day retention).
 - `--timeout <dur>`: default per-call soft-interrupt timeout (default `120s`, `0` = unlimited; overridable per call via `timeout_ms`).
+- **Structured `run_code` outputs**: when host/downstream actions occur, `run_code` attaches bounded, redacted `receipts` (`total`, `completed`, `failed`, `denied`, `unknown`, `has_unknown_write`, `mutated_paths`, `items`) and compact `diff_summary` (`files`, `total_files`, `drill_down_hint` pointing to `await fs.diff(path)` inside `run_code`). Beat-1 `session_archived` wake responses also attach bounded `reconcile` metadata while executing zero code.
 
 ## Read once and inspect later
 

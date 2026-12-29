@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
 )
@@ -322,5 +323,215 @@ func TestLoadMCPConfigFileRedactsSecretsInHostCapsErrors(t *testing.T) {
 				t.Fatalf("host_caps error leaked secret %q: %v", tc.secret, err)
 			}
 		})
+	}
+}
+
+func TestLoadMCPConfigFile_Wave3DuplicateMCPApprovalAndEscalationRedaction(t *testing.T) {
+	dir := t.TempDir()
+	writeCfg := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Duplicate MCP server names rejected directly in LoadMCPConfigFile with field index.
+	pDup := writeCfg("dup-mcp.json", `{"mcp_servers":["docs=https://a.example.com/mcp","docs=https://b.example.com/mcp"]}`)
+	if _, err := LoadMCPConfigFile(pDup); err == nil || !strings.Contains(err.Error(), `field "mcp_servers[1]"`) || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected field-level duplicate mcp_servers error, got %v", err)
+	}
+
+	// 2. Valid approval and extra_secret_env_vars parse and apply cleanly; CLI --approval overrides file.
+	pAppr := writeCfg("approval.json", `{"host_caps":["fs","exec"],"approval":"mutating","extra_secret_env_vars":["CORP_TOKEN","DEPLOY_KEY"]}`)
+	resolved, err := LoadMCPConfigFile(pAppr)
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFile valid approval: %v", err)
+	}
+	if !resolved.ApprovalSet || resolved.Approval != approval.ModeMutating || !reflect.DeepEqual(resolved.ExtraSecretEnvVars, []string{"CORP_TOKEN", "DEPLOY_KEY"}) {
+		t.Fatalf("unexpected resolved approval/secret env: %+v", resolved)
+	}
+	common := DefaultCommonFlagsForMode(ModeMCP)
+	pool := DefaultMCPPoolFlags()
+	applyMCPConfigFile(resolved, &common, &pool, map[string]bool{})
+	if common.ApprovalMode != approval.ModeMutating || !reflect.DeepEqual(common.ExtraSecretEnvVars, []string{"CORP_TOKEN", "DEPLOY_KEY"}) {
+		t.Fatalf("applyMCPConfigFile did not apply approval/extra_secret_env_vars: %+v", common)
+	}
+	commonCLI := DefaultCommonFlagsForMode(ModeMCP)
+	commonCLI.ApprovalMode = approval.ModeReadOnly
+	applyMCPConfigFile(resolved, &commonCLI, &pool, map[string]bool{"approval": true})
+	if commonCLI.ApprovalMode != approval.ModeReadOnly {
+		t.Fatalf("CLI --approval must override config approval, got %q", commonCLI.ApprovalMode)
+	}
+
+	// 3. Invalid / null approval and invalid extra_secret_env_vars redact embedded secrets.
+	for _, tc := range []struct {
+		name   string
+		body   string
+		field  string
+		secret string
+	}{
+		{"null_approval", `{"approval":null}`, `field "approval"`, "none"},
+		{"bad_approval_secret", `{"approval":"sk-secret-approval-999999"}`, `field "approval"`, "sk-secret-approval-999999"},
+		{"bad_secret_env_eq", `{"extra_secret_env_vars":["CORP_TOKEN=sk-leaked-env-val-8888"]}`, `field "extra_secret_env_vars[0]"`, "sk-leaked-env-val-8888"},
+		{"unknown_field_secret_token", `{"sk-ant-api03-unknownfieldsecret99":1}`, "decode JSON", "sk-ant-api03-unknownfieldsecret99"},
+		{"dsn_in_mcp_server_err", `{"mcp_servers":["bad postgres://dbuser:superdbpass99@127.0.0.1:5432/app"]}`, `field "mcp_servers[0]"`, "superdbpass99"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeCfg(tc.name+".json", tc.body)
+			_, err := LoadMCPConfigFile(p)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.body)
+			}
+			if !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("expected error mentioning %q, got %v", tc.field, err)
+			}
+			if tc.secret != "none" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("config error leaked secret %q: %v", tc.secret, err)
+			}
+		})
+	}
+
+	// 4. Workspace .doro.json privilege escalation rejected even when passed from outside workDirs.
+	otherDir := filepath.Join(dir, "other")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsCfg := filepath.Join(otherDir, ".doro.json")
+	for _, tc := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{"approval", `{"approval":"yolo"}`, ErrWorkspaceApprovalNotAllowed},
+		{"extra_secret_env_vars", `{"extra_secret_env_vars":["FOO"]}`, ErrWorkspaceSecretEnvNotAllowed},
+		{"allowed_paths", `{"guardrails":{"allowed_paths":[".env"]}}`, ErrWorkspaceAllowlistNotAllowed},
+		{"confine_workdir", `{"confine_workdir":false}`, ErrWorkspaceConfinementNotAllowed},
+		{"host_caps", `{"host_caps":["fs","exec"]}`, ErrWorkspaceHostCapsNotAllowed},
+		{"legacy_presets", `{"presets":["coding"]}`, ErrLegacyPresetsConfig},
+		{"trust_mode", `{"trust_mode":true}`, ErrWorkspaceTrustEscalationNotAllowed},
+		{"mcp_servers", `{"mcp_servers":["x=https://example.com/mcp"]}`, ErrWorkspaceExternalServiceNotAllowed},
+	} {
+		t.Run("ws_"+tc.name, func(t *testing.T) {
+			if err := os.WriteFile(wsCfg, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadMCPConfigFileForWorkDirs(wsCfg, []string{dir})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("expected %v for workspace .doro.json %s, got %v", tc.want, tc.body, err)
+			}
+		})
+	}
+}
+
+func TestShowConfigAndDoctorStaticParityWithoutSpawningCommands(t *testing.T) {
+	app, out, stderr := doctorFixture(t)
+	if err := os.WriteFile(filepath.Join(app.WorkDir, "go.mod"), []byte("module example.com/parity\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app.WorkDir, "AGENTS.md"), []byte("# Parity rule\nUse go test.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(exe))
+	marker := filepath.Join(app.WorkDir, "private-marker")
+	t.Setenv("DOCTOR_TEST_MARKER", marker)
+
+	cfgPath := filepath.Join(app.WorkDir, "mcp-parity.json")
+	cfgJSON := map[string]any{
+		"host_caps":             []string{"fs", "exec"},
+		"approval":              "mutating",
+		"extra_secret_env_vars": []string{"CORP_SECRET_TOK"},
+		"confine_workdir":       true,
+		"mcp_servers":           []string{"svc=stdio:" + filepath.Base(exe) + " doctor-downstream"},
+		"cli":                   []map[string]any{{"command": filepath.Base(exe), "description": "test tool"}},
+		"archive":               map[string]any{"disabled": true},
+	}
+	raw, _ := json.Marshal(cfgJSON)
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Run `doro mcp --config <cfg> --show-config`
+	showApp, showOut, showErr := newTestApp(app.WorkDir, app.Getenv)
+	if code := showApp.Run([]string{"mcp", "--config", cfgPath, "--show-config"}); code != 0 {
+		t.Fatalf("show-config exit=%d stderr=%q", code, showErr.String())
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(showOut.Bytes(), &eff); err != nil {
+		t.Fatalf("decode EffectiveConfig: %v", err)
+	}
+	if !reflect.DeepEqual(eff.HostCaps, []string{"fs", "exec", "env"}) ||
+		eff.ApprovalMode != "mutating" ||
+		!eff.ConfineWorkDir ||
+		eff.ArchiveScope == nil || eff.ArchiveScope.ScopeID == "" || eff.ArchiveScope.BoundaryID == "" ||
+		eff.ModelConfigUsed {
+		t.Fatalf("unexpected show-config output: %+v", eff)
+	}
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("--show-config spawned an unauthorized external command!")
+	}
+
+	// 2. Run `doro doctor --mcp-config <cfg>` and verify 1:1 parity + zero leaks + zero command spawns.
+	if code := app.Run([]string{"doctor", "--mcp-config", cfgPath}); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("doctor exit=%d stderr=%q out=%q", code, stderr.String(), out.String())
+	}
+	report := out.String()
+	if strings.Contains(report, "CORP_SECRET_TOK") || strings.Contains(report, app.WorkDir) {
+		t.Fatalf("doctor leaked private config/path: %s", report)
+	}
+	requireDoctorOutput(t, report,
+		"PASS  approval  Policy=mutating",
+		"approval_required",
+		"PASS  project context  git=false, languages=go, instructions=1",
+		"PASS  capabilities",
+		"host_caps=3, downstream=1",
+		"SKIP  downstream  Unverified",
+	)
+	if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("doro doctor spawned an unauthorized external command!")
+	}
+}
+
+func TestLoadMCPConfig_UTF8BOMToleranceAndStrictValidation(t *testing.T) {
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	wsDir := t.TempDir()
+	cfgDir := t.TempDir()
+
+	// 1. Valid MCP config with leading UTF-8 BOM parses cleanly.
+	goodPath := filepath.Join(cfgDir, "mcp.bom.json")
+	goodJSON := append(append([]byte(nil), bom...), []byte(`{"host_caps":["fs:read"],"approval":"readonly","confine_workdir":true}`)...)
+	if err := os.WriteFile(goodPath, goodJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := LoadMCPConfigFileForWorkDirs(goodPath, []string{wsDir})
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFileForWorkDirs with UTF-8 BOM failed: %v", err)
+	}
+	if !res.HostCapsSet || res.Approval != "readonly" || res.ConfineWorkDir == nil || !*res.ConfineWorkDir {
+		t.Fatalf("unexpected BOM-parsed MCP config: %+v", res)
+	}
+
+	// 2. Unknown fields in BOM MCP config are still rejected.
+	badUnknown := filepath.Join(cfgDir, "mcp.unknown.bom.json")
+	unknownJSON := append(append([]byte(nil), bom...), []byte(`{"host_caps":["fs:read"],"bogus_field":true}`)...)
+	if err := os.WriteFile(badUnknown, unknownJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDirs(badUnknown, []string{wsDir}); err == nil {
+		t.Fatal("expected unknown field in BOM MCP config to be rejected")
+	}
+
+	// 3. Workspace .doro.json with leading UTF-8 BOM is still blocked from setting host_caps / approval.
+	wsCfg := filepath.Join(wsDir, ".doro.json")
+	wsJSON := append(append([]byte(nil), bom...), []byte(`{"host_caps":["fs","exec"],"approval":"yolo"}`)...)
+	if err := os.WriteFile(wsCfg, wsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadMCPConfigFileForWorkDirs(wsCfg, []string{wsDir}); !errors.Is(err, ErrWorkspaceHostCapsNotAllowed) {
+		t.Fatalf("BOM workspace .doro.json in MCP loader err=%v, want %v", err, ErrWorkspaceHostCapsNotAllowed)
 	}
 }

@@ -1,0 +1,21 @@
+{
+  "host_caps": ["fs:read"],
+  "workdirs": [
+    "/path/to/repo"
+  ],
+  "confine_workdir": true,
+  "approval": "readonly",
+  "guardrails": {
+    "protected_paths": ["secrets/**"]
+  },
+  "timeout": "120s",
+  "max_result_bytes": 65536,
+  "max_log_bytes": 32768,
+  "max_summary_bytes": 1024,
+  "max_hot_vms": 64,
+  "idle_ttl": "30m",
+  "archive": {
+    "dir": "~/.doro/sessions",
+    "retention": "168h"
+  }
+}

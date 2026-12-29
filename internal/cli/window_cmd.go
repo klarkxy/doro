@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,11 +19,13 @@ import (
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
@@ -215,6 +219,8 @@ func buildWindowModelInfo(mc ModelConfig, client llm.Client, clientInjected bool
 // terminal, host policy and credentials are resolved before invoking Run.
 type WindowFrontend struct {
 	Ask               window.UserAsker
+	SecretAsker       func(context.Context, window.UserAskRequest) (string, error)
+	SupportsSecretAsk bool
 	View              window.ViewHost
 	Run               func(context.Context, *window.Window, console.WindowBackend) error
 	SessionKey        host.SessionKey
@@ -241,8 +247,11 @@ type interactiveWindowOptions struct {
 	MaxTotalTokens int64
 	ToolTimeout    time.Duration
 	ForcePrompt    bool
-	ActionDecider  approval.Decider // Preserved across session.reset() / VM rebuilds.
+	ActionDecider  approval.Decider // Optional per-window approval decider override.
 	Editor         tui.LineEditor   // Optional terminal adapter for scripted interactive sessions.
+	SecretReader   func(context.Context, string) (string, error)
+	ArchiveStore   host.ArchiveStore
+	SessionKey     host.SessionKey
 	InterruptCh    <-chan struct{}
 	DebugRecorder  *debuglog.Recorder
 	InitialBuild   *hostcap.BuildResult
@@ -377,21 +386,123 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		initialBuildMu.Unlock()
 	}
 	resolvedCaps := opts.Common.HostCaps.Normalize()
-	var (
-		restoreGuard *pathguard.PathGuard
-		saveFunc     func(context.Context, string, []byte) (string, error)
-	)
 	workDirs := opts.Common.EffectiveWorkDirs(a.workDir())
+	var guard *pathguard.PathGuard
 	if len(workDirs) > 0 {
-		guard, err := pathguard.NewPathGuard(workDirs, opts.Common.ConfineWorkDir, opts.Common.Guardrails)
-		if err != nil {
-			fmt.Fprintf(a.stderr(), "doro: init path guard: %v\n", err)
+		var guardErr error
+		guard, guardErr = pathguard.NewPathGuard(workDirs, opts.Common.ConfineWorkDir, opts.Common.Guardrails)
+		if guardErr != nil {
+			fmt.Fprintf(a.stderr(), "doro: init path guard: %v\n", guardErr)
 			return ExitRuntimeError
 		}
-		restoreGuard = guard
-		if resolvedCaps.HasFSWrite() && opts.Common.TrustMode {
-			saveFunc = window.PathGuardedSaveFileFunc(guard)
+	}
+	var saveFunc func(context.Context, string, []byte) (string, error)
+	if resolvedCaps.HasFSWrite() && opts.Common.TrustMode && guard != nil {
+		saveFunc = window.PathGuardedSaveFileFunc(guard)
+	}
+
+	lookupEnv := func(key string) (string, bool) {
+		val := a.getenv(key)
+		return val, val != ""
+	}
+	interactive := opts.Editor != nil || tui.IsInteractiveIO(a.stdin(), a.stdout())
+	noColor := tui.NoColorEnabled(lookupEnv)
+	plain := !interactive
+	color := !plain && !noColor
+
+	var ui *tui.TUI
+	scrubber := a.buildSecretScrubber(secretValues...)
+
+	// Resolve dispatch-time per-action confirmation policy (#411).
+	// Trusted local CLI defaults to ModeYOLO; `--confirm` (on TUI) and
+	// `--approval mutating|all|readonly` activate per-action dispatch checks.
+	effectiveApproval := opts.Common.ApprovalMode
+	if !opts.Common.ApprovalModeSet && opts.Confirm && a.Frontend == nil {
+		effectiveApproval = approval.ModeMutating
+	}
+	actionDecider := a.ActionDecider
+	if actionDecider == nil && a.Frontend == nil && effectiveApproval != "" && effectiveApproval != approval.ModeYOLO {
+		actionDecider = console.ActionApprovalHandler(func(dCtx context.Context, act approval.Action) (approval.Reply, error) {
+			if ui == nil || (!interactive && !opts.ForcePrompt) {
+				return approval.Reply{
+					Decision: approval.DenyOnce,
+					Reason:   "non-interactive window cannot prompt for action confirmation",
+				}, approval.ErrNoChannel
+			}
+			return ui.PromptActionApproval(dCtx, act)
+		})
+	}
+	newGenApprovalEngine := func(genScrubber *secrets.SecretScrubber) *approval.Engine {
+		if effectiveApproval == "" || effectiveApproval == approval.ModeYOLO {
+			return nil
 		}
+		redactor := genScrubber
+		if redactor == nil {
+			redactor = scrubber
+		}
+		return &approval.Engine{
+			Mode:     effectiveApproval,
+			Decider:  actionDecider,
+			Redactor: redactor,
+		}
+	}
+
+	// Share a per-generation *hostcap.WindowState + *approval.Engine (backed by
+	// that generation's Vault().Scrubber() so model keys, seeded env dev secrets,
+	// and dynamic user.ask({secret:true}) values are all redacted in approval cards)
+	// between hostcap modules and *window.Window, swapping cleanly on session.reset() /
+	// HardInterrupt VM rebuilds and closing superseded generations promptly.
+	newGenWindowState := func(vmGen int) (*hostcap.WindowState, *approval.Engine, error) {
+		wsOpts := a.applyOptionsForFlags(opts.Common, secretValues)
+		wsOpts.Approval = nil
+		wsOpts.VMGeneration = vmGen
+		if !resolvedCaps.Env && !resolvedCaps.Exec {
+			wsOpts.InitialEnv = []string{}
+		}
+		ws, err := hostcap.NewWindowState(wsOpts)
+		if err != nil {
+			return nil, nil, err
+		}
+		var genScrubber *secrets.SecretScrubber
+		if ws.Vault() != nil {
+			genScrubber = ws.Vault().Scrubber()
+		}
+		eng := newGenApprovalEngine(genScrubber)
+		ws.SetApprovalEngine(eng)
+		return ws, eng, nil
+	}
+	var (
+		winStateMu     sync.Mutex
+		activeWinState *hostcap.WindowState
+		activeApproval *approval.Engine
+		builtGens      int
+	)
+	winState, actionEngine, wsErr := newGenWindowState(1)
+	if wsErr != nil {
+		fmt.Fprintf(a.stderr(), "doro: init window state: %v\n", wsErr)
+		return ExitRuntimeError
+	}
+	activeWinState = winState
+	activeApproval = actionEngine
+	defer func() {
+		winStateMu.Lock()
+		cur := activeWinState
+		winStateMu.Unlock()
+		if cur != nil {
+			_ = cur.CloseResources()
+		}
+	}()
+
+	// When no external MCP servers were pre-connected in initialBuild and host
+	// capabilities are mounted, rebuild generation 1 against winState so hostcap
+	// modules bind directly to winState (`externalState=true`).
+	if len(opts.Common.MCPServers) == 0 && !resolvedCaps.IsEmpty() {
+		initialBuildMu.Lock()
+		if initialBuild != nil {
+			_ = initialBuild.Close()
+			initialBuild = nil
+		}
+		initialBuildMu.Unlock()
 	}
 
 	sessionKey := host.SessionKey{Namespace: "tui", Name: "main"}
@@ -412,11 +523,13 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			sessionKey.Namespace = "desktop"
 		}
 		archiveStore = a.Frontend.ArchiveStore
-	}
-	genActionDecider := opts.ActionDecider
-	if genActionDecider == nil && a.ActionDecider == nil && a.Frontend == nil &&
-		opts.Common.ApprovalMode != "" && opts.Common.ApprovalMode != approval.ModeYOLO {
-		genActionDecider = a.interactiveActionDecider(opts.ForcePrompt, nil)
+	} else {
+		if opts.SessionKey.Name != "" {
+			sessionKey = opts.SessionKey.Normalize()
+		}
+		if opts.ArchiveStore != nil {
+			archiveStore = opts.ArchiveStore
+		}
 	}
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        sessionKey,
@@ -426,21 +539,129 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			if spec.InitialCWD != "" && len(genCommon.WorkDirs) == 0 && genCommon.WorkDir == "" {
 				genCommon.WorkDir = spec.InitialCWD
 			}
+			winStateMu.Lock()
+			builtGens++
+			genNum := builtGens
+			genState := activeWinState
+			genEng := activeApproval
+			winStateMu.Unlock()
+			if genNum > 1 {
+				fresh, freshEng, err := newGenWindowState(max(spec.VMGeneration, genNum))
+				if err != nil {
+					return mode.Options{}, nil, err
+				}
+				genState = fresh
+				genEng = freshEng
+				winStateMu.Lock()
+				activeWinState = fresh
+				activeApproval = freshEng
+				winStateMu.Unlock()
+			}
+			if spec.CWD != "" && filepath.Clean(spec.CWD) != filepath.Clean(genState.CWD()) {
+				_, _ = genState.CD(vmCtx, spec.CWD)
+			}
+			for _, k := range spec.UnsetEnv {
+				genState.EnvDelete(k)
+			}
+			if len(spec.Env) > 0 {
+				for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+					_ = genState.EnvSet(k, spec.Env[k])
+				}
+			}
 			initialBuildMu.Lock()
 			buildRes := initialBuild
 			initialBuild = nil
 			initialBuildMu.Unlock()
+			reusedInitial := buildRes != nil
 			if buildRes == nil {
 				var err error
 				buildRes, _, err = a.buildModulesAndMount(vmCtx, genCommon, func(ao *hostcap.ApplyOptions) {
-					applyInteractiveActionDecider(ao, genActionDecider)
+					ao.WindowState = genState
+					ao.Approval = genEng
+					ao.VMGeneration = spec.VMGeneration
 				}, secretValues...)
 				if err != nil {
+					if genNum > 1 {
+						_ = genState.CloseResources()
+					}
 					return mode.Options{}, nil, err
 				}
+			} else if !resolvedCaps.IsEmpty() {
+				// Rebuild generation hostcap modules directly against genState + genEng
+				// so host.VMSpec.BindWindow installs the windowBinding CWD/env observer
+				// (never bypassed by explicit hostcap.WithWindowState), while preserving
+				// pre-connected downstream mcp/* bridge modules from initialBuild without
+				// reconnecting them.
+				noMCPCommon := genCommon
+				noMCPCommon.MCPServers = nil
+				noMCPCommon.MCPHints = nil
+				genRes, _, err := a.buildModulesAndMount(vmCtx, noMCPCommon, func(ao *hostcap.ApplyOptions) {
+					ao.WindowState = genState
+					ao.Approval = genEng
+					ao.VMGeneration = spec.VMGeneration
+				}, secretValues...)
+				if err != nil {
+					_ = buildRes.Close()
+					if genNum > 1 {
+						_ = genState.CloseResources()
+					}
+					return mode.Options{}, nil, err
+				}
+				if buildRes.Static != nil {
+					reg := genRes.EnsureRegistry(nil)
+					for _, name := range buildRes.Static.ListNative() {
+						if _, exists := reg.LookupNative(name); exists {
+							continue
+						}
+						if mod, ok := buildRes.Static.LookupNative(name); ok && mod != nil {
+							if rErr := reg.RegisterModule(*mod); rErr != nil {
+								_ = genRes.Close()
+								_ = buildRes.Close()
+								if genNum > 1 {
+									_ = genState.CloseResources()
+								}
+								return mode.Options{}, nil, rErr
+							}
+						}
+					}
+					genRes.RefreshModules()
+				}
+				genRes.AddCleanup(buildRes.Close)
+				buildRes = genRes
 			}
 			mOpts := a.buildModeOptions(genCommon, buildRes, secretValues...)
-			return mOpts, buildRes.Close, nil
+			// When no hostcap modules are mounted, attach this generation's WindowState
+			// so HostBridge tracks the live per-generation Vault across session.reset().
+			// When hostcap modules ARE mounted, never inject explicit WindowState here so
+			// host.VMSpec.BindWindow installs its windowBinding CWD/env observer cleanly.
+			// Always install genEng as the VM base fallback approval engine (preserving any
+			// foreground event-wrapped engine already on hCtx) so background timers and
+			// pre-connected downstream MCP bridges cannot bypass --confirm / --approval.
+			if resolvedCaps.IsEmpty() || genEng != nil {
+				prev := mOpts.WithHostContext
+				attachExplicitWS := resolvedCaps.IsEmpty()
+				mOpts.WithHostContext = func(hCtx context.Context) context.Context {
+					if prev != nil {
+						hCtx = prev(hCtx)
+					}
+					if attachExplicitWS {
+						hCtx = hostcap.WithWindowState(hCtx, genState)
+					}
+					if genEng != nil && approval.FromContext(hCtx) == nil {
+						hCtx = approval.WithEngine(hCtx, genEng)
+					}
+					return hCtx
+				}
+			}
+			_ = reusedInitial
+			// Always close this generation's WindowState (bgproc + zeroed Vault)
+			// when its VM tears down (including gen 1 on session.reset/HardInterrupt).
+			baseClose := buildRes.Close
+			genClose := genState.CloseResources
+			closeFn := func() error {
+				return errors.Join(baseClose(), genClose())
+			}
+			return mOpts, closeFn, nil
 		},
 	})
 
@@ -452,7 +673,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		RestorePolicy: &host.RestorePolicy{
 			ExpectedNamespace: sessionKey.Namespace,
 			FallbackCWD:       opts.Effective.WorkDir,
-			PathGuard:         restoreGuard,
+			PathGuard:         guard,
+			Redactor:          scrubber,
 			DiscardEnv:        !resolvedCaps.Env,
 		},
 	})
@@ -474,15 +696,6 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 	onSessionReady := makeBootstrapSessionHook(bootScripts)
 
-	lookupEnv := func(key string) (string, bool) {
-		val := a.getenv(key)
-		return val, val != ""
-	}
-	interactive := opts.Editor != nil || tui.IsInteractiveIO(a.stdin(), a.stdout())
-	noColor := tui.NoColorEnabled(lookupEnv)
-	plain := !interactive
-	color := !plain && !noColor
-
 	// Single shared *console.Renderer passed to BOTH *window.Window and *tui.TUI so
 	// `session.set({ fold, result_fold, agent_code_fold, color })` updates both
 	// terminal scrollback and Agent context identically.
@@ -491,7 +704,6 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		HumanActor: "user",
 	})
 
-	var ui *tui.TUI
 	userAsker := func(askCtx context.Context, req window.UserAskRequest) (window.UserAskReply, error) {
 		if ui == nil {
 			return window.UserAskReply{}, window.ErrUnattended
@@ -506,10 +718,25 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 		return reply, nil
 	}
+	var (
+		secretAsker       func(context.Context, window.UserAskRequest) (string, error)
+		supportsSecretAsk bool
+	)
+	if a.Frontend == nil {
+		supportsSecretAsk = true
+		secretAsker = func(askCtx context.Context, req window.UserAskRequest) (string, error) {
+			if ui == nil {
+				return "", secrets.ErrSecretInputUnavailable
+			}
+			return ui.PromptSecret(askCtx, req.FromActor, req.FloorDepth, req.Question)
+		}
+	}
 
 	var viewHost window.ViewHost
 	if a.Frontend != nil {
 		userAsker = a.Frontend.Ask
+		secretAsker = a.Frontend.SecretAsker
+		supportsSecretAsk = a.Frontend.SupportsSecretAsk
 		viewHost = a.Frontend.View
 		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
 	}
@@ -599,13 +826,20 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	win, err := window.New(window.Config{
 		HumanActor:         "user",
 		UserAsker:          userAsker,
+		SecretAsker:        secretAsker,
+		SupportsSecretAsk:  supportsSecretAsk,
 		ViewHost:           viewHost,
 		Agent:              doroCfg,
 		Renderer:           sharedRenderer,
 		WorkDir:            opts.Effective.WorkDir,
+		WorkDirs:           dirs,
+		ConfineWorkDir:     opts.Common.ConfineWorkDir,
 		HostCaps:           opts.Effective.HostCaps,
 		RegisteredModules:  opts.Effective.RegisteredModules,
 		TrustMode:          opts.Common.TrustMode,
+		PathGuard:          guard,
+		WindowState:        winState,
+		Approval:           actionEngine,
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
 		SaveFileFunc:       saveFunc,
@@ -618,12 +852,18 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	defer func() { _ = win.Close() }()
 
 	// Wrap win for human-turn timeout enforcement on pure JS windows (both `doro repl`
-	// and unconfigured `doro`) and debuglog recording without ever logging API keys.
+	// and unconfigured `doro`), active per-generation WindowState/Approval binding,
+	// and debuglog recording without ever logging API keys.
 	backend := &cliWindowBackend{
 		win:               win,
 		turnTimeout:       opts.Common.Timeout,
 		applyHumanTimeout: (!opts.HasModel || opts.Mode == ModeREPL) && opts.Common.Timeout > 0,
 		debugRec:          opts.DebugRecorder,
+		getActiveState: func() (*hostcap.WindowState, *approval.Engine) {
+			winStateMu.Lock()
+			defer winStateMu.Unlock()
+			return activeWinState, activeApproval
+		},
 	}
 
 	var runErr error
@@ -634,19 +874,51 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		runErr = a.Frontend.Run(ctx, win, backend)
 	} else {
 		showPrompt := interactive || opts.ForcePrompt
+		var startupNotices []string
+		if acqRes.WokeFromArchive {
+			if msg := tui.FormatReconcileReport(acqRes.Reconcile); msg != "" {
+				startupNotices = append(startupNotices, msg)
+			} else if strings.TrimSpace(acqRes.Notice) != "" {
+				startupNotices = append(startupNotices, acqRes.Notice)
+			}
+		}
 		tuiCfg := tui.Config{
-			Backend:     backend,
-			HasModel:    doroCfg != nil,
-			Editor:      opts.Editor,
-			Actor:       "user",
-			Stdin:       a.stdin(),
-			Stdout:      a.stdout(),
-			Stderr:      a.stderr(),
-			InterruptCh: opts.InterruptCh,
-			PlainMode:   plain,
-			ShowPrompt:  &showPrompt,
-			LookupEnv:   lookupEnv,
-			Renderer:    sharedRenderer,
+			Backend:      backend,
+			HasModel:     doroCfg != nil,
+			Editor:       opts.Editor,
+			Actor:        "user",
+			Stdin:        a.stdin(),
+			Stdout:       a.stdout(),
+			Stderr:       a.stderr(),
+			InterruptCh:  opts.InterruptCh,
+			PlainMode:    plain,
+			ShowPrompt:   &showPrompt,
+			LookupEnv:    lookupEnv,
+			Renderer:     sharedRenderer,
+			SecretReader: opts.SecretReader,
+			DiffProvider: func() []filediff.FileDiff {
+				winStateMu.Lock()
+				cur := activeWinState
+				winStateMu.Unlock()
+				if cur == nil {
+					return nil
+				}
+				return cur.Tracker().ListChanges()
+			},
+			UndoHandler: func(uCtx context.Context, rawPath string) (string, error) {
+				if !resolvedCaps.HasFSWrite() {
+					return "", window.ErrSaveNotPermitted
+				}
+				winStateMu.Lock()
+				curWS := activeWinState
+				curEng := activeApproval
+				winStateMu.Unlock()
+				if curWS == nil || curWS.Tracker() == nil {
+					return "", filediff.ErrUndoNotTracked
+				}
+				return performTUIUndo(uCtx, curWS, curEng, guard, rawPath)
+			},
+			StartupNotices: startupNotices,
 		}
 		ui = tui.New(tuiCfg)
 		defer func() { _ = ui.Close() }()
@@ -677,6 +949,29 @@ type cliWindowBackend struct {
 	turnTimeout       time.Duration
 	applyHumanTimeout bool
 	debugRec          *debuglog.Recorder
+	getActiveState    func() (*hostcap.WindowState, *approval.Engine)
+}
+
+func (b *cliWindowBackend) ListFileDiffs() []filediff.FileDiff {
+	if b == nil || b.getActiveState == nil {
+		return nil
+	}
+	ws, _ := b.getActiveState()
+	if ws == nil || ws.Tracker() == nil {
+		return nil
+	}
+	return ws.Tracker().ListChanges()
+}
+
+func (b *cliWindowBackend) DiffAbsPath(id string) (string, bool) {
+	if b == nil || b.getActiveState == nil {
+		return "", false
+	}
+	ws, _ := b.getActiveState()
+	if ws == nil || ws.Tracker() == nil {
+		return "", false
+	}
+	return ws.Tracker().AbsPathByID(id)
 }
 
 func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest, emit func(console.WindowEvent) error) (console.SubmitOutcome, error) {
@@ -686,6 +981,23 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest
 		submitCtx, cancel = context.WithTimeout(ctx, b.turnTimeout)
 		defer cancel()
 	}
+	var (
+		turnWS      *hostcap.WindowState
+		beforeDiffs map[string]string
+	)
+	if b.getActiveState != nil {
+		var eng *approval.Engine
+		turnWS, eng = b.getActiveState()
+		// Attach per-generation approval.Engine (backed by turnWS.Vault().Scrubber())
+		// without injecting hostcap.WithWindowState on submitCtx so host.VMSpec.BindWindow
+		// keeps its windowBinding CWD/env observer active across session.reset().
+		if eng != nil {
+			submitCtx = approval.WithEngine(submitCtx, eng)
+		}
+		if turnWS != nil && turnWS.Tracker() != nil {
+			beforeDiffs = snapshotTrackerDiffVersions(turnWS.Tracker())
+		}
+	}
 
 	var start time.Time
 	if debuglog.Enabled && b.debugRec != nil {
@@ -693,7 +1005,23 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest
 	}
 
 	wrappedEmit := emit
+	if turnWS != nil && turnWS.Tracker() != nil && emit != nil {
+		baseEmit := wrappedEmit
+		tracker := turnWS.Tracker()
+		wrappedEmit = func(ev console.WindowEvent) error {
+			if ev.Type == console.EventToolCallResult && len(ev.FileDiffs) == 0 {
+				if extra := collectNewTrackerDiffs(tracker, beforeDiffs); len(extra) > 0 {
+					ev.FileDiffs = extra
+					for _, d := range extra {
+						beforeDiffs[d.Path] = d.ChangeType + ":" + d.NewVersion
+					}
+				}
+			}
+			return baseEmit(ev)
+		}
+	}
 	if debuglog.Enabled && b.debugRec != nil {
+		innerEmit := wrappedEmit
 		var (
 			recMu       sync.Mutex
 			callStarts  = make(map[string]*agent.ToolCallStartEvent)
@@ -780,14 +1108,120 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest
 					b.debugRec.Record(rec)
 				}
 			}
-			if emit != nil {
-				return emit(ev)
+			if innerEmit != nil {
+				return innerEmit(ev)
 			}
 			return nil
 		}
 	}
 
 	return b.win.Submit(submitCtx, req, wrappedEmit)
+}
+
+func snapshotTrackerDiffVersions(tr *filediff.Tracker) map[string]string {
+	changes := tr.ListChanges()
+	out := make(map[string]string, len(changes))
+	for _, ch := range changes {
+		out[ch.Path] = ch.ChangeType + ":" + ch.NewVersion
+	}
+	return out
+}
+
+func collectNewTrackerDiffs(tr *filediff.Tracker, before map[string]string) []filediff.FileDiff {
+	changes := tr.ListChanges()
+	if len(changes) == 0 {
+		return nil
+	}
+	var out []filediff.FileDiff
+	for _, ch := range changes {
+		sig := ch.ChangeType + ":" + ch.NewVersion
+		if before != nil && before[ch.Path] == sig {
+			continue
+		}
+		out = append(out, ch)
+	}
+	return out
+}
+
+func performTUIUndo(ctx context.Context, ws *hostcap.WindowState, eng *approval.Engine, guard *pathguard.PathGuard, rawPath string) (string, error) {
+	tr := ws.Tracker()
+	target := strings.TrimSpace(rawPath)
+	if target != "" {
+		absPath := target
+		displayPath := target
+		outOfWS := false
+		if guard != nil {
+			cwdCtx := pathguard.WithCWD(ctx, ws.CWD())
+			var hops []string
+			var err error
+			absPath, displayPath, hops, err = guard.ResolvePathWithHopsCtx(cwdCtx, target, false)
+			if err != nil {
+				return "", err
+			}
+			if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, target, absPath, displayPath, hops); err != nil {
+				return "", err
+			}
+			_, inWS := guard.MatchRoot(absPath)
+			outOfWS = !inWS
+		}
+		if eng != nil {
+			if err := eng.Check(ctx, approval.Action{
+				Kind:           approval.ActionFSWrite,
+				Mutating:       true,
+				OutOfWorkspace: outOfWS,
+				Target:         displayPath,
+				Detail:         "session.undo",
+			}, nil); err != nil {
+				return "", err
+			}
+		}
+		res, err := tr.Undo(ctx, absPath)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("undo %s: %s", res.Path, res.Action), nil
+	}
+
+	changes := tr.ListChanges()
+	if len(changes) == 0 {
+		return "nothing to undo", nil
+	}
+	if eng != nil {
+		if err := eng.Check(ctx, approval.Action{
+			Kind:     approval.ActionFSWrite,
+			Mutating: true,
+			Target:   "session.undo",
+			Detail:   fmt.Sprintf("files=%d", len(changes)),
+		}, nil); err != nil {
+			return "", err
+		}
+	}
+	var undone, conflicts []string
+	for i := len(changes) - 1; i >= 0; i-- {
+		ch := changes[i]
+		targetAbs := ch.Path
+		if guard != nil && !filepath.IsAbs(targetAbs) {
+			resolved, _, _, err := guard.ResolvePathFrom(guard.PrimaryRoot(), targetAbs, false)
+			if err != nil {
+				conflicts = append(conflicts, fmt.Sprintf("%s (%v)", ch.Path, err))
+				continue
+			}
+			targetAbs = resolved
+		}
+		res, err := tr.Undo(ctx, targetAbs)
+		if err != nil {
+			conflicts = append(conflicts, fmt.Sprintf("%s (%v)", ch.Path, err))
+			continue
+		}
+		undone = append(undone, fmt.Sprintf("%s (%s)", res.Path, res.Action))
+	}
+	if len(conflicts) > 0 && len(undone) == 0 {
+		return "", fmt.Errorf("undo conflicts: %s", strings.Join(conflicts, "; "))
+	}
+	if len(conflicts) > 0 {
+		return fmt.Sprintf("undone: %s; conflicts: %s", strings.Join(undone, ", "), strings.Join(conflicts, "; ")), nil
+	}
+	return fmt.Sprintf("undone: %s", strings.Join(undone, ", ")), nil
 }
 
 func (b *cliWindowBackend) HardInterrupt() error {

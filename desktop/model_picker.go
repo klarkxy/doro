@@ -830,6 +830,10 @@ func (a *workspace) modelButton() {
 					})
 
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Button("模型与提供商设置…").OnClick(func() {
+							closePicker()
+							a.openOnboardingDialog()
+						}).Style(s.FontSize(12), s.Padding(4, 8))
 						ui.Show(func() bool { return p.pendingModel.Get() != "" || p.pendingEffortSet.Get() }, func() {
 							ui.Button("取消下轮切换").OnClick(func() {
 								p.pendingModel.Set("")
@@ -867,7 +871,11 @@ func (a *workspace) degradedModelPopover(p *sheet, closePicker func()) {
 			ui.Text(fmt.Sprintf("配置 %s 或设置 DORO_API_KEY / DORO_MODEL 后，可点击下方按钮新建窗口加载模型。", cli.DefaultConfigPath())).Style(muted, s.FontSize(12))
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
-			ui.PrimaryButton("新建窗口检测配置").OnClick(func() {
+			ui.PrimaryButton("配置模型…").OnClick(func() {
+				closePicker()
+				a.openOnboardingDialog()
+			})
+			ui.Button("新建窗口检测配置").OnClick(func() {
 				closePicker()
 				a.openWindow()
 			})

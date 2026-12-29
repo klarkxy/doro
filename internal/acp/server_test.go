@@ -17,6 +17,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -452,8 +453,11 @@ func TestACPUserAskViaClientElicitationAndUnsupportedFallback(t *testing.T) {
 			t.Fatalf("Prompt: %v", err)
 		}
 		got := h.client.collectedAgentText()
-		if !strings.Contains(got, "does not support form elicitation") || !strings.Contains(got, "not supported in v0.1") {
+		if !strings.Contains(got, "does not support form elicitation") || !strings.Contains(got, secrets.ErrSecretInputUnavailable.Error()) {
 			t.Fatalf("expected clean catchable errors for unsupported/secret ask, got: %s", got)
+		}
+		if !errors.Is(ErrAskSecretUnsupported, secrets.ErrSecretInputUnavailable) {
+			t.Fatalf("ErrAskSecretUnsupported must wrap secrets.ErrSecretInputUnavailable")
 		}
 	})
 }

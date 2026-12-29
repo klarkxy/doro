@@ -1,0 +1,14 @@
+{
+  "agent_servers": {
+    "doro (dev)": {
+      "type": "custom",
+      "command": "doro",
+      "args": ["acp", "--cap", "fs,exec", "--confirm"]
+    },
+    "doro (readonly)": {
+      "type": "custom",
+      "command": "doro",
+      "args": ["acp", "--cap", "fs:read", "--confine-workdir"]
+    }
+  }
+}

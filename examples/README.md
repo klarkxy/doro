@@ -40,7 +40,7 @@ go run . run --cap fs:read --modules-dir examples/basic/modules --inputs '@examp
 
 ## 统计目录与 JSONL
 
-用 `--cap fs`（或 `--cap fs,exec`）生成合成请求，成功后用 `--cap fs:read` 逐层统计。每次都要创建独占的空临时目录，
+用 `--cap fs` 生成合成请求，成功后用 `--cap fs:read` 逐层统计。每次都要创建独占的空临时目录，
 并行运行时每个生成进程各用一个目录。脚本只能防止串行重跑时覆盖已有的 `logs`，
 `fs.write` 不支持原子独占创建。生成失败或中断后，丢弃该目录，从创建新目录开始重试。
 
@@ -51,7 +51,7 @@ PowerShell 7.3+
 
 ```powershell
 $dir = [System.IO.Directory]::CreateTempSubdirectory("doro-data-").FullName
-go run . run --cap fs,exec --workdir $dir --confine-workdir examples/analysis/generate.js &&
+go run . run --cap fs --workdir $dir --confine-workdir examples/analysis/generate.js &&
   go run . run --cap fs:read --workdir $dir --confine-workdir examples/analysis/summarize.js
 ```
 
@@ -59,7 +59,7 @@ Bash
 
 ```sh
 dir="$(mktemp -d)" &&
-  go run . run --cap fs,exec --workdir "$dir" --confine-workdir examples/analysis/generate.js &&
+  go run . run --cap fs --workdir "$dir" --confine-workdir examples/analysis/generate.js &&
   go run . run --cap fs:read --workdir "$dir" --confine-workdir examples/analysis/summarize.js
 ```
 

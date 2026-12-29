@@ -11,6 +11,7 @@ import (
 	"github.com/ELY-Open-Source/CrychicUI/files"
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	"github.com/ELY-Open-Source/CrychicUI/kit"
+	"github.com/ELY-Open-Source/CrychicUI/navigation"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -18,6 +19,7 @@ import (
 )
 
 type sheetPreview struct {
+	tab         *ui.Signal[string]
 	relDir      string
 	inputPath   *ui.Signal[string]
 	doc         *preview.Document
@@ -112,6 +114,7 @@ func (a *workspace) previewState(p *sheet) *sheetPreview {
 	st := a.preview.states[p.id]
 	if st == nil {
 		st = &sheetPreview{
+			tab:       ui.NewSignal(previewTabFile),
 			relDir:    ".",
 			inputPath: ui.NewSignal(""),
 			showRaw:   ui.NewSignal(false),
@@ -457,44 +460,56 @@ func (a *workspace) previewPanelView() {
 		st := a.previewState(p)
 		ui.ScrollView().Style(flex, s.Padding(12), s.Gap(10)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-				ui.Text("只读工作区预览").Style(s.FontWeight(s.Semibold), s.FontSize(13), s.Grow(1), s.MinWidth(0))
-				action("refresh-cw", "刷新预览", "刷新", func() { a.refreshPreview(p) })
-			})
-			ui.Text("严格限制在已授权工作区内；v0.1 不启用 WebView2 或执行 HTML/SVG 脚本。").Style(muted, s.FontSize(11))
-
-			// Direct path input for inspecting any workspace path or testing permission boundaries.
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-				ui.TextInput(st.inputPath).Placeholder("输入工作区相对路径，如 data.csv").Label("预览路径").Style(s.Grow(1), s.MinWidth(0))
-				action("eye", "打开预览路径", "打开", func() {
-					a.openPreviewPath(p, strings.TrimSpace(st.inputPath.Peek()))
+				navigation.PillTabs("预览视图切换", []string{previewTabFile, previewTabDiff}, st.tab)
+				ui.Show(func() bool { return len(p.fileDiffs.Get()) > 0 }, func() {
+					kit.Chip(func() string { return fmt.Sprintf("%d", len(p.fileDiffs.Get())) }, pink)
+				})
+				ui.Spacer()
+				ui.Show(func() bool { return st.tab.Get() == previewTabFile }, func() {
+					action("refresh-cw", "刷新预览", "刷新", func() { a.refreshPreview(p) })
 				})
 			})
-
-			ui.DynamicOn(func() previewRenderKey {
-				return previewRenderKey{
-					rev:        host.revision.Get(),
-					generation: p.generation.Get(),
-					live:       p.live.Get(),
-					root:       a.previewRoot(p),
+			ui.DynamicOn(st.tab.Get, func(activeTab string) {
+				if activeTab == previewTabDiff {
+					a.diffPanelView(p)
+					return
 				}
-			}, func(_ previewRenderKey) {
-				if st.notice != "" {
-					ui.Text(st.notice).Style(s.FontSize(12), s.TextColor(ink), s.Background(surface), s.Radius(6), s.Padding(8))
-				}
+				ui.Text("只读工作区预览 · 严格限制在已授权工作区内；v0.1 不启用 WebView2 或执行 HTML/SVG 脚本。").Style(muted, s.FontSize(11))
 
-				if st.errText != "" {
-					a.previewErrorCard(p, st.errPath, st.errText)
-				}
+				// Direct path input for inspecting any workspace path or testing permission boundaries.
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.TextInput(st.inputPath).Placeholder("输入工作区相对路径，如 data.csv").Label("预览路径").Style(s.Grow(1), s.MinWidth(0))
+					action("eye", "打开预览路径", "打开", func() {
+						a.openPreviewPath(p, strings.TrimSpace(st.inputPath.Peek()))
+					})
+				})
 
-				if st.doc != nil {
-					a.previewDocumentCard(p, st, st.doc, true)
-				}
+				ui.DynamicOn(func() previewRenderKey {
+					return previewRenderKey{
+						rev:        host.revision.Get(),
+						generation: p.generation.Get(),
+						live:       p.live.Get(),
+						root:       a.previewRoot(p),
+					}
+				}, func(_ previewRenderKey) {
+					if st.notice != "" {
+						ui.Text(st.notice).Style(s.FontSize(12), s.TextColor(ink), s.Background(surface), s.Radius(6), s.Padding(8))
+					}
 
-				ui.Divider()
-				a.previewBrowserSection(p, st)
+					if st.errText != "" {
+						a.previewErrorCard(p, st.errPath, st.errText)
+					}
+
+					if st.doc != nil {
+						a.previewDocumentCard(p, st, st.doc, true)
+					}
+
+					ui.Divider()
+					a.previewBrowserSection(p, st)
+				})
+				// Subscribe directly to p.snapshot so newly executed results appear live while panel is open.
+				a.previewRecentResultsSection(p)
 			})
-			// Subscribe directly to p.snapshot so newly executed results appear live while panel is open.
-			a.previewRecentResultsSection(p)
 		})
 	})
 }

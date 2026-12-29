@@ -9,6 +9,7 @@ import (
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -23,8 +24,9 @@ var (
 	// ErrAskCanceled indicates the user.ask() prompt was canceled.
 	ErrAskCanceled = errors.New("acp: user.ask() canceled")
 
-	// ErrAskSecretUnsupported indicates secret input was requested, which is deferred to #82.
-	ErrAskSecretUnsupported = errors.New("acp: user.ask({ secret: true }) is not supported in v0.1 (planned for #82)")
+	// ErrAskSecretUnsupported indicates protected secret input was requested over ACP,
+	// where form elicitation cannot collect secrets without echoing plaintext (#412/#415).
+	ErrAskSecretUnsupported = fmt.Errorf("%w: user.ask({ secret: true }) is not supported over ACP form elicitation", secrets.ErrSecretInputUnavailable)
 
 	// ErrAskInvalidResponse indicates the ACP client accepted elicitation without a valid string "answer" field.
 	ErrAskInvalidResponse = errors.New("acp: client elicitation response missing required string field \"answer\"")
@@ -41,7 +43,8 @@ type AskRequest struct {
 	SessionID  string
 	ToolCallID string
 	Question   string
-	// Secret reserves the option slot for #82 password/secret handles; rejected in v0.1.
+	// Secret requests protected secret input, which fails closed with
+	// secrets.ErrSecretInputUnavailable over ACP (#412/#415).
 	Secret bool
 }
 
@@ -253,6 +256,13 @@ func (o *overlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name st
 }
 
 func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+
+func (o *overlayRegistry) HostContextInitializer() func(context.Context) {
+	if h, ok := o.base.(interface{ HostContextInitializer() func(context.Context) }); ok && h != nil {
+		return h.HostContextInitializer()
+	}
+	return nil
+}
 
 func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(o.base, virtualPath)

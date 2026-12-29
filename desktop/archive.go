@@ -66,6 +66,7 @@ type archiveRecoveryState struct {
 	prevBoundary      capabilityBoundary
 	curBoundary       capabilityBoundary
 	cwdFallbackNotice string
+	reconcile         *host.ReconcileReport
 	dismissed         *ui.Signal[bool]
 	statusMessage     *ui.Signal[string]
 	revision          *ui.Signal[int]
@@ -263,6 +264,7 @@ func (a *workspace) buildLiveWakeRecoveryState(p *sheet, cwdNotice string) *arch
 		selected:          make(map[string]*ui.Signal[bool]),
 		restored:          make(map[string]bool),
 		cwdFallbackNotice: cwdNotice,
+		reconcile:         p.wokeReconcile.Clone(),
 		dismissed:         ui.NewSignal(false),
 		statusMessage:     ui.NewSignal(""),
 		revision:          ui.NewSignal(0),
@@ -302,7 +304,7 @@ func (a *workspace) archiveSheet(windowID string) error {
 	p.state.Set(stateArchived)
 	p.live.Set(false)
 	p.snapshot.Set(nil)
-	p.waiting.Set(nil)
+	p.clearAllInteractions()
 	p.unread.Set(0)
 	a.ownedWindows[p.id] = true
 	if proj := a.projectByID(p.projectID); proj != nil {
@@ -337,7 +339,7 @@ func (a *workspace) closeSheet(windowID string) error {
 		// cannot mutate rows or re-mark unread after close starts.
 		e := p.run.Peek()
 		p.run.Set(nil)
-		p.waiting.Set(nil)
+		p.clearAllInteractions()
 		p.endStream()
 		p.state.Set(stateClosed)
 		if e != nil {
@@ -390,7 +392,7 @@ func (a *workspace) closeSheet(windowID string) error {
 	p.ended.Set(true)
 	p.live.Set(false)
 	p.snapshot.Set(nil)
-	p.waiting.Set(nil)
+	p.clearAllInteractions()
 	p.unread.Set(0)
 	p.archivedBindings = nil
 	p.archivedHistory = nil
@@ -465,7 +467,8 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	a.bumpSearchRevIfActive()
 	p.number = 0
 	p.ended.Set(false)
-	p.waiting.Set(nil)
+	p.clearAllInteractions()
+	p.clearFileDiffs()
 	clear(p.forms)
 	p.pendingFollowups.Set(nil)
 	p.stream = nil
@@ -500,6 +503,9 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		p.append("note", "恢复", fmt.Sprintf("已从归档重新打开 · 新 VM（代次 %d），历史代码未重放。", p.generation.Peek()))
 		if cwdNotice != "" {
 			p.append("note", "目录", cwdNotice)
+		}
+		if p.wokeReconcile != nil && p.wokeReconcile.Notice() != "" {
+			p.append("note", "对账", p.wokeReconcile.Notice())
 		}
 		if len(rec.history) > 0 {
 			p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(rec.history)))
@@ -857,6 +863,42 @@ func (a *workspace) inlineRecoveryBanner(p *sheet) {
 								sig := rec.selected[b.Name]
 								ui.Checkbox(sig, fmt.Sprintf("%s (%s · %s)", b.Name, b.Type, formatBytes(b.SizeBytes)))
 							}
+						})
+					}
+					if rec.reconcile != nil && !rec.reconcile.IsEmpty() {
+						rr := rec.reconcile
+						ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(6), s.Background(surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Gap(4)).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+								glyph := "check-circle-2"
+								tint := s.Palette.Success
+								title := "磁盘对账完成"
+								if rr.HasIssues() {
+									glyph = "alert-triangle"
+									tint = s.Palette.Warning
+									title = "磁盘与会话状态对账提示"
+								}
+								ui.Icon(icon.Must(glyph)).Style(s.Width(14), s.Height(14), s.TextColor(tint))
+								ui.Text(title).Style(s.FontWeight(s.Semibold), s.FontSize(12), s.TextColor(tint))
+							})
+							if len(rr.ExternallyModified) > 0 {
+								ui.Text("归档后被外部修改："+strings.Join(rr.ExternallyModified, ", ")).Style(s.Font(mono), s.FontSize(11), s.TextColor(s.Palette.Warning))
+							}
+							if len(rr.Missing) > 0 {
+								ui.Text("归档后磁盘缺失："+strings.Join(rr.Missing, ", ")).Style(s.Font(mono), s.FontSize(11), s.TextColor(s.Palette.Warning))
+							}
+							if len(rr.OutOfBounds) > 0 {
+								ui.Text("跳过越界/符号链接路径："+strings.Join(rr.OutOfBounds, ", ")).Style(s.Font(mono), s.FontSize(11), s.TextColor(s.Palette.Danger))
+							}
+							if rr.StoppedBGProcs > 0 {
+								ui.Text(fmt.Sprintf("归档时已终止 %d 个后台进程，唤醒后不会自动重启。", rr.StoppedBGProcs)).Style(s.FontSize(11), muted)
+							}
+							if rr.HadUnknownReceipts {
+								ui.Text("上次会话结束前存在未知结果的宿主写操作，请在继续修改前核对当前磁盘状态。").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+							}
+							if len(rr.Unchanged) > 0 && !rr.HasIssues() {
+								ui.Text(fmt.Sprintf("已核对 %d 个历史变更文件，磁盘内容与归档时一致。", len(rr.Unchanged))).Style(s.FontSize(11), muted)
+							}
+							ui.Text("唤醒仅创建新 VM，绝不会自动重放历史写入或命令。").Style(s.FontSize(11), muted)
 						})
 					}
 					if len(rec.skipped) > 0 {

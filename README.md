@@ -13,7 +13,17 @@
 - 运行时 **doro mode**（`github.com/klarkxy/doro/mode`）：独立的纯 Go 嵌入式 JS 窗口运行时，不包含模型 SDK、MCP、ACP 或界面依赖。
 - **`doro` 命令**：建在运行时之上的三个核心前端——**MCP**（`doro mcp`）、**TUI**（IPython 式滚动终端窗口 `doro`）和 **ACP**（`doro acp`），另有 `doro run` 与 `doro -p` 等轻量 CLI 变体。直接运行 `doro` 就打开窗口：未配置模型时是纯 JS REPL；配置模型后人与 `doro` 共用同一个窗口，写注释即向 Agent 下指令，写代码直接执行。无论哪个入口，**始终只给模型一个工具 `run_code`**。见[命令行设计](CLI.md)。
 
-> **独立开发中（v0.1.0 里程碑）。** 当前主干已完整落地 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 规划的 v0.1 核心能力：进程内窗口运行时与内置工具（`_`/`_n`/`_error`/`help`/`dir`/`sleep`/`exit`）、软中断与发言权栈（[#74](https://github.com/klarkxy/doro/issues/74)、[#75](https://github.com/klarkxy/doro/issues/75)）、`$` 跨平台宿主层与 `doro run`（[#77](https://github.com/klarkxy/doro/issues/77)、[#78](https://github.com/klarkxy/doro/issues/78)）、Host 热 VM 池与冷归档两拍唤醒（[#90](https://github.com/klarkxy/doro/issues/90)、[#91](https://github.com/klarkxy/doro/issues/91)）、多工作区与敏感路径护栏（[#93](https://github.com/klarkxy/doro/issues/93)）、secrets v0.1（[#81](https://github.com/klarkxy/doro/issues/81)）、统一 IPython 式滚动 TUI / 无模型纯 REPL 与首次运行引导（[#55](https://github.com/klarkxy/doro/issues/55)、[#80](https://github.com/klarkxy/doro/issues/80)）、`doro mcp`（含 `--config` 与下游 `--mcp-server`）、`doro -p/--json` 与 `doro acp`（[#54](https://github.com/klarkxy/doro/issues/54)）。**第一阶段（v0.1）默认 YOLO 运行**（`--trust-mode=true`），细粒度审批、进程隔离、完整 secrets 句柄、异步观察与 npm 留待后续版本补齐。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述现行 v0.1 契约。
+> **v0.1.0 开发版里程碑。** 当前主干已落地 [窗口优先总单 #72](https://github.com/klarkxy/doro/issues/72) 与完整四端编程闭环：进程内窗口运行时与内置工具（`_`/`_n`/`_error`/`help`/`dir`/`sleep`/`exit`）、软中断与发言权栈（[#74](https://github.com/klarkxy/doro/issues/74)、[#75](https://github.com/klarkxy/doro/issues/75)）、`$`/`exec` 与后台进程管理（`exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`，退出零孤儿进程，[#413](https://github.com/klarkxy/doro/issues/413)）、版本化原子文件编辑与变更追踪（`fs.write`/`fs.edit` 的 `expectedVersion`/`dryRun`/多处 `edits`、`fs.diff` 与冲突检测 `session.undo`，[#410](https://github.com/klarkxy/doro/issues/410)）、派发期按操作确认（`--approval <yolo|mutating|all|readonly>` / `--confirm`，[#411](https://github.com/klarkxy/doro/issues/411)）、每窗口 Secret Vault 与无回显秘密输入（`--secret-env`、`extra_secret_env_vars`、`user.ask(q, {secret:true})` 不透明句柄，[#412](https://github.com/klarkxy/doro/issues/412)）、行动回执与 `DevCompactor` / 磁盘对账恢复（`receipts`、`doro.compact()`、`ReconcileReport`，[#416](https://github.com/klarkxy/doro/issues/416)/[#419](https://github.com/klarkxy/doro/issues/419)）、只读项目 `AGENTS.md` 上下文（[#409](https://github.com/klarkxy/doro/issues/409)）、Host 热 VM 池与按边界指纹隔离的冷归档两拍唤醒、IPython 式滚动 TUI、Windows 原生桌面端、ACP 与 MCP。CLI 默认 `--approval yolo`（桌面端默认 `mutating`），进程级 OS 沙箱与 npm 留待后续版本。本文与 [CLI.md](CLI.md)、[API.md](API.md) 描述现行 v0.1 契约。
+
+## 四端快速开始
+
+按你的使用场景直接进入对应指南（统一单一工具 `run_code`，不再另设 `doro code` 子命令）：
+
+- **MCP 接入**（Codex / Antigravity / Claude Code / Cursor）：[MCP 快速开始](docs/quickstart-mcp.md)
+- **ACP 编辑器接入**（Zed / VS Code Insiders）：[ACP 快速开始](docs/quickstart-acp.md)
+- **终端滚动窗口 TUI**（`doro` / `doro repl`）：[TUI 快速开始](docs/quickstart-tui.md)
+- **Windows 原生桌面端**（`doro Desktop` 便携包）：[桌面端快速开始](docs/quickstart-gui.md)
+- **升级、停用与回退**：[升级与回退指南](docs/upgrade-and-rollback.md) · [故障排查（`doro doctor`）](DOCTOR.md)
 
 ## 在同一个窗口里分析两次
 
@@ -39,17 +49,19 @@ failures.map(row => row.name)
 - **五层模型与 `Session ≠ VM`**：架构自顶向下分为**参与者（Participant）→ 客户端（Client）→ 宿主管理器（Host）→ 会话/窗口（Session）→ 虚拟机（VM）**。Session 是长期存在的逻辑工作台（`Hot ⇄ Archived → Closed`），VM 是按需分配、闲时可回收的计算实例（`1 : 0..1`）。Host 通过热 VM 池调度活跃实例（不限制逻辑会话总数），空闲自动冷归档并在续接时唤醒，支持多 Agent / Swarm 并发。
 - **所有输入保持合法 JS**：支持熟悉的 JS 表达式、顶层 `await`、`return`、`throw`、CommonJS 与不经过 shell 的跨平台 `$` 命令模板；底层都是 JS 函数。仅提供 ESM 的包不在支持范围内，也不追求完整 Node.js 兼容。
 - **前端策略与软中断**：窗口只管执行、打断和销毁，不内置默认超时；执行期限、确认交互与出口折叠/截断预算由各客户端前端决定，底层只保留防宿主崩溃（OOM / 栈溢出 / 挂死）的安全阀。打断统一先走**软中断**（窗口和变量保留），仅在宽限期满停不下来或二次强制中止时才销毁 VM。
-- **按入口配置能力与多工作区护栏**：主机能力通过可组合的 `--cap` / `host_caps`（`none`、`fs:read`、`fs`、`exec`、`env`；其中 `exec` 自动包含 `env`，`fs` 覆盖 `fs:read`）统一控制。本机直接使用的 `doro`（含无模型纯窗口 / `doro repl`）与 `doro run` 默认启用 `fs,exec`，`doro -p`、`doro acp` 与 `doro mcp` 保持默认零模块、须显式配置挂载能力。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录边界约束时可开启 `--confine-workdir`（约束宿主 `fs.*`/`glob`/`cd` 与受控 `cwd`）；默认保护 `.git/` 禁写以及 `.env`、用户级配置与归档目录、凭据密钥等敏感路径（`PathGuard` 是宿主内路径护栏而非操作系统沙箱，开启 `exec`/`$` 含 `fs:read,exec` 后绝非只读模式，子进程内部文件访问不受 OS 沙箱约束）。旧版 `--preset` / `"presets"` 已移除，详见[命令行设计](CLI.md)。
-- **Secrets 原则**：v0.1 中 doro 自身模型 API key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）绝不进入窗口、会话记录、`process.env` 或子进程环境，仅通过用户级配置文件或环境变量提供，输出中若出现原值自动打码为 `***`（其他无关环境变量在 v0.1 保持原样，完整 secrets 句柄见 [#82](https://github.com/klarkxy/doro/issues/82)）；会话内容中的敏感信息过滤交给个人网关，doro 本身不处理。
+- **按入口配置能力、派发期确认与多工作区护栏**：主机能力通过可组合的 `--cap` / `host_caps`（`none`、`fs:read`、`fs`、`exec`、`env`；其中 `exec` 自动包含 `env`，`fs` 覆盖 `fs:read`）统一控制。本机直接使用的 `doro`（含无模型纯窗口 / `doro repl`）与 `doro run` 默认启用 `fs,exec`，`doro -p`、`doro acp` 与 `doro mcp` 保持默认零模块、须显式配置挂载能力。派发期按操作确认通过 `--approval <yolo|mutating|all|readonly>`（及 `--confirm`）控制（CLI 默认 `yolo`，Desktop GUI 默认 `mutating`，无交互审批通道的 `doro mcp` 在 `mutating`/`all` 下返回结构化 `approval_required` 且 0 副作用）。支持一次性配置多个工作区，`fs.*` 默认随每窗口 `cwd` 移动，需要目录边界约束时可开启 `--confine-workdir`；默认保护 `.git/` 禁写以及 `.env`、用户级配置与归档目录、凭据密钥等敏感路径（**`PathGuard` 是宿主内路径护栏而非操作系统沙箱，开启 `exec`/`$` 含 `fs:read,exec` 后绝非只读模式，子进程内部文件与网络访问不受 OS 沙箱约束**）。旧版 `--preset` / `"presets"` 已移除，详见[命令行设计](CLI.md)与[升级与回退指南](docs/upgrade-and-rollback.md)。
+- **Secrets 原则与每窗口 Vault**：doro 自身模型 API key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）绝不进入窗口、会话记录、`process.env` 或子进程环境，仅通过用户级配置文件或环境变量提供，输出与确认卡片中若出现原值自动打码为 `***`。额外开发凭据可通过 `--secret-env <VAR>`、用户级 `extra_secret_env_vars`（工作区 `.doro.json` 严禁声明）或 `user.ask(prompt, { secret: true })`（TUI 无回显 TTY、GUI 掩码密码框、ACP 默认安全失败）存入当前窗口私有 Vault，以不透明 `SecretHandle` 定向传给 `exec.run` / `exec.start` / `` $ `` 的 `secretEnv`（禁止传入模型 key）；业务内容过滤交给个人网关。
+- **项目上下文与安全恢复**：自动只读发现项目根目录与级联 `AGENTS.md`（仅作开发规范提示，绝不扩大权限；MCP 仅提供紧凑摘要而不重复灌入全文）；`doro.compact()` 执行开发任务检查点压缩，冷归档唤醒提供磁盘对账报告（`ReconcileReport`），行动回执（`receipts`）记录每次变更且禁止盲目重放不确定写入。
 - **Subagent 客户端边界**：多 Agent / 子 Agent 协作能力限定在 TUI / GUI 客户端演进；`doro mcp` 与 `doro acp` 不开放 subagent 能力，编排权归上游 Harness。
 
 ## 安装与校验
 
-`doro` 以纯 Go（`CGO_ENABLED=0`）单文件二进制分发，无 Node.js / Python / npm 等外部运行时依赖。从 [GitHub Releases](https://github.com/klarkxy/doro/releases) 下载对应平台文件及 `SHA256SUMS.txt`：
+`doro` CLI 以纯 Go（`CGO_ENABLED=0`）单文件二进制分发，无 Node.js / Python / npm 等外部运行时依赖；同时随同一 Release 提供免安装的 Windows x64 桌面便携包。从 [GitHub Releases](https://github.com/klarkxy/doro/releases) 下载对应平台产物、`SHA256SUMS.txt`、`LICENSE` 与 `NOTICES.md`：
 
-- **Windows**：`doro-windows-amd64.exe`、`doro-windows-arm64.exe`
-- **macOS**：`doro-darwin-arm64`、`doro-darwin-amd64`
-- **Linux**：`doro-linux-amd64`、`doro-linux-arm64`
+- **Windows CLI**：`doro-windows-amd64.exe`、`doro-windows-arm64.exe`
+- **Windows 桌面便携包**：`doro-desktop-windows-amd64-<tag>.zip` 及 `doro-desktop-windows-amd64-<tag>.zip.sha256`（见 [桌面端快速开始](docs/quickstart-gui.md)）
+- **macOS CLI**：`doro-darwin-arm64`、`doro-darwin-amd64`
+- **Linux CLI**：`doro-linux-amd64`、`doro-linux-arm64`
 
 ~~~sh
 # Linux / macOS 校验并安装
@@ -70,10 +82,11 @@ Get-FileHash .\doro-windows-amd64.exe -Algorithm SHA256
 
 任意支持 MCP stdio 的 Agent Harness（Claude Code、Cursor、Codex、Antigravity、DeepSeek Harness 等）均可零代码接入单一工具 `run_code`；仓库在 [`integrations/`](integrations/README.md) 中提供现成模板与 Skill：
 
-- 通用 MCP 配置模板：[`integrations/.mcp.json`](integrations/.mcp.json)（或带完整池化/归档/护栏示例的 [`integrations/doro.mcp.example.json`](integrations/doro.mcp.example.json)）
-- 通用 [doro mode Skill](integrations/doro-mode/SKILL.md) 与[旧安装迁移指南](integrations/MIGRATION.md)
+- 通用 MCP 配置模板：[`integrations/.mcp.json`](integrations/.mcp.json)、开发档 [`integrations/doro.mcp.example.json`](integrations/doro.mcp.example.json) 与只读档 [`integrations/doro.mcp.readonly.example.json`](integrations/doro.mcp.readonly.example.json)
+- 通用 [doro mode Skill](integrations/doro-mode/SKILL.md)、[多宿主配置详表](integrations/HOSTS.md) 与 [旧安装迁移指南](integrations/MIGRATION.md)
+- ACP 编辑器注册模板：[Zed](integrations/acp/zed.settings.example.json) · [VS Code Insiders (`acp-client`)](integrations/acp/vscode-acp.settings.example.json)（用法见 [ACP 快速开始](docs/quickstart-acp.md)）
 - 通用 Agent Plugin（符合 Agent Plugins 1.1.0 标准，兼容 Antigravity 等多宿主）：[`integrations/doro-plugin/`](integrations/doro-plugin/README.md)（打包 `plugin.json`、`mcp.json`、精简路由规则与按需 Skill）
-- 各 Harness 分步接入指引：[`integrations/README.md`](integrations/README.md)
+- 各 Harness 分步接入指引：[`integrations/README.md`](integrations/README.md) · [MCP 快速开始](docs/quickstart-mcp.md)
 
 ~~~sh
 # 使用配置文件启动 doro mcp（默认零模块；v0.1 默认启用 --trust-mode=true）
@@ -115,8 +128,8 @@ CGO_ENABLED=0 go build -o doro .
 ./doro mcp --cap fs,exec
 ./doro mcp --modules-dir ./modules
 
-# 需要每次执行前人工确认时开启 --confirm；显式关闭默认 YOLO 可传 --trust-mode=false
-./doro --cap fs,exec --confirm
+# 需要写文件或运行命令前人工确认时开启 --approval mutating（或 --confirm）；隐藏额外开发密钥可传 --secret-env
+./doro --cap fs,exec --approval mutating --secret-env GITHUB_TOKEN
 ~~~
 
 ### 模型能力快照（models.dev）与依赖跟进
@@ -153,6 +166,7 @@ CGO_ENABLED=0 go build -o doro .
 
 ## 查阅
 
+- **四端快速开始与迁移**：[MCP](docs/quickstart-mcp.md) · [ACP](docs/quickstart-acp.md) · [TUI](docs/quickstart-tui.md) · [Windows 桌面端](docs/quickstart-gui.md) · [升级与回退指南](docs/upgrade-and-rollback.md) · [故障排查（`doro doctor`）](DOCTOR.md)
 - [双色鲸鱼标志与应用图标](assets/brand/README.md) 提供横排和竖排标志、桌面图标和 favicon。支持 MCP 图标的客户端可以直接从 `doro mcp` 读取内嵌图标。
 - [API 参考草案](API.md) 描述五层模型、会话生命周期、求值、软中断、窗口对象与安全边界。
 - [命令行设计](CLI.md) 描述 `doro` 各前端入口、边界、IPython 式滚动窗口、事件流与版本顺序。

@@ -562,9 +562,12 @@ func TestVerify_S03(t *testing.T) {
 	_, _ = io.WriteString(pw, "n\n")
 	waitSubstr(stderrB, "doro stopped (permission_denied)", 1)
 
-	// Ask 2: approve cf-2 ("y"), then cf-3 MUST still prompt (no persistent grant) and deny ("n").
+	// Ask 2: approve cf-2 outer run_code ("y") AND dispatch-time fs.write action ("y"),
+	// then cf-3 MUST still prompt (no persistent grant) and deny ("n").
 	_, _ = io.WriteString(pw, "// attempt second and third writes\n")
 	waitSubstr(stderrB, "Allow run_code? [y/N]", 2)
+	_, _ = io.WriteString(pw, "y\n")
+	waitSubstr(stderrB, "confirm [y/n]", 1)
 	_, _ = io.WriteString(pw, "y\n")
 
 	waitSubstr(stderrB, "Allow run_code? [y/N]", 3)

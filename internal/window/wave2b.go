@@ -868,6 +868,9 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			return nil
 		}
 		if err := checkRawSymlink(); err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, w.redactTarget(ctx, rawPath)); rh != nil {
+				rh.MarkFailed("undo_error", err.Error(), nil)
+			}
 			return nil, err
 		}
 
@@ -892,13 +895,23 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		safeDisplay := w.redactTarget(ctx, displayPath)
 		if expectedID != "" {
 			if !hasTracked {
+				var err error
 				if tracker.HasID(expectedID) {
-					return nil, fmt.Errorf("%w: %s was redirected away from tracked record", filediff.ErrUndoConflict, safeDisplay)
+					err = fmt.Errorf("%w: %s was redirected away from tracked record", filediff.ErrUndoConflict, safeDisplay)
+				} else {
+					err = fmt.Errorf("%w: %s", filediff.ErrUndoNotTracked, safeDisplay)
 				}
-				return nil, fmt.Errorf("%w: %s", filediff.ErrUndoNotTracked, safeDisplay)
+				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, safeDisplay); rh != nil {
+					rh.MarkFailed("undo_error", err.Error(), nil)
+				}
+				return nil, err
 			}
 			if trackedDiff.ID != expectedID {
-				return nil, fmt.Errorf("%w: %s resolved to a different tracked file", filediff.ErrUndoConflict, safeDisplay)
+				err := fmt.Errorf("%w: %s resolved to a different tracked file", filediff.ErrUndoConflict, safeDisplay)
+				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, safeDisplay); rh != nil {
+					rh.MarkFailed("undo_error", err.Error(), nil)
+				}
+				return nil, err
 			}
 		}
 

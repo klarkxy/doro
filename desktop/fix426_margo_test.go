@@ -1012,7 +1012,30 @@ func TestFix426R3_OnboardingLayeredGatewayKeyNeverSentToOfficialHost(t *testing.
 	if key, changed, hasSaved := a.readExistingAPIKeyForTarget(userCfgPath, onboardingProtoOpenAI, "https://layered-gateway.example/v1"); changed || !hasSaved || key != gatewayKey {
 		t.Fatalf("matching inherited gateway origin failed: key=%q changed=%v hasSaved=%v", key, changed, hasSaved)
 	}
-	// 4. Corrupt lower-priority user config must fail closed (never guess official origin).
+	// 4. Finding 079b9ca661f6 (critical): When DORO_CONFIG explicitly points to
+	// ~/.doro/config.json, CLI loads ONLY that file (ignoring lower-priority default
+	// user configs). Onboarding MUST match CLI: never inherit the lower-priority
+	// gateway base_url or forward the official key to that gateway.
+	explicitGetenv := func(k string) string {
+		if k == cli.EnvConfigFile {
+			return userCfgPath
+		}
+		return getenv(k)
+	}
+	a.configGetenv = explicitGetenv
+	a.openOnboardingDialog()
+	if got := a.onboarding.baseURL.Peek(); got != "" {
+		t.Fatalf("explicit DORO_CONFIG wizard baseURL = %q, want empty (official) without lower-layer merge", got)
+	}
+	if key, changed, hasSaved := a.readExistingAPIKeyForTarget(userCfgPath, onboardingProtoOpenAI, "https://layered-gateway.example/v1"); !changed || !hasSaved || key != "" {
+		t.Fatalf("explicit DORO_CONFIG allowed official key reuse against lower-layer gateway: key=%q changed=%v hasSaved=%v", key, changed, hasSaved)
+	}
+	if key, changed, hasSaved := a.readExistingAPIKeyForTarget(userCfgPath, onboardingProtoOpenAI, ""); changed || !hasSaved || key != gatewayKey {
+		t.Fatalf("explicit DORO_CONFIG failed official origin match: key=%q changed=%v hasSaved=%v", key, changed, hasSaved)
+	}
+
+	// 5. Corrupt lower-priority user config must fail closed in layered mode (never guess official origin).
+	a.configGetenv = getenv
 	if err := os.WriteFile(lowerCfgPath, []byte(`{corrupt-json`), 0o600); err != nil {
 		t.Fatal(err)
 	}

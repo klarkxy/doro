@@ -295,29 +295,34 @@ func redactOnboardingError(msg, secret string) string {
 	return out
 }
 
-func (a *workspace) resolveUserConfigPathChecked() (cfgPath string, unsafeEnvPath string) {
+func (a *workspace) resolveUserConfigTarget() (cfgPath string, explicitOnly bool, unsafeEnvPath string) {
 	wsDirs := a.workspaceConfigDirs()
 	if a.configPathFn != nil {
 		if p := strings.TrimSpace(a.configPathFn()); p != "" {
-			return p, ""
+			return p, true, ""
 		}
 	}
 	if a.configGetenv != nil {
 		if p := strings.TrimSpace(a.configGetenv(cli.EnvConfigFile)); p != "" {
 			if isWorkspaceConfigPathTarget(p, wsDirs) {
-				return cli.UserDoroConfigPath(a.configGetenv, true), p
+				return cli.UserDoroConfigPath(a.configGetenv, true), false, p
 			}
-			return p, ""
+			return p, true, ""
 		}
-		return cli.UserDoroConfigPath(a.configGetenv, true), ""
+		return cli.UserDoroConfigPath(a.configGetenv, true), false, ""
 	}
 	if p := strings.TrimSpace(os.Getenv(cli.EnvConfigFile)); p != "" {
 		if isWorkspaceConfigPathTarget(p, wsDirs) {
-			return cli.UserDoroConfigPath(os.Getenv, false), p
+			return cli.UserDoroConfigPath(os.Getenv, false), false, p
 		}
-		return p, ""
+		return p, true, ""
 	}
-	return cli.UserDoroConfigPath(os.Getenv, false), ""
+	return cli.UserDoroConfigPath(os.Getenv, false), false, ""
+}
+
+func (a *workspace) resolveUserConfigPathChecked() (cfgPath string, unsafeEnvPath string) {
+	p, _, unsafe := a.resolveUserConfigTarget()
+	return p, unsafe
 }
 
 func (a *workspace) resolveUserConfigPath() string {
@@ -516,8 +521,9 @@ func (a *workspace) resolveEffectiveSavedUserConfig(cfgPath string) (cli.ModelCo
 		Getenv:               pathOnlyGetenv,
 		SkipEffortValidation: true,
 	}
+	_, explicitOnly, _ := a.resolveUserConfigTarget()
 	defaultUserPath := cli.UserDoroConfigPath(baseGetenv, customEnv)
-	if defaultUserPath == "" || !sameConfigPath(cleanPath, defaultUserPath) {
+	if explicitOnly || defaultUserPath == "" || !sameConfigPath(cleanPath, defaultUserPath) {
 		opts.ConfigPath = cleanPath
 	}
 	eff, err := cli.ResolveModelConfigWithOptions(opts)

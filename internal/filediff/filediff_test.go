@@ -398,6 +398,71 @@ func TestUndoEnforcesPathGuardAndRejectsSwappedSymlinkOrDirectory(t *testing.T) 
 	}
 }
 
+// TestUndoExpectedRejectsParentDirectorySymlinkOrJunctionSwap verifies finding
+// 2fff2bd492bb: swapping a tracked file's parent directory to a symlink/junction
+// pointing to another in-workspace directory containing a file with identical
+// content MUST be rejected with ErrUndoConflict without deleting or mutating
+// the other directory's file.
+func TestUndoExpectedRejectsParentDirectorySymlinkOrJunctionSwap(t *testing.T) {
+	ws := t.TempDir()
+	otherDir := filepath.Join(ws, "other")
+	buildDir := filepath.Join(ws, "build")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	content := []byte("ok\n")
+	otherFile := filepath.Join(otherDir, "result.txt")
+	if err := os.WriteFile(otherFile, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buildFile := filepath.Join(buildDir, "result.txt")
+	if err := os.WriteFile(buildFile, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	tr := NewTracker(guard, nil)
+	tr.CaptureBaselineOnce(buildFile, "build/result.txt", nil, 0o644, false, GitStateUntracked)
+	diff := tr.RecordMutation(buildFile, "build/result.txt", "created", nil, content, VersionOf(content))
+	if diff.ID == "" {
+		t.Fatal("expected non-empty tracked diff ID")
+	}
+
+	// Simulate swapping `build` -> symlink/junction to `other` during approval.
+	backupDir := filepath.Join(ws, "build_backup")
+	if err := os.Rename(buildDir, backupDir); err != nil {
+		t.Fatalf("rename build dir: %v", err)
+	}
+	if err := os.Symlink(otherDir, buildDir); err != nil {
+		if runtime.GOOS == "windows" {
+			cmd := exec.Command("cmd", "/c", "mklink", "/J", buildDir, otherDir)
+			if out, jerr := cmd.CombinedOutput(); jerr != nil {
+				t.Fatalf("mklink /J failed: %v (%s)", jerr, string(out))
+			}
+		} else {
+			t.Fatalf("os.Symlink failed: %v", err)
+		}
+	}
+
+	if d, ok := tr.GetDiff(buildFile); !ok || !d.ExternalDrift || d.CanUndo {
+		t.Fatalf("parent-dir redirect should flag ExternalDrift=true CanUndo=false, got %+v", d)
+	}
+	if _, err := tr.UndoExpected(context.Background(), buildFile, diff.ID); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("expected ErrUndoConflict for parent-dir symlink/junction swap, got %v", err)
+	}
+	gotOther, err := os.ReadFile(otherFile)
+	if err != nil || !bytes.Equal(gotOther, content) {
+		t.Fatalf("other/result.txt was deleted or modified: raw=%q err=%v", string(gotOther), err)
+	}
+}
+
 func TestComputeUnifiedDiffRedactsMultilineSecrets(t *testing.T) {
 	const line1 = "SECRET-MULTILINE-PART-ONE"
 	const line2 = "SECRET-MULTILINE-PART-TWO"

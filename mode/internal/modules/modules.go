@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -328,97 +327,6 @@ func (r *StaticRegistry) HostContextInitializer() func(context.Context) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.initHostContext
-}
-
-// HasRegisteredSource reports whether virtualPath is registered directly in
-// memory on r, without invoking any external SourceLoader.
-func (r *StaticRegistry) HasRegisteredSource(virtualPath string) bool {
-	if r == nil {
-		return false
-	}
-	cleaned, err := cleanRegisteredVirtualPath(virtualPath)
-	if err != nil {
-		return false
-	}
-	r.mu.RLock()
-	_, ok := r.sources[cleaned]
-	r.mu.RUnlock()
-	return ok
-}
-
-// HasInMemoryPackage reports whether bare require(pkgName) on reg resolves to
-// an in-memory registered package entry on an underlying *StaticRegistry reached
-// solely through explicit UnwrapModuleSources() delegation, without ever
-// invoking an external SourceLoader or trusting structs that embed
-// *StaticRegistry and override LoadSource.
-func HasInMemoryPackage(reg Registry, pkgName string) bool {
-	pkgName = strings.TrimSpace(pkgName)
-	if reg == nil || !isValidPackageName(pkgName) {
-		return false
-	}
-	sr := unwrapStaticSourceRegistry(reg)
-	if sr == nil {
-		return false
-	}
-	if _, isNative := reg.LookupNative(pkgName); isNative {
-		return false
-	}
-	sr.mu.RLock()
-	hasLoader := sr.loader != nil
-	clonedSources := make(map[string]*registeredSource, len(sr.sources))
-	for k, v := range sr.sources {
-		clonedSources[k] = v
-	}
-	sr.mu.RUnlock()
-
-	if len(clonedSources) == 0 {
-		return false
-	}
-	// When an external SourceLoader is attached, require an in-memory
-	// package.json so a disk manifest cannot redirect bare require(pkgName)
-	// to an external file at runtime.
-	if hasLoader {
-		if _, ok := clonedSources["/node_modules/"+pkgName+"/package.json"]; !ok {
-			return false
-		}
-	}
-	memOnly := &StaticRegistry{sources: clonedSources}
-	entry, err := Resolve(memOnly, "", "", pkgName)
-	return err == nil && entry != nil && entry.registration != nil
-}
-
-// unwrapStaticSourceRegistry follows explicit UnwrapModuleSources() delegation
-// until reaching an exact *StaticRegistry (not a wrapper embedding it), using
-// safe cycle detection that never panics on non-comparable wrapper value types.
-func unwrapStaticSourceRegistry(reg Registry) *StaticRegistry {
-	const maxNonComparableHops = 256
-	var seen map[any]struct{}
-	nonCompHops := 0
-	for cur := reg; cur != nil; {
-		if sr, ok := cur.(*StaticRegistry); ok {
-			return sr
-		}
-		overlay, ok := cur.(interface{ UnwrapModuleSources() Registry })
-		if !ok {
-			return nil
-		}
-		if t := reflect.TypeOf(cur); t != nil && t.Comparable() {
-			if seen == nil {
-				seen = make(map[any]struct{})
-			}
-			if _, dup := seen[cur]; dup {
-				return nil
-			}
-			seen[cur] = struct{}{}
-		} else {
-			nonCompHops++
-			if nonCompHops > maxNonComparableHops {
-				return nil
-			}
-		}
-		cur = overlay.UnwrapModuleSources()
-	}
-	return nil
 }
 
 // RegisterNative registers or replaces a host-provided native module by name.

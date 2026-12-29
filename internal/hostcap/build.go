@@ -5,15 +5,61 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"weak"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
-const internalProcessModuleName = "doro/internal/process"
+const (
+	internalProcessModuleName = "doro/internal/process"
+	builtinHostPackageJSON    = `{"exports":{".":"./index.js","./index":"./index.js","./index.js":"./index.js"}}`
+)
+
+type builtinPackageRecord struct {
+	hasDollar      bool
+	dollarPkgJSON  string
+	dollarSource   string
+	hasProcess     bool
+	procPkgJSON    string
+	procSource     string
+	hasLiveConsole bool
+}
+
+var (
+	builtinPkgMu sync.RWMutex
+	builtinPkgs  = make(map[weak.Pointer[mode.StaticRegistry]]builtinPackageRecord)
+)
+
+func recordBuiltinPackages(static *mode.StaticRegistry, rec builtinPackageRecord) {
+	if static == nil || (!rec.hasDollar && !rec.hasProcess) {
+		return
+	}
+	wp := weak.Make(static)
+	builtinPkgMu.Lock()
+	builtinPkgs[wp] = rec
+	builtinPkgMu.Unlock()
+	runtime.AddCleanup(static, func(key weak.Pointer[mode.StaticRegistry]) {
+		builtinPkgMu.Lock()
+		delete(builtinPkgs, key)
+		builtinPkgMu.Unlock()
+	}, wp)
+}
+
+func lookupBuiltinPackages(static *mode.StaticRegistry) (builtinPackageRecord, bool) {
+	if static == nil {
+		return builtinPackageRecord{}, false
+	}
+	wp := weak.Make(static)
+	builtinPkgMu.RLock()
+	rec, ok := builtinPkgs[wp]
+	builtinPkgMu.RUnlock()
+	return rec, ok
+}
 
 // IsReservedInternalModule reports whether name is a reserved internal hostcap
 // module name (such as "doro/internal/process") that embedders and local
@@ -355,6 +401,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			}
 		}
 
+		var builtinRec builtinPackageRecord
 		if caps.Exec {
 			if err := static.RegisterNativeWithDescription(
 				"exec",
@@ -366,22 +413,31 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			if err := registerHostPackage(static, "$", dollarModuleSource, dollarHelp()); err != nil {
 				return fail(fmt.Errorf("register $ module: %w", err))
 			}
+			builtinRec.hasDollar = true
+			builtinRec.dollarPkgJSON = builtinHostPackageJSON
+			builtinRec.dollarSource = dollarModuleSource
 		}
 
 		if hasProcess {
+			procSource := buildProcessModuleSource(caps.Env, opts.RunMode)
 			if err := registerHostPackage(
 				static,
 				"process",
-				buildProcessModuleSource(caps.Env, opts.RunMode),
+				procSource,
 				processHelp(caps.Env, opts.RunMode),
 			); err != nil {
 				return fail(fmt.Errorf("register process module: %w", err))
 			}
+			builtinRec.hasProcess = true
+			builtinRec.procPkgJSON = builtinHostPackageJSON
+			builtinRec.procSource = procSource
+			builtinRec.hasLiveConsole = liveConsole
 			res.Registry = &processOverlayRegistry{
 				base:    static,
 				exports: ws.processHostExports(caps.Env, opts.RunMode, liveConsole),
 			}
 		}
+		recordBuiltinPackages(static, builtinRec)
 	}
 
 	res.cleanups = cleanups
@@ -397,7 +453,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 // Export the existing index aliases without importing local subpaths.
 func registerHostPackage(reg *mode.StaticRegistry, name, source string, help *mode.PackageHelp) error {
 	if err := reg.RegisterPackage(name, map[string]string{
-		"package.json": `{"exports":{".":"./index.js","./index":"./index.js","./index.js":"./index.js"}}`,
+		"package.json": builtinHostPackageJSON,
 	}); err != nil {
 		return err
 	}

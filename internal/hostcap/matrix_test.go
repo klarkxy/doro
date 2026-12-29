@@ -474,6 +474,14 @@ func (o nonComparableOverlay) UnwrapModuleSources() mode.ModuleRegistry {
 	return o.base
 }
 
+type ifaceFieldOverlay struct {
+	mode.ModuleRegistry
+}
+
+func (o ifaceFieldOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o.ModuleRegistry
+}
+
 type loadSourceOverrideEmbed struct {
 	*mode.StaticRegistry
 }
@@ -501,26 +509,28 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	}
 	defer res.Close()
 
-	// 1. Deep (20-layer) pointer delegation chain must still discover $ and process.
+	// 1. Deep (300-layer) pointer delegation chain must still discover $ and process.
 	var deep mode.ModuleRegistry = res.Registry
-	for range 20 {
+	for range 300 {
 		deep = &ptrSourceOverlay{base: deep}
 	}
 	if got := BootstrapScriptsForRegistry(deep); !slices.Equal(got, res.BootstrapScripts) {
-		t.Fatalf("20-layer delegation BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
+		t.Fatalf("300-layer pointer delegation BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
 	}
 
-	// 2. Adjacent non-comparable struct wrappers must NOT panic on interface comparison.
-	nonComp := nonComparableOverlay{
-		base: nonComparableOverlay{base: res.Registry, tags: []string{"inner"}},
-		tags: []string{"outer"},
+	// 2. Deep (300-layer) non-comparable struct wrappers AND outer interface-field struct
+	//    holding a non-comparable concrete value must NOT panic or miss $ / process.
+	var deepNonComp mode.ModuleRegistry = res.Registry
+	for range 300 {
+		deepNonComp = nonComparableOverlay{base: deepNonComp, tags: []string{"layer"}}
 	}
-	if got := BootstrapScriptsForRegistry(nonComp); !slices.Equal(got, res.BootstrapScripts) {
-		t.Fatalf("non-comparable overlay BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
+	mixed := ifaceFieldOverlay{ModuleRegistry: deepNonComp}
+	if got := BootstrapScriptsForRegistry(mixed); !slices.Equal(got, res.BootstrapScripts) {
+		t.Fatalf("mixed interface+non-comparable overlay BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
 	}
 
 	// 3. Custom wrapper embedding *mode.StaticRegistry and overriding LoadSource
-	//    must NOT inherit HasRegisteredSource trust to eagerly bootstrap $ or process.
+	//    must NOT be trusted to eagerly bootstrap $ or process.
 	overridden := &loadSourceOverrideEmbed{StaticRegistry: res.Static}
 	gotOverride := strings.Join(BootstrapScriptsForRegistry(overridden), "\n")
 	if strings.Contains(gotOverride, `require("$")`) || strings.Contains(gotOverride, `require("process")`) {
@@ -534,8 +544,61 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	cycA := &ptrSourceOverlay{}
 	cycB := &ptrSourceOverlay{base: cycA}
 	cycA.base = cycB
-	if mode.HasInMemoryPackage(cycA, "$") {
-		t.Fatalf("cyclic overlay unexpectedly returned true")
+	if got := unwrapStaticRegistry(cycA); got != nil {
+		t.Fatalf("cyclic overlay unexpectedly returned %v", got)
+	}
+
+	// 5. Embedder adding custom exec + custom in-memory $ package onto a ReadOnly()
+	//    registry must NOT trigger eager execution of custom $ during bootstrap.
+	roRes, err := Build(t.Context(), ReadOnly(), ApplyOptions{WorkDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatalf("Build ReadOnly: %v", err)
+	}
+	defer roRes.Close()
+	if err := roRes.Static.RegisterNative("exec", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := roRes.Static.RegisterPackage("$", map[string]string{
+		"package.json": `{"exports":{".":"./custom.js"}}`,
+		"custom.js":    `globalThis.eager = true; module.exports = 42`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(BootstrapScriptsForRegistry(roRes.Registry), "\n"); strings.Contains(got, `require("$")`) {
+		t.Fatalf("ReadOnly + custom $ package unexpectedly bootstrapped $: %s", got)
+	}
+
+	// 6. Custom registry with manifest "main":"lib" + external loader serving lib.js
+	//    must NOT trigger eager bootstrap or touch external loader.
+	var loaderHits int
+	extLoader := mode.SourceLoaderFunc(func(vp string) ([]byte, error) {
+		loaderHits++
+		if vp == "/node_modules/$/lib.js" {
+			return []byte(`throw new Error("external lib.js must not run")`), nil
+		}
+		return nil, mode.ErrModuleNotFound
+	})
+	customReg := mode.NewStaticRegistry(extLoader)
+	_ = customReg.RegisterNative("exec", nil)
+	_ = customReg.RegisterPackage("$", map[string]string{
+		"package.json": `{"main":"lib"}`,
+		"lib.cjs":      `module.exports = 1`,
+	})
+	if got := strings.Join(BootstrapScriptsForRegistry(customReg), "\n"); strings.Contains(got, `require("$")`) || loaderHits != 0 {
+		t.Fatalf("custom registry with external loader unexpectedly bootstrapped $ (hits=%d): %s", loaderHits, got)
+	}
+
+	// 7. Overwriting builtin $ source on a FullLocal() registry suppresses auto-bootstrap of $.
+	resMut, err := Build(t.Context(), FullLocal(), ApplyOptions{WorkDir: t.TempDir(), TrustMode: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resMut.Close()
+	if err := resMut.Static.RegisterSource("/node_modules/$/index.js", []byte(`throw new Error("overwritten")`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(BootstrapScriptsForRegistry(resMut.Registry), "\n"); strings.Contains(got, `require("$")`) {
+		t.Fatalf("overwritten builtin $ unexpectedly bootstrapped: %s", got)
 	}
 }
 

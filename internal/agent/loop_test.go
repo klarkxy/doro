@@ -512,3 +512,58 @@ func TestBudgetExhaustionAndStreamDisconnect(t *testing.T) {
 		}
 	})
 }
+
+func TestLoop_SystemPromptProviderRefreshesPerStepInsideRunTurn(t *testing.T) {
+	activeProject := "project-alpha"
+	var seenSystems []string
+
+	step1 := func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenSystems = append(seenSystems, req.System)
+		return llm.Response{
+			ToolCalls: []llm.ToolCall{{
+				ID:        "tc_1",
+				Name:      "run_code",
+				Arguments: json.RawMessage(`{"code":"cd(\"project-beta\")"}`),
+			}},
+		}, nil
+	}
+	step2 := func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenSystems = append(seenSystems, req.System)
+		return llm.Response{Content: "done"}, nil
+	}
+	mockLLM := llm.NewMockClient(step1, step2, step1, step2)
+
+	loop, err := NewLoop(Config{
+		Client: mockLLM,
+		System: "STATIC-FALLBACK",
+		SystemPromptProvider: func(context.Context) string {
+			return "RULES:" + activeProject
+		},
+		Runner: RunnerFunc(func(ctx context.Context, req ExecRequest) (ExecResult, error) {
+			activeProject = "project-beta"
+			return ExecResult{Status: StatusCompleted, HasResult: true, Value: "changed"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewLoop: %v", err)
+	}
+
+	res, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "switch project"}, nil)
+	if err != nil || res.StopReason != StopCompleted {
+		t.Fatalf("RunTurn = (%+v, %v), want StopCompleted", res, err)
+	}
+	if len(seenSystems) != 2 || seenSystems[0] != "RULES:project-alpha" || seenSystems[1] != "RULES:project-beta" {
+		t.Fatalf("per-step System prompts = %v, want [RULES:project-alpha RULES:project-beta]", seenSystems)
+	}
+
+	// Explicit TurnInput.System must take precedence over SystemPromptProvider.
+	seenSystems = nil
+	override := "EXPLICIT-TURN-OVERRIDE"
+	res2, err := loop.RunTurn(context.Background(), TurnInput{UserMessage: "override", System: &override}, nil)
+	if err != nil || res2.StopReason != StopCompleted {
+		t.Fatalf("RunTurn override = (%+v, %v)", res2, err)
+	}
+	if len(seenSystems) != 2 || seenSystems[0] != override || seenSystems[1] != override {
+		t.Fatalf("explicit TurnInput.System was overridden: %v", seenSystems)
+	}
+}

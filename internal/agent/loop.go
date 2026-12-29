@@ -64,6 +64,11 @@ type Config struct {
 	// System is the optional system prompt supplied by the host. Empty is valid
 	// (zero-module, no-coding-prompt conversation works out of the box).
 	System string
+	// SystemPromptProvider optionally computes a fresh system prompt before each
+	// model step inside RunTurn (for example, refreshing cascading project rules
+	// after a mid-turn cd()). Ignored when TurnInput.System explicitly overrides
+	// the turn's system prompt.
+	SystemPromptProvider func(context.Context) string
 	// MaxTokens optionally sets per-step max output tokens on llm.Request.
 	MaxTokens int
 	// Effort optionally sets the unified reasoning effort level on llm.Request.
@@ -646,6 +651,13 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 		}
 
 		upcomingStep := steps + 1
+		if input.System == nil && l.cfg.SystemPromptProvider != nil {
+			nextPrompt := l.cfg.SystemPromptProvider(turnCtx)
+			if steps > 0 && nextPrompt != systemPrompt {
+				baseline.reset()
+			}
+			systemPrompt = nextPrompt
+		}
 		inRepairStep := pendingRepair
 		pendingRepair = false
 		reqTools := []llm.ToolDef{toolDef}

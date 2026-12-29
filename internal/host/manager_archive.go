@@ -116,12 +116,14 @@ func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecor
 		meta.HadRunningBGProcs = max(0, persisted.HadRunningBGProcs)
 		meta.HadUnknownReceipts = persisted.HadUnknownReceipts
 	}
-	if hookVM != nil {
-		var policyGuard *pathguard.PathGuard
-		if m.restorePolicy != nil {
-			policyGuard = m.restorePolicy.PathGuard
-		}
+	var policyGuard *pathguard.PathGuard
+	if m.restorePolicy != nil {
+		policyGuard = m.restorePolicy.PathGuard
+	}
+	if w.window != nil {
 		meta = mergeResumeMetadata(meta, extractWindowResumeMetadata(ctx, w.window, policyGuard))
+	}
+	if hookVM != nil {
 		meta = mergeResumeMetadata(meta, extractVMResumeMetadata(ctx, hookVM))
 	}
 	if m.snapshotMetaProvider != nil {

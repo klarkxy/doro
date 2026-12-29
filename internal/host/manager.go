@@ -678,6 +678,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 				postArchive = &archiveWork{
 					session:         s,
 					vm:              vm,
+					window:          s.window,
 					vmAlreadyClosed: true,
 					persisted:       s.persistedLocked(rec),
 				}
@@ -1774,6 +1775,7 @@ func (m *Manager) ensureHotSession(
 				deadArchive = &archiveWork{
 					session:         checkSession,
 					vm:              checkVMClosed,
+					window:          checkSession.window,
 					vmAlreadyClosed: true,
 					persisted:       checkSession.persistedLocked(rec),
 				}

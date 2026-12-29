@@ -174,22 +174,42 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		compactor = nil
 	}
 
+	var systemPromptProvider func(context.Context) string
+	if !opts.SystemPrompt.ReplaceBase {
+		ws := hostcap.WindowStateForRegistry(opts.ModeOptions.Modules)
+		systemPromptProvider = func(stepCtx context.Context) string {
+			stepEff := opts.Effective
+			liveDir := ""
+			if ws != nil {
+				liveDir = strings.TrimSpace(ws.EffectiveCWD(stepCtx))
+			}
+			if liveDir == "" {
+				liveDir = strings.TrimSpace(win.WorkDir())
+			}
+			if liveDir != "" {
+				stepEff.WorkDir = liveDir
+			}
+			return a.buildAgentSystemPromptWithConfig(stepEff, opts.SystemPrompt, opts.SystemExtra)
+		}
+	}
+
 	loop, err := agent.NewLoop(agent.Config{
-		Client:            client,
-		Runner:            winRunner,
-		Model:             modelName,
-		Protocol:          historyProto,
-		System:            systemPrompt,
-		MaxTokens:         maxTokens,
-		Effort:            effort,
-		OutputSchema:      opts.OutputSchema,
-		Capabilities:      caps,
-		Compat:            compat,
-		ToolTimeout:       opts.ToolTimeout,
-		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls, MaxDuration: opts.MaxDuration, MaxTotalTokens: opts.MaxTotalTokens},
-		Compactor:         compactor,
-		PermissionDecider: decider,
-		InitialHistory:    initialHistory,
+		Client:               client,
+		Runner:               winRunner,
+		Model:                modelName,
+		Protocol:             historyProto,
+		System:               systemPrompt,
+		SystemPromptProvider: systemPromptProvider,
+		MaxTokens:            maxTokens,
+		Effort:               effort,
+		OutputSchema:         opts.OutputSchema,
+		Capabilities:         caps,
+		Compat:               compat,
+		ToolTimeout:          opts.ToolTimeout,
+		Budget:               agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls, MaxDuration: opts.MaxDuration, MaxTotalTokens: opts.MaxTotalTokens},
+		Compactor:            compactor,
+		PermissionDecider:    decider,
+		InitialHistory:       initialHistory,
 	})
 	if err != nil {
 		return failConfig("initialize agent loop: %v", err)

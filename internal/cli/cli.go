@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -230,8 +231,15 @@ type cliPromptActionDecider struct {
 	mu          sync.Mutex
 	app         *App
 	forcePrompt bool
-	redactor    *secrets.SecretScrubber
+	redactor    atomic.Pointer[secrets.SecretScrubber]
 	reader      *bufio.Reader
+}
+
+func (d *cliPromptActionDecider) setRedactor(r *secrets.SecretScrubber) {
+	if d == nil {
+		return
+	}
+	d.redactor.Store(r)
 }
 
 func (d *cliPromptActionDecider) DecideAction(ctx context.Context, act approval.Action) (approval.Reply, error) {
@@ -255,9 +263,10 @@ func (d *cliPromptActionDecider) DecideAction(ctx context.Context, act approval.
 	if d.reader == nil {
 		d.reader = bufio.NewReader(in)
 	}
+	redactor := d.redactor.Load()
 	redact := func(s string) string {
-		if d.redactor != nil {
-			return d.redactor.RedactOverlapping(s)
+		if redactor != nil {
+			return redactor.RedactOverlapping(s)
 		}
 		return s
 	}
@@ -310,11 +319,22 @@ func (d *cliPromptActionDecider) DecideAction(ctx context.Context, act approval.
 }
 
 func (a *App) interactiveActionDecider(forcePrompt bool, redactor *secrets.SecretScrubber) approval.Decider {
-	return &cliPromptActionDecider{
+	d := &cliPromptActionDecider{
 		app:         a,
 		forcePrompt: forcePrompt,
-		redactor:    redactor,
 	}
+	d.setRedactor(redactor)
+	return d
+}
+
+func applyInteractiveActionDecider(ao *hostcap.ApplyOptions, decider approval.Decider) {
+	if ao == nil || ao.Approval == nil || ao.Approval.Decider != nil || decider == nil {
+		return
+	}
+	if pd, ok := decider.(*cliPromptActionDecider); ok && ao.Approval.Redactor != nil {
+		pd.setRedactor(ao.Approval.Redactor)
+	}
+	ao.Approval.Decider = decider
 }
 
 func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) hostcap.ApplyOptions {
@@ -767,10 +787,12 @@ func (a *App) runAgent(args []string) int {
 		}
 		// Build once and hand ownership to runInteractiveWindow for VM generation 1,
 		// avoiding double preset/MCP-server initialization on startup.
+		var interactiveDecider approval.Decider
+		if a.ActionDecider == nil && a.Frontend == nil && common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
+			interactiveDecider = a.interactiveActionDecider(a.AgentPrompt, nil)
+		}
 		initialBuild, _, err := a.buildModulesAndMount(ctx, common, func(ao *hostcap.ApplyOptions) {
-			if ao.Approval != nil && ao.Approval.Decider == nil {
-				ao.Approval.Decider = a.interactiveActionDecider(a.AgentPrompt, ao.Approval.Redactor)
-			}
+			applyInteractiveActionDecider(ao, interactiveDecider)
 		}, secretValues...)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: %v\n", err)
@@ -798,6 +820,7 @@ func (a *App) runAgent(args []string) int {
 			MaxTotalTokens: maxTokensBudget,
 			ToolTimeout:    common.Timeout,
 			ForcePrompt:    a.AgentPrompt,
+			ActionDecider:  interactiveDecider,
 			InterruptCh:    interruptCh,
 			DebugRecorder:  debugRec,
 			InitialBuild:   initialBuild,
@@ -1160,10 +1183,13 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
+	var interactiveDecider approval.Decider
+	if !common.JSONOutput && a.REPLHandler == nil && a.ActionDecider == nil && a.Frontend == nil &&
+		common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
+		interactiveDecider = a.interactiveActionDecider(a.REPLPrompt, nil)
+	}
 	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(ao *hostcap.ApplyOptions) {
-		if !common.JSONOutput && a.REPLHandler == nil && ao.Approval != nil && ao.Approval.Decider == nil {
-			ao.Approval.Decider = a.interactiveActionDecider(a.REPLPrompt, ao.Approval.Redactor)
-		}
+		applyInteractiveActionDecider(ao, interactiveDecider)
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "repl: %v\n", err)
@@ -1202,6 +1228,7 @@ func (a *App) runREPL(args []string) int {
 			Effective:     eff,
 			HasModel:      false,
 			ForcePrompt:   a.REPLPrompt,
+			ActionDecider: interactiveDecider,
 			InterruptCh:   interruptCh,
 			DebugRecorder: debugRec,
 			InitialBuild:  buildRes,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
@@ -240,7 +241,8 @@ type interactiveWindowOptions struct {
 	MaxTotalTokens int64
 	ToolTimeout    time.Duration
 	ForcePrompt    bool
-	Editor         tui.LineEditor // Optional terminal adapter for scripted interactive sessions.
+	ActionDecider  approval.Decider // Preserved across session.reset() / VM rebuilds.
+	Editor         tui.LineEditor   // Optional terminal adapter for scripted interactive sessions.
 	InterruptCh    <-chan struct{}
 	DebugRecorder  *debuglog.Recorder
 	InitialBuild   *hostcap.BuildResult
@@ -375,15 +377,21 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		initialBuildMu.Unlock()
 	}
 	resolvedCaps := opts.Common.HostCaps.Normalize()
-	var saveFunc func(context.Context, string, []byte) (string, error)
-	if resolvedCaps.HasFSWrite() && opts.Common.TrustMode {
-		workDirs := opts.Common.EffectiveWorkDirs(a.workDir())
+	var (
+		restoreGuard *pathguard.PathGuard
+		saveFunc     func(context.Context, string, []byte) (string, error)
+	)
+	workDirs := opts.Common.EffectiveWorkDirs(a.workDir())
+	if len(workDirs) > 0 {
 		guard, err := pathguard.NewPathGuard(workDirs, opts.Common.ConfineWorkDir, opts.Common.Guardrails)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "doro: init path guard: %v\n", err)
 			return ExitRuntimeError
 		}
-		saveFunc = window.PathGuardedSaveFileFunc(guard)
+		restoreGuard = guard
+		if resolvedCaps.HasFSWrite() && opts.Common.TrustMode {
+			saveFunc = window.PathGuardedSaveFileFunc(guard)
+		}
 	}
 
 	sessionKey := host.SessionKey{Namespace: "tui", Name: "main"}
@@ -405,6 +413,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 		archiveStore = a.Frontend.ArchiveStore
 	}
+	genActionDecider := opts.ActionDecider
+	if genActionDecider == nil && a.ActionDecider == nil && a.Frontend == nil &&
+		opts.Common.ApprovalMode != "" && opts.Common.ApprovalMode != approval.ModeYOLO {
+		genActionDecider = a.interactiveActionDecider(opts.ForcePrompt, nil)
+	}
 	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
 		Key:        sessionKey,
 		HumanActor: "user",
@@ -419,7 +432,9 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			initialBuildMu.Unlock()
 			if buildRes == nil {
 				var err error
-				buildRes, err = a.buildModules(vmCtx, genCommon, secretValues...)
+				buildRes, _, err = a.buildModulesAndMount(vmCtx, genCommon, func(ao *hostcap.ApplyOptions) {
+					applyInteractiveActionDecider(ao, genActionDecider)
+				}, secretValues...)
 				if err != nil {
 					return mode.Options{}, nil, err
 				}
@@ -434,6 +449,12 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		VMFactory:     bridge.VMFactory(),
 		ArchiveStore:  archiveStore,
 		DefaultCWD:    opts.Effective.WorkDir,
+		RestorePolicy: &host.RestorePolicy{
+			ExpectedNamespace: sessionKey.Namespace,
+			FallbackCWD:       opts.Effective.WorkDir,
+			PathGuard:         restoreGuard,
+			DiscardEnv:        !resolvedCaps.Env,
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: init host manager: %v\n", err)

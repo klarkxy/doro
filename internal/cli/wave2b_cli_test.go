@@ -12,8 +12,12 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -424,5 +428,280 @@ func TestCLI_InteractiveActionDeciderPromptsAndFailsClosedNonInteractive(t *test
 	})
 	if err != nil || r2.Decision != approval.DenyOnce {
 		t.Fatalf("second DecideAction = (%+v, %v), want DenyOnce", r2, err)
+	}
+}
+
+func TestCLI_InteractiveApprovalSurvivesSessionReset(t *testing.T) {
+	wsDir := t.TempDir()
+	homeDir := t.TempDir()
+	env := mapEnv(map[string]string{
+		"HOME":            homeDir,
+		"USERPROFILE":     homeDir,
+		"XDG_CONFIG_HOME": homeDir,
+	})
+
+	// Feed "y\ny\n" to approve both generation 1 write AND generation 2 write after session.reset().
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		WorkDir:    wsDir,
+		Stdin:      strings.NewReader("y\ny\n"),
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		Getenv:     env,
+		REPLPrompt: true,
+	}
+
+	common := DefaultCommonFlagsForMode(ModeREPL)
+	common.TrustMode = true
+	common.HostCaps = hostcap.HostCaps{FS: hostcap.FSReadWrite}
+	common.ApprovalMode = approval.ModeMutating
+	common.ApprovalModeSet = true
+	common.WorkDir = wsDir
+
+	interactiveDecider := app.interactiveActionDecider(true, nil)
+	gen1Build, _, err := app.buildModulesAndMount(context.Background(), common, func(ao *hostcap.ApplyOptions) {
+		applyInteractiveActionDecider(ao, interactiveDecider)
+	})
+	if err != nil {
+		t.Fatalf("gen1 buildModulesAndMount: %v", err)
+	}
+
+	eff := app.assembleEffectiveConfig(ModeREPL, common, common.HostCaps, gen1Build.Modules)
+	eff.WorkDir = wsDir
+	eff.WorkDirs = []string{wsDir}
+
+	// Simulate runInteractiveWindow's HostBridge BuildModeOptions across generation 1 and generation 2.
+	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
+		Key:        host.SessionKey{Namespace: "tui", Name: "reset-approval"},
+		HumanActor: "user",
+		BuildModeOptions: func(vmCtx context.Context, _ host.VMSpec) (mode.Options, func() error, error) {
+			b := gen1Build
+			gen1Build = nil
+			if b == nil {
+				var bErr error
+				b, _, bErr = app.buildModulesAndMount(vmCtx, common, func(ao *hostcap.ApplyOptions) {
+					applyInteractiveActionDecider(ao, interactiveDecider)
+				})
+				if bErr != nil {
+					return mode.Options{}, nil, bErr
+				}
+			}
+			return app.buildModeOptions(common, b), b.Close, nil
+		},
+	})
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		VMFactory:     bridge.VMFactory(),
+		DefaultCWD:    wsDir,
+	})
+	if err != nil {
+		t.Fatalf("host.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	key := host.SessionKey{Namespace: "tui", Name: "reset-approval"}
+	if _, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: wsDir}); err != nil {
+		t.Fatalf("mgr.Acquire: %v", err)
+	}
+
+	// Gen 1 write: approved via first "y\n".
+	r1, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code: `await require("fs").write("a.txt", "gen1"); "ok1"`,
+	}, host.SubmitOptions{})
+	if err != nil || r1.Result.Status != mode.StatusCompleted {
+		t.Fatalf("gen1 write failed: err=%v res=%+v stderr=%q", err, r1, stderr.String())
+	}
+
+	// Reset into Gen 2.
+	if _, err := mgr.Reset(context.Background(), key); err != nil {
+		t.Fatalf("mgr.Reset: %v", err)
+	}
+
+	// Gen 2 write: must STILL prompt interactiveActionDecider (second "y\n") instead of ErrNoChannel!
+	r2, err := mgr.Submit(context.Background(), key, mode.Request{
+		Code: `await require("fs").write("b.txt", "gen2"); "ok2"`,
+	}, host.SubmitOptions{})
+	if err != nil || r2.Result.Status != mode.StatusCompleted {
+		t.Fatalf("gen2 write after session.reset() failed (lost ActionDecider?): err=%v res=%+v stderr=%q", err, r2, stderr.String())
+	}
+
+	gotA, err := os.ReadFile(filepath.Join(wsDir, "a.txt"))
+	if err != nil || string(gotA) != "gen1" {
+		t.Fatalf("a.txt = (%q, %v), want gen1", string(gotA), err)
+	}
+	gotB, err := os.ReadFile(filepath.Join(wsDir, "b.txt"))
+	if err != nil || string(gotB) != "gen2" {
+		t.Fatalf("b.txt = (%q, %v), want gen2", string(gotB), err)
+	}
+	if count := strings.Count(stderr.String(), "Approve fs.write"); count != 2 {
+		t.Fatalf("expected 2 approval prompts across gen1+gen2, got %d in stderr=%q", count, stderr.String())
+	}
+}
+
+func TestCLI_WindowManagerWiresRestorePolicyForSubdirReconcile(t *testing.T) {
+	wsDir := host.ResolveWorkspaceDir(t.TempDir())
+	subDir := filepath.Join(wsDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "a.go"), []byte("package root\nconst v = 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(subDir, "a.go")
+	if err := os.WriteFile(target, []byte("package sub\nconst v = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archDir := t.TempDir()
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: archDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	env := mapEnv(map[string]string{
+		"HOME":            homeDir,
+		"USERPROFILE":     homeDir,
+		"XDG_CONFIG_HOME": homeDir,
+	})
+
+	sessKey := host.SessionKey{Namespace: "desk-subdir-reconcile", Name: "win1"}
+	var capturedMgr *host.Manager
+	var outBuf, errBuf bytes.Buffer
+	app := &App{
+		WorkDir: wsDir,
+		Stdin:   strings.NewReader(""),
+		Stdout:  &outBuf,
+		Stderr:  &errBuf,
+		Getenv:  env,
+		Frontend: &WindowFrontend{
+			SessionKey:     sessKey,
+			ArchiveStore:   store,
+			PrimaryWorkDir: wsDir,
+			OnAcquire: func(_ host.AcquireResult, mgr *host.Manager, _ *host.SessionControl) {
+				capturedMgr = mgr
+			},
+			Run: func(ctx context.Context, win *window.Window, _ console.WindowBackend) error {
+				if _, err := win.Submit(ctx, console.SubmitRequest{Code: `cd("sub"); await fs.write("a.go", "package sub\nconst v = 2\n"); "ok"`}, nil); err != nil {
+					return err
+				}
+				if capturedMgr == nil {
+					return errors.New("OnAcquire did not capture host.Manager")
+				}
+				if _, err := capturedMgr.Archive(ctx, sessKey, host.ArchiveReasonManual); err != nil {
+					return err
+				}
+				return nil
+			},
+		},
+	}
+
+	if code := app.Run([]string{"repl", "--cap", "fs"}); code != ExitOK {
+		t.Fatalf("repl with WindowFrontend exit=%d stdout=%q stderr=%q", code, outBuf.String(), errBuf.String())
+	}
+
+	// Externally modify sub/a.go while archived.
+	if err := os.WriteFile(target, []byte("package sub\nconst v = 999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-open with a second WindowFrontend instance and confirm WakeTwoBeat/Acquire
+	// reconciles sub/a.go as externally_modified (NOT missing as sub/sub/a.go!).
+	var wokeAcq host.AcquireResult
+	app2 := &App{
+		WorkDir: wsDir,
+		Stdin:   strings.NewReader(""),
+		Stdout:  &outBuf,
+		Stderr:  &errBuf,
+		Getenv:  env,
+		Frontend: &WindowFrontend{
+			SessionKey:     sessKey,
+			ArchiveStore:   store,
+			PrimaryWorkDir: wsDir,
+			OnAcquire: func(acq host.AcquireResult, _ *host.Manager, _ *host.SessionControl) {
+				wokeAcq = acq
+			},
+			Run: func(context.Context, *window.Window, console.WindowBackend) error { return nil },
+		},
+	}
+	if code := app2.Run([]string{"repl", "--cap", "fs"}); code != ExitOK {
+		t.Fatalf("second repl exit=%d stdout=%q stderr=%q", code, outBuf.String(), errBuf.String())
+	}
+	if wokeAcq.Reconcile == nil {
+		t.Fatalf("expected non-nil Reconcile on wake, got %+v", wokeAcq)
+	}
+	if len(wokeAcq.Reconcile.ExternallyModified) != 1 || len(wokeAcq.Reconcile.Missing) != 0 || len(wokeAcq.Reconcile.OutOfBounds) != 0 {
+		t.Fatalf("Reconcile = %+v, want 1 ExternallyModified and 0 Missing/OutOfBounds (sub/a.go must not double-prefix to sub/sub/a.go)", wokeAcq.Reconcile)
+	}
+	persisted, loadErr := store.Load(context.Background(), sessKey)
+	if loadErr != nil || persisted == nil || len(persisted.TouchedFiles) != 1 {
+		t.Fatalf("store.Load = (%+v, %v), want 1 persisted TouchedFile", persisted, loadErr)
+	}
+	if persisted.TouchedFiles[0].Path != "sub/a.go" || !persisted.TouchedFiles[0].HasRootIndex {
+		t.Fatalf("persisted TouchedFile = %+v, want Path=sub/a.go HasRootIndex=true", persisted.TouchedFiles[0])
+	}
+}
+
+func TestCLI_PrintModeMidTurnCDRefreshesSystemPrompt(t *testing.T) {
+	wsDir := t.TempDir()
+	subDir := filepath.Join(wsDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "AGENTS.md"), []byte("ROOT_RULE_ALPHA_901"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "AGENTS.md"), []byte("SUB_RULE_BETA_902"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	homeDir := t.TempDir()
+	env := mapEnv(map[string]string{
+		"HOME":            homeDir,
+		"USERPROFILE":     homeDir,
+		"XDG_CONFIG_HOME": homeDir,
+	})
+
+	// 1. Default prompt: mid-turn cd("sub") refreshes System prompt before step 2.
+	var seenSystems []string
+	step1 := func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenSystems = append(seenSystems, req.System)
+		return llm.Response{
+			ToolCalls: []llm.ToolCall{{
+				ID:        "tc_cd",
+				Name:      "run_code",
+				Arguments: json.RawMessage(`{"code":"cd(\"sub\"); pwd()"}`),
+			}},
+		}, nil
+	}
+	step2 := func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		seenSystems = append(seenSystems, req.System)
+		return llm.Response{Content: "switched"}, nil
+	}
+
+	app, stdout, stderr := newTestApp("", env)
+	app.WorkDir = wsDir
+	app.LLMClient = llm.NewMockClient(step1, step2)
+	if code := app.Run([]string{"-p", "switch to sub", "--cap", "fs:read"}); code != ExitOK {
+		t.Fatalf("doro -p exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if len(seenSystems) != 2 {
+		t.Fatalf("expected 2 model steps, got %d", len(seenSystems))
+	}
+	if !strings.Contains(seenSystems[0], "ROOT_RULE_ALPHA_901") || strings.Contains(seenSystems[0], "SUB_RULE_BETA_902") {
+		t.Fatalf("step 1 system prompt did not contain only root rules:\n%s", seenSystems[0])
+	}
+	if !strings.Contains(seenSystems[1], "SUB_RULE_BETA_902") {
+		t.Fatalf("step 2 system prompt did not refresh after mid-turn cd(\"sub\"):\n%s", seenSystems[1])
+	}
+
+	// 2. Explicit --system-prompt override must stay static across cd("sub").
+	seenSystems = nil
+	app2, out2, err2 := newTestApp("", env)
+	app2.WorkDir = wsDir
+	app2.LLMClient = llm.NewMockClient(step1, step2)
+	if code := app2.Run([]string{"-p", "switch to sub", "--cap", "fs:read", "--system-prompt", "STATIC_OVERRIDE_ONLY"}); code != ExitOK {
+		t.Fatalf("doro -p --system-prompt exit=%d stdout=%q stderr=%q", code, out2.String(), err2.String())
+	}
+	if len(seenSystems) != 2 || seenSystems[0] != "STATIC_OVERRIDE_ONLY" || seenSystems[1] != "STATIC_OVERRIDE_ONLY" {
+		t.Fatalf("explicit --system-prompt was overwritten across cd: %v", seenSystems)
 	}
 }

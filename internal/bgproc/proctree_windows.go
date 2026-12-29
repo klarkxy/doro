@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -17,6 +18,9 @@ import (
 // assignProcessToJobHook allows unit tests to simulate Windows Job Object
 // assignment failures (e.g. restricted nested-job host policies).
 var assignProcessToJobHook func(job, proc windows.Handle) error
+
+// resumeProcessThreadsHook allows unit tests to simulate thread-resume failures.
+var resumeProcessThreadsHook func(pid uint32) error
 
 type processTree struct {
 	mu         sync.Mutex
@@ -52,6 +56,12 @@ func prepareProcessTree(cmd *exec.Cmd) (*processTree, error) {
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("bgproc: configure windows job object: %w", setErr)
 	}
+	// Start the child suspended so ZERO user instructions can execute (and no
+	// descendant processes can be spawned) until AssignProcessToJobObject succeeds.
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 	return &processTree{cmd: cmd, job: job}, nil
 }
 
@@ -67,7 +77,8 @@ func (pt *processTree) afterStart() error {
 		return errors.New("bgproc: windows job object unavailable")
 	}
 
-	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pt.cmd.Process.Pid))
+	pid := uint32(pt.cmd.Process.Pid)
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		_ = windows.CloseHandle(pt.job)
 		pt.job = 0
@@ -83,12 +94,81 @@ func (pt *processTree) afterStart() error {
 	if err := assign(pt.job, proc); err != nil {
 		_ = windows.CloseHandle(pt.job)
 		pt.job = 0
+		_ = windows.TerminateProcess(proc, 1)
 		_ = pt.cmd.Process.Kill()
 		return fmt.Errorf("bgproc: assign process to windows job object: %w", err)
 	}
 
 	if pt.terminated {
 		_ = windows.TerminateJobObject(pt.job, 1)
+		return nil
+	}
+
+	resume := resumeProcessThreads
+	if resumeProcessThreadsHook != nil {
+		resume = resumeProcessThreadsHook
+	}
+	if err := resume(pid); err != nil {
+		_ = windows.TerminateJobObject(pt.job, 1)
+		_ = windows.CloseHandle(pt.job)
+		pt.job = 0
+		_ = windows.TerminateProcess(proc, 1)
+		_ = pt.cmd.Process.Kill()
+		return fmt.Errorf("bgproc: resume suspended process: %w", err)
+	}
+	return nil
+}
+
+func resumeProcessThreads(pid uint32) error {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return fmt.Errorf("snapshot threads: %w", err)
+	}
+	defer windows.CloseHandle(snap)
+
+	var te windows.ThreadEntry32
+	te.Size = uint32(unsafe.Sizeof(te))
+	if err := windows.Thread32First(snap, &te); err != nil {
+		return fmt.Errorf("enumerate threads: %w", err)
+	}
+
+	resumed := 0
+	var firstErr error
+	for {
+		if te.OwnerProcessID == pid {
+			th, openErr := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, te.ThreadID)
+			if openErr != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("open thread %d: %w", te.ThreadID, openErr)
+				}
+			} else {
+				_, resErr := windows.ResumeThread(th)
+				_ = windows.CloseHandle(th)
+				if resErr != nil {
+					if firstErr == nil {
+						firstErr = fmt.Errorf("resume thread %d: %w", te.ThreadID, resErr)
+					}
+				} else {
+					resumed++
+				}
+			}
+		}
+		te.Size = uint32(unsafe.Sizeof(te))
+		if err := windows.Thread32Next(snap, &te); err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				break
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("next thread: %w", err)
+			}
+			break
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	if resumed == 0 {
+		return fmt.Errorf("no threads found for suspended pid %d", pid)
 	}
 	return nil
 }

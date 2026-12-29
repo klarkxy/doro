@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -108,6 +109,35 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	exitRes, err := r.Eval(ctx, "inputs.exitJoin()", inputs)
 	if err != nil || !exitRes.ExitRequested || exitRes.ExitCode != 19 {
 		t.Fatalf("joined RequestExit + typed-nil = (%+v, %v), want ExitRequested=true ExitCode=19", exitRes, err)
+	}
+
+	// 70-layer wrapped RequestExit AND mixed stale+active joined RequestExit must still exit cleanly.
+	var staleExitErr error
+	captureStale := NewSyncFunc("captureStale", func(ctx context.Context, _ []any) (any, error) {
+		staleExitErr = RequestExit(ctx, 99)
+		return "ok", nil
+	})
+	deepExit := NewSyncFunc("deepExit", func(ctx context.Context, _ []any) (any, error) {
+		e := RequestExit(ctx, 27)
+		for range 70 {
+			e = fmt.Errorf("layer: %w", e)
+		}
+		return nil, e
+	})
+	mixedExit := NewSyncFunc("mixedExit", func(ctx context.Context, _ []any) (any, error) {
+		return nil, errors.Join(staleExitErr, RequestExit(ctx, 31))
+	})
+	moreInputs := map[string]any{"captureStale": captureStale, "deepExit": deepExit, "mixedExit": mixedExit}
+	if _, err := r.Eval(ctx, "inputs.captureStale()", moreInputs); err != nil {
+		t.Fatalf("captureStale: %v", err)
+	}
+	deepRes, err := r.Eval(ctx, `try { inputs.deepExit() } catch (e) {} return "continued"`, moreInputs)
+	if err != nil || !deepRes.ExitRequested || deepRes.ExitCode != 27 {
+		t.Fatalf("70-layer wrapped RequestExit = (%+v, %v), want ExitRequested=true ExitCode=27", deepRes, err)
+	}
+	mixedRes, err := r.Eval(ctx, `try { inputs.mixedExit() } catch (e) {} return "continued"`, moreInputs)
+	if err != nil || !mixedRes.ExitRequested || mixedRes.ExitCode != 31 {
+		t.Fatalf("mixed stale+active RequestExit = (%+v, %v), want ExitRequested=true ExitCode=31", mixedRes, err)
 	}
 }
 

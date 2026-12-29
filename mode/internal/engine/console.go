@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moejs"
 	moejsengine "github.com/MoeForge/moejs/engine"
@@ -252,7 +254,11 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 	}
 	out := res.AsString().GoString()
 	if redact != nil {
-		out = redactJSONStrings(out, redact)
+		var ok bool
+		out, ok = redactJSONStrings(out, redact)
+		if !ok {
+			return "", false, nil
+		}
 		out = redact(out)
 	}
 	return out, true, nil
@@ -263,17 +269,20 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 // the unescaped string, disambiguates colliding redacted property keys within
 // each JSON object (re-redacting suffixed candidates so disambiguation can
 // never synthesize a registered secret, while preserving unmodified distinct
-// lone UTF-16 surrogate keys verbatim), and re-encodes only modified tokens
-// without re-invoking JS Proxy traps or getters.
-func redactJSONStrings(raw string, redact func(string) string) string {
+// lone UTF-16 surrogate keys with lossless UTF-16 identity), and re-encodes
+// only modified tokens without re-invoking JS Proxy traps or getters.
+// Returns ("", false) if a pathological redactor collapses every candidate key
+// so callers can fall back to non-JSON formatting instead of emitting duplicate keys.
+func redactJSONStrings(raw string, redact func(string) string) (string, bool) {
 	if redact == nil || !strings.ContainsRune(raw, '"') {
-		return raw
+		return raw, true
 	}
 	type jsonContainer struct {
 		isObject     bool
 		expectingKey bool
 		usedJSON     map[string]bool
 		baseCount    map[string]int
+		fbNext       int
 	}
 	var stack []jsonContainer
 	var out strings.Builder
@@ -338,10 +347,12 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 				top.baseCount = make(map[string]int)
 			}
 			// Preserve unmodified keys with lone UTF-16 surrogate escapes using
-			// their lossless raw JSON token so distinct "\ud800" / "\ud801"
-			// keys are never merged into U+FFFD or rewritten.
+			// a lossless UTF-16 canonical key ID (preserving case of ordinary
+			// chars while normalizing \uXXXX hex digits) so distinct keys like
+			// "A\ud800", "a\ud800", "A\ud801", "a\ud801", and "a\ufffd" never
+			// collide or get rewritten.
 			if redacted == decoded && hasEscape && hasJSONLoneSurrogateEscape(tok) {
-				keyID := strings.ToLower(tok)
+				keyID := canonicalUTF16JSONKeyID(tok)
 				if !top.usedJSON[keyID] {
 					top.usedJSON[keyID] = true
 					continue
@@ -352,11 +363,12 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 			if top.usedJSON[enc] {
 				base := redacted
 				found := false
-				startIdx := max(2, top.baseCount[base])
-				for idx := startIdx; idx < startIdx+128; idx++ {
+				mutatedAttempts := 0
+				for idx := max(2, top.baseCount[base]); ; idx++ {
 					rawCand := fmt.Sprintf("%s [%d]", base, idx)
 					safeCand := redact(rawCand)
 					if safeCand != rawCand {
+						mutatedAttempts++
 						safeCand = redact(safeCand)
 					}
 					safeEnc := encodeJSONString(safeCand)
@@ -367,21 +379,34 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 						found = true
 						break
 					}
+					if mutatedAttempts >= 64 {
+						break
+					}
 				}
 				if !found {
-					for idx := 1; idx <= 64; idx++ {
+					fbMutated := 0
+					for idx := max(1, top.fbNext); ; idx++ {
 						fb := fmt.Sprintf("redacted_key_%d", idx)
 						safeFB := redact(fb)
 						if safeFB != fb {
+							fbMutated++
 							safeFB = redact(safeFB)
 						}
 						fbEnc := encodeJSONString(safeFB)
-						if !top.usedJSON[fbEnc] {
+						if !top.usedJSON[fbEnc] && redact(safeFB) == safeFB {
+							top.fbNext = idx + 1
 							cand = safeFB
 							enc = fbEnc
+							found = true
+							break
+						}
+						if fbMutated >= 64 {
 							break
 						}
 					}
+				}
+				if !found {
+					return "", false
 				}
 			}
 			top.usedJSON[enc] = true
@@ -407,10 +432,98 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 		copied = i + 1
 	}
 	if copied == 0 {
-		return raw
+		return raw, true
 	}
 	out.WriteString(raw[copied:])
-	return out.String()
+	return out.String(), true
+}
+
+// canonicalUTF16JSONKeyID decodes a JSON string token into its exact UTF-16
+// code unit sequence (without collapsing lone surrogates to U+FFFD or folding
+// case of ordinary characters) and re-encodes it canonically so equivalent JSON
+// escapes match while distinct lone surrogates and cases stay distinct.
+func canonicalUTF16JSONKeyID(tok string) string {
+	parseHex4 := func(s string) (uint16, bool) {
+		if len(s) < 4 {
+			return 0, false
+		}
+		var v uint16
+		for j := 0; j < 4; j++ {
+			c := s[j]
+			v <<= 4
+			switch {
+			case c >= '0' && c <= '9':
+				v |= uint16(c - '0')
+			case c >= 'a' && c <= 'f':
+				v |= uint16(c - 'a' + 10)
+			case c >= 'A' && c <= 'F':
+				v |= uint16(c - 'A' + 10)
+			default:
+				return 0, false
+			}
+		}
+		return v, true
+	}
+	inner := tok
+	if len(inner) >= 2 && inner[0] == '"' && inner[len(inner)-1] == '"' {
+		inner = inner[1 : len(inner)-1]
+	}
+	units := make([]uint16, 0, len(inner))
+	for i := 0; i < len(inner); {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			switch inner[i+1] {
+			case '"', '\\', '/':
+				units = append(units, uint16(inner[i+1]))
+				i += 2
+			case 'b':
+				units = append(units, '\b')
+				i += 2
+			case 'f':
+				units = append(units, '\f')
+				i += 2
+			case 'n':
+				units = append(units, '\n')
+				i += 2
+			case 'r':
+				units = append(units, '\r')
+				i += 2
+			case 't':
+				units = append(units, '\t')
+				i += 2
+			case 'u':
+				if i+6 <= len(inner) {
+					if u, ok := parseHex4(inner[i+2 : i+6]); ok {
+						units = append(units, u)
+						i += 6
+						continue
+					}
+				}
+				units = append(units, uint16(inner[i]))
+				i++
+			default:
+				units = append(units, uint16(inner[i]))
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(inner[i:])
+		if r <= 0xFFFF {
+			units = append(units, uint16(r))
+		} else {
+			r1, r2 := utf16.EncodeRune(r)
+			units = append(units, uint16(r1), uint16(r2))
+		}
+		i += size
+	}
+	// Prefix with a marker distinct from JSON quotes so canonical UTF-16 IDs
+	// with lone surrogates can never collide with valid UTF-8 JSON keys.
+	var sb strings.Builder
+	sb.Grow(len(units)*2 + 6)
+	sb.WriteString("utf16:")
+	for _, u := range units {
+		fmt.Fprintf(&sb, "%04x", u)
+	}
+	return sb.String()
 }
 
 // hasJSONLoneSurrogateEscape reports whether a JSON string token contains any

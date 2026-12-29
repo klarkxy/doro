@@ -290,12 +290,12 @@ function runCommand(cmd, args, baseOpts) {
       if (envBatches === null) {
         envBatches = [];
       }
-      _ObjectDefineProperty(envBatches, envBatches.length, {
-        value: batch,
-        enumerable: true,
-        writable: true,
-        configurable: true
-      });
+      const desc = _ObjectCreate(null);
+      desc.value = batch;
+      desc.enumerable = true;
+      desc.writable = true;
+      desc.configurable = true;
+      _ObjectDefineProperty(envBatches, envBatches.length, desc);
       return wrapper;
     },
     then(onFulfilled, onRejected) {

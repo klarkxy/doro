@@ -243,7 +243,9 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		stderrTruncated bool
 		flushed         bool
 	)
-	for range 4 {
+	const maxFinalizeRedactionRetries = 16
+	stabilized := false
+	for range maxFinalizeRedactionRetries {
 		sc, verBefore := liveScrubber.currentWithVersion()
 		stdoutStr, stdoutTruncated = finalizeExecStream(stdoutBuf, maxOutput, sc, stopErr != nil)
 		stderrStr, stderrTruncated = finalizeExecStream(stderrBuf, maxOutput, sc, stopErr != nil)
@@ -256,11 +258,15 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			}
 			flushed = true
 		}
-		after, verAfter := liveScrubber.currentWithVersion()
-		finalScrubber = after
-		if verAfter == verBefore {
+		finalScrubber = sc
+		if liveScrubber.sourceVersionSum() == verBefore {
+			stabilized = true
 			break
 		}
+	}
+	if !stabilized {
+		finalScrubber = liveScrubber.current()
+		return nil, fmt.Errorf("exec %q output redaction did not stabilize during concurrent secret updates", finalScrubber.Redact(cmdName))
 	}
 
 	if hasExplicitTimeout && errors.Is(stopErr, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -284,8 +290,9 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			safeCmd := finalScrubber.Redact(cmdName)
-			msg := finalScrubber.Redact(err.Error())
+			errScrubber := liveScrubber.current()
+			safeCmd := errScrubber.Redact(cmdName)
+			msg := errScrubber.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
@@ -426,25 +433,22 @@ func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) s
 	return ""
 }
 
-func isExactNestingEnvVar(key string) bool {
-	return strings.EqualFold(key, "DORO_NESTED") || strings.EqualFold(key, "DORO_NESTING_DEPTH")
-}
-
 // preserveInheritedNestingEnv strips any per-command override of DORO_NESTED /
 // DORO_NESTING_DEPTH and restores the inherited pre-override markers so a
 // command's temporary env override can never clear DORO_NESTED or lower depth.
-// Matches exact (non-trimmed) names identically to ChildEnv / defaultNestedChildEnv
-// so ordinary env vars with surrounding whitespace remain overridable.
+// Uses secrets.IsProtectedInternalEnvVar (exact non-trimmed case-insensitive
+// comparison) so ordinary env vars with surrounding whitespace remain overridable
+// and subject to secret validation/scrubbing.
 func preserveInheritedNestingEnv(merged, inherited []string) []string {
 	out := make([]string, 0, len(merged)+2)
 	for _, entry := range merged {
-		if k, _, ok := strings.Cut(entry, "="); ok && isExactNestingEnvVar(k) {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
 			continue
 		}
 		out = append(out, entry)
 	}
 	for _, entry := range inherited {
-		if k, _, ok := strings.Cut(entry, "="); ok && isExactNestingEnvVar(k) {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
 			out = append(out, entry)
 		}
 	}

@@ -48,10 +48,11 @@ func IsSecretEnvVar(key string) bool {
 }
 
 // IsProtectedInternalEnvVar reports whether key is a doro recursion-guard env var
-// that must never be stripped by value-based secret matching.
+// that must never be stripped by value-based secret matching. Matches exact
+// (non-trimmed) names so whitespace-padded ordinary env vars remain subject to
+// secret validation and scrubbing.
 func IsProtectedInternalEnvVar(key string) bool {
-	k := strings.TrimSpace(key)
-	return strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")
+	return strings.EqualFold(key, "DORO_NESTED") || strings.EqualFold(key, "DORO_NESTING_DEPTH")
 }
 
 // SecretScrubber strips doro's own model API keys from child process

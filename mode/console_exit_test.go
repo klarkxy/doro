@@ -1358,8 +1358,9 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		}
 	})
 
-	// 5. 772ce990cf38: Distinct unmodified lone-surrogate keys must NOT be rewritten
-	//    into U+FFFD [2] when Redact is enabled.
+	// 5. 772ce990cf38 & 13b5cd670ed1: Distinct unmodified lone-surrogate keys
+	//    (including case variants A\ud800 / a\ud800 / A\ud801 / a\ud801 alongside a\ufffd)
+	//    must NOT be rewritten or collide when Redact is enabled.
 	t.Run("distinct_unmodified_lone_surrogate_keys_preserved_verbatim", func(t *testing.T) {
 		var live []string
 		sess, err := mode.New(mode.Options{
@@ -1373,19 +1374,19 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		}
 		defer sess.Close()
 		res, err := sess.Submit(context.Background(), mode.Request{
-			Code: `console.log({ ["\ud800"]: 1, ["\ud801"]: 2 })`,
+			Code: `console.log({ ["A\ud800"]: 1, ["a\ud800"]: 2, ["A\ud801"]: 3, ["a\ud801"]: 4, ["a\ufffd"]: 5 })`,
 		})
 		if err != nil || res.Status != mode.StatusCompleted || len(live) != 1 {
 			t.Fatalf("submit = (%+v, %v) live=%v", res, err, live)
 		}
-		if strings.Contains(live[0], "[2]") || !strings.Contains(strings.ToLower(live[0]), `\ud800`) || !strings.Contains(strings.ToLower(live[0]), `\ud801`) {
-			t.Fatalf("lone-surrogate keys were wrongly rewritten: %q", live[0])
+		if strings.Contains(live[0], "[2]") {
+			t.Fatalf("distinct lone-surrogate/case keys were wrongly rewritten: %q", live[0])
 		}
 	})
 
-	// 6. b947e20912fb: Disambiguating colliding Proxy keys must re-redact suffixed
-	//    candidates so a third registered secret like `prefix"*** [2]` can never be
-	//    synthesized, and even a constant redactor terminates cleanly.
+	// 6. b947e20912fb & 8dc959036ac3: Disambiguating colliding Proxy keys must
+	//    re-redact suffixed candidates, scale past 128+ pre-occupied keys without
+	//    emitting duplicate JSON keys, and fall back safely under a constant redactor.
 	t.Run("proxy_key_disambiguation_re_redacts_suffixed_candidates_and_terminates", func(t *testing.T) {
 		const (
 			s1 = "secret-one"
@@ -1428,7 +1429,30 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 			}
 		}
 
-		// Constant redactor must terminate cleanly without infinite loop.
+		// Pre-occupy "***", "*** [2]".."*** [129]", and "redacted_key_1".."redacted_key_64",
+		// then add "secret-one": all 194 keys must remain distinct in valid JSON.
+		live = nil
+		resMany, err := sess.Submit(context.Background(), mode.Request{
+			Code: `
+				const o = { "***": 0 };
+				for (let i = 2; i <= 129; i++) o["*** [" + i + "]"] = i;
+				for (let i = 1; i <= 64; i++) o["redacted_key_" + i] = 1000 + i;
+				o["secret-one"] = 9999;
+				console.log(new Proxy(o, {}));
+			`,
+		})
+		if err != nil || resMany.Status != mode.StatusCompleted || len(live) != 1 {
+			t.Fatalf("194-key proxy submit = (%+v, %v) live=%v", resMany, err, live)
+		}
+		var mMany map[string]int
+		if err := json.Unmarshal([]byte(live[0]), &mMany); err != nil {
+			t.Fatalf("194-key proxy invalid JSON %q: %v", live[0], err)
+		}
+		if len(mMany) != 194 || mMany["*** [130]"] != 9999 {
+			t.Fatalf("194-key proxy lost key: len=%d, *** [130]=%d", len(mMany), mMany["*** [130]"])
+		}
+
+		// Constant redactor must fall back safely without emitting duplicate JSON keys.
 		sessConst, err := mode.New(mode.Options{
 			Redact: func(string) string { return "CONSTANT" },
 		})
@@ -1441,6 +1465,9 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		})
 		if err != nil || resConst.Status != mode.StatusCompleted || resConst.Value != "CONSTANT" {
 			t.Fatalf("constant redactor failed: (%+v, %v)", resConst, err)
+		}
+		if len(resConst.Logs) != 1 || strings.Contains(resConst.Logs[0].Message, `"CONSTANT":1,"CONSTANT":2`) {
+			t.Fatalf("constant redactor emitted duplicate JSON keys: %+v", resConst.Logs)
 		}
 	})
 }

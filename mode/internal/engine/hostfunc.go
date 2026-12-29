@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -274,31 +275,64 @@ func (e *exitRequestError) Error() string {
 	return fmt.Sprintf("exit(%d)", e.code)
 }
 
-// findExitRequestError locates a concrete non-nil *exitRequestError via
-// standard Unwrap traversal without invoking custom As(any) bool methods
-// (preventing nil-pointer dereference or control-flow spoofing).
-func findExitRequestError(err error, depth int) *exitRequestError {
-	if err == nil || depth > 64 {
+// findExitRequestError iteratively walks standard Unwrap error trees without
+// invoking custom As(any) bool methods (preventing nil-pointer dereference or
+// control-flow spoofing) and without imposing an arbitrary wrap-depth cutoff.
+// If any concrete non-nil *exitRequestError matches wantTok, it is preferred
+// over stale *exitRequestError branches from earlier invocations.
+func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestError {
+	if root == nil {
 		return nil
 	}
-	switch e := err.(type) {
-	case *exitRequestError:
-		if e != nil {
-			return e
+	stack := []error{root}
+	var seen map[any]struct{}
+	var stale *exitRequestError
+	nonCompSteps := 0
+	for len(stack) > 0 {
+		err := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if err == nil {
+			continue
 		}
-		return nil
-	case interface{ Unwrap() []error }:
-		for _, child := range e.Unwrap() {
-			if found := findExitRequestError(child, depth+1); found != nil {
-				return found
+		if reflect.ValueOf(err).Comparable() && err == err {
+			if seen == nil {
+				seen = make(map[any]struct{})
+			}
+			if _, dup := seen[err]; dup {
+				continue
+			}
+			seen[err] = struct{}{}
+		} else {
+			nonCompSteps++
+			if nonCompSteps > 65536 {
+				break
 			}
 		}
-		return nil
-	case interface{ Unwrap() error }:
-		return findExitRequestError(e.Unwrap(), depth+1)
-	default:
-		return nil
+		switch e := err.(type) {
+		case *exitRequestError:
+			if e == nil {
+				continue
+			}
+			if wantTok != nil && e.token == wantTok {
+				return e
+			}
+			if stale == nil {
+				stale = e
+			}
+		case interface{ Unwrap() []error }:
+			children := e.Unwrap()
+			for i := len(children) - 1; i >= 0; i-- {
+				if children[i] != nil {
+					stack = append(stack, children[i])
+				}
+			}
+		case interface{ Unwrap() error }:
+			if next := e.Unwrap(); next != nil {
+				stack = append(stack, next)
+			}
+		}
 	}
+	return stale
 }
 
 // RequestExit signals a clean turn exit with status code from a synchronous
@@ -843,7 +877,7 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			}
 			if err != nil {
 				safeErr := safeHostError(err)
-				if exitReq := findExitRequestError(safeErr, 0); exitReq != nil {
+				if exitReq := findExitRequestError(safeErr, syncTok); exitReq != nil {
 					if !ownerScope.canSettleHostCall() {
 						return moejs.Undefined(), syncAbortErr(ownerScope)
 					}

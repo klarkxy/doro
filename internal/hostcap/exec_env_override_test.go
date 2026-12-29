@@ -1405,8 +1405,9 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 		}
 	})
 
-	// 8. aba96127e750: Array.prototype["0"] setter must not swallow $.env() batches.
-	t.Run("array_prototype_index_0_setter_does_not_drop_dollar_env", func(t *testing.T) {
+	// 8. aba96127e750 & 3e7a744ca1ae: Array.prototype["0"] setter AND Object.prototype.get/set
+	//    must not swallow or throw on $.env() batches.
+	t.Run("array_prototype_index_0_and_object_prototype_get_set_do_not_break_dollar_env", func(t *testing.T) {
 		wsDir := t.TempDir()
 		r, err := runBootstrappedCodingScript(t, ApplyOptions{
 			WorkDir: wsDir,
@@ -1420,19 +1421,23 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 				configurable: true,
 				set(_v) {}
 			});
+			Object.prototype.get = function () {};
+			Object.prototype.set = function () {};
 			try {
 				p.env({ DEBUG: null });
 			} finally {
 				delete Array.prototype[0];
+				delete Object.prototype.get;
+				delete Object.prototype.set;
 			}
 			await p.json()
 		`, map[string]any{"exe": helperExe})
 		if err != nil || r.Status != mode.StatusCompleted {
-			t.Fatalf("Array.prototype[0] setter test failed: err=%v resErr=%+v", err, r.Error)
+			t.Fatalf("prototype pollution test failed: err=%v resErr=%+v", err, r.Error)
 		}
 		got := r.Value.(map[string]any)
 		if got["DEBUG"] != nil {
-			t.Fatalf("DEBUG leaked through Array.prototype[0] setter: %#v", got)
+			t.Fatalf("DEBUG leaked through prototype pollution: %#v", got)
 		}
 	})
 
@@ -1512,25 +1517,40 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 		}
 	})
 
-	// 10. 70cdb0d286f3: Ordinary env var with surrounding whitespace (" DORO_NESTED")
-	//     can be deleted/overridden while real DORO_NESTED stays protected.
-	t.Run("whitespace_padded_doro_nested_is_overridable", func(t *testing.T) {
+	// 10. 70cdb0d286f3 & 11886c0e796f: Ordinary env var with surrounding whitespace (" DORO_NESTED")
+	//     can be deleted/overridden AND still rejects registered secrets (while real DORO_NESTED stays protected).
+	t.Run("whitespace_padded_doro_nested_is_overridable_and_rejects_secrets", func(t *testing.T) {
 		wsDir := t.TempDir()
+		const secretVal = "sk-whitespace-doro-nested-secret-404"
 		r, err := runBootstrappedCodingScript(t, ApplyOptions{
-			WorkDir: wsDir,
+			WorkDir:      wsDir,
+			SecretValues: []string{secretVal},
 			InitialEnv: []string{
 				parityHelperEnv + "=1",
 				" DORO_NESTED=ordinary",
 			},
 		}, `
-			await exec.run(inputs.exe, ["env-multi", " DORO_NESTED", "DORO_NESTED"], {
+			let secErr = "";
+			try {
+				await exec.run(inputs.exe, ["env-multi", " DORO_NESTED"], {
+					env: { " DORO_NESTED": inputs.sec }
+				});
+			} catch (e) {
+				secErr = String(e);
+			}
+			const res = await exec.run(inputs.exe, ["env-multi", " DORO_NESTED", "DORO_NESTED"], {
 				env: { " DORO_NESTED": null, DORO_NESTED: null }
-			})
-		`, map[string]any{"exe": helperExe})
+			});
+			({ secErr, stdout: res.stdout })
+		`, map[string]any{"exe": helperExe, "sec": secretVal})
 		if err != nil || r.Status != mode.StatusCompleted {
 			t.Fatalf("whitespace nesting env test failed: err=%v resErr=%+v", err, r.Error)
 		}
-		out := r.Value.(map[string]any)["stdout"].(string)
+		m := r.Value.(map[string]any)
+		if m["secErr"] == "" {
+			t.Fatalf(`" DORO_NESTED" accepted a registered secret value: %#v`, m)
+		}
+		out := m["stdout"].(string)
 		if strings.Contains(out, "ordinary") {
 			t.Fatalf(`" DORO_NESTED" was not deleted: %q`, out)
 		}

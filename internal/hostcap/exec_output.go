@@ -40,11 +40,21 @@ func newLiveSecretScrubber(sources ...*secrets.SecretScrubber) *liveSecretScrubb
 }
 
 func (l *liveSecretScrubber) current() *secrets.SecretScrubber {
+	sc, _ := l.currentWithVersion()
+	return sc
+}
+
+// currentWithVersion returns a scrubber snapshot paired with the exact source
+// version sum sampled inside the snapshot critical section before reading each
+// source's values, so any concurrent registration leaves sourceVersionSum()
+// strictly greater than the returned version.
+func (l *liveSecretScrubber) currentWithVersion() (*secrets.SecretScrubber, uint64) {
 	if l == nil || len(l.sources) == 0 {
-		return nil
+		return nil, 0
 	}
 	if len(l.sources) == 1 {
-		return l.sources[0]
+		v := l.sources[0].Version()
+		return l.sources[0], v
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -57,7 +67,11 @@ func (l *liveSecretScrubber) current() *secrets.SecretScrubber {
 			}
 		}
 		if !stale {
-			return l.cached
+			var sum uint64
+			for _, v := range l.vers {
+				sum += v
+			}
+			return l.cached, sum
 		}
 	}
 	// Read each source's Version() BEFORE reading its values so a concurrent
@@ -65,25 +79,26 @@ func (l *liveSecretScrubber) current() *secrets.SecretScrubber {
 	v0 := l.sources[0].Version()
 	merged := l.sources[0].Clone()
 	l.vers[0] = v0
+	sum := v0
 	for i := 1; i < len(l.sources); i++ {
 		vi := l.sources[i].Version()
 		merged = merged.Merge(l.sources[i])
 		l.vers[i] = vi
+		sum += vi
 	}
 	l.cached = merged
-	return l.cached
+	return l.cached, sum
 }
 
-func (l *liveSecretScrubber) currentWithVersion() (*secrets.SecretScrubber, uint64) {
-	if l == nil || len(l.sources) == 0 {
-		return nil, 0
+func (l *liveSecretScrubber) sourceVersionSum() uint64 {
+	if l == nil {
+		return 0
 	}
-	sc := l.current()
 	var sum uint64
 	for _, s := range l.sources {
 		sum += s.Version()
 	}
-	return sc, sum
+	return sum
 }
 
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, scrubber *secrets.SecretScrubber, interrupted bool) (string, bool) {

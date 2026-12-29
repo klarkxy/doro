@@ -133,15 +133,21 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
-	cmdEnvSecrets := secrets.NewSecretScrubberFromEnv(os.Environ())
-	liveScrubber := newLiveSecretScrubber(w.secrets, state.secrets, cmdEnvSecrets)
+	if w.secrets != nil {
+		// Persist any host-level API credentials discovered in os.Environ() after
+		// workspace creation onto the registry-level scrubber so subsequent fs.read /
+		// fs.grep / exec.run calls also redact them, while keeping per-window secrets
+		// strictly isolated on state.secrets.
+		w.secrets.AddFromEnv(os.Environ())
+	}
+	liveScrubber := w.liveSecrets(ctx)
 	scrubber := liveScrubber.current()
 	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
 	if err != nil {
 		return nil, err
 	}
 	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
-	if resolvedCmd == "" && !hasPathSeparator(cmdName) {
+	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
 		safeCmd := scrubber.Redact(cmdName)
 		msg := scrubber.Redact(notFoundErr.Error())
@@ -341,7 +347,7 @@ func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) s
 			}
 			return ""
 		}
-		if hasSep {
+		if hasSep || filepath.VolumeName(cmdName) != "" {
 			base := cmdName
 			if !filepath.IsAbs(base) {
 				base = filepath.Join(cwdAbs, base)

@@ -2,6 +2,7 @@ package mode_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -1184,6 +1185,171 @@ func TestMode_RequestExitSharedWithBuiltinExit(t *testing.T) {
 					t.Fatalf("public mode API exposes %s type: %s", forbidden, s)
 				}
 			}
+		}
+	})
+}
+
+func TestMode_PR404Round3MargoHardening(t *testing.T) {
+	// 1. 18dcd4024024: Proxy / non-plain object keys collapsing to the same redacted
+	//    string must be disambiguated ("***", "*** [2]") rather than emitting duplicate JSON keys.
+	t.Run("proxy_colliding_redacted_json_keys_disambiguated", func(t *testing.T) {
+		redact := func(s string) string {
+			s = strings.ReplaceAll(s, `secret"one`, "***")
+			s = strings.ReplaceAll(s, `secret"two`, "***")
+			return s
+		}
+		var live []string
+		sess, err := mode.New(mode.Options{
+			Redact: redact,
+			OnConsole: func(ev mode.ConsoleEvent) {
+				live = append(live, ev.Entry.Message)
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `
+				console.log(new Proxy({ 'secret"one': 1, 'secret"two': 2 }, {}));
+				console.log(new Proxy({ '***': 0, 'secret"one': 1, 'secret"two': 2 }, {}));
+			`,
+		})
+		if err != nil || res.Status != mode.StatusCompleted {
+			t.Fatalf("submit failed: err=%v res=%+v", err, res)
+		}
+		if len(live) != 2 || len(res.Logs) != 2 {
+			t.Fatalf("expected 2 console entries, got live=%v logs=%+v", live, res.Logs)
+		}
+		var m1 map[string]int
+		if err := json.Unmarshal([]byte(live[0]), &m1); err != nil {
+			t.Fatalf("live[0] invalid JSON %q: %v", live[0], err)
+		}
+		if !reflect.DeepEqual(m1, map[string]int{"***": 1, "*** [2]": 2}) {
+			t.Fatalf("Proxy colliding keys = %v (raw=%q), want {***:1, *** [2]:2}", m1, live[0])
+		}
+		var m2 map[string]int
+		if err := json.Unmarshal([]byte(live[1]), &m2); err != nil {
+			t.Fatalf("live[1] invalid JSON %q: %v", live[1], err)
+		}
+		if !reflect.DeepEqual(m2, map[string]int{"***": 0, "*** [2]": 1, "*** [3]": 2}) {
+			t.Fatalf("Proxy colliding with literal *** = %v (raw=%q), want {***:0, *** [2]:1, *** [3]:2}", m2, live[1])
+		}
+	})
+
+	// 2. 4388a53e9135: A sync HostFunc saving context.WithoutCancel(ctx) and returning
+	//    must NOT allow a subsequent sync HostFunc in the same turn to bypass BorrowFloor.
+	t.Run("saved_sync_ctx_cannot_bypass_borrow_floor_reentrancy_guard", func(t *testing.T) {
+		var (
+			sess     *mode.Session
+			savedCtx context.Context
+			fnRan    atomic.Bool
+		)
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("reenter", map[string]any{
+			"save": mode.NewSyncFunc("reenter.save", func(ctx context.Context, _ []any) (any, error) {
+				savedCtx = context.WithoutCancel(ctx)
+				return "saved", nil
+			}),
+			"borrow": mode.NewSyncFunc("reenter.borrow", func(_ context.Context, _ []any) (any, error) {
+				_, err := sess.BorrowFloor(savedCtx, mode.BorrowOptions{TargetActor: "child"}, func(_ context.Context) (any, error) {
+					fnRan.Store(true)
+					return "bad", nil
+				})
+				return nil, err
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+
+		var err error
+		sess, err = mode.New(mode.Options{Modules: reg})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Actor: "parent",
+			Code:  `require("reenter").save(); require("reenter").borrow()`,
+		})
+		if !errors.Is(err, mode.ErrInvalidInput) {
+			t.Fatalf("BorrowFloor with saved sync ctx = (%+v, %v), want ErrInvalidInput", res, err)
+		}
+		if fnRan.Load() {
+			t.Fatalf("BorrowFloor callback unexpectedly executed from synchronous HostFunc")
+		}
+	})
+
+	// 3. d4402f6b64e2: Background OnConsole invoking InterruptTop() as a new turn starts
+	//    must not race on evalScope.beginInterrupt or leak interrupt state.
+	t.Run("background_on_console_interrupt_during_turn_start_race_free", func(t *testing.T) {
+		var (
+			sess       *mode.Session
+			armed      atomic.Bool
+			turn2Start atomic.Bool
+		)
+		var err error
+		sess, err = mode.New(mode.Options{
+			OnTurnEvent: func(ev mode.TurnEvent) {
+				if ev.Kind == mode.TurnEventStart && ev.TurnSeq >= 2 {
+					turn2Start.Store(true)
+				}
+			},
+			OnConsole: func(ev mode.ConsoleEvent) {
+				if ev.Background && armed.Load() && turn2Start.Load() {
+					sess.InterruptTop()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		// Turn 1 arms a fast background logger.
+		if _, err := sess.Submit(context.Background(), mode.Request{
+			Code: `const id = setInterval(() => console.log("bg-tick"), 1); globalThis.__stop = () => clearInterval(id); "ok"`,
+		}); err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+		armed.Store(true)
+		for i := 0; i < 8; i++ {
+			turn2Start.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = sess.Submit(ctx, mode.Request{
+				Code: `await new Promise(r => setTimeout(r, 200)); "done"`,
+			})
+			cancel()
+		}
+		armed.Store(false)
+		res, err := sess.Submit(context.Background(), mode.Request{Code: `globalThis.__stop(); "healthy"`})
+		if err != nil || res.Value != "healthy" {
+			t.Fatalf("session unhealthy after background interrupt stress: (%+v, %v)", res, err)
+		}
+	})
+
+	// 4. f3d66b02e4e9: HostFunc argument extraction rejects unpaired UTF-16 surrogate keys.
+	t.Run("hostfunc_rejects_lone_surrogate_object_key", func(t *testing.T) {
+		var called atomic.Bool
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("sink", map[string]any{
+			"accept": mode.NewSyncFunc("sink.accept", func(_ context.Context, args []any) (any, error) {
+				called.Store(true)
+				return args[0], nil
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterNative: %v", err)
+		}
+		res, err := mode.Run(context.Background(), mode.Options{Modules: reg}, mode.Request{
+			Code: `require("sink").accept({ ["A\ud800"]: null })`,
+		})
+		if err == nil || res.Status != mode.StatusRuntimeError || !strings.Contains(err.Error(), "unpaired UTF-16 surrogate") {
+			t.Fatalf("lone surrogate object key = (%+v, %v), want TypeError mentioning unpaired UTF-16 surrogate", res, err)
+		}
+		if called.Load() {
+			t.Fatalf("host function should not have been invoked for lone-surrogate key")
 		}
 	})
 }

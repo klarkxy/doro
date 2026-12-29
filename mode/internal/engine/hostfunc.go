@@ -243,10 +243,16 @@ func syncHostCallTokenFromContext(ctx context.Context) *syncHostCallToken {
 	return tok
 }
 
-// IsSyncHostCall reports whether ctx belongs to an active synchronous HostFunc
-// handler currently executing directly on the JS event loop goroutine.
+// IsSyncHostCall reports whether ctx originated from a synchronous HostFunc
+// handler on the JS event loop goroutine. Origin identity remains true even
+// after the handler returns so a saved sync ctx cannot bypass re-entrancy
+// guards in BorrowFloor/Submit; RequestExit separately requires an active token.
 func IsSyncHostCall(ctx context.Context) bool {
-	return syncHostCallTokenFromContext(ctx) != nil
+	if ctx == nil {
+		return false
+	}
+	tok, _ := ctx.Value(syncHostCallKey{}).(*syncHostCallToken)
+	return tok != nil
 }
 
 // IsBackgroundHostCall reports whether ctx originated from a HostFunc invoked inside

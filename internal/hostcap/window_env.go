@@ -271,9 +271,11 @@ func (s *WindowState) applyCommandEnvOverrides(overrides map[string]any, scrubbe
 }
 
 // mergeEnvBatches merges sequential $.env(...) override batches according to
-// caseFold while checking each individual batch for intra-batch case conflicts
-// and invalid key/value types without echoing raw key names in errors.
-func mergeEnvBatches(batches []any, caseFold bool) (map[string]any, error) {
+// caseFold while checking each individual batch for intra-batch case conflicts,
+// invalid key/value types, NUL bytes, reserved secret variable names, and
+// registered secret values (before later batches can overwrite them) without
+// echoing raw key names in errors.
+func mergeEnvBatches(batches []any, caseFold bool, scrubber *secrets.SecretScrubber) (map[string]any, error) {
 	merged := make(map[string]any)
 	var keyByFold map[string]string
 	if caseFold {
@@ -304,8 +306,12 @@ func mergeEnvBatches(batches []any, caseFold bool) (map[string]any, error) {
 			}
 			rawVal := batch[k]
 			if rawVal != nil {
-				if _, ok := rawVal.(string); !ok {
+				strVal, ok := rawVal.(string)
+				if !ok {
 					return nil, fmt.Errorf("%w: exec.run opts.env value must be a string or null", mode.ErrInvalidArgument)
+				}
+				if err := validateEnvAssignment(k, strVal, scrubber); err != nil {
+					return nil, err
 				}
 			}
 			if caseFold {
@@ -321,11 +327,7 @@ func mergeEnvBatches(batches []any, caseFold bool) (map[string]any, error) {
 	return merged, nil
 }
 
-func (s *WindowState) envSet(ctx context.Context, key, val string) error {
-	return s.envSetWithScrubber(ctx, key, val, s.secrets)
-}
-
-func (s *WindowState) envSetWithScrubber(ctx context.Context, key, val string, scrubber *secrets.SecretScrubber) error {
+func validateEnvAssignment(key, val string, scrubber *secrets.SecretScrubber) error {
 	if err := validateEnvKey(key); err != nil {
 		return err
 	}
@@ -337,6 +339,17 @@ func (s *WindowState) envSetWithScrubber(ctx context.Context, key, val string, s
 	}
 	if scrubber != nil && !secrets.IsProtectedInternalEnvVar(key) && scrubber.MatchesValue(val) {
 		return fmt.Errorf("%w: refusing to store registered secret value in environment variable", mode.ErrInvalidArgument)
+	}
+	return nil
+}
+
+func (s *WindowState) envSet(ctx context.Context, key, val string) error {
+	return s.envSetWithScrubber(ctx, key, val, s.secrets)
+}
+
+func (s *WindowState) envSetWithScrubber(ctx context.Context, key, val string, scrubber *secrets.SecretScrubber) error {
+	if err := validateEnvAssignment(key, val, scrubber); err != nil {
+		return err
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
 	s.mu.Lock()
@@ -527,7 +540,10 @@ func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 			if !ok {
 				return nil, fmt.Errorf("%w: mergeEnvBatches expects an array of override objects", mode.ErrInvalidArgument)
 			}
-			return mergeEnvBatches(batches, w.activeState(ctx).caseFold)
+			if w.secrets != nil {
+				w.secrets.AddFromEnv(os.Environ())
+			}
+			return mergeEnvBatches(batches, w.activeState(ctx).caseFold, w.activeSecrets(ctx))
 		})
 	}
 	if runMode {

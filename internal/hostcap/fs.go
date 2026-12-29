@@ -129,6 +129,14 @@ func (w *workspace) activeSecrets(ctx context.Context) *secrets.SecretScrubber {
 	return w.secrets.Merge(st.secrets)
 }
 
+func (w *workspace) liveSecrets(ctx context.Context) *liveSecretScrubber {
+	st := w.activeState(ctx)
+	if st == nil {
+		return newLiveSecretScrubber(w.secrets)
+	}
+	return newLiveSecretScrubber(w.secrets, st.secrets)
+}
+
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {
 	if pathguard.HasCapturedCWD(ctx) {
 		return ctx

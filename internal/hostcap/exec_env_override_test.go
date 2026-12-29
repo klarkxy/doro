@@ -3,6 +3,7 @@ package hostcap
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -968,6 +969,11 @@ func TestPR404Round2MargoHardening(t *testing.T) {
 	// 5. ecf2146d83ba: Secrets registered dynamically onto shared WindowState while a command
 	//    is running are redacted in both live OnExecOutput and final captured stdout.
 	t.Run("dynamic_secret_registered_mid_command_redacts_live_and_final_output", func(t *testing.T) {
+		// Isolate host process env from pre-existing protected model credentials so
+		// stream redaction does not hold back the 6-byte "READY\n" handshake.
+		for _, envName := range secrets.DefaultSecretEnvVars {
+			t.Setenv(envName, "")
+		}
 		wsDir := t.TempDir()
 		const lateSecret = "sk-late-registered-midrun-secret-404"
 		secretFile := filepath.Join(wsDir, "late-secret.txt")
@@ -1066,6 +1072,330 @@ func TestPR404Round2MargoHardening(t *testing.T) {
 		streamMu.Unlock()
 		if strings.Contains(streamed, lateSecret) || !strings.Contains(streamed, "payload=***") {
 			t.Fatalf("live OnExecOutput did not redact dynamically registered secret: %q", streamed)
+		}
+	})
+}
+
+func TestPR404Round3MargoHardening(t *testing.T) {
+	helperExe := parityHelperExe(t)
+
+	// 1. 27df28e8be88: Object.prototype.env setter must not drop $.env() overrides.
+	t.Run("prototype_env_setter_does_not_drop_dollar_env_overrides", func(t *testing.T) {
+		wsDir := t.TempDir()
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir: wsDir,
+			InitialEnv: []string{
+				parityHelperEnv + "=1",
+				"DROP_ME=inherited-value",
+			},
+		}, `
+			Object.defineProperty(Object.prototype, "env", {
+				configurable: true,
+				set(_v) {}
+			});
+			try {
+				const out = await $`+"`${inputs.exe} env-multi DROP_ME`"+`.env({ DROP_ME: null }).json();
+				return out;
+			} finally {
+				delete Object.prototype.env;
+			}
+		`, map[string]any{"exe": helperExe})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("prototype env setter test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		got := r.Value.(map[string]any)
+		if got["DROP_ME"] != nil {
+			t.Fatalf("DROP_ME leaked through Object.prototype.env setter: got %#v, want nil", got)
+		}
+	})
+
+	// 2. 36370d7fdb4b: limitedBuffer must not resume appending after truncation when
+	//    a longer secret is dynamically registered later.
+	t.Run("limited_buffer_stops_appending_after_truncation_even_if_secret_grows", func(t *testing.T) {
+		const (
+			secret16 = "abcdefghijklmnop"
+			secret32 = "0123456789abcdef0123456789abcdef"
+		)
+		regScrub := secrets.NewSecretScrubber(secret16)
+		winScrub := secrets.NewSecretScrubber()
+		live := newLiveSecretScrubber(regScrub, winScrub)
+		const maxOut = 31
+		buf := &limitedBuffer{
+			liveLimit: func() int {
+				return maxOut + live.current().MaxSecretLen()
+			},
+		}
+
+		// Write 48 bytes (3x secret16); initial cap is 31+16 = 47, so byte 48 ('p') is dropped.
+		if _, err := buf.Write([]byte(secret16 + secret16 + secret16)); err != nil {
+			t.Fatal(err)
+		}
+		// Dynamically register a 32-byte secret (cap would expand to 63) and write "!".
+		winScrub.AddValue(secret32)
+		if _, err := buf.Write([]byte("!")); err != nil {
+			t.Fatal(err)
+		}
+
+		out, truncated := finalizeExecStream(buf, maxOut, live.current(), false)
+		if !truncated {
+			t.Fatalf("expected truncated=true, got false (out=%q)", out)
+		}
+		if strings.Contains(out, "abcdefghijklmno") || strings.Contains(out, "!") {
+			t.Fatalf("truncated secret prefix or discontinuous tail leaked: %q", out)
+		}
+	})
+
+	// 3. b438469f9737: Host env API key added after workspace creation and discovered
+	//    during exec.run is persisted on registry scrubber so subsequent fs.read/fs.grep redact it.
+	t.Run("host_env_secret_discovered_by_exec_redacts_subsequent_fs_read_and_grep", func(t *testing.T) {
+		for _, envName := range secrets.DefaultSecretEnvVars {
+			t.Setenv(envName, "")
+		}
+		wsDir := t.TempDir()
+		const lateHostSecret = "sk-late-host-env-secret-404-r3"
+		diagFile := filepath.Join(wsDir, "diagnostic.txt")
+		if err := os.WriteFile(diagFile, []byte("diag-marker="+lateHostSecret+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir:    wsDir,
+			TrustMode:  true,
+			InitialEnv: append(filteredHostEnv(secrets.DefaultSecretEnvVars...), parityHelperEnv+"=1"),
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer res.Close()
+
+		sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		if err := BootstrapSession(context.Background(), sess, res.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession: %v", err)
+		}
+
+		// Update host env AFTER workspace creation.
+		t.Setenv("DORO_API_KEY", lateHostSecret)
+
+		r, err := sess.Submit(context.Background(), mode.Request{
+			Code: `
+				await exec.run(inputs.exe, ["echo-args", "ok"]);
+				const rd = await fs.read("diagnostic.txt");
+				const gr = await fs.grep("diag-marker", { path: "." });
+				({ content: rd.content, matches: gr.matches })
+			`,
+			Inputs: map[string]any{"exe": helperExe},
+		})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("exec + fs.read/grep failed: err=%v resErr=%+v", err, r.Error)
+		}
+		m := r.Value.(map[string]any)
+		content := m["content"].(string)
+		if strings.Contains(content, lateHostSecret) || !strings.Contains(content, "diag-marker=***") {
+			t.Fatalf("fs.read leaked late host secret: %q", content)
+		}
+		matches := m["matches"].([]any)
+		if len(matches) != 1 {
+			t.Fatalf("expected 1 grep match, got %#v", matches)
+		}
+		text := matches[0].(map[string]any)["text"].(string)
+		if strings.Contains(text, lateHostSecret) || !strings.Contains(text, "diag-marker=***") {
+			t.Fatalf("fs.grep leaked late host secret: %q", text)
+		}
+	})
+
+	// 4. dd38b02d0cae: On Windows, explicit relative path ./tool with PATHEXT=".EXE"
+	//    must NOT fall back to host PATHEXT and execute tool.cmd.
+	t.Run("windows_explicit_path_respects_per_command_pathext", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("Windows PATHEXT explicit-path resolution test")
+		}
+		wsDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(wsDir, "tool.cmd"), []byte("@echo RAN_CMD\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{WorkDir: wsDir}, `
+			let runErr = "";
+			let out = "";
+			try {
+				const res = await exec.run("./tool", [], { env: { PATHEXT: ".EXE" } });
+				out = res.stdout;
+			} catch (e) {
+				runErr = String(e);
+			}
+			({ runErr, out })
+		`, nil)
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("windows PATHEXT explicit-path test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		m := r.Value.(map[string]any)
+		if m["runErr"] == "" || strings.Contains(m["out"].(string), "RAN_CMD") {
+			t.Fatalf("explicit ./tool bypassed per-command PATHEXT=.EXE: %#v", m)
+		}
+	})
+
+	// 5. 15f2d2458e26: Live secrets on reused WindowState dynamically redact in-flight
+	//    fs.read (bounded & ranged) and fs.grep when a second Build adds SecretValues.
+	t.Run("live_secrets_redact_inflight_read_and_grep_on_reused_window_state", func(t *testing.T) {
+		const lateSecret = "sk-inflight-fs-secret-404-r3"
+		regScrub := secrets.NewSecretScrubber("sk-initial-reg-secret-00")
+		winScrub := secrets.NewSecretScrubber()
+		live := newLiveSecretScrubber(regScrub, winScrub)
+
+		// 5a. readBoundedCoverageLive
+		pr1, pw1 := io.Pipe()
+		written1 := make(chan struct{})
+		readyWrite2 := make(chan struct{})
+		go func() {
+			_, _ = pw1.Write([]byte("line1=safe\n"))
+			close(written1)
+			<-readyWrite2
+			_, _ = pw1.Write([]byte("line2=" + lateSecret + "\n"))
+			_ = pw1.Close()
+		}()
+		done1 := make(chan string, 1)
+		go func() {
+			got, _, err := readBoundedCoverageLive(context.Background(), pr1, 4096, live, 0)
+			if err != nil {
+				done1 <- "ERR:" + err.Error()
+				return
+			}
+			done1 <- got
+		}()
+		<-written1
+		winScrub.AddValue(lateSecret)
+		close(readyWrite2)
+		got1 := <-done1
+		if strings.Contains(got1, lateSecret) || !strings.Contains(got1, "line2=***") {
+			t.Fatalf("readBoundedCoverageLive leaked late WindowState secret: %q", got1)
+		}
+
+		// 5b. readRangeCoverageLive (multilineReader)
+		winScrub2 := secrets.NewSecretScrubber()
+		live2 := newLiveSecretScrubber(regScrub, winScrub2)
+		pr2, pw2 := io.Pipe()
+		ch2Ready := make(chan struct{})
+		ch2Go := make(chan struct{})
+		go func() {
+			_, _ = pw2.Write([]byte("line1=safe\n"))
+			close(ch2Ready)
+			<-ch2Go
+			_, _ = pw2.Write([]byte("line2=" + lateSecret + "\n"))
+			_ = pw2.Close()
+		}()
+		done2 := make(chan string, 1)
+		go func() {
+			got, _, err := readRangeCoverageLive(context.Background(), pr2, 1, 2, 4096, false, live2, 0)
+			if err != nil {
+				done2 <- "ERR:" + err.Error()
+				return
+			}
+			done2 <- got
+		}()
+		<-ch2Ready
+		winScrub2.AddValue(lateSecret)
+		close(ch2Go)
+		got2 := <-done2
+		if strings.Contains(got2, lateSecret) || !strings.Contains(got2, "line2=***") {
+			t.Fatalf("readRangeCoverageLive leaked late WindowState secret: %q", got2)
+		}
+
+		// 5c. grepPage with liveSecrets across two scanned readers
+		winScrub3 := secrets.NewSecretScrubber()
+		live3 := newLiveSecretScrubber(regScrub, winScrub3)
+		p := grepPage{
+			grepMode: "content", maxMatches: 10,
+			liveSecrets: live3,
+			matcher:     func(b []byte) bool { return strings.Contains(string(b), "hit") },
+			matches:     make([]any, 0),
+		}
+		var bufs grepBuffers
+		if err := p.scanReader(context.Background(), &bufs, strings.NewReader("hit1=ok\n"), 8, "a.txt"); err != nil {
+			t.Fatal(err)
+		}
+		winScrub3.AddValue(lateSecret)
+		if err := p.scanReader(context.Background(), &bufs, strings.NewReader("hit2="+lateSecret+"\n"), 64, "b.txt"); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.matches) != 2 {
+			t.Fatalf("expected 2 grep matches, got %#v", p.matches)
+		}
+		secondText := p.matches[1].(map[string]any)["text"].(string)
+		if strings.Contains(secondText, lateSecret) || !strings.Contains(secondText, "hit2=***") {
+			t.Fatalf("grepPage leaked late WindowState secret: %q", secondText)
+		}
+	})
+
+	// 6. 845d4faa48a2: Chained $.env() validates earlier batches before later batches overwrite them,
+	//    while preserving .env(null) reset semantics.
+	t.Run("chained_dollar_env_validates_earlier_batches_before_overwrite", func(t *testing.T) {
+		wsDir := t.TempDir()
+		const secretVal = "sk-chained-batch-secret-404-r3"
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir:      wsDir,
+			SecretValues: []string{secretVal},
+			InitialEnv:   []string{parityHelperEnv + "=1"},
+		}, `
+			async function captureErr(fn) {
+				try { await fn(); return ""; } catch (e) { return String(e); }
+			}
+			const nulErr = await captureErr(() => $`+"`${inputs.exe} echo-args ok`"+`.env({ X: "a\0b" }).env({ X: "ok" }));
+			const resErr = await captureErr(() => $`+"`${inputs.exe} echo-args ok`"+`.env({ DORO_API_KEY: "x" }).env({ DORO_API_KEY: null }));
+			const secErr = await captureErr(() => $`+"`${inputs.exe} echo-args ok`"+`.env({ X: inputs.sec }).env({ X: "ok" }));
+			const resetOut = await $`+"`${inputs.exe} echo-args ok`"+`.env({ X: "a\0b" }).env(null).json();
+			({ nulErr, resErr, secErr, resetOut })
+		`, map[string]any{"exe": helperExe, "sec": secretVal})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("chained $.env validation test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		m := r.Value.(map[string]any)
+		if m["nulErr"] == "" {
+			t.Fatalf("overwritten NUL value in earlier $.env batch was not rejected: %#v", m)
+		}
+		if m["resErr"] == "" {
+			t.Fatalf("overwritten reserved DORO_API_KEY in earlier $.env batch was not rejected: %#v", m)
+		}
+		if m["secErr"] == "" {
+			t.Fatalf("overwritten secret value in earlier $.env batch was not rejected: %#v", m)
+		}
+		if !reflect.DeepEqual(m["resetOut"], []any{"ok"}) {
+			t.Fatalf(".env(null) reset failed: %#v", m)
+		}
+	})
+
+	// 7. f3d66b02e4e9: Lone UTF-16 surrogate env key must be rejected and never delete A\uFFFD.
+	t.Run("lone_surrogate_env_key_rejected_without_deleting_replacement_char_var", func(t *testing.T) {
+		wsDir := t.TempDir()
+		r, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir: wsDir,
+			InitialEnv: []string{
+				parityHelperEnv + "=1",
+				"A\ufffd=keep-me",
+			},
+		}, `
+			let errMsg = "";
+			try {
+				await exec.run(inputs.exe, ["env-multi", "A\ufffd"], { env: { ["A\ud800"]: null } });
+			} catch (e) {
+				errMsg = String(e);
+			}
+			const check = await exec.run(inputs.exe, ["env-multi", "A\ufffd"]);
+			({ errMsg, out: JSON.parse(check.stdout) })
+		`, map[string]any{"exe": helperExe})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("lone surrogate env key test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		m := r.Value.(map[string]any)
+		if m["errMsg"] == "" {
+			t.Fatalf("expected error for lone surrogate env key, got none: %#v", m)
+		}
+		outMap := m["out"].(map[string]any)
+		if outMap["A\ufffd"] != "keep-me" {
+			t.Fatalf("A\\ufffd was corrupted: %#v", m)
 		}
 	})
 }

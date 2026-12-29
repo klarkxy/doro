@@ -175,7 +175,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 
 	p := grepPage{
 		grepMode: grepMode, offset: offset, maxMatches: maxMatches, contextLines: contextLines,
-		secrets: w.activeSecrets(ctx), matcher: matcher, matches: make([]any, 0),
+		liveSecrets: w.liveSecrets(ctx), matcher: matcher, matches: make([]any, 0),
 	}
 	var buffers grepBuffers
 	scannedFiles := 0
@@ -368,12 +368,20 @@ type grepPage struct {
 	offset, maxMatches, contextLines int
 	matcher                          func([]byte) bool
 	secrets                          *secrets.SecretScrubber
+	liveSecrets                      *liveSecretScrubber
 
 	matches                                      []any
 	seenItems, emittedContextLines, emittedBytes int
 	truncated                                    bool
 	truncatedReason                              string
 	ioError, oversized, textClipped              bool
+}
+
+func (p *grepPage) currentSecrets() *secrets.SecretScrubber {
+	if p.liveSecrets != nil {
+		return p.liveSecrets.current()
+	}
+	return p.secrets
 }
 
 var errGrepLimitReached = errors.New("grep match limit reached")
@@ -401,10 +409,11 @@ func (p *grepPage) emitItem(item any, byteCost int) error {
 }
 
 func (p *grepPage) formatLine(line []byte) (string, bool) {
-	if len(line) > maxGrepLineChars && p.secrets.MaxSecretLen() == 0 {
+	scrubber := p.currentSecrets()
+	if len(line) > maxGrepLineChars && scrubber.MaxSecretLen() == 0 {
 		return string(secrets.TruncateUTF8Bytes(line, maxGrepLineChars)) + "...", true
 	}
-	text := p.secrets.Redact(string(line))
+	text := scrubber.Redact(string(line))
 	if len(text) > maxGrepLineChars {
 		return secrets.TruncateUTF8Bytes(text, maxGrepLineChars) + "...", true
 	}
@@ -527,13 +536,13 @@ func (p *grepPage) scanReader(ctx context.Context, buffers *grepBuffers, r io.Re
 		return nil
 	}
 	var source io.Reader = buffers.header
-	if p.secrets != nil {
+	if p.secrets != nil || (p.liveSecrets != nil && p.liveSecrets.current() != nil) {
 		// Start masking before matching as soon as a multiline value is
 		// registered, even when the registration occurs after the probe.
 		if buffers.multiline == nil {
 			buffers.multiline = new(multilineReader)
 		}
-		buffers.multiline.resetForGrep(ctx, source, p.secrets)
+		buffers.multiline.resetForGrep(ctx, source, p.secrets, p.liveSecrets)
 		source = buffers.multiline
 	}
 	// A small file doesn't need a full scan buffer. Grow once on the
@@ -660,7 +669,7 @@ func (p *grepPage) scanHunks(ctx context.Context, lines *bufio.Scanner, displayP
 		// A value registered since caching may shorten the prefix or
 		// straddle its cut. Mask that boundary and retain the ellipsis.
 		var stream secrets.Stream
-		text := stream.Finish(string(line.raw), p.secrets, false, true)
+		text := stream.Finish(string(line.raw), p.currentSecrets(), false, true)
 		return secrets.TruncateUTF8Bytes(text, maxGrepLineChars) + "...", true
 	}
 	prevBuf := make([]numberedRawLine, 0, p.contextLines)

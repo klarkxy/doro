@@ -203,7 +203,7 @@ function runCommand(cmd, args, baseOpts) {
 
   function ensureStarted() {
     if (started) return started;
-    const opts = Object.assign({}, baseOpts || {});
+    const opts = Object.assign(Object.create(null), baseOpts || {});
     if (quiet) {
       opts.quiet = true;
     }

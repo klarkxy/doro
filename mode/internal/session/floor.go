@@ -161,7 +161,7 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 	if fn == nil {
 		return nil, fmt.Errorf("%w: BorrowFloor callback must not be nil", ErrInvalidInput)
 	}
-	if engine.IsSyncHostCall(ctx) {
+	if engine.IsSyncHostCall(ctx) || s.rt.OnLoopGoroutine() {
 		return nil, fmt.Errorf("%w: BorrowFloor cannot be called from a synchronous HostFunc on the event loop; use an async HostFunc", ErrInvalidInput)
 	}
 	if engine.IsBackgroundHostCall(ctx) {

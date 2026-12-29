@@ -260,16 +260,46 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 
 // redactJSONStrings decodes every JSON string token (including Proxy and
 // non-plain object property names skipped by the replacer), applies redact to
-// the unescaped string, and re-encodes only tokens modified by redact without
-// re-invoking any JavaScript Proxy traps or getters.
+// the unescaped string, disambiguates colliding redacted property keys within
+// each JSON object using the same " [2]" suffix convention as plain objects,
+// and re-encodes only modified tokens without re-invoking JS Proxy traps or getters.
 func redactJSONStrings(raw string, redact func(string) string) string {
 	if redact == nil || !strings.ContainsRune(raw, '"') {
 		return raw
 	}
+	type jsonContainer struct {
+		isObject     bool
+		expectingKey bool
+		used         map[string]int
+	}
+	var stack []jsonContainer
 	var out strings.Builder
 	copied := 0
 	for i := 0; i < len(raw); i++ {
-		if raw[i] != '"' {
+		switch raw[i] {
+		case '{':
+			stack = append(stack, jsonContainer{isObject: true, expectingKey: true})
+			continue
+		case '[':
+			stack = append(stack, jsonContainer{isObject: false})
+			continue
+		case '}', ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		case ',':
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				stack[len(stack)-1].expectingKey = true
+			}
+			continue
+		case ':':
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				stack[len(stack)-1].expectingKey = false
+			}
+			continue
+		case '"':
+		default:
 			continue
 		}
 		start := i
@@ -297,6 +327,24 @@ func redactJSONStrings(raw string, redact func(string) string) string {
 			continue
 		}
 		redacted := redact(decoded)
+		if len(stack) > 0 && stack[len(stack)-1].isObject && stack[len(stack)-1].expectingKey {
+			top := &stack[len(stack)-1]
+			top.expectingKey = false
+			if top.used == nil {
+				top.used = make(map[string]int)
+			}
+			if count, dup := top.used[redacted]; dup {
+				for idx := max(2, count); ; idx++ {
+					cand := fmt.Sprintf("%s [%d]", redacted, idx)
+					if _, taken := top.used[cand]; !taken {
+						top.used[redacted] = idx + 1
+						redacted = cand
+						break
+					}
+				}
+			}
+			top.used[redacted] = 2
+		}
 		if redacted == decoded {
 			continue
 		}

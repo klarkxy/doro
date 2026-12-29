@@ -253,6 +253,9 @@ func (b *limitedBuffer) currentLimitLocked() int {
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.truncated {
+		return len(p), nil
+	}
 	limit := b.currentLimitLocked()
 	if limit <= 0 {
 		if len(p) > 0 {

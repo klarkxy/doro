@@ -1190,36 +1190,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		hostCtx: hostCtx,
 		hosts:   &hostLifetime{deadline: deadline, timed: timed, frameCtx: opts.HostFrameCtx},
 	}
-	r.registerScope(scope)
-	r.loop.EnterScope(scopeID, scope.hosts)
-	defer func() {
-		if r.samplePreviews && (err != nil || result.ExitRequested) {
-			r.loop.RunOnLoop(func(*moejs.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
-		}
-		scope.takeSourceWarnings(&result)
-		r.loop.LeaveScope(scopeID)
-		r.unregisterScope(scopeID)
-	}()
-
-	if opts.OnLogScopeStart != nil {
-		opts.OnLogScopeStart(scopeID)
-	}
-	if opts.OnScopeStart != nil {
-		opts.OnScopeStart(seq)
-		if err := ctx.Err(); err != nil {
-			scope.aborted.Store(true)
-			ev := &EvalError{
-				Kind:     ErrKindInterrupted,
-				TurnSeq:  seq,
-				Message:  err.Error(),
-				Filename: filename,
-				Started:  false,
-				Cause:    err,
-			}
-			recordSynErr(ev)
-			return ExecResult{TurnSeq: seq}, ev
-		}
-	}
 
 	type outcome struct {
 		res ExecResult
@@ -1288,6 +1258,47 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		tok := intTok
 		intMu.Unlock()
 		return tok
+	}
+
+	// Enter the loop scope and publish into r.scopes only after onExitFunc and
+	// beginInterrupt are fully initialized so concurrent observers (e.g.
+	// background OnConsole invoking syncCanceledScopes) never race on them.
+	r.loop.EnterScope(scopeID, scope.hosts)
+	r.registerScope(scope)
+	defer func() {
+		if r.samplePreviews && (err != nil || result.ExitRequested) {
+			r.loop.RunOnLoop(func(*moejs.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
+		}
+		scope.takeSourceWarnings(&result)
+		r.unregisterScope(scopeID)
+		r.loop.LeaveScope(scopeID)
+	}()
+
+	if opts.OnLogScopeStart != nil {
+		opts.OnLogScopeStart(scopeID)
+	}
+	if opts.OnScopeStart != nil {
+		opts.OnScopeStart(seq)
+		if err := ctx.Err(); err != nil {
+			intMu.Lock()
+			completed = true
+			tok := intTok
+			intMu.Unlock()
+			scope.aborted.Store(true)
+			if tok != 0 {
+				r.loop.EndInterrupt(tok, 0)
+			}
+			ev := &EvalError{
+				Kind:     ErrKindInterrupted,
+				TurnSeq:  seq,
+				Message:  err.Error(),
+				Filename: filename,
+				Started:  false,
+				Cause:    err,
+			}
+			recordSynErr(ev)
+			return ExecResult{TurnSeq: seq}, ev
+		}
 	}
 
 	stopWatch := make(chan struct{})

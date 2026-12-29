@@ -30,10 +30,10 @@ const (
 
 // DiffFileSummary summarizes one file mutated during a run_code turn without
 // embedding full unified diff bodies in the MCP response envelope.
-// When a file is written or edited multiple times within the same turn,
-// Additions and Deletions report cumulative per-operation counts across the
-// turn's completed receipts; call `await fs.diff(path)` for net unified diff
-// line counts against the pre-task baseline.
+// When a file is written, edited, or deleted multiple times within the same
+// turn, Additions, Deletions, Binary, ChangeType, and Version reflect the
+// latest cumulative tracker snapshot against the pre-task baseline (matching
+// `await fs.diff(path)` without double-counting).
 type DiffFileSummary struct {
 	Path       string `json:"path"`
 	ChangeType string `json:"change_type"` // "created" | "modified" | "deleted"
@@ -81,6 +81,16 @@ func diffSummaryBudgetForResultCap(maxResultBytes int) int {
 	return budget
 }
 
+func isEffectiveFileMutation(item receipts.Receipt) bool {
+	if item.Status != receipts.StatusCompleted || !item.Mutating {
+		return false
+	}
+	if item.Diff != nil {
+		return true
+	}
+	return item.Kind == receipts.KindSessionSave
+}
+
 func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int, redact func(string) string) *DiffSummary {
 	if summary.Total == 0 {
 		return nil
@@ -92,15 +102,17 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 		return s
 	}
 
-	idxByPath := make(map[string]int)
+	idxByKey := make(map[string]int)
+	seenMutatedPaths := make(map[string]struct{})
+	seenNonMutatedPaths := make(map[string]struct{})
 	files := make([]DiffFileSummary, 0, len(summary.MutatedPaths))
 	truncated := summary.Truncated
 
 	for _, item := range summary.Items {
-		if item.Status != receipts.StatusCompleted {
-			continue
-		}
-		if item.Diff == nil && item.Kind != receipts.KindFSWrite && item.Kind != receipts.KindFSEdit && item.Kind != receipts.KindFSRemove {
+		if !isEffectiveFileMutation(item) {
+			if p := clean(strings.TrimSpace(item.Target)); p != "" {
+				seenNonMutatedPaths[p] = struct{}{}
+			}
 			continue
 		}
 		path := clean(strings.TrimSpace(item.Target))
@@ -125,46 +137,58 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			entry.DiffID = clean(item.Diff.DiffID)
 		}
 
-		if existingIdx, ok := idxByPath[path]; ok {
+		// Tracker-generated diffs carry cumulative stats vs the pre-task baseline;
+		// key by DiffID when available (so same-named files across cd() stay distinct
+		// and re-edits after cd() merge cleanly), and replace with the latest snapshot
+		// instead of summing repeated cumulative counts.
+		key := path
+		if entry.DiffID != "" {
+			key = "id:" + entry.DiffID
+		}
+		seenMutatedPaths[path] = struct{}{}
+
+		if existingIdx, ok := idxByKey[key]; ok {
 			cur := files[existingIdx]
-			cur.Additions += entry.Additions
-			cur.Deletions += entry.Deletions
-			cur.Binary = cur.Binary || entry.Binary
-			if entry.Version != "" {
+			if item.Diff != nil {
+				cur.Path = entry.Path
+				cur.ChangeType = entry.ChangeType
+				cur.Additions = entry.Additions
+				cur.Deletions = entry.Deletions
+				cur.Binary = entry.Binary
 				cur.Version = entry.Version
-			}
-			if entry.DiffID != "" {
 				cur.DiffID = entry.DiffID
-			}
-			switch {
-			case entry.ChangeType == "deleted":
-				cur.ChangeType = "deleted"
-			case cur.ChangeType == "created" && entry.ChangeType == "modified":
-				cur.ChangeType = "created"
-			default:
+			} else {
+				cur.Path = entry.Path
 				cur.ChangeType = entry.ChangeType
 			}
 			files[existingIdx] = cur
 			continue
 		}
-		idxByPath[path] = len(files)
+		idxByKey[key] = len(files)
 		files = append(files, entry)
 	}
 
-	// Include any overflow paths captured in MutatedPaths when item retention capped out.
-	for _, rawPath := range summary.MutatedPaths {
-		path := clean(strings.TrimSpace(rawPath))
-		if path == "" {
-			continue
+	// Include any overflow paths captured in MutatedPaths ONLY when item retention
+	// actually truncated/dropped receipts (never re-injecting dry-run writes or
+	// missing-file removes from un-truncated turns).
+	if summary.Truncated || summary.Dropped > 0 {
+		for _, rawPath := range summary.MutatedPaths {
+			path := clean(strings.TrimSpace(rawPath))
+			if path == "" {
+				continue
+			}
+			if _, exists := seenMutatedPaths[path]; exists {
+				continue
+			}
+			if _, nonMut := seenNonMutatedPaths[path]; nonMut && summary.Dropped == 0 {
+				continue
+			}
+			seenMutatedPaths[path] = struct{}{}
+			files = append(files, DiffFileSummary{
+				Path:       path,
+				ChangeType: "modified",
+			})
 		}
-		if _, exists := idxByPath[path]; exists {
-			continue
-		}
-		idxByPath[path] = len(files)
-		files = append(files, DiffFileSummary{
-			Path:       path,
-			ChangeType: "modified",
-		})
 	}
 
 	if len(files) == 0 {
@@ -452,17 +476,19 @@ func compactProjectContextForStatus(pc *projectctx.Context, confined bool, redac
 }
 
 func hasReceiptFileMutation(summary receipts.TurnSummary) bool {
-	if len(summary.MutatedPaths) > 0 {
-		return true
-	}
 	for _, item := range summary.Items {
-		if item.Diff != nil {
+		if isEffectiveFileMutation(item) {
 			return true
 		}
-		switch item.Kind {
-		case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove:
-			return true
+		if item.Mutating && (item.Status == receipts.StatusStarted || item.Status == receipts.StatusUnknown) {
+			switch item.Kind {
+			case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove, receipts.KindSessionSave:
+				return true
+			}
 		}
+	}
+	if (summary.Truncated || summary.Dropped > 0) && len(summary.MutatedPaths) > 0 {
+		return true
 	}
 	return false
 }

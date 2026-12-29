@@ -222,6 +222,24 @@ func formatACPProjectRuleDigest(pc *projectctx.Context) string {
 	return strings.Join(lines, "\n")
 }
 
+// Optional tracker extensions added on #425 so ACP resolves canonical absolute
+// paths, exact last-written hashes, and bounded redacted before/after file texts
+// directly from filediff.Tracker without guessing from post-cd() CWD or slicing
+// truncated unified diff hunks.
+type trackerAbsPathResolver interface {
+	AbsPathByID(id string) (string, bool)
+}
+
+type trackerLastWrittenHasher interface {
+	LastWrittenHashByID(id string) (hash string, deleted bool, ok bool)
+}
+
+type trackerRedactedTextsProvider interface {
+	RedactedTextsByID(id string, maxBytes int) (oldText, newText string, complete bool)
+}
+
+const maxACPDiffTextBytes = 256 * 1024
+
 // resumeMetadata captures touched files, running background processes, and
 // unknown-write status when an ACP session VM is archived (#416/#10).
 func (r *hostSessionRunner) resumeMetadata() host.ResumeMetadata {
@@ -232,18 +250,43 @@ func (r *hostSessionRunner) resumeMetadata() host.ResumeMetadata {
 		wsRoot = r.guard.PrimaryRoot()
 	}
 	if ws != nil && ws.Tracker() != nil {
+		tracker := ws.Tracker()
+		absResolver, _ := any(tracker).(trackerAbsPathResolver)
+		hashResolver, _ := any(tracker).(trackerLastWrittenHasher)
 		activeCWD := strings.TrimSpace(ws.CWD())
-		for _, ch := range ws.Tracker().ListChanges() {
+		for _, ch := range tracker.ListChanges() {
+			var canonicalAbs string
+			if absResolver != nil && ch.ID != "" {
+				if p, ok := absResolver.AbsPathByID(ch.ID); ok && strings.TrimSpace(p) != "" {
+					canonicalAbs = filepath.Clean(p)
+				}
+			}
+
+			persistedPath := ch.Path
+			if canonicalAbs != "" {
+				persistedPath = acpPersistedArchivePath(canonicalAbs, ch.Path, r.guard)
+			}
+
 			lastHash := ""
-			if ch.ChangeType != "deleted" && !ch.ExternalDrift {
-				if absPath, ok := r.resolveSafeHashPath(ch.Path, activeCWD, wsRoot); ok {
+			if hashResolver != nil && ch.ID != "" {
+				if h, deleted, ok := hashResolver.LastWrittenHashByID(ch.ID); ok {
+					if !deleted && ch.ChangeType != "deleted" {
+						lastHash = h
+					}
+				}
+			} else if ch.ChangeType != "deleted" && !ch.ExternalDrift {
+				target := ch.Path
+				if canonicalAbs != "" {
+					target = canonicalAbs
+				}
+				if absPath, ok := r.resolveSafeHashPath(target, activeCWD, wsRoot); ok {
 					if h, err := sha256RegularFileBounded(absPath, 64<<20); err == nil {
 						lastHash = h
 					}
 				}
 			}
 			meta.TouchedFiles = append(meta.TouchedFiles, host.PersistedFileState{
-				Path:            ch.Path,
+				Path:            persistedPath,
 				LastWrittenHash: lastHash,
 				ChangeType:      ch.ChangeType,
 			})
@@ -260,6 +303,22 @@ func (r *hostSessionRunner) resumeMetadata() host.ResumeMetadata {
 	meta.HadUnknownReceipts = r.hasUnknownWrite
 	r.mu.Unlock()
 	return meta
+}
+
+func acpPersistedArchivePath(absPath, fallbackDisplay string, guard *pathguard.PathGuard) string {
+	cleanAbs := filepath.Clean(absPath)
+	if guard != nil {
+		if root := strings.TrimSpace(guard.PrimaryRoot()); root != "" {
+			if rel, err := filepath.Rel(root, cleanAbs); err == nil && rel != "" && rel != "." &&
+				rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+				return filepath.ToSlash(rel)
+			}
+		}
+	}
+	if cleanAbs != "" {
+		return filepath.ToSlash(cleanAbs)
+	}
+	return fallbackDisplay
 }
 
 func (r *hostSessionRunner) resolveSafeHashPath(displayPath, activeCWD, wsRoot string) (string, bool) {
@@ -321,6 +380,13 @@ func sha256RegularFileBounded(absPath string, maxBytes int64) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func diffTrackKey(ch filediff.FileDiff) string {
+	if ch.ID != "" {
+		return ch.ID
+	}
+	return ch.Path
+}
+
 func snapshotDiffVersions(ws *hostcap.WindowState) map[string]string {
 	if ws == nil || ws.Tracker() == nil {
 		return nil
@@ -328,26 +394,43 @@ func snapshotDiffVersions(ws *hostcap.WindowState) map[string]string {
 	changes := ws.Tracker().ListChanges()
 	out := make(map[string]string, len(changes))
 	for _, ch := range changes {
-		out[ch.Path] = ch.ChangeType + ":" + ch.NewVersion
+		out[diffTrackKey(ch)] = ch.ChangeType + ":" + ch.NewVersion
 	}
 	return out
 }
 
-func collectTurnDiffs(ws *hostcap.WindowState, before map[string]string) []filediff.FileDiff {
+func collectTurnDiffs(ws *hostcap.WindowState, before map[string]string) []turnDiffArtifact {
 	if ws == nil || ws.Tracker() == nil {
 		return nil
 	}
-	changes := ws.Tracker().ListChanges()
+	tracker := ws.Tracker()
+	changes := tracker.ListChanges()
 	if len(changes) == 0 {
 		return nil
 	}
-	var out []filediff.FileDiff
+	absResolver, _ := any(tracker).(trackerAbsPathResolver)
+	textProvider, _ := any(tracker).(trackerRedactedTextsProvider)
+
+	var out []turnDiffArtifact
 	for _, ch := range changes {
 		sig := ch.ChangeType + ":" + ch.NewVersion
-		if before != nil && before[ch.Path] == sig {
+		if before != nil && before[diffTrackKey(ch)] == sig {
 			continue
 		}
-		out = append(out, ch)
+		art := turnDiffArtifact{diff: ch}
+		if absResolver != nil && ch.ID != "" {
+			if absPath, ok := absResolver.AbsPathByID(ch.ID); ok && strings.TrimSpace(absPath) != "" {
+				art.absPath = filepath.Clean(absPath)
+			}
+		}
+		if textProvider != nil && ch.ID != "" && !ch.Binary {
+			if oldText, newText, complete := textProvider.RedactedTextsByID(ch.ID, maxACPDiffTextBytes); complete {
+				art.oldText = oldText
+				art.newText = newText
+				art.hasFullText = true
+			}
+		}
+		out = append(out, art)
 	}
 	return out
 }

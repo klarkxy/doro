@@ -2,15 +2,8 @@ package tui
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/signal"
-	"sync"
-	"syscall"
-
-	"golang.org/x/term"
 
 	"github.com/klarkxy/doro/internal/secrets"
 )
@@ -34,8 +27,10 @@ func (t *TUI) SupportsProtectedSecretInput() bool {
 // Security invariants:
 //   - Fails closed with secrets.ErrSecretInputUnavailable BEFORE printing or
 //     reading stdin when no non-echoing protected channel is available (non-TTY / pipe).
-//   - On a real TTY, reads with terminal echo disabled via term.ReadPassword and
-//     restores terminal state even on SIGINT/SIGTERM/cancellation.
+//   - On a real TTY, reads with terminal echo disabled via a cancelable
+//     platform TTY reader that owns sole terminal restoration strictly after the
+//     read loop exits (including on SIGINT/SIGTERM/context timeout) and shares
+//     terminal read ownership with ReadlineEditor.
 //   - NEVER appends the entered secret to JS history, AI history, scrollback,
 //     or TranscriptSummary.
 func (t *TUI) PromptSecret(ctx context.Context, fromActor string, floorDepth int, question string) (string, error) {
@@ -81,62 +76,7 @@ func (t *TUI) readProtectedSecret(ctx context.Context, prompt string) (string, e
 	if t.plain {
 		pw = t.stderr
 	}
-	return readTTYPassword(ctx, f, pw, prompt)
-}
-
-func readTTYPassword(ctx context.Context, f *os.File, pw io.Writer, prompt string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	fd := int(f.Fd())
-	oldState, stateErr := term.GetState(fd)
-	if _, err := io.WriteString(pw, prompt); err != nil {
-		return "", err
-	}
-
-	var restoreOnce sync.Once
-	restoreTerm := func() {
-		restoreOnce.Do(func() {
-			if stateErr == nil && oldState != nil {
-				_ = term.Restore(fd, oldState)
-			}
-		})
-	}
-
-	// Only restore terminal state asynchronously on OS termination/interrupt signals
-	// (SIGINT/SIGTERM). Never restore on ctx.Done() while term.ReadPassword is still
-	// blocked on fd, which would re-enable terminal echo and expose typed characters.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	stopWatch := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-sigCh:
-			restoreTerm()
-		case <-stopWatch:
-		}
-	}()
-
-	raw, err := term.ReadPassword(fd)
-	signal.Stop(sigCh)
-	close(stopWatch)
-	<-watchDone
-	restoreTerm()
-	_, _ = io.WriteString(pw, "\n")
-	if err != nil {
-		clear(raw)
-		if errors.Is(err, syscall.EINTR) || ctx.Err() != nil {
-			return "", ErrInterrupted
-		}
-		return "", err
-	}
-	if ctx.Err() != nil {
-		clear(raw)
-		return "", ErrInterrupted
-	}
-	secret := string(raw)
-	clear(raw)
-	return secret, nil
+	return t.withTerminalReadLock(func() (string, error) {
+		return readTTYPassword(ctx, f, pw, prompt)
+	})
 }

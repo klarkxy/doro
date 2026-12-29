@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -492,12 +493,13 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 
 	// Build per-VM mode.Options whenever unpinned OR host capabilities are mounted,
 	// so BOTH dynamic and pinned modes bind each VM generation to its own WindowState
-	// and reap bgproc/Vault cleanly on session.reset(), archive, and VMGeneration > 1 wake.
+	// via hostcap.Build (letting host.VMSpec.BindWindow install its windowBinding
+	// CWD/env observer) and reap bgproc/Vault cleanly on reset, archive, and wake.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
 	if unpinnedWD || !pinnedCaps.IsEmpty() {
 		baseOpts := modeOpts
 		sharedRegistry := buildRes.Static
-		rebuildHostModules := dynamicSessionWD
+		rebuildHostModules := dynamicSessionWD || !pinnedCaps.IsEmpty()
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			var holder *acpSessionHolder
 			if raw, ok := sessionHolders.Load(spec.Key.Name); ok {
@@ -543,8 +545,24 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 					} else {
 						vmWS = holder.Get()
 					}
+					if vmWS != nil {
+						// Restore logical session CWD and env additions/deletions from
+						// host.VMSpec while keeping original authorized workspace roots.
+						if spec.CWD != "" && filepath.Clean(spec.CWD) != filepath.Clean(vmWS.CWD()) {
+							_, _ = vmWS.CD(buildCtx, spec.CWD)
+						}
+						for _, k := range spec.UnsetEnv {
+							vmWS.EnvDelete(k)
+						}
+						if len(spec.Env) > 0 {
+							for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+								_ = vmWS.EnvSet(k, spec.Env[k])
+							}
+						}
+					}
 					sessApplyOpts.WindowState = vmWS
 					sessApplyOpts.Approval = vmApproval
+					sessApplyOpts.VMGeneration = spec.VMGeneration
 				}
 			} else {
 				// Fallback if host.Acquire is called outside NewSession.
@@ -559,12 +577,13 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 					sessCommon.Guardrails = clonePathGuardConfig(baseGuardrails)
 				}
 				sessApplyOpts = normalizeACPApplyOpts(a.applyOptionsForFlags(sessCommon, baseSecrets), pinnedCaps)
+				sessApplyOpts.VMGeneration = spec.VMGeneration
 			}
 
 			if !rebuildHostModules {
 				opts := baseOpts
-				if vmWS != nil || vmApproval != nil {
-					opts = bindACPVMContext(opts, vmWS, vmApproval)
+				if vmApproval != nil {
+					opts = bindACPVMContext(opts, vmApproval)
 				}
 				var cleanup func() error
 				if vmWS != nil {
@@ -604,10 +623,18 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 				}
 			}
 			opts := perSessRes.ApplyModeOptions(baseOpts)
-			if vmWS != nil || vmApproval != nil {
-				opts = bindACPVMContext(opts, vmWS, vmApproval)
+			if vmApproval != nil {
+				opts = bindACPVMContext(opts, vmApproval)
 			}
-			return opts, perSessRes.Close, nil
+			baseClose := perSessRes.Close
+			var cleanup func() error = baseClose
+			if vmWS != nil {
+				wsToClose := vmWS
+				cleanup = func() error {
+					return errors.Join(baseClose(), wsToClose.CloseResources())
+				}
+			}
+			return opts, cleanup, nil
 		}
 	}
 
@@ -685,16 +712,16 @@ func normalizeACPApplyOpts(opts hostcap.ApplyOptions, caps hostcap.HostCaps) hos
 	return opts
 }
 
-func bindACPVMContext(opts mode.Options, ws *hostcap.WindowState, eng *approval.Engine) mode.Options {
+func bindACPVMContext(opts mode.Options, eng *approval.Engine) mode.Options {
+	if eng == nil {
+		return opts
+	}
 	prev := opts.WithHostContext
 	opts.WithHostContext = func(ctx context.Context) context.Context {
 		if prev != nil {
 			ctx = prev(ctx)
 		}
-		if ws != nil {
-			ctx = hostcap.WithWindowState(ctx, ws)
-		}
-		if eng != nil {
+		if approval.FromContext(ctx) == nil {
 			ctx = approval.WithEngine(ctx, eng)
 		}
 		return ctx

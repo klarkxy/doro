@@ -15,7 +15,6 @@ import (
 	"github.com/nyaosorg/go-readline-ny"
 	"github.com/nyaosorg/go-readline-ny/moji"
 	"github.com/nyaosorg/go-ttyadapter"
-	"github.com/nyaosorg/go-ttyadapter/fav"
 
 	"github.com/klarkxy/doro/internal/console"
 )
@@ -107,7 +106,7 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 		// The input owner wraps the same terminal to reject stale replies.
 		device = keys.Tty
 	}
-	if _, standard := device.(*fav.Tty); standard && runtime.GOOS == "linux" && !device.IsOpen() {
+	if isStandardTty(device) && runtime.GOOS == "linux" && !device.IsOpen() {
 		// MakeRaw disables OPOST for the first paint as well as for Enter.
 		if term.promptPrefix != "" {
 			term.promptPrefix = strings.NewReplacer("\r\n", "\r\n", "\n", "\r\n").Replace(term.promptPrefix)

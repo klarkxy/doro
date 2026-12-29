@@ -81,6 +81,7 @@ type TUI struct {
 	interactive       bool
 	inputMode         inputMode
 	inputMu           sync.Mutex
+	ttyReadMu         sync.Mutex
 	draftMu           sync.Mutex
 	queuedDraft       string
 	queuedDraftCursor int
@@ -564,6 +565,17 @@ func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
 	return t.renderer.WriteLine(rendered)
 }
 
+func (t *TUI) withTerminalReadLock(fn func() (string, error)) (string, error) {
+	if ed, ok := t.editor.(*ReadlineEditor); ok && ed != nil {
+		ed.mu.Lock()
+		defer ed.mu.Unlock()
+		return fn()
+	}
+	t.ttyReadMu.Lock()
+	defer t.ttyReadMu.Unlock()
+	return fn()
+}
+
 func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -576,7 +588,9 @@ func (t *TUI) readSecretLine(ctx context.Context, prompt string) (string, error)
 		if t.plain {
 			pw = t.stderr
 		}
-		return readTTYPassword(ctx, f, pw, prompt)
+		return t.withTerminalReadLock(func() (string, error) {
+			return readTTYPassword(ctx, f, pw, prompt)
+		})
 	}
 	if t.ownedEd {
 		// Fail closed on non-TTY streams without echoing plaintext (#412).

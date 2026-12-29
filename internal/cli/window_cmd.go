@@ -586,17 +586,74 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					}
 					return mode.Options{}, nil, err
 				}
+			} else if !resolvedCaps.IsEmpty() {
+				// Rebuild generation hostcap modules directly against genState + genEng
+				// so host.VMSpec.BindWindow installs the windowBinding CWD/env observer
+				// (never bypassed by explicit hostcap.WithWindowState), while preserving
+				// pre-connected downstream mcp/* bridge modules from initialBuild without
+				// reconnecting them.
+				noMCPCommon := genCommon
+				noMCPCommon.MCPServers = nil
+				noMCPCommon.MCPHints = nil
+				genRes, _, err := a.buildModulesAndMount(vmCtx, noMCPCommon, func(ao *hostcap.ApplyOptions) {
+					ao.WindowState = genState
+					ao.Approval = genEng
+					ao.VMGeneration = spec.VMGeneration
+				}, secretValues...)
+				if err != nil {
+					_ = buildRes.Close()
+					if genNum > 1 {
+						_ = genState.CloseResources()
+					}
+					return mode.Options{}, nil, err
+				}
+				if buildRes.Static != nil {
+					reg := genRes.EnsureRegistry(nil)
+					for _, name := range buildRes.Static.ListNative() {
+						if _, exists := reg.LookupNative(name); exists {
+							continue
+						}
+						if mod, ok := buildRes.Static.LookupNative(name); ok && mod != nil {
+							if rErr := reg.RegisterModule(*mod); rErr != nil {
+								_ = genRes.Close()
+								_ = buildRes.Close()
+								if genNum > 1 {
+									_ = genState.CloseResources()
+								}
+								return mode.Options{}, nil, rErr
+							}
+						}
+					}
+					genRes.RefreshModules()
+				}
+				genRes.AddCleanup(buildRes.Close)
+				buildRes = genRes
 			}
 			mOpts := a.buildModeOptions(genCommon, buildRes, secretValues...)
-			if reusedInitial {
+			// When no hostcap modules are mounted, attach this generation's WindowState
+			// so HostBridge tracks the live per-generation Vault across session.reset().
+			// When hostcap modules ARE mounted, never inject explicit WindowState here so
+			// host.VMSpec.BindWindow installs its windowBinding CWD/env observer cleanly.
+			// Always install genEng as the VM base fallback approval engine (preserving any
+			// foreground event-wrapped engine already on hCtx) so background timers and
+			// pre-connected downstream MCP bridges cannot bypass --confirm / --approval.
+			if resolvedCaps.IsEmpty() || genEng != nil {
 				prev := mOpts.WithHostContext
+				attachExplicitWS := resolvedCaps.IsEmpty()
 				mOpts.WithHostContext = func(hCtx context.Context) context.Context {
 					if prev != nil {
 						hCtx = prev(hCtx)
 					}
-					return hostcap.WithWindowState(hCtx, genState)
+					if attachExplicitWS {
+						hCtx = hostcap.WithWindowState(hCtx, genState)
+					}
+					if genEng != nil && approval.FromContext(hCtx) == nil {
+						hCtx = approval.WithEngine(hCtx, genEng)
+					}
+					return hCtx
 				}
 			}
+			_ = reusedInitial
 			// Always close this generation's WindowState (bgproc + zeroed Vault)
 			// when its VM tears down (including gen 1 on session.reset/HardInterrupt).
 			baseClose := buildRes.Close

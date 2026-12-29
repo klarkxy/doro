@@ -257,6 +257,13 @@ func (o *overlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name st
 
 func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
 
+func (o *overlayRegistry) HostContextInitializer() func(context.Context) {
+	if h, ok := o.base.(interface{ HostContextInitializer() func(context.Context) }); ok && h != nil {
+		return h.HostContextInitializer()
+	}
+	return nil
+}
+
 func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(o.base, virtualPath)
 }

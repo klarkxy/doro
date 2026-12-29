@@ -42,19 +42,39 @@ func TestExtractACPDiffAndLocations_CreatedModifiedDeletedAndBinary(t *testing.T
 		}
 	})
 
-	t.Run("modified_with_line_number", func(t *testing.T) {
+	t.Run("modified_mid_file_rejects_partial_hunk", func(t *testing.T) {
 		orig := "l1\nl2\nl3\nl4\nl5\nold6\nl7\n"
 		next := "l1\nl2\nl3\nl4\nl5\nnew6\nl7\n"
+		res := filediff.ComputeUnifiedDiff("a.txt", []byte(orig), []byte(next), filediff.DiffOptions{})
+		fd := filediff.FileDiff{
+			Path:       "a.txt",
+			ChangeType: "modified",
+			Additions:  res.Additions,
+			Deletions:  res.Deletions,
+			Unified:    res.Unified,
+		}
+		_, _, _, ok := extractACPDiff(fd)
+		if ok {
+			t.Fatalf("expected mid-file unified hunk omitting leading lines to reject ToolDiffContent reconstruction (unified:\n%s)", res.Unified)
+		}
+		if line := extractACPFirstChangedLine(fd); line < 1 {
+			t.Fatalf("extractACPFirstChangedLine = %d, want >= 1", line)
+		}
+	})
+
+	t.Run("modified_whole_small_file_from_line_1", func(t *testing.T) {
+		orig := "l1\nold2\nl3\n"
+		next := "l1\nnew2\nl3\n"
 		res := filediff.ComputeUnifiedDiff("a.txt", []byte(orig), []byte(next), filediff.DiffOptions{})
 		oldText, newText, line, ok := extractACPDiff(filediff.FileDiff{
 			Path:       "a.txt",
 			ChangeType: "modified",
 			Unified:    res.Unified,
 		})
-		if !ok || line < 1 {
-			t.Fatalf("ok=%v line=%d (unified:\n%s)", ok, line, res.Unified)
+		if !ok || line != 1 {
+			t.Fatalf("ok=%v line=%d, want ok=true line=1 (unified:\n%s)", ok, line, res.Unified)
 		}
-		if !strings.Contains(oldText, "old6") || !strings.Contains(newText, "new6") {
+		if !strings.Contains(oldText, "old2") || !strings.Contains(newText, "new2") {
 			t.Fatalf("unexpected modified texts: old=%q new=%q", oldText, newText)
 		}
 	})

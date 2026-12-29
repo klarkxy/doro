@@ -940,6 +940,7 @@ func New(cfg Config) (server *Server, err error) {
 			ProjectCtx:       projectCtx,
 			ConfineWorkDir:   effConfine,
 			Scrubber:         scrubber,
+			Approval:         cfg.Approval,
 		})
 	}
 

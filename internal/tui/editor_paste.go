@@ -47,6 +47,9 @@ func wrapPeekableTty(tty ttyadapter.Tty) ttyadapter.Tty {
 	if tty == nil {
 		return nil
 	}
+	if _, ok := tty.(*standardTty); ok {
+		return tty
+	}
 	if _, ok := tty.(*fav.Tty); ok {
 		return tty
 	}
@@ -165,7 +168,7 @@ func (a *asyncPeekTty) peekNext(timeout time.Duration) (string, bool, error) {
 func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInput) func() {
 	ed.Init()
 	tty, after, out := ed.Tty, ed.AfterCommand, ed.Out
-	_, standard := tty.(*fav.Tty)
+	standard := isStandardTty(tty)
 	if standard {
 		out.WriteString("\x1b[?2004h")
 	}
@@ -198,7 +201,19 @@ func readTerminalKey(tty ttyadapter.Tty) (string, error) {
 }
 
 func readTerminalKeyWithUnread(tty ttyadapter.Tty, allowStandaloneEsc bool) (string, []string, error) {
-	key, err := tty.GetKey()
+	var (
+		key string
+		err error
+	)
+	if allowStandaloneEsc {
+		if st, ok := tty.(*standardTty); ok {
+			key, err = st.getKeyAllowStandaloneEsc(escPeekTimeout)
+		} else {
+			key, err = tty.GetKey()
+		}
+	} else {
+		key, err = tty.GetKey()
+	}
 	if err != nil || !strings.HasPrefix(key, keys.Escape) {
 		return key, nil, err
 	}
@@ -209,6 +224,10 @@ func readTerminalKeyWithUnread(tty ttyadapter.Tty, allowStandaloneEsc bool) (str
 	// treating it as standalone Esc so pasted payloads never abort or leak.
 	if allowStandaloneEsc && key == keys.Escape {
 		switch a := tty.(type) {
+		case *standardTty:
+			// standardTty already performed bounded Esc-prefix lookahead at the raw
+			// byte layer, returning "\x1b" only when no escape/paste sequence followed.
+			return key, nil, nil
 		case *fav.Tty:
 			// tty10pe buffers "\x1b", "\x1b[", "\x1b[2", "\x1b[20" internally
 			// and delivers "\x1b[200" + "~" for bracketed paste, never "\x1b".
@@ -243,6 +262,12 @@ func readTerminalKeyWithUnread(tty ttyadapter.Tty, allowStandaloneEsc bool) (str
 		var readErr error
 		if allowStandaloneEsc {
 			switch a := tty.(type) {
+			case *standardTty:
+				var ok bool
+				last, ok, readErr = a.getKeyBounded(escPeekTimeout)
+				if readErr == nil && !ok {
+					return key, nil, nil
+				}
 			case *auto.Pilot:
 				if len(a.Text) == 0 {
 					return key, nil, nil

@@ -286,11 +286,19 @@ func formatActionApprovalBody(act approval.Action) string {
 	return strings.Join(lines, "\n")
 }
 
+type turnDiffArtifact struct {
+	diff        filediff.FileDiff
+	absPath     string
+	oldText     string
+	newText     string
+	hasFullText bool
+}
+
 // turnCallArtifacts carries per-call file diffs and path resolution context
 // captured by hostSessionRunner so emitAgentEvent can emit standard ACP
 // ToolDiffContent and ToolCallLocation entries on ToolCallUpdate (#410/#415).
 type turnCallArtifacts struct {
-	diffs     []filediff.FileDiff
+	diffs     []turnDiffArtifact
 	wsRoot    string
 	activeCWD string
 	guard     *pathguard.PathGuard
@@ -423,9 +431,10 @@ func emitAgentEvent(
 		var locations []acpsdk.ToolCallLocation
 		if artifacts != nil && len(artifacts.diffs) > 0 {
 			diffMeta := make([]map[string]any, 0, len(artifacts.diffs))
-			for _, fd := range artifacts.diffs {
-				absPath := resolveACPLocationPath(fd.Path, artifacts.activeCWD, artifacts.wsRoot, artifacts.guard, artifacts.redactor)
-				oldText, newText, firstLine, hasDiff := extractACPDiff(fd)
+			for _, art := range artifacts.diffs {
+				fd := art.diff
+				absPath := resolveACPDiffLocationPath(art, artifacts.activeCWD, artifacts.wsRoot, artifacts.guard, artifacts.redactor)
+				firstLine := extractACPFirstChangedLine(fd)
 
 				loc := acpsdk.ToolCallLocation{Path: absPath}
 				if firstLine > 0 {
@@ -434,11 +443,16 @@ func emitAgentEvent(
 				}
 				locations = append(locations, loc)
 
-				if hasDiff {
+				oldText, newText, hasFull := resolveACPDiffContent(art, absPath, artifacts.guard, artifacts.redactor)
+				if hasFull {
 					if fd.ChangeType == "created" {
 						contents = append(contents, acpsdk.ToolDiffContent(absPath, newText))
 					} else {
 						contents = append(contents, acpsdk.ToolDiffContent(absPath, newText, oldText))
+					}
+				} else if !fd.Binary {
+					if patchText := formatACPFallbackPatch(fd); patchText != "" {
+						contents = append(contents, acpsdk.ToolContent(acpsdk.TextBlock(patchText)))
 					}
 				}
 
@@ -552,7 +566,8 @@ func formatToolResultContent(tr *agent.ToolCallResultEvent, artifacts *turnCallA
 		}
 	}
 	if artifacts != nil {
-		for _, fd := range artifacts.diffs {
+		for _, art := range artifacts.diffs {
+			fd := art.diff
 			if fd.Binary && fd.Unified != "" {
 				parts = append(parts, fd.Unified)
 			}
@@ -653,11 +668,149 @@ func resolveACPLocationPath(displayPath, activeCWD, wsRoot string, guard *pathgu
 	return abs
 }
 
-// extractACPDiff converts a bounded, already-redacted filediff.FileDiff unified
-// patch into bounded (oldText, newText) strings and a 1-based first changed
-// line number suitable for ACP ToolDiffContent and ToolCallLocation.
-func extractACPDiff(fd filediff.FileDiff) (oldText, newText string, firstLine int64, hasDiff bool) {
+func resolveACPDiffLocationPath(art turnDiffArtifact, activeCWD, wsRoot string, guard *pathguard.PathGuard, redactor *secrets.SecretScrubber) string {
+	if canonical := strings.TrimSpace(art.absPath); canonical != "" {
+		cleanAbs := filepath.Clean(canonical)
+		if guard != nil {
+			base := strings.TrimSpace(wsRoot)
+			if base == "" {
+				base = guard.PrimaryRoot()
+			}
+			resolved, disp, hops, err := guard.ResolvePathFrom(base, cleanAbs, false)
+			if err != nil {
+				out := filepath.ToSlash(strings.TrimSpace(art.diff.Path))
+				if redactor != nil {
+					out = redactor.RedactOverlapping(out)
+				}
+				return out
+			}
+			if opErr := guard.CheckOperationWithHops(pathguard.PathOpRead, cleanAbs, resolved, disp, hops); opErr != nil {
+				out := filepath.ToSlash(strings.TrimSpace(art.diff.Path))
+				if redactor != nil {
+					out = redactor.RedactOverlapping(out)
+				}
+				return out
+			}
+			cleanAbs = resolved
+			if guard.Confined() {
+				if _, inRoot := guard.MatchRoot(cleanAbs); !inRoot {
+					out := filepath.ToSlash(strings.TrimSpace(art.diff.Path))
+					if redactor != nil {
+						out = redactor.RedactOverlapping(out)
+					}
+					return out
+				}
+			}
+		}
+		if redactor != nil {
+			cleanAbs = redactor.RedactOverlapping(cleanAbs)
+		}
+		return cleanAbs
+	}
+	return resolveACPLocationPath(art.diff.Path, activeCWD, wsRoot, guard, redactor)
+}
+
+func resolveACPDiffContent(art turnDiffArtifact, absPath string, guard *pathguard.PathGuard, redactor *secrets.SecretScrubber) (oldText, newText string, ok bool) {
+	if art.diff.Binary {
+		return "", "", false
+	}
+	if art.hasFullText {
+		return art.oldText, art.newText, true
+	}
+	// If the tracker does not supply full before/after texts (e.g. legacy tracker),
+	// ONLY allow ToolDiffContent when the unified patch is non-truncated, single-hunk,
+	// starts at line 1, and verifiably covers the entire file without omitting lines
+	// or inserting synthetic "..." separators.
+	oldText, newText, _, fullHunk := extractACPDiff(art.diff)
+	if !fullHunk {
+		return "", "", false
+	}
+	if art.diff.ChangeType == "deleted" {
+		return oldText, "", true
+	}
+	// Verify the live file on disk has no omitted trailing lines beyond the single hunk
+	// and preserve exact trailing newline semantics.
+	if absPath != "" && filepath.IsAbs(absPath) {
+		if guard != nil {
+			base := guard.PrimaryRoot()
+			if resolved, disp, hops, err := guard.ResolvePathFrom(base, absPath, false); err != nil ||
+				guard.CheckOperationWithHops(pathguard.PathOpRead, absPath, resolved, disp, hops) != nil {
+				return "", "", false
+			}
+		}
+		if lfi, err := os.Lstat(absPath); err == nil && lfi.Mode().IsRegular() && lfi.Size() <= maxACPDiffTextBytes {
+			if raw, rErr := os.ReadFile(absPath); rErr == nil && !filediff.IsBinary(raw) {
+				norm, _ := filediff.NormalizeToLF(raw)
+				if redactor != nil {
+					norm = redactor.RedactOverlapping(norm)
+				}
+				diskLines := splitWholeFileLines(norm)
+				hunkNewLines := splitWholeFileLines(newText)
+				if len(diskLines) != len(hunkNewLines) {
+					return "", "", false
+				}
+				hasTrailingNL := strings.HasSuffix(norm, "\n")
+				if hasTrailingNL && newText != "" && !strings.HasSuffix(newText, "\n") {
+					newText += "\n"
+				}
+				if hasTrailingNL && oldText != "" && !strings.HasSuffix(oldText, "\n") {
+					oldText += "\n"
+				}
+				return oldText, newText, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func splitWholeFileLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func formatACPFallbackPatch(fd filediff.FileDiff) string {
+	patch := strings.TrimSpace(fd.Unified)
+	if patch == "" {
+		return ""
+	}
+	header := fmt.Sprintf("[diff excerpt: %s (%s, +%d/-%d) — full file content omitted/truncated]", fd.Path, fd.ChangeType, fd.Additions, fd.Deletions)
+	if fd.Truncated && !strings.Contains(patch, "[diff truncated]") {
+		return header + "\n" + patch + "\n... [diff truncated]"
+	}
+	return header + "\n" + patch
+}
+
+// extractACPFirstChangedLine returns the 1-based first changed line number from
+// a FileDiff's unified diff header for ACP ToolCallLocation.
+func extractACPFirstChangedLine(fd filediff.FileDiff) int64 {
 	if fd.Binary || strings.TrimSpace(fd.Unified) == "" {
+		return 0
+	}
+	for _, line := range strings.Split(fd.Unified, "\n") {
+		if strings.HasPrefix(line, "@@ ") {
+			oldStart, newStart := parseHunkStartLines(line)
+			if fd.ChangeType == "deleted" {
+				return max(int64(1), oldStart)
+			}
+			return max(int64(1), newStart)
+		}
+	}
+	return 0
+}
+
+// extractACPDiff converts a non-truncated, single-hunk whole-file FileDiff
+// starting at line 1 into (oldText, newText) and 1-based first changed line.
+// Multi-hunk, mid-file (start > 1), binary, or truncated patches return
+// hasDiff=false so callers never emit partial excerpts or synthetic "..." into
+// ACP ToolDiffContent (falling back to plain-text unified patch display instead).
+func extractACPDiff(fd filediff.FileDiff) (oldText, newText string, firstLine int64, hasDiff bool) {
+	if fd.Binary || fd.Truncated || strings.TrimSpace(fd.Unified) == "" {
 		return "", "", 0, false
 	}
 	lines := strings.Split(fd.Unified, "\n")
@@ -667,20 +820,22 @@ func extractACPDiff(fd filediff.FileDiff) (oldText, newText string, firstLine in
 
 	for _, line := range lines {
 		if line == "... [diff truncated]" {
-			continue
+			return "", "", 0, false
 		}
 		if strings.HasPrefix(line, "@@ ") {
 			oldStart, newStart := parseHunkStartLines(line)
-			if firstLine == 0 {
-				if fd.ChangeType == "deleted" {
-					firstLine = max(int64(1), oldStart)
-				} else {
-					firstLine = max(int64(1), newStart)
-				}
-			}
 			if hunkCount > 0 {
-				oldLines = append(oldLines, "...")
-				newLines = append(newLines, "...")
+				// Multiple hunks omit unchanged lines in between; never synthesize "...".
+				return "", "", 0, false
+			}
+			if oldStart > 1 || newStart > 1 {
+				// Patch omits leading lines before the hunk; cannot reconstruct full file.
+				return "", "", 0, false
+			}
+			if fd.ChangeType == "deleted" {
+				firstLine = max(int64(1), oldStart)
+			} else {
+				firstLine = max(int64(1), newStart)
 			}
 			inHunk = true
 			hunkCount++

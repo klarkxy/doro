@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/bgproc"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -67,6 +68,13 @@ func (r *vmOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name 
 }
 
 func (r *vmOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return r.base }
+
+func (r *vmOverlayRegistry) HostContextInitializer() func(context.Context) {
+	if h, ok := r.base.(interface{ HostContextInitializer() func(context.Context) }); ok && h != nil {
+		return h.HostContextInitializer()
+	}
+	return nil
+}
 
 func (r *vmOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(r.base, virtualPath)
@@ -150,6 +158,7 @@ type mcpVMBuildConfig struct {
 	ProjectCtx       *projectctx.Context
 	ConfineWorkDir   bool
 	Scrubber         *secrets.SecretScrubber
+	Approval         *approval.Engine
 }
 
 func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, error) {
@@ -211,6 +220,9 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	opts.WithHostContext = func(hctx context.Context) context.Context {
 		if baseHostCtxWrap != nil {
 			hctx = baseHostCtxWrap(hctx)
+		}
+		if cfg.Approval != nil && approval.FromContext(hctx) == nil {
+			hctx = approval.WithEngine(hctx, cfg.Approval)
 		}
 		if receipts.FromContext(hctx) == nil {
 			hctx = receipts.WithCollector(hctx, bgCollector)
@@ -426,6 +438,14 @@ if (typeof exec.list === "function" && typeof exec.stop === "function") {
 	return err
 }
 
+type mcpTrackerAbsPathResolver interface {
+	AbsPathByID(id string) (string, bool)
+}
+
+type mcpTrackerLastWrittenHasher interface {
+	LastWrittenHashByID(id string) (hash string, deleted bool, ok bool)
+}
+
 // ResumeMetadata implements host.ResumeMetadataProvider so archiving a named
 // MCP session captures TouchedFiles (for on-disk reconciliation), running
 // background process count (terminated at archive time), and unknown-write flags.
@@ -447,6 +467,68 @@ func (v *mcpSessionVM) ResumeMetadata(ctx context.Context) host.ResumeMetadata {
 		HadUnknownReceipts: hadUnknown,
 	}
 	if !needDiff && !needBG {
+		return meta
+	}
+
+	// Prefer direct Go access to this VM's bound WindowState so archive
+	// reconciliation uses canonical tracker identities (never conflating
+	// cd()-relative display paths with PrimaryRoot) and exact lastWrittenHash
+	// snapshots recorded at write time without re-hashing live disk.
+	if ws := hostcap.WindowStateFromContext(v.hostCtxWrap(context.Background())); ws != nil {
+		if needDiff && ws.Tracker() != nil {
+			tracker := ws.Tracker()
+			absResolver, _ := any(tracker).(mcpTrackerAbsPathResolver)
+			hashResolver, _ := any(tracker).(mcpTrackerLastWrittenHasher)
+			activeCWD := strings.TrimSpace(ws.CWD())
+			if activeCWD == "" {
+				activeCWD = v.initialCWD
+			}
+			changes := tracker.ListChanges()
+			if len(changes) > 0 {
+				meta.TouchedFiles = make([]host.PersistedFileState, 0, len(changes))
+				for _, ch := range changes {
+					var canonicalAbs string
+					if absResolver != nil && ch.ID != "" {
+						if p, ok := absResolver.AbsPathByID(ch.ID); ok && strings.TrimSpace(p) != "" {
+							canonicalAbs = filepath.Clean(p)
+						}
+					}
+					persistedPath := persistedArchivePath(canonicalAbs, ch.Path, activeCWD, v.pathGuard)
+					if persistedPath == "" {
+						continue
+					}
+					lastHash := ""
+					if hashResolver != nil && ch.ID != "" {
+						if h, deleted, ok := hashResolver.LastWrittenHashByID(ch.ID); ok {
+							if !deleted && ch.ChangeType != "deleted" {
+								lastHash = h
+							}
+						}
+					} else if ch.ChangeType != "deleted" && !ch.ExternalDrift {
+						hashTarget := ch.Path
+						hashBase := activeCWD
+						if canonicalAbs != "" {
+							hashTarget = canonicalAbs
+						}
+						if h, hErr := safeHashTouchedFile(hashTarget, hashBase, v.pathGuard); hErr == nil {
+							lastHash = h
+						}
+					}
+					meta.TouchedFiles = append(meta.TouchedFiles, host.PersistedFileState{
+						Path:            persistedPath,
+						LastWrittenHash: lastHash,
+						ChangeType:      ch.ChangeType,
+					})
+				}
+			}
+		}
+		if needBG && ws.BGProc() != nil {
+			for _, info := range ws.BGProc().List() {
+				if info.Status == bgproc.StateRunning {
+					meta.HadRunningBGProcs++
+				}
+			}
+		}
 		return meta
 	}
 
@@ -557,6 +639,44 @@ out;
 		}
 	}
 	return meta
+}
+
+// persistedArchivePath returns a stable, collision-free path identity for
+// host.PersistedFileState: PrimaryRoot-relative slash path when canonicalAbs
+// lies inside PrimaryRoot (preserving confinement privacy and avoiding cd()
+// ambiguity), or canonical absolute path for secondary/unconfined workdirs.
+func persistedArchivePath(canonicalAbs, displayPath, activeCWD string, guard *pathguard.PathGuard) string {
+	abs := strings.TrimSpace(canonicalAbs)
+	if abs == "" {
+		disp := strings.TrimSpace(displayPath)
+		if disp == "" {
+			return ""
+		}
+		if filepath.IsAbs(disp) {
+			abs = filepath.Clean(disp)
+		} else if base := strings.TrimSpace(activeCWD); base != "" {
+			if guard != nil {
+				if resolved, _, _, err := guard.ResolvePathFrom(base, disp, false); err == nil {
+					abs = filepath.Clean(resolved)
+				}
+			}
+			if abs == "" {
+				abs = filepath.Clean(filepath.Join(base, filepath.FromSlash(disp)))
+			}
+		} else {
+			return filepath.ToSlash(disp)
+		}
+	}
+	cleanAbs := filepath.Clean(abs)
+	if guard != nil {
+		if root := strings.TrimSpace(guard.PrimaryRoot()); root != "" {
+			if rel, err := filepath.Rel(root, cleanAbs); err == nil && rel != "" && rel != "." &&
+				rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+				return filepath.ToSlash(rel)
+			}
+		}
+	}
+	return filepath.ToSlash(cleanAbs)
 }
 
 func registryHasHostFuncs(reg mode.ModuleRegistry, modName string, fnNames ...string) bool {

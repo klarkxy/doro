@@ -98,6 +98,9 @@ func DefaultJSHighlights(theme console.Theme) []readline.Highlight {
 func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 	hist := simplehistory.New()
 	tty := wrapPeekableTty(cfg.Tty)
+	if tty == nil {
+		tty = newStandardTty()
+	}
 	ed := &readline.Editor{
 		Writer:         cfg.Writer,
 		Tty:            tty,

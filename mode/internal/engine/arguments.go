@@ -399,6 +399,20 @@ func (s *jsExtractState) extractObject(obj *moejs.Object, depth int, path valueP
 			}
 			idx++
 			childPath := path.field(ks)
+			if k.IsString() && hasLoneSurrogate(k.String(), ks) {
+				return nil, s.fail(
+					ErrUnsupportedType,
+					childPath,
+					"object property key contains an unpaired UTF-16 surrogate",
+				)
+			}
+			if _, dup := res[ks]; dup {
+				return nil, s.fail(
+					ErrUnsupportedType,
+					childPath,
+					"duplicate converted object property key",
+				)
+			}
 			if err := s.addBytes(len(ks)+2+sep, childPath); err != nil {
 				return nil, err
 			}

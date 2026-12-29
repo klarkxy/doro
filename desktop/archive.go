@@ -424,6 +424,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 
 	cwdNotice := p.reopenCWDNotice
 	p.rows.Set(nil)
+	a.bumpSearchRevIfActive()
 	p.number = 0
 	p.ended.Set(false)
 	p.waiting.Set(nil)
@@ -439,7 +440,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		p.cwd.Set(proj.Dir)
 	}
 	p.win.Renderer().LockColorOff()
-	p.redact = p.win.DisplayRedactor()
+	p.setRedact(p.win.DisplayRedactor())
 	if id, ok := p.win.LiveVM(); ok {
 		p.generation.Set(id.Generation)
 		p.live.Set(true)
@@ -545,9 +546,15 @@ func (p *sheet) insertNoteBeforePrompt(caption, text string) {
 	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
 		tail := rs[len(rs)-1]
 		p.rows.Set(append(slices.Clone(rs[:len(rs)-1]), note, tail))
+		if p.ws != nil {
+			p.ws.bumpSearchRevIfActive()
+		}
 		return
 	}
 	p.rows.Set(append(slices.Clone(rs), note))
+	if p.ws != nil {
+		p.ws.bumpSearchRevIfActive()
+	}
 }
 
 func (a *workspace) reopenClosedAsNew(windowID string) error {

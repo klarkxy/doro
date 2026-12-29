@@ -2,25 +2,21 @@ package hostcap
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
-
-// ErrProcessExitRequested is an internal sentinel returned by process.exit(code)
-// so JS execution unwinds cleanly without continuing past process.exit().
-var ErrProcessExitRequested = errors.New("process exit requested")
 
 type windowStateCtxKey struct{}
 
@@ -68,16 +64,14 @@ type envEntry struct {
 // isolated to a single preset build / session. It never calls os.Chdir or os.Setenv,
 // allowing multiple concurrent windows to cd() and mutate process.env independently.
 type WindowState struct {
-	mu              sync.RWMutex
-	guard           *pathguard.PathGuard
-	cwd             string
-	env             map[string]envEntry
-	caseFold        bool
-	secrets         *secrets.SecretScrubber
-	argv            []string
-	stdin           func() (string, error)
-	onExit          func(code int)
-	onConsoleOutput func(level, message string)
+	mu       sync.RWMutex
+	guard    *pathguard.PathGuard
+	cwd      string
+	env      map[string]envEntry
+	caseFold bool
+	secrets  *secrets.SecretScrubber
+	argv     []string
+	stdin    func() (string, error)
 }
 
 func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber, opts ApplyOptions) *WindowState {
@@ -115,15 +109,13 @@ func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber
 	}
 
 	return &WindowState{
-		guard:           guard,
-		cwd:             cwd,
-		env:             envMap,
-		caseFold:        caseFold,
-		secrets:         scrubber,
-		argv:            slices.Clone(opts.Argv),
-		stdin:           cachedStdin(opts.Stdin, scrubber),
-		onExit:          opts.OnExit,
-		onConsoleOutput: opts.OnConsoleOutput,
+		guard:    guard,
+		cwd:      cwd,
+		env:      envMap,
+		caseFold: caseFold,
+		secrets:  scrubber,
+		argv:     slices.Clone(opts.Argv),
+		stdin:    cachedStdin(opts.Stdin, scrubber),
 	}
 }
 
@@ -213,9 +205,131 @@ func (s *WindowState) EnvSet(key, val string) error {
 	return s.envSet(context.Background(), key, val)
 }
 
-func (s *WindowState) envSet(ctx context.Context, key, val string) error {
+func validateEnvKey(key string) error {
 	if key == "" || strings.ContainsRune(key, '=') || strings.ContainsRune(key, '\x00') {
 		return fmt.Errorf("%w: invalid environment variable name (use a nonempty name without '=' or NUL)", mode.ErrInvalidArgument)
+	}
+	return nil
+}
+
+func (s *WindowState) cloneForCommand() *WindowState {
+	s.mu.RLock()
+	child := &WindowState{
+		guard:    s.guard,
+		secrets:  s.secrets,
+		caseFold: s.caseFold,
+		cwd:      s.cwd,
+		env:      maps.Clone(s.env),
+	}
+	s.mu.RUnlock()
+	return child
+}
+
+// applyCommandEnvOverrides applies a single-command temporary env override map
+// (string = set/override, nil = delete) onto a cloned WindowState snapshot.
+// It never mutates s or emits WindowChange archive notifications.
+func (s *WindowState) applyCommandEnvOverrides(overrides map[string]any, scrubber *secrets.SecretScrubber) (*WindowState, error) {
+	child := s.cloneForCommand()
+	if scrubber != nil {
+		child.secrets = scrubber
+	}
+	if len(overrides) == 0 {
+		return child, nil
+	}
+	keys := slices.Sorted(maps.Keys(overrides))
+	if child.caseFold {
+		seen := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if err := validateEnvKey(k); err != nil {
+				return nil, err
+			}
+			ck := canonicalEnvKey(k, true)
+			if _, dup := seen[ck]; dup {
+				return nil, fmt.Errorf("%w: conflicting environment variable names differing only in case", mode.ErrInvalidArgument)
+			}
+			seen[ck] = struct{}{}
+		}
+	}
+	for _, k := range keys {
+		if err := validateEnvKey(k); err != nil {
+			return nil, err
+		}
+		rawVal := overrides[k]
+		if rawVal == nil {
+			child.EnvDelete(k)
+			continue
+		}
+		strVal, ok := rawVal.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: exec.run opts.env value must be a string or null", mode.ErrInvalidArgument)
+		}
+		if err := child.EnvSet(k, strVal); err != nil {
+			return nil, err
+		}
+	}
+	return child, nil
+}
+
+// mergeEnvBatches merges sequential $.env(...) override batches according to
+// caseFold while checking each individual batch for intra-batch case conflicts,
+// invalid key/value types, NUL bytes, reserved secret variable names, and
+// registered secret values (before later batches can overwrite them) without
+// echoing raw key names in errors.
+func mergeEnvBatches(batches []any, caseFold bool, scrubber *secrets.SecretScrubber) (map[string]any, error) {
+	merged := make(map[string]any)
+	var keyByFold map[string]string
+	if caseFold {
+		keyByFold = make(map[string]string)
+	}
+	for _, rawBatch := range batches {
+		batch, ok := rawBatch.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: env override batch must be an object", mode.ErrInvalidArgument)
+		}
+		keys := slices.Sorted(maps.Keys(batch))
+		if caseFold {
+			seen := make(map[string]struct{}, len(keys))
+			for _, k := range keys {
+				if err := validateEnvKey(k); err != nil {
+					return nil, err
+				}
+				ck := canonicalEnvKey(k, true)
+				if _, dup := seen[ck]; dup {
+					return nil, fmt.Errorf("%w: conflicting environment variable names differing only in case", mode.ErrInvalidArgument)
+				}
+				seen[ck] = struct{}{}
+			}
+		}
+		for _, k := range keys {
+			if err := validateEnvKey(k); err != nil {
+				return nil, err
+			}
+			rawVal := batch[k]
+			if rawVal != nil {
+				strVal, ok := rawVal.(string)
+				if !ok {
+					return nil, fmt.Errorf("%w: exec.run opts.env value must be a string or null", mode.ErrInvalidArgument)
+				}
+				if err := validateEnvAssignment(k, strVal, scrubber); err != nil {
+					return nil, err
+				}
+			}
+			if caseFold {
+				ck := canonicalEnvKey(k, true)
+				if prevKey, existed := keyByFold[ck]; existed && prevKey != k {
+					delete(merged, prevKey)
+				}
+				keyByFold[ck] = k
+			}
+			merged[k] = rawVal
+		}
+	}
+	return merged, nil
+}
+
+func validateEnvAssignment(key, val string, scrubber *secrets.SecretScrubber) error {
+	if err := validateEnvKey(key); err != nil {
+		return err
 	}
 	if strings.ContainsRune(val, '\x00') {
 		return fmt.Errorf("%w: environment variable value contains NUL byte", mode.ErrInvalidArgument)
@@ -223,8 +337,19 @@ func (s *WindowState) envSet(ctx context.Context, key, val string) error {
 	if secrets.IsSecretEnvVar(key) {
 		return fmt.Errorf("%w: refusing to set reserved secret environment variable", mode.ErrInvalidArgument)
 	}
-	if s.secrets != nil && !secrets.IsProtectedInternalEnvVar(key) && s.secrets.MatchesValue(val) {
+	if scrubber != nil && !secrets.IsProtectedInternalEnvVar(key) && scrubber.MatchesValue(val) {
 		return fmt.Errorf("%w: refusing to store registered secret value in environment variable", mode.ErrInvalidArgument)
+	}
+	return nil
+}
+
+func (s *WindowState) envSet(ctx context.Context, key, val string) error {
+	return s.envSetWithScrubber(ctx, key, val, s.secrets)
+}
+
+func (s *WindowState) envSetWithScrubber(ctx context.Context, key, val string, scrubber *secrets.SecretScrubber) error {
+	if err := validateEnvAssignment(key, val, scrubber); err != nil {
+		return err
 	}
 	ck := canonicalEnvKey(key, s.caseFold)
 	s.mu.Lock()
@@ -260,11 +385,42 @@ func (s *WindowState) envDelete(ctx context.Context, key string) {
 	}
 }
 
+func isHiddenEnvEntry(key, val string, scrubber *secrets.SecretScrubber) bool {
+	if secrets.IsSecretEnvVar(key) {
+		return true
+	}
+	if scrubber != nil && !secrets.IsProtectedInternalEnvVar(key) && scrubber.MatchesValue(val) {
+		return true
+	}
+	return false
+}
+
+func (s *WindowState) envGetFiltered(key string, scrubber *secrets.SecretScrubber) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	ck := canonicalEnvKey(key, s.caseFold)
+	s.mu.RLock()
+	entry, ok := s.env[ck]
+	s.mu.RUnlock()
+	if !ok || isHiddenEnvEntry(entry.name, entry.value, scrubber) {
+		return "", false
+	}
+	return entry.value, true
+}
+
 // EnvKeys returns all environment variable names currently in the window's env map (sorted).
 func (s *WindowState) EnvKeys() []string {
+	return s.envKeysFiltered(nil)
+}
+
+func (s *WindowState) envKeysFiltered(scrubber *secrets.SecretScrubber) []string {
 	s.mu.RLock()
 	out := make([]string, 0, len(s.env))
 	for _, entry := range s.env {
+		if isHiddenEnvEntry(entry.name, entry.value, scrubber) {
+			continue
+		}
 		out = append(out, entry.name)
 	}
 	s.mu.RUnlock()
@@ -319,10 +475,10 @@ func (s *WindowState) ReadStdin(ctx context.Context) (string, error) {
 }
 
 // processHostExports constructs ONLY the internal Go host functions authorized
-// for this window's (allowEnv, runMode, liveConsole) flags. It is mounted on
+// for this window's (allowEnv, runMode) flags. It is mounted on
 // processOverlayRegistry under internalProcessModuleName and never exposed as a
 // public module or on any user-visible namespace.
-func (w *workspace) processHostExports(allowEnv, runMode, liveConsole bool) map[string]any {
+func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 	exports := map[string]any{
 		"platform": runtime.GOOS,
 		"cwd": mode.NewSyncFunc("process.cwd", func(ctx context.Context, _ []any) (any, error) {
@@ -339,7 +495,7 @@ func (w *workspace) processHostExports(allowEnv, runMode, liveConsole bool) map[
 			if !ok {
 				return nil, nil
 			}
-			v, exists := w.activeState(ctx).EnvGet(k)
+			v, exists := w.activeState(ctx).envGetFiltered(k, w.activeSecrets(ctx))
 			if !exists {
 				return nil, nil
 			}
@@ -357,7 +513,7 @@ func (w *workspace) processHostExports(allowEnv, runMode, liveConsole bool) map[
 			if !ok {
 				return nil, fmt.Errorf("%w: env value must be a string", mode.ErrInvalidArgument)
 			}
-			return nil, w.activeState(ctx).envSet(ctx, k, v)
+			return nil, w.activeState(ctx).envSetWithScrubber(ctx, k, v, w.activeSecrets(ctx))
 		})
 		exports["envDelete"] = mode.NewSyncFunc("process.envDelete", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
@@ -369,12 +525,25 @@ func (w *workspace) processHostExports(allowEnv, runMode, liveConsole bool) map[
 			return true, nil
 		})
 		exports["envKeys"] = mode.NewSyncFunc("process.envKeys", func(ctx context.Context, _ []any) (any, error) {
-			keys := w.activeState(ctx).EnvKeys()
+			keys := w.activeState(ctx).envKeysFiltered(w.activeSecrets(ctx))
 			out := make([]any, len(keys))
 			for i, k := range keys {
 				out[i] = k
 			}
 			return out, nil
+		})
+		exports["mergeEnvBatches"] = mode.NewSyncFunc("process.mergeEnvBatches", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return map[string]any{}, nil
+			}
+			batches, ok := args[0].([]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: mergeEnvBatches expects an array of override objects", mode.ErrInvalidArgument)
+			}
+			if w.secrets != nil {
+				w.secrets.AddFromEnv(os.Environ())
+			}
+			return mergeEnvBatches(batches, w.activeState(ctx).caseFold, w.activeSecrets(ctx))
 		})
 	}
 	if runMode {
@@ -387,66 +556,53 @@ func (w *workspace) processHostExports(allowEnv, runMode, liveConsole bool) map[
 			return out, nil
 		})
 		exports["readStdin"] = mode.NewFunc("process.stdin.text", func(ctx context.Context, _ []any) (any, error) {
-			return w.activeState(ctx).ReadStdin(ctx)
+			text, err := w.activeState(ctx).ReadStdin(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if sc := w.activeSecrets(ctx); sc != nil {
+				text = sc.Redact(text)
+			}
+			return text, nil
 		})
 		exports["exit"] = mode.NewSyncFunc("process.exit", func(ctx context.Context, args []any) (any, error) {
 			code := 0
-			if len(args) >= 1 && args[0] != nil {
-				n, err := toInt(args[0], "code")
+			if len(args) >= 1 {
+				if args[0] == nil {
+					return nil, fmt.Errorf("%w: process.exit(code) expects an integer exit code", mode.ErrInvalidArgument)
+				}
+				n, err := toInt32(args[0], "code")
 				if err != nil {
 					return nil, err
 				}
 				code = n
 			}
-			st := w.activeState(ctx)
-			if st.onExit != nil {
-				st.onExit(code)
-				// Wait for the runtime's interrupt watcher to arm vm.Interrupt and cancel
-				// callCtx so the JS engine unwinds immediately without executing JS catch/finally blocks.
-				timer := time.NewTimer(200 * time.Millisecond)
-				defer timer.Stop()
-				select {
-				case <-ctx.Done():
-					return true, nil
-				case <-timer.C:
-				}
-			}
-			return false, fmt.Errorf("%w: %d", ErrProcessExitRequested, code)
-		})
-	}
-	if runMode && liveConsole {
-		exports["liveLog"] = mode.NewSyncFunc("process.liveLog", func(ctx context.Context, _ []any) (any, error) {
-			return w.activeState(ctx).onConsoleOutput != nil, nil
-		})
-		exports["emitLog"] = mode.NewSyncFunc("process.emitLog", func(ctx context.Context, args []any) (any, error) {
-			st := w.activeState(ctx)
-			if st.onConsoleOutput == nil || len(args) < 2 {
-				return false, nil
-			}
-			level, _ := args[0].(string)
-			msg, _ := args[1].(string)
-			if st.secrets != nil {
-				msg = st.secrets.Redact(msg)
-			}
-			st.onConsoleOutput(level, msg)
-			return true, nil
+			return nil, mode.RequestExit(ctx, code)
 		})
 	}
 	return exports
 }
 
-func toInt(v any, field string) (int, error) {
+func toInt32(v any, field string) (int, error) {
+	var i64 int64
 	switch n := v.(type) {
 	case int64:
-		return int(n), nil
+		i64 = n
 	case float64:
-		if n != float64(int64(n)) {
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
 			return 0, fmt.Errorf("%w: %s must be an integer", mode.ErrInvalidArgument, field)
 		}
-		return int(n), nil
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, fmt.Errorf("%w: %s must be a 32-bit integer", mode.ErrInvalidArgument, field)
+		}
+		i64 = int64(n)
 	default:
 		return 0, fmt.Errorf("%w: %s must be an integer", mode.ErrInvalidArgument, field)
 	}
+	if i64 < math.MinInt32 || i64 > math.MaxInt32 {
+		return 0, fmt.Errorf("%w: %s must be a 32-bit integer", mode.ErrInvalidArgument, field)
+	}
+	return int(i64), nil
 }
 
 func processHelp(allowEnv, runMode bool) *mode.PackageHelp {
@@ -556,6 +712,9 @@ proc.env = env;
 	}
 	if runMode {
 		sb.WriteString(`
+const _TypeError = TypeError;
+const _isFinite = Number.isFinite;
+const _trunc = Math.trunc;
 proc.stdin = {
   text() {
     return host.readStdin();
@@ -565,11 +724,17 @@ proc.stdin = {
   }
 };
 proc.exit = function exit(code) {
-  if (host.exit(code === undefined ? 0 : code)) {
-    // vm.Interrupt is already armed; spin so the JS engine unwinds immediately
-    // without entering any surrounding JS catch/finally blocks.
-    while (true) {}
+  if (code === undefined) {
+    host.exit(0);
+    return;
   }
+  if (typeof code !== "number") {
+    throw new _TypeError("process.exit(code) expects an integer exit code");
+  }
+  if (!_isFinite(code) || _trunc(code) !== code || code < -2147483648 || code > 2147483647) {
+    throw new _TypeError("process.exit(code) expects a 32-bit integer exit code");
+  }
+  host.exit(code | 0);
 };
 Object.defineProperty(proc, "argv", {
   get() {

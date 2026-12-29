@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/secrets"
@@ -120,6 +121,33 @@ func TestExecCaptureRetainsEarlierValues(t *testing.T) {
 		if !strings.HasPrefix(expected, rec) {
 			t.Fatalf("read %d mutated after later writes", n)
 		}
+	}
+}
+
+func TestWorkspaceDrainExecWaitsForActiveExec(t *testing.T) {
+	ws := &workspace{}
+	if !ws.drainExec(10 * time.Millisecond) {
+		t.Fatalf("idle workspace drainExec returned false")
+	}
+
+	end := ws.beginExec()
+	if ws.drainExec(15 * time.Millisecond) {
+		t.Fatalf("drainExec returned true while exec still active")
+	}
+
+	drained := make(chan bool, 1)
+	go func() {
+		drained <- ws.drainExec(2 * time.Second)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	end()
+	if ok := <-drained; !ok {
+		t.Fatalf("drainExec did not observe exec completion")
+	}
+	// Calling end() twice must be a safe no-op.
+	end()
+	if !ws.drainExec(10 * time.Millisecond) {
+		t.Fatalf("workspace drainExec after completion returned false")
 	}
 }
 

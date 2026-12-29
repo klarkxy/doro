@@ -20,7 +20,6 @@ func GlobalsBootstrapJS(caps HostCaps, runMode bool) string {
 		caps.Exec,
 		caps.Exec,
 		caps.HasProcess(runMode),
-		false,
 	)
 }
 
@@ -35,19 +34,17 @@ func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 	_, hasFS := reg.LookupNative("fs")
 	_, hasWorkspace := reg.LookupNative("workspace")
 	_, hasExec := reg.LookupNative("exec")
-	procMod, hasInternalProc := reg.LookupNative(internalProcessModuleName)
+	_, hasInternalProc := reg.LookupNative(internalProcessModuleName)
 	var (
-		hasDollar      bool
-		hasProcess     bool
-		hasLiveConsole bool
+		hasDollar  bool
+		hasProcess bool
 	)
 	if hasExec || hasInternalProc {
 		sr, rec := unwrapBuiltinHost(reg)
 		hasDollar = hasExec && rec.hasDollar && hasBuiltinPackage(reg, sr, "$", rec.dollarPkgJSON, rec.dollarSource)
 		hasProcess = hasInternalProc && rec.hasProcess && hasBuiltinPackage(reg, sr, "process", rec.procPkgJSON, rec.procSource)
-		hasLiveConsole = rec.hasLiveConsole && hasInternalProc && procMod != nil && procMod.Exports["emitLog"] != nil
 	}
-	script := generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess, hasLiveConsole)
+	script := generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess)
 	if script == "" {
 		return nil
 	}
@@ -133,8 +130,8 @@ func BootstrapSession(ctx context.Context, sess *mode.Session, scripts []string)
 	return nil
 }
 
-func generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess, hasLiveConsole bool) string {
-	if !hasFS && !hasWorkspace && !hasExec && !hasDollar && !hasProcess && !hasLiveConsole {
+func generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess bool) string {
+	if !hasFS && !hasWorkspace && !hasExec && !hasDollar && !hasProcess {
 		return ""
 	}
 	var sb strings.Builder
@@ -164,57 +161,6 @@ func generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProc
 	if hasProcess {
 		sb.WriteString("  globalThis.process = require(\"process\");\n")
 	}
-	if hasLiveConsole {
-		// Temporary live console bridge for `doro run` until #323 Phase 2 sinks
-		// streaming console observation into mode.Options.
-		sb.WriteString(liveConsoleBridgeJS)
-	}
 	sb.WriteString("})();\n")
 	return sb.String()
 }
-
-const liveConsoleBridgeJS = `  const procHost = require("` + internalProcessModuleName + `");
-  if (procHost && typeof procHost.emitLog === "function" && globalThis.console) {
-    function formatArg(v) {
-      if (v === undefined) return "undefined";
-      if (v === null) return "null";
-      if (typeof v === "string") return v;
-      if (typeof v === "object") {
-        if (v instanceof Error || v instanceof RegExp || v instanceof Date) {
-          return String(v);
-        }
-        try {
-          const s = JSON.stringify(v);
-          if (s !== undefined) return s;
-        } catch (_) {}
-      }
-      try {
-        return String(v);
-      } catch (_) {
-        return "[unprintable value]";
-      }
-    }
-    const levels = ["log", "info", "debug", "warn", "error"];
-    for (let i = 0; i < levels.length; i++) {
-      const level = levels[i];
-      const orig = typeof globalThis.console[level] === "function"
-        ? globalThis.console[level].bind(globalThis.console)
-        : null;
-      globalThis.console[level] = function () {
-        const isLive = typeof procHost.liveLog === "function" ? !!procHost.liveLog() : !!procHost.liveLog;
-        if (isLive) {
-          const parts = new Array(arguments.length);
-          for (let j = 0; j < arguments.length; j++) {
-            parts[j] = formatArg(arguments[j]);
-          }
-          if (procHost.emitLog(level, parts.join(" "))) {
-            return;
-          }
-        }
-        if (orig) {
-          orig.apply(null, arguments);
-        }
-      };
-    }
-  }
-`

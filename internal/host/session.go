@@ -53,26 +53,28 @@ const (
 // logicalSession is the internal L4 state machine owned by Manager.
 // All fields are guarded by Manager.mu.
 type logicalSession struct {
-	id            string
-	key           SessionKey
-	state         SessionState
-	vm            *managedVM
-	window        *vmWindow
-	vmGen         int
-	hasHotSlot    bool
-	slotTarget    *logicalSession // LRU successor, reserved until the physical close finishes
-	turnCount     int
-	initialCWD    string
-	cwd           string
-	env           map[string]string
-	unsetEnv      []string
-	envCaseFold   bool
-	history       []TurnRecord
-	historyStart  int // oldest entry once MaxHistoryEntries is full
-	createdAt     time.Time
-	lastActiveAt  time.Time
-	lastActiveSeq uint64
-	lastArchive   *ArchiveRecord
+	id             string
+	key            SessionKey
+	state          SessionState
+	vm             *managedVM
+	window         *vmWindow
+	vmGen          int
+	hasHotSlot     bool
+	slotTarget     *logicalSession // LRU successor, reserved until the physical close finishes
+	turnCount      int
+	initialCWD     string
+	cwd            string
+	env            map[string]string
+	unsetEnv       []string
+	envCaseFold    bool
+	history        []TurnRecord
+	historyStart   int // oldest entry once MaxHistoryEntries is full
+	createdAt      time.Time
+	lastActiveAt   time.Time
+	lastActiveSeq  uint64
+	lastArchive    *ArchiveRecord
+	lastResumeMeta ResumeMetadata
+	lastReconcile  *ReconcileReport
 
 	// Two-beat wake continuity: if Beat 1 already warned the caller and the fresh VM
 	// is evicted again by LRU/IdleTTL before Beat 2 arrives (turnCount unchanged),
@@ -80,6 +82,7 @@ type logicalSession struct {
 	twoBeatPending     bool
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
+	twoBeatReconcile   *ReconcileReport
 
 	// One-shot restore/reset directory fallback notice queued for the next Submit.
 	pendingNotice string
@@ -185,6 +188,7 @@ func (s *logicalSession) snapshotLocked() SessionSnapshot {
 	snap.UnsetEnv = slices.Clone(s.unsetEnv)
 	snap.History = s.historyLocked(0)
 	snap.LastArchive = cloneArchiveMetadata(s.lastArchive)
+	snap.LastReconcile = s.lastReconcile.Clone()
 	return snap
 }
 
@@ -193,19 +197,23 @@ func (s *logicalSession) persistedLocked(rec ArchiveRecord) PersistedSession {
 	if initial == s.cwd {
 		initial = ""
 	}
+	meta := cloneResumeMetadata(s.lastResumeMeta)
 	return PersistedSession{
-		SessionID:    s.id,
-		Key:          s.key,
-		VMGeneration: s.vmGen,
-		TurnCount:    s.turnCount,
-		InitialCWD:   initial,
-		CWD:          s.cwd,
-		Env:          cloneStringMap(s.env),
-		UnsetEnv:     slices.Clone(s.unsetEnv),
-		History:      s.historyLocked(0),
-		CreatedAt:    s.createdAt,
-		LastActiveAt: s.lastActiveAt,
-		Archive:      *cloneArchiveRecord(&rec),
+		SessionID:          s.id,
+		Key:                s.key,
+		VMGeneration:       s.vmGen,
+		TurnCount:          s.turnCount,
+		InitialCWD:         initial,
+		CWD:                s.cwd,
+		Env:                cloneStringMap(s.env),
+		UnsetEnv:           slices.Clone(s.unsetEnv),
+		History:            s.historyLocked(0),
+		CreatedAt:          s.createdAt,
+		LastActiveAt:       s.lastActiveAt,
+		Archive:            *cloneArchiveRecord(&rec),
+		TouchedFiles:       meta.TouchedFiles,
+		HadRunningBGProcs:  meta.HadRunningBGProcs,
+		HadUnknownReceipts: meta.HadUnknownReceipts,
 	}
 }
 

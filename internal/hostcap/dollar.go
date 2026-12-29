@@ -202,6 +202,7 @@ function runCommand(cmd, args, baseOpts) {
   let timeoutMs = null;
   let stdinStr = null;
   let envBatches = null;
+  let secretEnvOverrides = null;
   let started = null;
 
   function ensureStarted() {
@@ -236,6 +237,9 @@ function runCommand(cmd, args, baseOpts) {
         }
         opts.env = merged;
       }
+    }
+    if (secretEnvOverrides !== null) {
+      opts.secretEnv = secretEnvOverrides;
     }
     started = Promise.resolve(execMod.run(cmd, args, opts)).then(function (res) {
       if (!allowNonZero && (res.exitCode !== 0 || res.timedOut)) {
@@ -294,6 +298,39 @@ function runCommand(cmd, args, baseOpts) {
       desc.writable = true;
       desc.configurable = true;
       _ObjectDefineProperty(envBatches, envBatches.length, desc);
+      return wrapper;
+    },
+    secretEnv(vars) {
+      if (vars === undefined || vars === null) {
+        secretEnvOverrides = null;
+        return wrapper;
+      }
+      if (typeof vars !== "object" || Array.isArray(vars)) {
+        throw new TypeError("$.secretEnv(vars) expects a plain object mapping variable names to secret refs or handles");
+      }
+      const proto = Object.getPrototypeOf(vars);
+      if (proto !== null && proto !== Object.prototype) {
+        throw new TypeError("$.secretEnv(vars) expects a plain object mapping variable names to secret refs or handles");
+      }
+      const keys = Object.keys(vars);
+      const staged = new Array(keys.length);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = vars[k];
+        if (typeof v === "string") {
+          staged[i] = [k, v];
+        } else if (v && typeof v === "object" && v.__doro_secret === true && typeof v.id === "string") {
+          staged[i] = [k, { __doro_secret: true, id: v.id, label: typeof v.label === "string" ? v.label : "" }];
+        } else {
+          throw new TypeError("$.secretEnv() value for " + JSON.stringify(k) + " must be a secret env name string or SecretHandle");
+        }
+      }
+      if (secretEnvOverrides === null) {
+        secretEnvOverrides = Object.create(null);
+      }
+      for (let i = 0; i < staged.length; i++) {
+        secretEnvOverrides[staged[i][0]] = staged[i][1];
+      }
       return wrapper;
     },
     then(onFulfilled, onRejected) {

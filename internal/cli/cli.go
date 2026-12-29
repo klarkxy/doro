@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -105,6 +106,10 @@ type App struct {
 
 	// PermissionDecider optionally overrides tool approval in `doro` / `doro -p`.
 	PermissionDecider agent.PermissionDecider
+
+	// ActionDecider optionally handles dispatch-time per-action confirmation
+	// prompts (#411) when --approval is mutating/all or --confirm is set.
+	ActionDecider approval.Decider
 
 	// AgentInterrupt optionally supplies a deterministic Ctrl+C interrupt channel
 	// for `doro` / `doro -p` (used in tests). When nil, os.Interrupt is wired.
@@ -206,6 +211,18 @@ func (a *App) workDir() string {
 	return wd
 }
 
+func (a *App) approvalEngineForFlags(common CommonFlags, secretValues []string) *approval.Engine {
+	mode := common.ApprovalMode
+	if mode == "" || mode == approval.ModeYOLO {
+		return nil
+	}
+	return &approval.Engine{
+		Mode:     mode,
+		Decider:  a.ActionDecider,
+		Redactor: a.buildSecretScrubber(secretValues...),
+	}
+}
+
 func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) hostcap.ApplyOptions {
 	dirs := common.EffectiveWorkDirs(a.workDir())
 	primary := ""
@@ -213,13 +230,15 @@ func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) ho
 		primary = dirs[0]
 	}
 	return hostcap.ApplyOptions{
-		WorkDir:        primary,
-		WorkDirs:       dirs,
-		ConfineWorkDir: common.ConfineWorkDir,
-		PathGuard:      common.Guardrails,
-		SecretValues:   secretValues,
-		TrustMode:      common.TrustMode,
-		ChildEnv:       ChildEnv,
+		WorkDir:            primary,
+		WorkDirs:           dirs,
+		ConfineWorkDir:     common.ConfineWorkDir,
+		PathGuard:          common.Guardrails,
+		SecretValues:       secretValues,
+		ExtraSecretEnvVars: append([]string(nil), common.ExtraSecretEnvVars...),
+		Approval:           a.approvalEngineForFlags(common, secretValues),
+		TrustMode:          common.TrustMode,
+		ChildEnv:           ChildEnv,
 	}
 }
 
@@ -292,6 +311,8 @@ func (a *App) printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --modules-dir <dir>     Mount a local directory as read-only virtual CommonJS modules")
 	fmt.Fprintln(w, "  --mcp-server <n>=<url>  Mount a downstream MCP server as require(\"mcp\") / require(\"mcp/<n>\")")
 	fmt.Fprintln(w, "  --trust-mode            Trusted in-process JS execution (default true / YOLO in v0.1; --trust-mode=false to refuse)")
+	fmt.Fprintln(w, "  --approval <mode>       Per-action dispatch approval mode: yolo | mutating | all | readonly (default: yolo)")
+	fmt.Fprintln(w, "  --secret-env <VAR>      Hide additional env var from process.env into per-window Vault (repeatable)")
 	fmt.Fprintln(w, "  --show-config           Print effective configuration as JSON and exit")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Agent flags (doro / doro -p):")
@@ -431,6 +452,10 @@ func (a *App) runAgent(args []string) int {
 
 	if err := common.Validate(m); err != nil {
 		return failConfig("%v", err)
+	}
+	if confirmFlag && !common.ApprovalModeSet && (m == ModePrompt || a.ActionDecider != nil) {
+		common.ApprovalMode = approval.ModeMutating
+		common.ApprovalModeSet = true
 	}
 
 	if maxTokens < 0 {
@@ -1372,6 +1397,7 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 		bridge, err := mcpbridge.ConnectMCPBridgeWithOptions(ctx, mcpSpecs, mcpbridge.MCPBridgeOptions{
 			ChildEnv: ChildEnv,
 			Secrets:  scrubber,
+			Approval: applyOpts.Approval,
 		})
 		if err != nil {
 			_ = res.Close()

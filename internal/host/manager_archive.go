@@ -3,16 +3,18 @@ package host
 import (
 	"context"
 	"errors"
+	"reflect"
 	"time"
 )
 
 type archiveWork struct {
-	session         *logicalSession
-	vm              *managedVM
-	vmAlreadyClosed bool
-	returnSnapshot  bool // explicit Archive caller needs the final session view
-	idleSweep       bool
-	persisted       PersistedSession
+	session                   *logicalSession
+	vm                        *managedVM
+	vmAlreadyClosed           bool
+	returnSnapshot            bool // explicit Archive caller needs the final session view
+	idleSweep                 bool
+	preservePriorRuntimeFlags bool // true only when re-archiving an unexecuted Beat-1 wake VM
+	persisted                 PersistedSession
 }
 
 // opArchiving owns the VM exclusively. Keep the last committed state visible
@@ -20,7 +22,13 @@ type archiveWork struct {
 func (m *Manager) beginArchiveLocked(s *logicalSession, reason ArchiveReason, now time.Time) archiveWork {
 	s.startOpLocked(opArchiving)
 	rec := ArchiveRecord{ArchivedAt: now, Reason: reason, VMGeneration: s.vmGen}
-	return archiveWork{session: s, vm: s.vm, persisted: s.persistedLocked(rec)}
+	preserveFlags := s.twoBeatPending && s.turnCount == s.twoBeatTurn
+	return archiveWork{
+		session:                   s,
+		vm:                        s.vm,
+		preservePriorRuntimeFlags: preserveFlags,
+		persisted:                 s.persistedLocked(rec),
+	}
 }
 
 func (m *Manager) evictForReplacement(ctx context.Context, victim *archiveWork) error {
@@ -43,23 +51,47 @@ func (m *Manager) evictForReplacement(ctx context.Context, victim *archiveWork) 
 func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnapshot, bool, error) {
 	defer m.withLock(w.session.finishOpLocked)
 	var published *ArchiveRecord
+	var resumeMeta ResumeMetadata
+	var hasResumeMeta bool
 	defer func() {
 		// A panicking observer or store must not strand a VM or a waiter.
 		if published == nil {
-			m.closeAndPublishArchive(w, nil, nil)
+			m.closeAndPublishArchive(w, nil, ResumeMetadata{}, false, nil)
 		}
 	}()
 
 	var saveErr error
-	published, saveErr = m.saveArchive(ctx, w)
-	snap, retired, closeErr := m.closeAndPublishArchive(w, published, saveErr)
+	published, resumeMeta, saveErr = m.saveArchive(ctx, w)
+	hasResumeMeta = true
+	snap, retired, closeErr := m.closeAndPublishArchive(w, published, resumeMeta, hasResumeMeta, saveErr)
 	if retired && m.observer != nil {
 		m.observer.OnArchived(snap)
 	}
 	return snap, retired, errors.Join(saveErr, closeErr)
 }
 
-func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecord, error) {
+func extractVMResumeMetadata(ctx context.Context, vm VM) ResumeMetadata {
+	cur := vm
+	for range 16 {
+		if cur == nil {
+			break
+		}
+		if rv := reflect.ValueOf(cur); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			break
+		}
+		if prov, ok := cur.(ResumeMetadataProvider); ok {
+			return cloneResumeMetadata(prov.ResumeMetadata(ctx))
+		}
+		if unwrap, ok := cur.(vmUnwrapper); ok {
+			cur = unwrap.UnwrapVM()
+			continue
+		}
+		break
+	}
+	return ResumeMetadata{}
+}
+
+func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecord, ResumeMetadata, error) {
 	persisted := w.persisted
 	var saveErr error
 	// Pass live VM to hooks ONLY when the VM is still open; when vmAlreadyClosed is true,
@@ -68,6 +100,28 @@ func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecor
 	if w.vm != nil && !w.vmAlreadyClosed {
 		hookVM = w.vm.raw
 	}
+
+	// TouchedFiles carries forward across generations (deduplicated & capped).
+	// HadRunningBGProcs and HadUnknownReceipts are per-generation runtime facts
+	// of the VM currently being archived: start fresh at 0/false unless we are
+	// re-archiving a never-executed Beat-1 wake VM (preservePriorRuntimeFlags).
+	meta := ResumeMetadata{
+		TouchedFiles: dedupPersistedFiles(persisted.TouchedFiles),
+	}
+	if w.preservePriorRuntimeFlags {
+		meta.HadRunningBGProcs = max(0, persisted.HadRunningBGProcs)
+		meta.HadUnknownReceipts = persisted.HadUnknownReceipts
+	}
+	if hookVM != nil {
+		meta = mergeResumeMetadata(meta, extractVMResumeMetadata(ctx, hookVM))
+	}
+	if m.snapshotMetaProvider != nil {
+		meta = mergeResumeMetadata(meta, m.snapshotMetaProvider(ctx, persisted.Key, hookVM))
+	}
+	meta = cloneResumeMetadata(meta)
+	persisted.TouchedFiles = meta.TouchedFiles
+	persisted.HadRunningBGProcs = meta.HadRunningBGProcs
+	persisted.HadUnknownReceipts = meta.HadUnknownReceipts
 
 	if m.observer != nil {
 		if enriched := m.observer.OnBeforeArchive(ctx, persisted, hookVM); enriched != nil {
@@ -90,10 +144,10 @@ func (m *Manager) saveArchive(ctx context.Context, w archiveWork) (*ArchiveRecor
 		// A hook may keep references to its input, even if it returned nil.
 		published = cloneArchiveRecord(&persisted.Archive)
 	}
-	return published, saveErr
+	return published, meta, saveErr
 }
 
-func (m *Manager) closeAndPublishArchive(w archiveWork, published *ArchiveRecord, saveErr error) (SessionSnapshot, bool, error) {
+func (m *Manager) closeAndPublishArchive(w archiveWork, published *ArchiveRecord, resumeMeta ResumeMetadata, hasResumeMeta bool, saveErr error) (SessionSnapshot, bool, error) {
 	released := true
 	var closeErr error
 	if w.vm != nil && !w.vmAlreadyClosed {
@@ -119,6 +173,9 @@ func (m *Manager) closeAndPublishArchive(w archiveWork, published *ArchiveRecord
 	s.vm = nil
 	s.state = StateArchived
 	s.lastArchive = published
+	if hasResumeMeta {
+		s.lastResumeMeta = cloneResumeMetadata(resumeMeta)
+	}
 	if saveErr != nil {
 		s.queuePersistLocked()
 	}

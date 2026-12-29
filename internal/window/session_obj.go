@@ -12,8 +12,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -269,12 +271,26 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 		out["has_archive"] = view.HasArchive
 	} else if sess != nil {
 		activity = sess.BackgroundActivity()
+		if ws := w.activeWindowState(ctx); ws != nil {
+			if live := ws.EffectiveCWD(ctx); live != "" {
+				out["cwd"] = filepath.ToSlash(live)
+			}
+		} else if dir := pathguard.CWDFromContext(pathguard.CaptureCWD(ctx)); dir != "" {
+			out["cwd"] = filepath.ToSlash(dir)
+		}
 	}
 	out["background_activity"] = map[string]any{
 		"state":             activity.State,
 		"timers":            activity.Timers,
 		"pending_calls":     activity.PendingCalls,
 		"unconfirmed_calls": activity.UnconfirmedCalls,
+	}
+	if liveCWD, ok := out["cwd"].(string); ok && strings.TrimSpace(liveCWD) != "" {
+		if pc := w.RefreshProjectContext(liveCWD); pc != nil && (pc.ProjectRoot != "" || len(pc.Instructions) > 0) {
+			out["project_context"] = pc.InspectSummary()
+		}
+	} else if pc := w.ProjectContext(); pc != nil && (pc.ProjectRoot != "" || len(pc.Instructions) > 0) {
+		out["project_context"] = pc.InspectSummary()
 	}
 	return out, nil
 }
@@ -408,11 +424,50 @@ func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]an
 		return nil, ErrSaveNotPermitted
 	}
 
+	displayPath := p
+	outOfWS := false
+	if guard := w.activePathGuard(); guard != nil {
+		absPath, disp, hops, err := guard.ResolvePathWithHopsCtx(ctx, p, false)
+		if err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindSessionSave, true, p); rh != nil {
+				rh.MarkDenied("path_guard", err.Error())
+			}
+			return nil, err
+		}
+		if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, p, absPath, disp, hops); err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindSessionSave, true, disp); rh != nil {
+				rh.MarkDenied("path_guard", err.Error())
+			}
+			return nil, err
+		}
+		displayPath = disp
+		_, inWS := guard.MatchRoot(absPath)
+		outOfWS = !inWS
+	}
+
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindSessionSave, true, displayPath)
+	if eng := w.activeApproval(ctx); eng != nil {
+		if err := eng.Check(ctx, approval.Action{
+			Kind:           approval.ActionSessionSave,
+			Mutating:       true,
+			OutOfWorkspace: outOfWS,
+			Target:         displayPath,
+			Detail:         fmt.Sprintf("turns=%d", w.record.Len()),
+		}, rh); err != nil {
+			return nil, err
+		}
+	}
+
+	rh.MarkStarted(nil)
 	content := w.record.ExportJS()
 	resolved, err := w.cfg.SaveFileFunc(ctx, p, []byte(content))
 	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			rh.MarkFailed("io_error", err.Error(), nil)
+		}
 		return nil, err
 	}
+	rh.MarkCompleted(nil, nil)
 	return map[string]any{
 		"path":  resolved,
 		"turns": w.record.Len(),
@@ -685,6 +740,10 @@ func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	// Mount `session.save` ONLY when an explicit host-authorized SaveFileFunc is supplied.
 	if w.cfg.SaveFileFunc != nil {
 		exports["save"] = newSessionSaveFunc(w.sessionSaveJS)
+	}
+	// Mount `session.undo` ONLY when FSReadWrite ("fs") capability is enabled.
+	if w.canUndo() {
+		exports["undo"] = newSessionUndoFunc(w.sessionUndoJS)
 	}
 	return exports
 }

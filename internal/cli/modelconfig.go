@@ -48,6 +48,9 @@ var (
 	// ErrWorkspaceExternalServiceNotAllowed indicates a workspace .doro.json file attempted to configure external services or module directories.
 	ErrWorkspaceExternalServiceNotAllowed = errors.New("workspace .doro.json must not configure external services or module directories")
 
+	// ErrWorkspaceSecretEnvNotAllowed indicates a workspace .doro.json file attempted to configure extra_secret_env_vars.
+	ErrWorkspaceSecretEnvNotAllowed = errors.New("workspace .doro.json must not configure extra_secret_env_vars")
+
 	// ErrLegacyPresetsConfig indicates a config file still contains the removed "presets" field.
 	ErrLegacyPresetsConfig = errors.New(`field "presets" was removed; configure "host_caps" instead`)
 )
@@ -580,11 +583,12 @@ func (c ModelConfig) ToLLMConfig() llm.Config {
 // capability settings resolved from user-level and optional workspace-level JSON
 // configuration files.
 type WorkspaceConfig struct {
-	WorkDirs          []string
-	ConfineWorkDir    bool
-	ConfineWorkDirSet bool
-	Guardrails        pathguard.PathGuardConfig
-	HostCaps          map[string]hostcap.HostCaps
+	WorkDirs           []string
+	ConfineWorkDir     bool
+	ConfineWorkDirSet  bool
+	Guardrails         pathguard.PathGuardConfig
+	HostCaps           map[string]hostcap.HostCaps
+	ExtraSecretEnvVars []string
 }
 
 // WorkspaceConfigOptions configures resolution of non-secret workspace settings.
@@ -622,30 +626,31 @@ type ModelConfigOptions struct {
 }
 
 type fileModelConfig struct {
-	Provider       string                     `json:"provider"`
-	Protocol       string                     `json:"protocol"`
-	Model          string                     `json:"model"`
-	Models         []string                   `json:"models"`
-	BaseURL        *string                    `json:"base_url"`
-	APIKey         *string                    `json:"api_key"`
-	MaxTokens      int                        `json:"max_tokens"`
-	ContextWindow  int                        `json:"context_window"`
-	Effort         llm.ReasoningEffort        `json:"effort"`
-	Capabilities   *llm.Capabilities          `json:"capabilities"`
-	Compat         *llm.CompatConfig          `json:"compat"`
-	ModelOptions   map[string]ModelOption     `json:"model_options"`
-	Timeout        string                     `json:"timeout"`
-	WorkDir        *string                    `json:"workdir"`
-	WorkDirs       []string                   `json:"workdirs"`
-	ConfineWorkDir *bool                      `json:"confine_workdir"`
-	Guardrails     *pathguard.PathGuardConfig `json:"guardrails"`
-	HostCaps       json.RawMessage            `json:"host_caps"`
-	LegacyPresets  json.RawMessage            `json:"presets"`
-	TrustMode      *bool                      `json:"trust_mode"`
-	MCPServers     json.RawMessage            `json:"mcp_servers"`
-	ModulesDir     *string                    `json:"modules_dir"`
-	CLI            json.RawMessage            `json:"cli"`
-	MCPHints       json.RawMessage            `json:"mcp_hints"`
+	Provider           string                     `json:"provider"`
+	Protocol           string                     `json:"protocol"`
+	Model              string                     `json:"model"`
+	Models             []string                   `json:"models"`
+	BaseURL            *string                    `json:"base_url"`
+	APIKey             *string                    `json:"api_key"`
+	MaxTokens          int                        `json:"max_tokens"`
+	ContextWindow      int                        `json:"context_window"`
+	Effort             llm.ReasoningEffort        `json:"effort"`
+	Capabilities       *llm.Capabilities          `json:"capabilities"`
+	Compat             *llm.CompatConfig          `json:"compat"`
+	ModelOptions       map[string]ModelOption     `json:"model_options"`
+	Timeout            string                     `json:"timeout"`
+	WorkDir            *string                    `json:"workdir"`
+	WorkDirs           []string                   `json:"workdirs"`
+	ConfineWorkDir     *bool                      `json:"confine_workdir"`
+	Guardrails         *pathguard.PathGuardConfig `json:"guardrails"`
+	HostCaps           json.RawMessage            `json:"host_caps"`
+	LegacyPresets      json.RawMessage            `json:"presets"`
+	TrustMode          *bool                      `json:"trust_mode"`
+	MCPServers         json.RawMessage            `json:"mcp_servers"`
+	ModulesDir         *string                    `json:"modules_dir"`
+	CLI                json.RawMessage            `json:"cli"`
+	MCPHints           json.RawMessage            `json:"mcp_hints"`
+	ExtraSecretEnvVars []string                   `json:"extra_secret_env_vars"`
 }
 
 type loadedConfigFile struct {
@@ -1245,6 +1250,7 @@ func mergeWorkspaceConfig(dst *WorkspaceConfig, src WorkspaceConfig) {
 			dst.HostCaps[entry] = caps
 		}
 	}
+	dst.ExtraSecretEnvVars = appendUniqueStrings(dst.ExtraSecretEnvVars, src.ExtraSecretEnvVars...)
 }
 
 func appendUniqueStrings(dst []string, items ...string) []string {
@@ -1296,6 +1302,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	if err != nil {
 		return loadedConfigFile{}, fmt.Errorf("read model config %q: %w", path, err)
 	}
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	var topKeys map[string]json.RawMessage
 	if err := json.Unmarshal(data, &topKeys); err != nil {
 		return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
@@ -1365,6 +1372,23 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 				"%w (%q): configure workdirs and confine_workdir in user-level config (~/.doro/config.json or %s) or via --workdir / --confine-workdir flags instead",
 				ErrWorkspaceConfinementNotAllowed, path, displayDefault,
 			)
+		}
+		if len(raw.ExtraSecretEnvVars) > 0 || hasJSONKey(topKeys, "extra_secret_env_vars") {
+			return loadedConfigFile{}, fmt.Errorf(
+				"%w (%q): configure extra_secret_env_vars in user-level config (~/.doro/config.json or %s) or via --secret-env instead",
+				ErrWorkspaceSecretEnvNotAllowed, path, displayDefault,
+			)
+		}
+	}
+
+	var extraSecretEnv []string
+	if !isWorkspace && len(raw.ExtraSecretEnvVars) > 0 {
+		for _, item := range raw.ExtraSecretEnvVars {
+			name := strings.TrimSpace(item)
+			if name == "" || strings.ContainsRune(name, '=') || strings.ContainsRune(name, '\x00') {
+				return loadedConfigFile{}, fmt.Errorf("parse config %q: invalid extra_secret_env_vars entry %q (must be a bare variable name, not NAME=VALUE)", path, sanitizeSecretEnvNameForError(item))
+			}
+			extraSecretEnv = appendUniqueStrings(extraSecretEnv, name)
 		}
 	}
 
@@ -1491,6 +1515,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	var wsCfg WorkspaceConfig
 	wsCfg.WorkDirs = workDirs
 	wsCfg.HostCaps = userHostCaps
+	wsCfg.ExtraSecretEnvVars = extraSecretEnv
 	if raw.ConfineWorkDir != nil {
 		wsCfg.ConfineWorkDir = *raw.ConfineWorkDir
 		wsCfg.ConfineWorkDirSet = true

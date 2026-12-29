@@ -562,3 +562,27 @@ func trailingPrefixStart(text string, vals []string) int {
 	}
 	return len(text) - longest
 }
+
+// RegisterValue registers val together with its JSON-escaped (both Go
+// json.Marshal and JS JSON.stringify) and URL-escaped variants whenever its
+// trimmed length is at least MinRedactSecretLen bytes.
+func (s *SecretScrubber) RegisterValue(val string) {
+	if s == nil {
+		return
+	}
+	variants := escapedVariants(val)
+	if len(variants) == 0 {
+		return
+	}
+	s.mu.Lock()
+	changed := false
+	for _, variant := range variants {
+		if s.addValueLocked(variant) {
+			changed = true
+		}
+	}
+	if changed {
+		s.rebuildSortedLocked()
+	}
+	s.mu.Unlock()
+}

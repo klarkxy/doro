@@ -17,6 +17,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/secrets"
 )
 
 // ArchiveBoundaryVersion identifies the canonical ArchiveBoundary scope derivation rule.
@@ -589,6 +590,10 @@ type RestorePolicy struct {
 	// modules, global shortcuts, or window control objects) that session.restore()
 	// must refuse to overwrite.
 	ProtectedGlobals []string
+
+	// Redactor optionally scrubs secret values from disk-reconciliation paths
+	// and binding notices emitted during archive wake-up.
+	Redactor *secrets.SecretScrubber
 }
 
 func cloneRestorePolicy(in *RestorePolicy) *RestorePolicy {

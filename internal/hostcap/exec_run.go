@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
@@ -30,6 +32,30 @@ func (w *workspace) execModule() map[string]any {
 		"run": mode.NewHostFunc(mode.HostFuncOptions{
 			Name: "exec.run", Description: execRunUsage, Detail: execRunHelp(), CaptureContext: w.captureChildContext,
 		}, debuglog.Measure("exec.run", w.execRun)),
+		"start": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.start", Description: execStartUsage, Detail: execBGHelp("exec.start"), CaptureContext: w.captureChildContext,
+		}, debuglog.Measure("exec.start", w.execStart)),
+		"status": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.status", Description: execStatusUsage, Detail: execBGHelp("exec.status"),
+		}, w.execStatus),
+		"logs": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.logs", Description: execLogsUsage, Detail: execBGHelp("exec.logs"),
+		}, w.execLogs),
+		"waitReady": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.waitReady", Description: execWaitReadyUsage, Detail: execBGHelp("exec.waitReady"),
+		}, w.execWaitReady),
+		"waitExit": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.waitExit", Description: execWaitExitUsage, Detail: execBGHelp("exec.waitExit"),
+		}, w.execWaitExit),
+		"stop": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.stop", Description: execStopUsage, Detail: execBGHelp("exec.stop"),
+		}, debuglog.Measure("exec.stop", w.execStop)),
+		"restart": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.restart", Description: execRestartUsage, Detail: execBGHelp("exec.restart"),
+		}, debuglog.Measure("exec.restart", w.execRestart)),
+		"list": mode.NewHostFunc(mode.HostFuncOptions{
+			Name: "exec.list", Description: execListUsage, Detail: execBGHelp("exec.list"),
+		}, w.execList),
 	}
 }
 
@@ -71,6 +97,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	var stdinText string
 	quiet := false
 	var envOverrides map[string]any
+	var rawSecretEnv map[string]any
 
 	if len(args) >= 3 && args[2] != nil {
 		opts, ok := args[2].(map[string]any)
@@ -98,6 +125,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 				return nil, fmt.Errorf("%w: exec.run opts.env must be an object mapping variable names to strings or null", mode.ErrInvalidArgument)
 			}
 			envOverrides = m
+		}
+		if v, exists := opts["secretEnv"]; exists && v != nil {
+			m, ok := v.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: exec.run opts.secretEnv must be an object mapping variable names to secret refs or handles", mode.ErrInvalidArgument)
+			}
+			rawSecretEnv = m
 		}
 		if v, exists := opts["timeoutMs"]; exists && v != nil {
 			ms, err := toNonNegativeInt64(v, "timeoutMs")
@@ -153,11 +187,34 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	secretValues, secretEnvNames, err := w.resolveSecretEnv(ctx, rawSecretEnv, scrubber)
+	if err != nil {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindExecRun, true, commandBasename(cmdName)); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "secret_forbidden"), err.Error())
+		}
+		return nil, err
+	}
+
+	cmdBase := commandBasename(cmdName)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindExecRun, true, cmdBase)
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionExecRun,
+		Mutating:       true,
+		OutOfWorkspace: w.isOutOfWorkspace(cwdAbs),
+		Target:         cmdBase,
+		Detail:         formatExecApprovalDetail(cmdName, cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
+		SecretEnvNames: secretEnvNames,
+		BoundaryNote:   execBoundaryNote,
+	}, rh); err != nil {
+		return nil, err
+	}
+
 	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
 	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
 		safeCmd := scrubber.Redact(cmdName)
 		msg := scrubber.Redact(notFoundErr.Error())
+		rh.MarkFailed("not_found", msg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
 		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
 		}
@@ -165,6 +222,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	if runtime.GOOS == "windows" {
 		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
+			rh.MarkDenied("invalid_argument", err.Error())
 			return nil, err
 		}
 	}
@@ -178,7 +236,8 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 
 	// Build child env from per-window isolated env merged with any single-command
 	// overrides (never mutating live process.env or host os.Environ), preserving
-	// inherited recursion-guard markers and always scrubbing doro API keys.
+	// inherited recursion-guard markers and always scrubbing doro API keys before
+	// injecting any explicitly authorized single-command secretEnv dev secrets.
 	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
 
 	execTarget := cmdName
@@ -191,11 +250,12 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	if runtime.GOOS == "windows" {
 		if err := ValidateBatchArgs(cmdName, cmd.Path, cmdArgs); err != nil {
+			rh.MarkDenied("invalid_argument", err.Error())
 			return nil, err
 		}
 	}
 	cmd.Dir = cwdAbs
-	cmd.Env = liveScrubber.current().ScrubEnv(w.childEnv(windowEnv))
+	cmd.Env = injectSecretEnv(liveScrubber.current().ScrubEnv(w.childEnv(windowEnv)), secretValues, state.caseFold)
 	cmd.WaitDelay = execProcessWaitDelay
 
 	procTree := prepareProcessTree(cmd)
@@ -221,11 +281,14 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		cmd.Stdin = strings.NewReader(stdinText)
 	}
 
+	rh.MarkStarted(&receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
 	start := time.Now()
+	started := false
 	if startErr := cmd.Start(); startErr != nil {
 		procTree.close(false)
 		err = startErr
 	} else {
+		started = true
 		_ = procTree.afterStart()
 		err = cmd.Wait()
 		procTree.close(runCtx.Err() != nil)
@@ -286,6 +349,19 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	if hasExplicitTimeout && errors.Is(stopErr, context.DeadlineExceeded) && ctx.Err() == nil {
+		// Once the OS process started, a timeout leaves external side effects
+		// unconfirmed; leave the receipt in StatusStarted so Finalize records
+		// StatusUnknown + HasUnknownWrite=true (or MarkFailed only if Start never ran).
+		if !started {
+			ec := -1
+			rh.MarkFailed("timeout", "command timed out before start", &receipts.CommandMeta{
+				Command:   cmdBase,
+				ArgCount:  len(cmdArgs),
+				ExitCode:  &ec,
+				TimedOut:  true,
+				Truncated: stdoutTruncated || stderrTruncated,
+			})
+		}
 		return map[string]any{
 			"exitCode":        int64(-1),
 			"stdout":          stdoutStr,
@@ -297,6 +373,15 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}, nil
 	}
 	if ctx.Err() != nil {
+		// Leave started receipts non-terminal so turn Finalize(true) marks them
+		// StatusUnknown + HasUnknownWrite=true instead of masking as StatusFailed.
+		if !started {
+			rh.MarkFailed("canceled", ctx.Err().Error(), &receipts.CommandMeta{
+				Command:   cmdBase,
+				ArgCount:  len(cmdArgs),
+				Truncated: stdoutTruncated || stderrTruncated,
+			})
+		}
 		return nil, ctx.Err()
 	}
 
@@ -309,6 +394,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			errScrubber := liveScrubber.current()
 			safeCmd := errScrubber.Redact(cmdName)
 			msg := errScrubber.Redact(err.Error())
+			rh.MarkFailed("exec_error", msg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
@@ -317,6 +403,14 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			return nil, fmt.Errorf("exec %q failed: %s", safeCmd, msg)
 		}
 	}
+
+	ec := int(exitCode)
+	rh.MarkCompleted(nil, &receipts.CommandMeta{
+		Command:   cmdBase,
+		ArgCount:  len(cmdArgs),
+		ExitCode:  &ec,
+		Truncated: stdoutTruncated || stderrTruncated,
+	})
 
 	return map[string]any{
 		"exitCode":        exitCode,

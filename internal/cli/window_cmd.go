@@ -107,9 +107,9 @@ func normalizeSortedUnique(in []string) []string {
 // WindowModelChoice describes one host-configured switchable model entry and
 // its resolved reasoning-effort capabilities without exposing credentials.
 type WindowModelChoice struct {
-	ID                string                // exact model identifier passed to doro.set({ model })
-	Provider          string                // explicit provider, route prefix, or protocol
-	Model             string                // short display model name (after provider/ prefix when present)
+	ID                string // exact model identifier passed to doro.set({ model })
+	Provider          string // explicit provider, route prefix, or protocol
+	Model             string // short display model name (after provider/ prefix when present)
 	Protocol          llm.Protocol
 	SupportsReasoning bool
 	AllowedEfforts    []llm.ReasoningEffort
@@ -804,6 +804,7 @@ func buildPrintModeWindowRunner(
 		HostCaps:          eff.HostCaps,
 		RegisteredModules: eff.RegisteredModules,
 		TrustMode:         eff.TrustMode,
+		WindowState:       hostcap.WindowStateForRegistry(modeOpts.Modules),
 		OnSessionReady:    onSessionReady,
 	})
 	if err != nil {

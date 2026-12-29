@@ -12,7 +12,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/bgproc"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -34,13 +38,28 @@ func WithWindowState(ctx context.Context, ws *WindowState) context.Context {
 	return context.WithValue(ctx, windowStateCtxKey{}, ws)
 }
 
-// WindowStateFromContext retrieves a *WindowState attached via WithWindowState.
-func WindowStateFromContext(ctx context.Context) *WindowState {
+func explicitWindowStateFromContext(ctx context.Context) *WindowState {
 	if ctx == nil {
 		return nil
 	}
 	ws, _ := ctx.Value(windowStateCtxKey{}).(*WindowState)
 	return ws
+}
+
+// WindowStateFromContext retrieves a *WindowState attached via WithWindowState
+// or resolved via BindWindow.
+func WindowStateFromContext(ctx context.Context) *WindowState {
+	if ctx == nil {
+		return nil
+	}
+	switch v := ctx.Value(windowStateCtxKey{}).(type) {
+	case *WindowState:
+		return v
+	case *windowBinding:
+		return v.resolvedState()
+	default:
+		return nil
+	}
 }
 
 // NewWindowState constructs a standalone per-window cwd/env state from opts,
@@ -60,18 +79,73 @@ type envEntry struct {
 	value string
 }
 
+type bgSecretStore struct {
+	mu    sync.RWMutex
+	names map[string][]string
+}
+
+func newBGSecretStore() *bgSecretStore {
+	return &bgSecretStore{names: make(map[string][]string)}
+}
+
+func (b *bgSecretStore) record(id string, names []string) {
+	if b == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.names == nil {
+		b.names = make(map[string][]string)
+	}
+	if len(names) == 0 {
+		delete(b.names, id)
+	} else {
+		b.names[id] = slices.Clone(names)
+	}
+	b.mu.Unlock()
+}
+
+func (b *bgSecretStore) get(id string) []string {
+	if b == nil || id == "" {
+		return nil
+	}
+	b.mu.RLock()
+	out := slices.Clone(b.names[id])
+	b.mu.RUnlock()
+	return out
+}
+
+func (b *bgSecretStore) clear() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	clear(b.names)
+	b.mu.Unlock()
+}
+
 // WindowState holds per-window mutable working directory and environment state
 // isolated to a single preset build / session. It never calls os.Chdir or os.Setenv,
 // allowing multiple concurrent windows to cd() and mutate process.env independently.
 type WindowState struct {
-	mu       sync.RWMutex
-	guard    *pathguard.PathGuard
-	cwd      string
-	env      map[string]envEntry
-	caseFold bool
-	secrets  *secrets.SecretScrubber
-	argv     []string
-	stdin    func() (string, error)
+	mu               sync.RWMutex
+	guard            *pathguard.PathGuard
+	cwd              string
+	env              map[string]envEntry
+	caseFold         bool
+	secrets          *secrets.SecretScrubber
+	vault            *secrets.Vault
+	sharedVault      bool
+	tracker          *filediff.Tracker
+	bgproc           *bgproc.Manager
+	bgSecrets        *bgSecretStore
+	approval         *approval.Engine
+	extraSecretNames []string
+	hiddenEnvNames   []string
+	modelKeyValues   []string
+	vmGen            int
+	maxBGProcs       int
+	argv             []string
+	stdin            func() (string, error)
 }
 
 func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber, opts ApplyOptions) *WindowState {
@@ -80,17 +154,28 @@ func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber
 		caseFold = *opts.EnvCaseInsensitive
 	}
 
+	if scrubber == nil {
+		scrubber = secrets.NewSecretScrubber()
+	}
+	vault := secrets.NewVault(scrubber)
+	modelKeyValues := slices.Clone(opts.SecretValues)
+	if len(modelKeyValues) > 0 {
+		vault.RegisterModelKey(modelKeyValues...)
+	}
+
 	rawEnv := opts.InitialEnv
 	if rawEnv == nil {
 		rawEnv = os.Environ()
 	}
-	if scrubber != nil {
-		scrubber.AddFromEnv(rawEnv)
-		rawEnv = scrubber.ScrubEnv(rawEnv)
-	}
-
-	envMap := make(map[string]envEntry, len(rawEnv))
 	for _, entry := range rawEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok && secrets.IsSecretEnvVar(k) && strings.TrimSpace(v) != "" {
+			modelKeyValues = append(modelKeyValues, v)
+		}
+	}
+	cleanEnv, hiddenNames := vault.SeedFromEnv(rawEnv, opts.ExtraSecretEnvVars)
+
+	envMap := make(map[string]envEntry, len(cleanEnv))
+	for _, entry := range cleanEnv {
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok || k == "" {
 			continue
@@ -107,16 +192,146 @@ func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber
 	if guard != nil {
 		cwd = guard.PrimaryRoot()
 	}
+	vmGen := opts.VMGeneration
+	if vmGen <= 0 {
+		vmGen = 1
+	}
 
 	return &WindowState{
-		guard:    guard,
-		cwd:      cwd,
-		env:      envMap,
-		caseFold: caseFold,
-		secrets:  scrubber,
-		argv:     slices.Clone(opts.Argv),
-		stdin:    cachedStdin(opts.Stdin, scrubber),
+		guard:            guard,
+		cwd:              cwd,
+		env:              envMap,
+		caseFold:         caseFold,
+		secrets:          scrubber,
+		vault:            vault,
+		tracker:          filediff.NewTracker(guard, scrubber),
+		bgproc:           bgproc.NewManager(vmGen, opts.MaxBGProcs, scrubber),
+		bgSecrets:        newBGSecretStore(),
+		approval:         opts.Approval,
+		extraSecretNames: slices.Clone(opts.ExtraSecretEnvVars),
+		hiddenEnvNames:   hiddenNames,
+		modelKeyValues:   modelKeyValues,
+		vmGen:            vmGen,
+		maxBGProcs:       opts.MaxBGProcs,
+		argv:             slices.Clone(opts.Argv),
+		stdin:            cachedStdin(opts.Stdin, scrubber),
 	}
+}
+
+// Vault returns the per-window in-memory developer secret vault.
+func (s *WindowState) Vault() *secrets.Vault {
+	if s == nil {
+		return nil
+	}
+	return s.vault
+}
+
+// Tracker returns the per-window file diff & conflict-checked undo tracker.
+func (s *WindowState) Tracker() *filediff.Tracker {
+	if s == nil {
+		return nil
+	}
+	return s.tracker
+}
+
+// BGProc returns the per-window generation-bound background process manager.
+func (s *WindowState) BGProc() *bgproc.Manager {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	mgr := s.bgproc
+	s.mu.RUnlock()
+	return mgr
+}
+
+// HiddenEnvNames returns the sorted list of developer secret environment
+// variable names extracted into Vault during initialization.
+func (s *WindowState) HiddenEnvNames() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	out := slices.Clone(s.hiddenEnvNames)
+	s.mu.RUnlock()
+	return out
+}
+
+// ApprovalEngine returns the window-level dispatch approval engine (nil = ModeYOLO).
+func (s *WindowState) ApprovalEngine() *approval.Engine {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	eng := s.approval
+	s.mu.RUnlock()
+	return eng
+}
+
+// SetApprovalEngine updates the window-level dispatch approval engine.
+func (s *WindowState) SetApprovalEngine(eng *approval.Engine) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.approval = eng
+	s.mu.Unlock()
+}
+
+// CloseResources terminates all owned background process trees and zeroes the
+// per-window secret vault (when not shared with a template parent).
+// Safe and idempotent to call multiple times.
+func (s *WindowState) CloseResources() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	mgr := s.bgproc
+	vault := s.vault
+	sharedVault := s.sharedVault
+	bgSec := s.bgSecrets
+	clear(s.modelKeyValues)
+	s.modelKeyValues = nil
+	s.mu.Unlock()
+
+	if bgSec != nil {
+		bgSec.clear()
+	}
+	var err error
+	if mgr != nil {
+		err = mgr.CloseAll(2 * time.Second)
+	}
+	if vault != nil && !sharedVault {
+		vault.Close()
+	}
+	return err
+}
+
+func (s *WindowState) recordBGSecretNames(id string, names []string) {
+	if s == nil {
+		return
+	}
+	s.bgSecrets.record(id, names)
+}
+
+func (s *WindowState) getBGSecretNames(id string) []string {
+	if s == nil {
+		return nil
+	}
+	return s.bgSecrets.get(id)
+}
+
+func (s *WindowState) closeBGProc(grace time.Duration) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	mgr := s.bgproc
+	s.mu.RUnlock()
+	if mgr == nil {
+		return nil
+	}
+	return mgr.CloseAll(grace)
 }
 
 func canonicalEnvKey(key string, caseFold bool) string {
@@ -221,11 +436,18 @@ func validateEnvKey(key string) error {
 func (s *WindowState) cloneForCommand() *WindowState {
 	s.mu.RLock()
 	child := &WindowState{
-		guard:    s.guard,
-		secrets:  s.secrets,
-		caseFold: s.caseFold,
-		cwd:      s.cwd,
-		env:      maps.Clone(s.env),
+		guard:            s.guard,
+		secrets:          s.secrets,
+		vault:            s.vault,
+		sharedVault:      true,
+		tracker:          s.tracker,
+		bgproc:           s.bgproc,
+		bgSecrets:        s.bgSecrets,
+		approval:         s.approval,
+		extraSecretNames: s.extraSecretNames,
+		caseFold:         s.caseFold,
+		cwd:              s.cwd,
+		env:              maps.Clone(s.env),
 	}
 	s.mu.RUnlock()
 	return child

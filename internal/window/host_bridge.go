@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -47,12 +48,14 @@ type HostBridge struct {
 	win              *Window
 	sess             *mode.Session
 	vm               *bridgedHostVM
+	windowState      *hostcap.WindowState
 	sessionID        string
 	generation       int
 	bootstrappedSess *mode.Session
 	mountedHasDoro   bool
 	mountedDoroName  string
 	mountedHasSave   bool
+	mountedHasUndo   bool
 	mountedHasView   bool
 	activeCatalog    windowCatalog
 }
@@ -91,6 +94,17 @@ func (b *HostBridge) CurrentSession() *mode.Session {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.sess
+}
+
+// ActiveWindowState returns the *hostcap.WindowState bound to the currently
+// active physical VM for this bridge (nil when no hostcap WindowState exists).
+func (b *HostBridge) ActiveWindowState() *hostcap.WindowState {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.windowState
 }
 
 func (b *HostBridge) registeredModules() []string {
@@ -158,6 +172,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		wantDoroName = w.doro.Name()
 	}
 	wantHasSave := w.cfg.SaveFileFunc != nil
+	wantHasUndo := w.canUndo()
 	wantHasView := w.cfg.ViewHost != nil
 
 	b.mu.Lock()
@@ -172,9 +187,9 @@ func (b *HostBridge) attachWindow(w *Window) error {
 	}
 	alreadyBootstrapped := b.bootstrappedSess == sess
 	if alreadyBootstrapped {
-		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave || b.mountedHasView != wantHasView {
+		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave || b.mountedHasUndo != wantHasUndo || b.mountedHasView != wantHasView {
 			b.mu.Unlock()
-			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save/view configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
+			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save/undo/view configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
 		}
 		b.win = w
 		b.mu.Unlock()
@@ -198,6 +213,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mountedHasDoro = wantHasDoro
 		b.mountedDoroName = wantDoroName
 		b.mountedHasSave = wantHasSave
+		b.mountedHasUndo = wantHasUndo
 		b.mountedHasView = wantHasView
 	}
 	b.mu.Unlock()
@@ -287,6 +303,15 @@ func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any 
 				return nil, ErrSaveNotPermitted
 			}
 			return cur.sessionSaveJS(ctx, args)
+		})
+	}
+	if w, err := b.activeWindow(); err == nil && w.canUndo() {
+		sessionExports["undo"] = newSessionUndoFunc(func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.sessionUndoJS(ctx, args)
 		})
 	}
 
@@ -426,6 +451,14 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			spec.BindWindow(&opts)
 		}
 
+		var vmWindowState *hostcap.WindowState
+		if opts.WithHostContext != nil {
+			vmWindowState = hostcap.WindowStateFromContext(opts.WithHostContext(context.Background()))
+		}
+		if vmWindowState == nil && opts.Modules != nil {
+			vmWindowState = hostcap.WindowStateForRegistry(opts.Modules)
+		}
+
 		// Isolate: ephemeral runs and unrelated session keys must NEVER overwrite
 		// or clear this Window's bound session slot.
 		if spec.Ephemeral || spec.Key.Normalize() != b.key {
@@ -470,6 +503,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		vm := &bridgedHostVM{
 			bridge:           b,
 			sess:             sess,
+			windowState:      vmWindowState,
 			cleanup:          cleanup,
 			protectedGlobals: host.ProtectedGlobalsForRegistry(opts.Modules),
 		}
@@ -477,6 +511,7 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		b.sess = sess
 		b.sessionID, b.generation = spec.SessionID, spec.VMGeneration
 		b.vm = vm
+		b.windowState = vmWindowState
 		if bootstrapped {
 			b.bootstrappedSess = sess
 			b.mountedHasDoro = w.doro != nil
@@ -486,11 +521,13 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 				b.mountedDoroName = ""
 			}
 			b.mountedHasSave = w.cfg.SaveFileFunc != nil
+			b.mountedHasUndo = w.canUndo()
 		} else {
 			b.bootstrappedSess = nil
 			b.mountedHasDoro = false
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
+			b.mountedHasUndo = false
 		}
 		b.activeCatalog = catalog
 		b.mu.Unlock()
@@ -533,6 +570,7 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 type bridgedHostVM struct {
 	bridge           *HostBridge
 	sess             *mode.Session
+	windowState      *hostcap.WindowState
 	cleanup          func() error
 	protectedGlobals []string
 	closeOnce        sync.Once
@@ -554,6 +592,7 @@ func (v *bridgedHostVM) Close() error {
 		if v.bridge.sess == v.sess {
 			v.bridge.sess = nil
 			v.bridge.vm = nil
+			v.bridge.windowState = nil
 			v.bridge.bootstrappedSess = nil
 			v.bridge.mountedHasDoro = false
 			v.bridge.mountedDoroName = ""
@@ -596,6 +635,24 @@ func (v *cleanupHostVM) Close() error {
 	return v.closeErr
 }
 func (v *cleanupHostVM) UnwrapVM() host.VM { return v.sess }
+
+var _ host.ResumeMetadataProvider = (*bridgedHostVM)(nil)
+
+// ResumeMetadata supplies active task file/bgproc/unknown-receipt metadata when
+// host.Manager archives this logical session for disk-reconciled resume (#416).
+func (v *bridgedHostVM) ResumeMetadata(ctx context.Context) host.ResumeMetadata {
+	if v == nil || v.bridge == nil {
+		return host.ResumeMetadata{}
+	}
+	w, err := v.bridge.activeWindow()
+	if err != nil {
+		return host.ResumeMetadata{}
+	}
+	if v.windowState != nil && hostcap.WindowStateFromContext(ctx) == nil {
+		ctx = hostcap.WithWindowState(ctx, v.windowState)
+	}
+	return w.resumeMetadata(ctx)
+}
 
 // InspectSlots delegates directly to mode.Session.InspectBindings (#76) so host
 // archives capture true IsConst metadata and bounded JSON snapshots (up to 1 MiB

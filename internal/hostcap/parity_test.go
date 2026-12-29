@@ -116,6 +116,14 @@ func runParityHelper(args []string) int {
 		_, _ = os.Stdout.WriteString("done:" + args[1])
 		time.Sleep(60 * time.Second)
 		return 0
+	case "ready-server":
+		if len(args) < 2 {
+			return 2
+		}
+		_, _ = os.Stdout.WriteString("ready:" + args[1] + "\n")
+		_ = os.Stdout.Sync()
+		time.Sleep(60 * time.Second)
+		return 0
 	case "stream-chunks":
 		// Emit a secret split across two stdout writes to test cross-chunk redaction.
 		part1 := ""

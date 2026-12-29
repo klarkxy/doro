@@ -9,9 +9,11 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -137,11 +139,22 @@ type TurnResult struct {
 	History       []llm.Message   `json:"history,omitempty"`
 }
 
+// CompactResult reports the outcome of an explicit Loop.CompactNow call.
+type CompactResult struct {
+	MessagesBefore int  `json:"messages_before"`
+	MessagesAfter  int  `json:"messages_after"`
+	CharsBefore    int  `json:"chars_before"`
+	CharsAfter     int  `json:"chars_after"`
+	Compacted      bool `json:"compacted"`
+}
+
 // Loop is a stateful, isolated single-tool Agent Loop shared by CLI, ACP, and
 // host embedders. Parallel Loop instances share zero mutable state.
 type Loop struct {
 	cfg Config
 	now func() time.Time
+
+	compactRequested atomic.Bool
 
 	mu           sync.Mutex
 	history      []llm.Message
@@ -195,6 +208,13 @@ func NewLoop(cfg Config) (*Loop, error) {
 			// Normalize typed-nil *ThinkingPruner to untyped nil so RunTurn never panics.
 			cfg.Compactor = nil
 		} else if err := tp.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if dc, ok := cfg.Compactor.(*DevCompactor); ok {
+		if dc == nil {
+			cfg.Compactor = nil
+		} else if err := dc.Validate(); err != nil {
 			return nil, err
 		}
 	}
@@ -264,6 +284,138 @@ func (l *Loop) ContextBaseline() ContextBaselineSnapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.lastBaseline.snapshot()
+}
+
+// RequestCompact schedules a forced history compaction before the next LLM step
+// of an active or upcoming turn. Lock-free and safe to invoke from inside a
+// running JS tool call (e.g. `doro.compact()`) without deadlocking RunTurn.
+func (l *Loop) RequestCompact() {
+	if l == nil {
+		return
+	}
+	l.compactRequested.Store(true)
+}
+
+func (l *Loop) resolveCapabilitiesLocked(model string) llm.Capabilities {
+	effectiveModel := model
+	if effectiveModel == "" {
+		effectiveModel = l.cfg.Model
+	}
+	var clientCaps llm.Capabilities
+	if cp, ok := l.cfg.Client.(llm.CapabilitiesProvider); ok {
+		clientCaps = cp.Capabilities(effectiveModel)
+	}
+	return clientCaps.Merge(l.cfg.Capabilities)
+}
+
+func (l *Loop) resolveProtocolLocked() llm.Protocol {
+	proto := llm.NormalizeProtocol(l.cfg.Protocol)
+	if !llm.IsConcreteProtocol(proto) {
+		if pp, ok := l.cfg.Client.(llm.ProtocolProvider); ok {
+			proto = pp.Protocol()
+		}
+	}
+	return proto
+}
+
+// effectiveDevCompactor clones base (or creates a default DevCompactor) and
+// inherits ContextWindow, ReservedOutputTokens, and Protocol from Loop's
+// resolved capabilities when not explicitly pinned on base.
+func (l *Loop) effectiveDevCompactor(base *DevCompactor, caps llm.Capabilities, proto llm.Protocol) *DevCompactor {
+	var eff DevCompactor
+	if base != nil {
+		eff = *base
+	}
+	if eff.ContextWindow <= 0 {
+		if eff.Thinking != nil && eff.Thinking.cfg.ContextWindow > 0 {
+			eff.ContextWindow = eff.Thinking.cfg.ContextWindow
+		} else if caps.ContextWindow > 0 {
+			eff.ContextWindow = caps.ContextWindow
+		}
+	}
+	if !llm.IsConcreteProtocol(eff.Protocol) {
+		if eff.Thinking != nil && llm.IsConcreteProtocol(eff.Thinking.cfg.Protocol) {
+			eff.Protocol = eff.Thinking.cfg.Protocol
+		} else if llm.IsConcreteProtocol(proto) {
+			eff.Protocol = proto
+		}
+	}
+	if eff.ReservedOutputTokens <= 0 {
+		if eff.Thinking != nil && eff.Thinking.cfg.ReservedOutputTokens > 0 {
+			eff.ReservedOutputTokens = eff.Thinking.cfg.ReservedOutputTokens
+		} else if eff.ContextWindow > 0 {
+			eff.ReservedOutputTokens = resolveReservedOutputTokens(eff.Protocol, eff.ContextWindow, 0, l.cfg.MaxTokens, caps.MaxOutputTokens)
+		} else if l.cfg.MaxTokens > 0 {
+			eff.ReservedOutputTokens = l.cfg.MaxTokens
+		} else if caps.MaxOutputTokens > 0 {
+			eff.ReservedOutputTokens = caps.MaxOutputTokens
+		}
+	}
+	return &eff
+}
+
+// CompactNow immediately runs forced compaction on the Loop's stored
+// conversation history (for between-turn commands such as TUI/GUI `/compact` or
+// host-triggered compaction). Always enforces ValidateMessagePairs before
+// committing and resets the context baseline when history changes.
+func (l *Loop) CompactNow(ctx context.Context) (CompactResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return CompactResult{}, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.compactRequested.Store(false)
+	beforeMsgs := len(l.history)
+	beforeChars := countMessagesChars(l.history)
+	if beforeMsgs == 0 {
+		return CompactResult{}, nil
+	}
+
+	caps := l.resolveCapabilitiesLocked("")
+	proto := l.resolveProtocolLocked()
+
+	var (
+		compacted []llm.Message
+		err       error
+	)
+	switch comp := l.cfg.Compactor.(type) {
+	case *DevCompactor:
+		eff := l.effectiveDevCompactor(comp, caps, proto)
+		compacted, err = eff.CompactForced(ctx, cloneMessages(l.history))
+	case *ThinkingPruner:
+		eff := l.effectiveDevCompactor(&DevCompactor{Thinking: comp}, caps, proto)
+		compacted, err = eff.CompactForced(ctx, cloneMessages(l.history))
+	case nil:
+		eff := l.effectiveDevCompactor(nil, caps, proto)
+		compacted, err = eff.CompactForced(ctx, cloneMessages(l.history))
+	default:
+		compacted, err = comp.Compact(ctx, cloneMessages(l.history))
+	}
+	if err != nil {
+		return CompactResult{}, fmt.Errorf("agent: explicit history compaction failed: %w", err)
+	}
+	if err := ValidateMessagePairs(compacted); err != nil {
+		return CompactResult{}, fmt.Errorf("agent: explicit compaction violated tool_use/tool_result pairing: %w", err)
+	}
+
+	afterMsgs := len(compacted)
+	afterChars := countMessagesChars(compacted)
+	changed := afterMsgs != beforeMsgs || afterChars != beforeChars
+	l.history = compacted
+	if changed {
+		l.lastBaseline.reset()
+	}
+	return CompactResult{
+		MessagesBefore: beforeMsgs,
+		MessagesAfter:  afterMsgs,
+		CharsBefore:    beforeChars,
+		CharsAfter:     afterChars,
+		Compacted:      changed,
+	}, nil
 }
 
 // RunTurn executes one user turn (potentially spanning multiple model <-> tool
@@ -544,13 +696,49 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if !llm.IsConcreteProtocol(clampProto) {
 				clampProto = tp.cfg.Protocol
 			}
+		} else if dc, ok := l.cfg.Compactor.(*DevCompactor); ok && dc != nil {
+			if dc.ContextWindow > 0 {
+				effectiveCtxWindow = dc.ContextWindow
+			} else if dc.Thinking != nil && dc.Thinking.cfg.ContextWindow > 0 {
+				effectiveCtxWindow = dc.Thinking.cfg.ContextWindow
+			}
+			if !llm.IsConcreteProtocol(clampProto) {
+				if llm.IsConcreteProtocol(dc.Protocol) {
+					clampProto = dc.Protocol
+				} else if dc.Thinking != nil {
+					clampProto = dc.Thinking.cfg.Protocol
+				}
+			}
 		}
+
+		forceCompactStep := l.compactRequested.Swap(false)
 
 		// Optional history compaction before each LLM call.
 		// Built-in ThinkingPruner uses context occupancy estimation and protocol
-		// retention constraints; custom embedder Compactors override it completely.
+		// retention constraints; DevCompactor composes ThinkingPruner with
+		// deterministic task-state compaction; custom Compactors override completely.
 		if tp, ok := l.cfg.Compactor.(*ThinkingPruner); ok {
-			if tp != nil {
+			if forceCompactStep {
+				eff := l.effectiveDevCompactor(&DevCompactor{Thinking: tp}, caps, clampProto)
+				beforeChars := countMessagesChars(working)
+				compacted, err := eff.CompactForced(turnCtx, cloneMessages(working))
+				if err != nil {
+					if ctx.Err() != nil {
+						return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled during compaction", ctx.Err())
+					}
+					if turnCtx.Err() != nil {
+						return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted during compaction", turnCtx.Err())
+					}
+					return TurnResult{}, fmt.Errorf("agent: history compaction failed: %w", err)
+				}
+				if err := ValidateMessagePairs(compacted); err != nil {
+					return TurnResult{}, fmt.Errorf("agent: compactor violated tool_use/tool_result pairing: %w", err)
+				}
+				if len(compacted) != len(working) || countMessagesChars(compacted) != beforeChars {
+					baseline.reset()
+				}
+				working = compacted
+			} else if tp != nil {
 				estProto := clientProto
 				if !llm.IsConcreteProtocol(estProto) {
 					estProto = tp.cfg.Protocol
@@ -622,8 +810,170 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					limitTriggers = append(limitTriggers, buildContextLimitReminder(upcomingStep, pruneRes.EstimateAfter, pruneRes.Pruned))
 				}
 			}
-		} else if l.cfg.Compactor != nil {
-			compacted, err := l.cfg.Compactor.Compact(turnCtx, cloneMessages(working))
+		} else if dc, ok := l.cfg.Compactor.(*DevCompactor); ok && dc != nil {
+			effDC := l.effectiveDevCompactor(dc, caps, clampProto)
+			estProto := clientProto
+			if !llm.IsConcreteProtocol(estProto) {
+				estProto = effDC.Protocol
+			}
+			estSystem := systemPrompt
+			if inRepairStep && repairPrompt != "" {
+				estSystem = estSystem + "\n\n" + repairPrompt
+			}
+			explicitReserved := dc.ReservedOutputTokens
+			if explicitReserved <= 0 && dc.Thinking != nil {
+				explicitReserved = dc.Thinking.cfg.ReservedOutputTokens
+			}
+
+			est := estimateContextOccupancy(
+				&baseline,
+				working,
+				estSystem,
+				reqTools,
+				estProto,
+				effectiveCtxWindow,
+				explicitReserved,
+				l.cfg.MaxTokens,
+				caps.MaxOutputTokens,
+			)
+
+			// Stage 1: Protocol-aware historical thinking pruning with baseline
+			// tracking and EventContextPruned emission (strict superset of ThinkingPruner).
+			var pruneRes prunePassResult
+			prunedThinking := false
+			if dc.Thinking != nil {
+				baseMsgCount := 0
+				if baseline.valid {
+					baseMsgCount = baseline.msgCount
+				}
+				pruneRes = dc.Thinking.evaluateAndPrune(working, est, resolvePrunePolicy(dc.Thinking), baseMsgCount)
+				if pruneRes.Pruned {
+					if err := ValidateMessagePairs(pruneRes.Messages); err != nil {
+						return TurnResult{}, fmt.Errorf("agent: thinking pruner violated tool_use/tool_result pairing: %w", err)
+					}
+					working = pruneRes.Messages
+					baseline.recordPrunedBaselineChars(pruneRes.RemovedBaselineChar)
+					prunedThinking = true
+
+					prunedEv := ContextPrunedEvent{
+						Step:            upcomingStep,
+						RemovedBlocks:   pruneRes.RemovedBlocks,
+						ContextWindow:   pruneRes.EstimateBefore.ContextWindow,
+						AvailableWindow: pruneRes.EstimateBefore.AvailableWindow,
+						Source:          pruneRes.EstimateBefore.Source,
+						Confidence:      pruneRes.EstimateBefore.Confidence,
+					}
+					if pruneRes.EstimateBefore.Reliable {
+						before := pruneRes.EstimateBefore.EstimatedTokens
+						after := pruneRes.EstimateAfter.EstimatedTokens
+						prunedEv.EstimatedTokensBefore = &before
+						prunedEv.EstimatedTokensAfter = &after
+					}
+					if err := send(Event{
+						Type:          EventContextPruned,
+						Step:          upcomingStep,
+						ContextPruned: &prunedEv,
+					}); err != nil {
+						return TurnResult{}, err
+					}
+				}
+				est = pruneRes.EstimateAfter
+			}
+
+			// Stage 2 & 3: Deterministic task-state content compaction when forced,
+			// message/char limits are exceeded, occupancy >= CompactThreshold, or
+			// post-prune estimate still exceeds available context window.
+			compactThresh := effDC.CompactThreshold
+			if compactThresh == 0 {
+				compactThresh = DefaultCompactThreshold
+			}
+			shouldCompact := forceCompactStep ||
+				(effDC.MaxMessages > 0 && len(working) > effDC.MaxMessages) ||
+				(effDC.MaxChars > 0 && countMessagesChars(working) > effDC.MaxChars) ||
+				pruneRes.ExceedsWindow ||
+				(est.ContextWindow > 0 && (est.AvailableWindow <= 0 || est.Ratio >= compactThresh))
+
+			contentChanged := false
+			if shouldCompact {
+				if err := turnCtx.Err(); err != nil {
+					if ctx.Err() != nil {
+						return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled during compaction", ctx.Err())
+					}
+					return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted during compaction", turnCtx.Err())
+				}
+				if err := effDC.Validate(); err != nil {
+					return TurnResult{}, fmt.Errorf("agent: history compaction failed: %w", err)
+				}
+				beforeChars := countMessagesChars(working)
+				compacted, err := effDC.compactContent(cloneMessages(working), forceCompactStep)
+				if err != nil {
+					if ctx.Err() != nil {
+						return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled during compaction", ctx.Err())
+					}
+					if turnCtx.Err() != nil {
+						return finish(StopBudgetExhausted, lastText, runnerClosed(), "", "duration budget exhausted during compaction", turnCtx.Err())
+					}
+					return TurnResult{}, fmt.Errorf("agent: history compaction failed: %w", err)
+				}
+				if err := ValidateMessagePairs(compacted); err != nil {
+					return TurnResult{}, fmt.Errorf("agent: compactor violated tool_use/tool_result pairing: %w", err)
+				}
+				if len(compacted) != len(working) || countMessagesChars(compacted) != beforeChars {
+					working = compacted
+					contentChanged = true
+					baseline.reset()
+					est = estimateContextOccupancy(
+						&baseline,
+						working,
+						estSystem,
+						reqTools,
+						estProto,
+						effectiveCtxWindow,
+						explicitReserved,
+						l.cfg.MaxTokens,
+						caps.MaxOutputTokens,
+					)
+				}
+			}
+
+			// Stage 4: Post-compaction context-window limit enforcement and
+			// convergence warning (parity with ThinkingPruner).
+			if est.ContextWindow > 0 {
+				exceedsWindow := est.AvailableWindow <= 0 || (est.Reliable && est.EstimatedTokens > int64(est.AvailableWindow))
+				if exceedsWindow {
+					if steps == 0 && appendedUserMsg && len(working) > 0 {
+						working = working[:len(working)-1]
+					}
+					errMsg := fmt.Sprintf(
+						"context window limit exceeded (estimated %d tokens > available %d of %d)",
+						est.EstimatedTokens,
+						est.AvailableWindow,
+						est.ContextWindow,
+					)
+					return finish(StopBudgetExhausted, lastText, runnerClosed(), "", errMsg, ErrContextLimitExceeded)
+				}
+				warnThresh := DefaultWarnThreshold
+				if dc.Thinking != nil {
+					if norm, err := dc.Thinking.cfg.normalized(); err == nil {
+						warnThresh = norm.WarnThreshold
+					}
+				}
+				if est.Ratio >= warnThresh {
+					limitTriggers = append(limitTriggers, buildContextLimitReminder(upcomingStep, est, prunedThinking || contentChanged))
+				}
+			}
+		} else if l.cfg.Compactor != nil || forceCompactStep {
+			beforeChars := countMessagesChars(working)
+			var (
+				compacted []llm.Message
+				err       error
+			)
+			if l.cfg.Compactor != nil {
+				compacted, err = l.cfg.Compactor.Compact(turnCtx, cloneMessages(working))
+			} else {
+				eff := l.effectiveDevCompactor(nil, caps, clampProto)
+				compacted, err = eff.CompactForced(turnCtx, cloneMessages(working))
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return finish(StopCanceled, lastText, runnerClosed(), "", "turn canceled during compaction", ctx.Err())
@@ -636,7 +986,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 			if err := ValidateMessagePairs(compacted); err != nil {
 				return TurnResult{}, fmt.Errorf("agent: compactor violated tool_use/tool_result pairing: %w", err)
 			}
-			if len(compacted) != len(working) {
+			if len(compacted) != len(working) || countMessagesChars(compacted) != beforeChars {
 				baseline.reset()
 			}
 			working = compacted
@@ -1335,6 +1685,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				if notice == "" {
 					notice = "Execution outcome is unconfirmed after write dispatch; automatic replay was suppressed. Verify external state before continuing."
 				}
+				notice = appendNotice(notice, unknownWriteFeedbackNotice(execRes.Receipts))
 				resEv := ToolCallResultEvent{
 					BackgroundWarnings: execRes.BackgroundWarnings,
 
@@ -1352,6 +1703,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					SessionRebuilt: execRes.SessionRebuilt,
 					Notice:         notice,
 					Unconfirmed:    true,
+					Receipts:       cloneTurnSummary(execRes.Receipts),
 				}
 				if err := send(Event{
 					Type:       EventToolCallResult,
@@ -1385,6 +1737,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 						notice = appendNotice("Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed.", notice)
 					}
 				}
+				notice = appendNotice(notice, unknownWriteFeedbackNotice(execRes.Receipts))
 				errObj := execRes.Error
 				if errObj == nil {
 					msg := "execution canceled"
@@ -1415,6 +1768,7 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 					SessionClosed:  sessClosed,
 					SessionRebuilt: execRes.SessionRebuilt,
 					Notice:         notice,
+					Receipts:       cloneTurnSummary(execRes.Receipts),
 				}
 				if err := send(Event{
 					Type:       EventToolCallResult,
@@ -1484,7 +1838,9 @@ func (l *Loop) RunTurn(ctx context.Context, input TurnInput, emit func(Event) er
 				SessionClosed:  execRes.SessionClosed || runnerClosed(),
 				SessionRebuilt: execRes.SessionRebuilt,
 				Notice:         execRes.Notice,
+				Receipts:       cloneTurnSummary(execRes.Receipts),
 			}
+			resEv.Notice = appendNotice(resEv.Notice, unknownWriteFeedbackNotice(execRes.Receipts))
 			resEv.Notice = appendNotice(resEv.Notice, buildResultTruncationHint(resEv, execRes.SourceTruncated))
 			if err := send(Event{
 				Type:       EventToolCallResult,
@@ -1549,27 +1905,81 @@ func parseRunCodeArguments(raw json.RawMessage) (runCodeArgs, error) {
 
 type toolFeedbackPayload struct {
 	BackgroundWarnings
-	Index                   int64           `json:"index,omitempty"`
-	VMGeneration            int             `json:"vm_generation,omitempty"`
-	Status                  string          `json:"status"`
-	HasResult               bool            `json:"has_result"`
-	Result                  any             `json:"result,omitempty"`
-	Preview                 bool            `json:"preview,omitempty"`
-	Truncated               bool            `json:"truncated,omitempty"`
-	IsNull                  bool            `json:"is_null,omitempty"`
-	IsUndefined             bool            `json:"is_undefined,omitempty"`
-	Logs                    []mode.LogEntry `json:"logs,omitempty"`
-	LogsTruncated           bool            `json:"logs_truncated,omitempty"`
-	LogsDropped             int             `json:"logs_dropped,omitempty"`
-	BackgroundLogs          []mode.LogEntry `json:"background_logs,omitempty"`
-	BackgroundLogsTruncated bool            `json:"background_logs_truncated,omitempty"`
-	BackgroundLogsDropped   int             `json:"background_logs_dropped,omitempty"`
-	Error                   *ToolError      `json:"error,omitempty"`
-	StatePartial            bool            `json:"state_partial,omitempty"`
-	SessionClosed           bool            `json:"session_closed,omitempty"`
-	SessionRebuilt          bool            `json:"session_rebuilt,omitempty"`
-	Notice                  string          `json:"notice,omitempty"`
-	Unconfirmed             bool            `json:"unconfirmed,omitempty"`
+	Index                   int64                 `json:"index,omitempty"`
+	VMGeneration            int                   `json:"vm_generation,omitempty"`
+	Status                  string                `json:"status"`
+	HasResult               bool                  `json:"has_result"`
+	Result                  any                   `json:"result,omitempty"`
+	Preview                 bool                  `json:"preview,omitempty"`
+	Truncated               bool                  `json:"truncated,omitempty"`
+	IsNull                  bool                  `json:"is_null,omitempty"`
+	IsUndefined             bool                  `json:"is_undefined,omitempty"`
+	Logs                    []mode.LogEntry       `json:"logs,omitempty"`
+	LogsTruncated           bool                  `json:"logs_truncated,omitempty"`
+	LogsDropped             int                   `json:"logs_dropped,omitempty"`
+	BackgroundLogs          []mode.LogEntry       `json:"background_logs,omitempty"`
+	BackgroundLogsTruncated bool                  `json:"background_logs_truncated,omitempty"`
+	BackgroundLogsDropped   int                   `json:"background_logs_dropped,omitempty"`
+	Error                   *ToolError            `json:"error,omitempty"`
+	StatePartial            bool                  `json:"state_partial,omitempty"`
+	SessionClosed           bool                  `json:"session_closed,omitempty"`
+	SessionRebuilt          bool                  `json:"session_rebuilt,omitempty"`
+	Notice                  string                `json:"notice,omitempty"`
+	Unconfirmed             bool                  `json:"unconfirmed,omitempty"`
+	Receipts                *receipts.TurnSummary `json:"receipts,omitempty"`
+}
+
+func cloneTurnSummary(in *receipts.TurnSummary) *receipts.TurnSummary {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if len(in.MutatedPaths) > 0 {
+		cp.MutatedPaths = append([]string(nil), in.MutatedPaths...)
+	}
+	if len(in.UnknownPaths) > 0 {
+		cp.UnknownPaths = append([]string(nil), in.UnknownPaths...)
+	}
+	if len(in.Items) > 0 {
+		cp.Items = make([]receipts.Receipt, len(in.Items))
+		for i, item := range in.Items {
+			rc := item
+			if item.Diff != nil {
+				d := *item.Diff
+				rc.Diff = &d
+			}
+			if item.Command != nil {
+				cm := *item.Command
+				if item.Command.ExitCode != nil {
+					ec := *item.Command.ExitCode
+					cm.ExitCode = &ec
+				}
+				rc.Command = &cm
+			}
+			cp.Items[i] = rc
+		}
+	}
+	return &cp
+}
+
+func unknownWriteFeedbackNotice(r *receipts.TurnSummary) string {
+	if r == nil || !r.HasUnknownWrite {
+		return ""
+	}
+	if len(r.UnknownPaths) > 0 {
+		shown := r.UnknownPaths
+		suffix := ""
+		if len(shown) > 8 {
+			suffix = fmt.Sprintf(" (+%d more)", len(shown)-8)
+			shown = shown[:8]
+		}
+		return fmt.Sprintf(
+			"WARNING: One or more mutating host operations had an unknown outcome after interruption/timeout (targets: %s%s). Inspect current on-disk/external state before retrying any mutating action; do NOT blindly replay writes or commands.",
+			strings.Join(shown, ", "),
+			suffix,
+		)
+	}
+	return "WARNING: One or more mutating host operations had an unknown outcome after interruption/timeout. Inspect current on-disk/external state before retrying any mutating action; do NOT blindly replay writes or commands."
 }
 
 func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent, extraNotice string) string {
@@ -1594,6 +2004,7 @@ func marshalToolFeedback(ev ToolCallResultEvent, bg *BackgroundLogsEvent, extraN
 		SessionRebuilt: ev.SessionRebuilt,
 		Notice:         appendNotice(ev.Notice, extraNotice),
 		Unconfirmed:    ev.Unconfirmed,
+		Receipts:       ev.Receipts,
 	}
 	if bg != nil {
 		p.BackgroundLogs = bg.Entries

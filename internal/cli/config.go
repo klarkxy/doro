@@ -7,11 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -55,24 +58,27 @@ const (
 // CommonFlags holds CLI flags shared across execution modes so host capabilities,
 // limits, modules-dir, workspaces, guardrails, and trust mode resolve identically everywhere.
 type CommonFlags struct {
-	HostCaps          hostcap.HostCaps
-	HostCapsSource    hostCapsSource
-	ModulesDir        string
-	WorkDir           string
-	WorkDirs          []string
-	ConfineWorkDir    bool
-	ConfineWorkDirSet bool
-	Guardrails        pathguard.PathGuardConfig
-	MCPServers        []string
-	CLI               []CLIDeclaration
-	discoveryErr      error
-	MCPHints          []MCPHint
-	TrustMode         bool
-	Timeout           time.Duration
-	MaxResultBytes    int
-	MaxLogBytes       int
-	MaxSummaryBytes   int
-	ShowConfig        bool
+	HostCaps           hostcap.HostCaps
+	HostCapsSource     hostCapsSource
+	ModulesDir         string
+	WorkDir            string
+	WorkDirs           []string
+	ConfineWorkDir     bool
+	ConfineWorkDirSet  bool
+	Guardrails         pathguard.PathGuardConfig
+	MCPServers         []string
+	CLI                []CLIDeclaration
+	discoveryErr       error
+	MCPHints           []MCPHint
+	TrustMode          bool
+	ApprovalMode       approval.Mode
+	ApprovalModeSet    bool
+	ExtraSecretEnvVars []string
+	Timeout            time.Duration
+	MaxResultBytes     int
+	MaxLogBytes        int
+	MaxSummaryBytes    int
+	ShowConfig         bool
 
 	// Mode-specific optional fields reflected in EffectiveConfig when applicable.
 	MaxSessions int
@@ -144,6 +150,7 @@ func DefaultCommonFlagsForMode(m Mode) CommonFlags {
 		HostCaps:        hostcap.None(),
 		HostCapsSource:  hostCapsSourceDefault,
 		TrustMode:       true,
+		ApprovalMode:    approval.ModeYOLO,
 		Timeout:         DefaultTimeoutForMode(m),
 		MaxResultBytes:  mode.DefaultMaxResultBytes,
 		MaxLogBytes:     DefaultMaxLogBytesForMode(m),
@@ -230,29 +237,34 @@ type EffectiveArchiveScope struct {
 
 // EffectiveConfig is the queryable, secret-free effective configuration for any mode.
 type EffectiveConfig struct {
-	taskIndex         string                 // derived from the runtime registry, omitted from --show-config
-	Mode              Mode                   `json:"mode"`
-	HostCaps          []string               `json:"host_caps"`
-	RegisteredModules []string               `json:"registered_modules"`
-	ModulesDir        string                 `json:"modules_dir,omitempty"`
-	WorkDir           string                 `json:"workdir,omitempty"`
-	WorkDirs          []string               `json:"workdirs,omitempty"`
-	ConfineWorkDir    bool                   `json:"confine_workdir,omitempty"`
-	MCPServers        []EffectiveMCPServer   `json:"mcp_servers,omitempty"`
-	ArchiveScope      *EffectiveArchiveScope `json:"archive_scope,omitempty"`
-	TrustMode         bool                   `json:"trust_mode"`
-	TrustModeRequired bool                   `json:"trust_mode_required"`
-	TrustModeReason   string                 `json:"trust_mode_reason"`
-	Nesting           NestingState           `json:"nesting"`
-	AllowNested       bool                   `json:"allow_nested,omitempty"`
-	Timeout           string                 `json:"timeout"`
-	TimeoutMS         int64                  `json:"timeout_ms"`
-	MaxResultBytes    int                    `json:"max_result_bytes"`
-	MaxLogBytes       int                    `json:"max_log_bytes"`
-	MaxSummaryBytes   int                    `json:"max_summary_bytes"`
-	MaxSessions       int                    `json:"max_sessions,omitempty"`
-	JSONOutput        bool                   `json:"json_output,omitempty"`
-	ModelConfigUsed   bool                   `json:"model_config_used"`
+	taskIndex          string                    // derived from the runtime registry, omitted from --show-config
+	guardrails         pathguard.PathGuardConfig // omitted from --show-config, used for projectctx discovery
+	userConfigDir      string                    // omitted from --show-config, honors App.Getenv isolation
+	homeDir            string                    // omitted from --show-config, honors App.Getenv isolation
+	Mode               Mode                      `json:"mode"`
+	HostCaps           []string                  `json:"host_caps"`
+	RegisteredModules  []string                  `json:"registered_modules"`
+	ModulesDir         string                    `json:"modules_dir,omitempty"`
+	WorkDir            string                    `json:"workdir,omitempty"`
+	WorkDirs           []string                  `json:"workdirs,omitempty"`
+	ConfineWorkDir     bool                      `json:"confine_workdir,omitempty"`
+	MCPServers         []EffectiveMCPServer      `json:"mcp_servers,omitempty"`
+	ArchiveScope       *EffectiveArchiveScope    `json:"archive_scope,omitempty"`
+	TrustMode          bool                      `json:"trust_mode"`
+	TrustModeRequired  bool                      `json:"trust_mode_required"`
+	TrustModeReason    string                    `json:"trust_mode_reason"`
+	ApprovalMode       string                    `json:"approval_mode,omitempty"`
+	ExtraSecretEnvVars []string                  `json:"extra_secret_env_vars,omitempty"`
+	Nesting            NestingState              `json:"nesting"`
+	AllowNested        bool                      `json:"allow_nested,omitempty"`
+	Timeout            string                    `json:"timeout"`
+	TimeoutMS          int64                     `json:"timeout_ms"`
+	MaxResultBytes     int                       `json:"max_result_bytes"`
+	MaxLogBytes        int                       `json:"max_log_bytes"`
+	MaxSummaryBytes    int                       `json:"max_summary_bytes"`
+	MaxSessions        int                       `json:"max_sessions,omitempty"`
+	JSONOutput         bool                      `json:"json_output,omitempty"`
+	ModelConfigUsed    bool                      `json:"model_config_used"`
 }
 
 // Validate checks shared numeric bounds and flag syntax across all modes.
@@ -268,6 +280,17 @@ func (f CommonFlags) Validate(m Mode) error {
 	}
 	if err := f.HostCaps.Validate(); err != nil {
 		return err
+	}
+	if strings.TrimSpace(string(f.ApprovalMode)) != "" {
+		if _, err := approval.ParseMode(string(f.ApprovalMode)); err != nil {
+			return fmt.Errorf("--approval: %w", err)
+		}
+	}
+	for _, name := range f.ExtraSecretEnvVars {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || strings.ContainsRune(trimmed, '=') || strings.ContainsRune(trimmed, '\x00') {
+			return fmt.Errorf("--secret-env: invalid environment variable name %q (must be a bare variable name, not NAME=VALUE)", sanitizeSecretEnvNameForError(name))
+		}
 	}
 	if f.Timeout < 0 {
 		return fmt.Errorf("--timeout must be >= 0 (0 = unlimited; got %s)", f.Timeout)
@@ -560,6 +583,23 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, capsFlag *capListFl
 	fs.Func("cli", "describe an existing command for discovery: name=purpose (repeatable, requires exec)", privateFlag(dst.declareCLI))
 	fs.Var((*mcpServerListFlag)(&dst.MCPServers), "mcp-server", "mount a downstream MCP server as name=url or name=stdio:cmd (repeatable)")
 	fs.BoolVar(&dst.TrustMode, "trust-mode", true, "enable trusted in-process JS execution (default true / YOLO in v0.1; pass --trust-mode=false to refuse)")
+	fs.Func("approval", "dispatch-time per-action confirmation mode: yolo | mutating | all | readonly (default: yolo)", func(raw string) error {
+		parsed, err := approval.ParseMode(raw)
+		if err != nil {
+			return err
+		}
+		dst.ApprovalMode = parsed
+		dst.ApprovalModeSet = true
+		return nil
+	})
+	fs.Func("secret-env", "additional env var name to hide from process.env and store in window Vault (repeatable)", privateFlag(func(raw string) error {
+		name := strings.TrimSpace(raw)
+		if name == "" || strings.ContainsRune(name, '=') || strings.ContainsRune(name, '\x00') {
+			return fmt.Errorf("--secret-env: invalid environment variable name %q (must be a bare variable name, not NAME=VALUE)", sanitizeSecretEnvNameForError(raw))
+		}
+		dst.ExtraSecretEnvVars = appendUniqueStrings(dst.ExtraSecretEnvVars, name)
+		return nil
+	}))
 	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", dst.MaxResultBytes, "maximum serialized result/preview size in bytes")
 	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", dst.MaxLogBytes, "maximum foreground and background log buffer size in bytes")
@@ -612,6 +652,7 @@ func (a *App) applyWorkspaceConfigWithOptions(m Mode, flags *CommonFlags, fallba
 	flags.Guardrails.ProtectedPaths = appendUniqueStrings(flags.Guardrails.ProtectedPaths, wsCfg.Guardrails.ProtectedPaths...)
 	flags.Guardrails.ProtectedWritePaths = appendUniqueStrings(flags.Guardrails.ProtectedWritePaths, wsCfg.Guardrails.ProtectedWritePaths...)
 	flags.Guardrails.AllowedPaths = appendUniqueStrings(flags.Guardrails.AllowedPaths, wsCfg.Guardrails.AllowedPaths...)
+	flags.ExtraSecretEnvVars = appendUniqueStrings(flags.ExtraSecretEnvVars, wsCfg.ExtraSecretEnvVars...)
 	flags.applyUserHostCaps(m, wsCfg)
 	return nil
 }
@@ -857,30 +898,71 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.Ho
 		primaryWD = workDirs[0]
 	}
 
+	approvalMode := string(flags.ApprovalMode)
+	if approvalMode == "" {
+		approvalMode = string(approval.ModeYOLO)
+	}
+	var userCfgDir, homeDir string
+	if m.isAgentMode() {
+		customEnv := a != nil && a.Getenv != nil
+		if customEnv {
+			if p := defaultConfigPathForEnv(a.getenv); p != "" {
+				userCfgDir = filepath.Dir(filepath.Dir(p))
+			}
+			homeDir = homeDirForEnv(a.getenv, true)
+		} else {
+			if d, err := os.UserConfigDir(); err == nil {
+				userCfgDir = d
+			}
+			if h, err := os.UserHomeDir(); err == nil {
+				homeDir = h
+			}
+		}
+	}
 	cfg := EffectiveConfig{
-		Mode:              m,
-		HostCaps:          caps.Names(),
-		RegisteredModules: slices.Clone(registeredModules),
-		ModulesDir:        strings.TrimSpace(flags.ModulesDir),
-		WorkDir:           primaryWD,
-		WorkDirs:          workDirs,
-		ConfineWorkDir:    flags.ConfineWorkDir,
-		MCPServers:        effMCP,
-		TrustMode:         flags.TrustMode,
-		TrustModeRequired: policy.Required,
-		TrustModeReason:   policy.Reason,
-		Nesting:           nesting,
-		AllowNested:       flags.AllowNested,
-		Timeout:           flags.Timeout.String(),
-		TimeoutMS:         flags.Timeout.Milliseconds(),
-		MaxResultBytes:    flags.MaxResultBytes,
-		MaxLogBytes:       flags.MaxLogBytes,
-		MaxSummaryBytes:   flags.MaxSummaryBytes,
-		JSONOutput:        flags.JSONOutput,
-		ModelConfigUsed:   m.usesModelConfig(),
+		guardrails:         flags.Guardrails,
+		userConfigDir:      userCfgDir,
+		homeDir:            homeDir,
+		Mode:               m,
+		HostCaps:           caps.Names(),
+		RegisteredModules:  slices.Clone(registeredModules),
+		ModulesDir:         strings.TrimSpace(flags.ModulesDir),
+		WorkDir:            primaryWD,
+		WorkDirs:           workDirs,
+		ConfineWorkDir:     flags.ConfineWorkDir,
+		MCPServers:         effMCP,
+		TrustMode:          flags.TrustMode,
+		TrustModeRequired:  policy.Required,
+		TrustModeReason:    policy.Reason,
+		ApprovalMode:       approvalMode,
+		ExtraSecretEnvVars: slices.Clone(flags.ExtraSecretEnvVars),
+		Nesting:            nesting,
+		AllowNested:        flags.AllowNested,
+		Timeout:            flags.Timeout.String(),
+		TimeoutMS:          flags.Timeout.Milliseconds(),
+		MaxResultBytes:     flags.MaxResultBytes,
+		MaxLogBytes:        flags.MaxLogBytes,
+		MaxSummaryBytes:    flags.MaxSummaryBytes,
+		JSONOutput:         flags.JSONOutput,
+		ModelConfigUsed:    m.usesModelConfig(),
 	}
 	if m == ModeMCP {
 		cfg.MaxSessions = flags.MaxSessions
 	}
 	return cfg
+}
+
+func sanitizeSecretEnvNameForError(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.IndexRune(trimmed, '='); idx >= 0 {
+		prefix := strings.TrimSpace(trimmed[:idx])
+		if prefix == "" {
+			return "<empty>=<redacted>"
+		}
+		return prefix + "=<redacted>"
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "<contains NUL byte>"
+	}
+	return trimmed
 }

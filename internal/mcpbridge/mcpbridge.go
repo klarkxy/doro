@@ -14,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -37,6 +39,9 @@ type MCPBridgeOptions struct {
 	// Secrets optionally scrubs doro API keys from stdio MCP subprocess environments
 	// and redacts registered key literals from returned text/errors.
 	Secrets *secrets.SecretScrubber
+	// Approval optionally sets a default dispatch-time confirmation engine for
+	// downstream MCP tool calls. A per-turn approval.FromContext(ctx) overrides it.
+	Approval *approval.Engine
 }
 
 // MCPServerSpec describes one downstream MCP server to mount into doro mode.
@@ -147,6 +152,7 @@ type MCPBridge struct {
 	names          []string
 	maxResultBytes int
 	secrets        *secrets.SecretScrubber
+	approval       *approval.Engine
 	closed         bool
 
 	closeOnce sync.Once
@@ -178,6 +184,7 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 			names:          []string{},
 			maxResultBytes: maxBytes,
 			secrets:        scrubber,
+			approval:       opts.Approval,
 		}, nil
 	}
 	if ctx == nil {
@@ -231,6 +238,7 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 		names:          make([]string, 0, len(prepared)),
 		maxResultBytes: maxBytes,
 		secrets:        scrubber,
+		approval:       opts.Approval,
 	}
 	sessions := make([]*mcp.ClientSession, len(prepared))
 	indices := make([]*toolIndex, len(prepared))
@@ -512,6 +520,29 @@ func (b *MCPBridge) listTools(ctx context.Context, serverName string) (any, erro
 	return b.fetchTools(ctx, serverName, entry, false)
 }
 
+// SetApprovalEngine updates the fallback dispatch-time approval engine for downstream calls.
+func (b *MCPBridge) SetApprovalEngine(eng *approval.Engine) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.approval = eng
+	b.mu.Unlock()
+}
+
+func (b *MCPBridge) approvalEngine(ctx context.Context) *approval.Engine {
+	if eng := approval.FromContext(ctx); eng != nil {
+		return eng
+	}
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	eng := b.approval
+	b.mu.RUnlock()
+	return eng
+}
+
 func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, args map[string]any) (any, error) {
 	entry, err := b.getSession(serverName)
 	if err != nil {
@@ -522,6 +553,33 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		args = map[string]any{}
 	}
 
+	target := "mcp/" + serverName + "." + toolName
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindMCPCall, true, target)
+
+	if eng := b.approvalEngine(ctx); eng != nil {
+		argKeys := make([]string, 0, len(args))
+		for k := range args {
+			argKeys = append(argKeys, k)
+		}
+		slices.Sort(argKeys)
+		detail := fmt.Sprintf("args=[%s]", strings.Join(argKeys, ","))
+		if b.secrets != nil {
+			detail = b.secrets.RedactOverlapping(detail)
+		}
+		if len(detail) > 256 {
+			detail = secrets.TruncateUTF8Bytes(detail, 253) + "..."
+		}
+		if err := eng.Check(ctx, approval.Action{
+			Kind:     approval.ActionMCPCall,
+			Mutating: true,
+			Target:   target,
+			Detail:   detail,
+		}, rh); err != nil {
+			return nil, err
+		}
+	}
+
+	rh.MarkStarted(nil)
 	res, err := entry.session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      toolName,
 		Arguments: args,
@@ -530,9 +588,17 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		if ctx.Err() == nil && entry.index.http {
 			entry.index.invalidate(false)
 		}
-		return nil, fmt.Errorf("mcp %q tool %q: %s", serverName, toolName, b.redactErrorText(err.Error(), entry.rawURL, entry.redacted))
+		safeMsg := b.redactErrorText(err.Error(), entry.rawURL, entry.redacted)
+		// Once CallTool was dispatched, cancellation or deadline expiration leaves
+		// downstream side effects unconfirmed: keep receipt in StatusStarted so
+		// Collector.Finalize(true) records StatusUnknown + HasUnknownWrite=true.
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			rh.MarkFailed("mcp_error", safeMsg, nil)
+		}
+		return nil, fmt.Errorf("mcp %q tool %q: %s", serverName, toolName, safeMsg)
 	}
 	if res == nil {
+		rh.MarkCompleted(nil, nil)
 		return nil, nil
 	}
 	if res.IsError {
@@ -546,19 +612,28 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		if len(msg) > 4096 {
 			msg = string(secrets.TruncateUTF8Bytes([]byte(msg), 4096)) + "..."
 		}
+		rh.MarkFailed("tool_error", msg, nil)
 		return nil, fmt.Errorf("mcp %q tool %q error: %s", serverName, toolName, msg)
 	}
 
 	if res.StructuredContent != nil {
 		val, err := normalizeWireValue(res.StructuredContent)
 		if err != nil {
+			rh.MarkFailed("decode_error", err.Error(), nil)
 			return nil, fmt.Errorf("mcp %q tool %q decode result: %w", serverName, toolName, err)
 		}
 		val = redactWireValue(val, b.secrets)
-		return b.capResultSize(val, serverName, toolName)
+		capped, err := b.capResultSize(val, serverName, toolName)
+		if err != nil {
+			rh.MarkFailed("decode_error", err.Error(), nil)
+			return nil, err
+		}
+		rh.MarkCompleted(nil, nil)
+		return capped, nil
 	}
 
 	if len(res.Content) == 0 {
+		rh.MarkCompleted(nil, nil)
 		return nil, nil
 	}
 
@@ -581,16 +656,24 @@ func (b *MCPBridge) callTool(ctx context.Context, serverName, toolName string, a
 		if len(joined) > b.maxBytes() {
 			joined = string(secrets.TruncateUTF8Bytes([]byte(joined), b.maxBytes())) + "\n...[truncated]"
 		}
+		rh.MarkCompleted(nil, nil)
 		return joined, nil
 	}
 
 	// Mixed content: serialize via JSON, normalize, and redact before capping size.
 	normalized, err := normalizeWireValue(res.Content)
 	if err != nil {
+		rh.MarkFailed("decode_error", err.Error(), nil)
 		return nil, fmt.Errorf("mcp %q tool %q decode content: %w", serverName, toolName, err)
 	}
 	normalized = redactWireValue(normalized, b.secrets)
-	return b.capResultSize(normalized, serverName, toolName)
+	capped, err := b.capResultSize(normalized, serverName, toolName)
+	if err != nil {
+		rh.MarkFailed("decode_error", err.Error(), nil)
+		return nil, err
+	}
+	rh.MarkCompleted(nil, nil)
+	return capped, nil
 }
 
 func extractMCPText(content []mcp.Content) string {

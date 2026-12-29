@@ -124,9 +124,9 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 
 				// 1. fs module & shortcuts
 				if caps.HasFS() {
-					wantFSKeys := []string{"glob", "grep", "list", "read", "stat"}
+					wantFSKeys := []string{"diff", "glob", "grep", "list", "read", "stat"}
 					if caps.HasFSWrite() {
-						wantFSKeys = []string{"edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
+						wantFSKeys = []string{"diff", "edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
 					}
 					fsKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("fs")).sort()`})
 					if err != nil {
@@ -181,8 +181,9 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 					if err != nil {
 						t.Fatalf("Object.keys(exec): %v", err)
 					}
-					if got := toStringSlice(t, execKeysRes.Value); !slices.Equal(got, []string{"run"}) {
-						t.Fatalf("exec exports = %v, want [run]", got)
+					wantExecKeys := []string{"list", "logs", "restart", "run", "start", "status", "stop", "waitExit", "waitReady"}
+					if got := toStringSlice(t, execKeysRes.Value); !slices.Equal(got, wantExecKeys) {
+						t.Fatalf("exec exports = %v, want %v", got, wantExecKeys)
 					}
 					checkJS(t, sess, `globalThis.exec === require("exec")`, true)
 					checkJS(t, sess, `globalThis.$ === require("$")`, true)

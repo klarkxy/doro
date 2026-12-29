@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -171,7 +172,10 @@ func (w *Window) executeHumanTurn(
 	// Reserve the single monotonic logical TurnSeq BEFORE executing so outer
 	// human turns always precede any nested doro/user turns in PublicRecord.
 	seq := w.record.NextSeq()
-	res, runErr := w.submitRoot(ctx, sess, mode.Request{
+	runCtx := w.withTurnActionApproval(ctx, actor, floorDepth, emit)
+	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
+	beforeDiffs := w.snapshotDiffVersions(runCtx)
+	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
 		MinTurnSeq: seq,
 		Actor:      actor,
 		Code:       execCode,
@@ -179,6 +183,16 @@ func (w *Window) executeHumanTurn(
 	if res.ExitRequested {
 		w.recordExitRequest(res.ExitCode)
 	}
+	var turnReceipts *receipts.TurnSummary
+	if ownedReceipts && rCol != nil {
+		canceledOrTimedOut := runCtx.Err() != nil || res.Status == mode.StatusCanceled || res.Status == mode.StatusTimeout || res.Status == mode.StatusInterrupted
+		sum := rCol.Finalize(canceledOrTimedOut)
+		if sum.Total > 0 {
+			turnReceipts = &sum
+			w.markUnknownReceipt(sum.HasUnknownWrite)
+		}
+	}
+	turnDiffs := w.collectTurnDiffs(runCtx, beforeDiffs)
 
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
 	// for every completed turn with a result (single or multi-statement, including Preview).
@@ -224,6 +238,7 @@ func (w *Window) executeHumanTurn(
 		LogsTruncated:  res.LogsTruncated,
 		LogsDropped:    res.LogsDropped,
 		Error:          toolErr,
+		Receipts:       turnReceipts,
 		Notice:         res.AppendSourceNotice(""),
 	}
 	if toolErr != nil {
@@ -247,7 +262,7 @@ func (w *Window) executeHumanTurn(
 		// errors, logs, full history, and `_n`.
 		didStream := streamedText != nil && streamedText.Load()
 		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
-		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.Notice != "" || turn.HasBackgroundWarnings() {
+		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.Notice != "" || turn.HasBackgroundWarnings() || turnReceipts != nil || len(turnDiffs) > 0 {
 			tr := &agent.ToolCallResultEvent{
 				BackgroundWarnings: turn.BackgroundWarnings,
 
@@ -265,6 +280,7 @@ func (w *Window) executeHumanTurn(
 				StatePartial:  res.StatePartial,
 				SessionClosed: res.SessionClosed || sess.Closed(),
 				Error:         toolErr,
+				Receipts:      cloneTurnSummary(turnReceipts),
 				Notice:        turn.Notice,
 			}
 			if suppressDuplicateResult {
@@ -286,6 +302,8 @@ func (w *Window) executeHumanTurn(
 				ShowIndex:  int(seq),
 				SourceCode: displayCode,
 				ToolResult: tr,
+				Receipts:   cloneTurnSummary(turnReceipts),
+				FileDiffs:  turnDiffs,
 			})
 		}
 	}

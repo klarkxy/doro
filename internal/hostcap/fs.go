@@ -11,8 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"golang.org/x/sync/singleflight"
@@ -42,15 +45,16 @@ const (
 
 // Shared by dynamic help() and the built-in agent's prompt.
 const (
-	fsReadUsage   = "await fs.read(path, { startLine?, endLine?, numbered?, maxBytes? }?) -> { path, content, bytes, truncated }"
+	fsReadUsage   = "await fs.read(path, { startLine?, endLine?, numbered?, maxBytes? }?) -> { path, content, bytes, truncated, version }"
 	fsListUsage   = "await fs.list(dir?, { recursive?, includeHidden?, maxEntries?, offset? }?) -> [{ name, path, isDir, size }]"
 	fsGrepUsage   = "await fs.grep(pattern, { path?, regex?, caseInsensitive?, glob?, context?, mode?, offset?, maxMatches?, noIgnore? }?) -> { mode, matches, offset, truncated, truncatedReason? } (respects .gitignore by default; mode: \"content\"|\"files\"|\"count\"; context: 0-10 merged hunks)"
 	fsGlobUsage   = "await fs.glob(pattern, { cwd?, includeHidden?, maxEntries? }?) -> [path]"
 	fsStatUsage   = "await fs.stat(path) -> { exists, isDir, size }"
-	fsWriteUsage  = "await fs.write(path, content) -> { path, bytes }"
-	fsEditUsage   = "await fs.edit(path, target, replacement, { replaceAll? }?) -> { path, replacements }"
+	fsDiffUsage   = "await fs.diff(path?) -> FileDiff | FileDiff[] (current-task bounded unified diffs with pre_task_git, can_undo, external_drift)"
+	fsWriteUsage  = "await fs.write(path, content, { expectedVersion?, dryRun? }?) -> { path, bytes, version, changeType, additions, deletions, diff, diffTruncated, dryRun? }"
+	fsEditUsage   = "await fs.edit(path, target, replacement, { replaceAll?, expectedVersion?, dryRun? }?) | fs.edit(path, { edits, expectedVersion?, dryRun? }) -> { path, replacements, version, additions, deletions, diff, diffTruncated, dryRun? }"
 	fsRemoveUsage = "await fs.remove(path) -> { path, removed }"
-	execRunUsage  = "await exec.run(cmd, args?, { cwd?, env?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
+	execRunUsage  = "await exec.run(cmd, args?, { cwd?, env?, secretEnv?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
 )
 
 // Package-level safety caps for fs.grep so unit tests can exercise truncation
@@ -63,17 +67,24 @@ var (
 )
 
 type workspace struct {
-	guard         *pathguard.PathGuard
-	readDirs      singleflight.Group
-	state         *WindowState
-	externalState bool
-	fsAccess      FSAccess
-	childEnv      func([]string) []string
-	secrets       *secrets.SecretScrubber
-	onExecOutput  func(stream, chunk string)
-	execMu        sync.Mutex
-	activeExec    int
-	execIdle      chan struct{}
+	guard           *pathguard.PathGuard
+	readDirs        singleflight.Group
+	state           *WindowState
+	externalState   bool
+	fsAccess        FSAccess
+	childEnv        func([]string) []string
+	secrets         *secrets.SecretScrubber
+	modelKeySecrets *secrets.SecretScrubber
+	modelKeyValues  []string
+	approval        *approval.Engine
+	onExecOutput    func(stream, chunk string)
+
+	spawnedMu sync.Mutex
+	spawned   []*WindowState
+
+	execMu     sync.Mutex
+	activeExec int
+	execIdle   chan struct{}
 }
 
 func (w *workspace) beginExec() func() {
@@ -119,6 +130,15 @@ func (w *workspace) drainExec(timeout time.Duration) bool {
 	}
 }
 
+func (w *workspace) registerModelKeysInto(sc *secrets.SecretScrubber) {
+	if w == nil || sc == nil || len(w.modelKeyValues) == 0 {
+		return
+	}
+	for _, v := range w.modelKeyValues {
+		sc.RegisterValue(v)
+	}
+}
+
 func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	guard, err := pathguard.NewPathGuard(opts.EffectiveWorkDirs(), opts.ConfineWorkDir, opts.PathGuard)
 	if err != nil {
@@ -130,34 +150,97 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 		childEnv = defaultNestedChildEnv
 	}
 
-	scrubber := secrets.NewSecretScrubberFromEnv(os.Environ(), opts.SecretValues...)
+	rawHostEnv := os.Environ()
+	modelKeyValues := make([]string, 0, len(opts.SecretValues)+4)
+	for _, entry := range rawHostEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok && secrets.IsSecretEnvVar(k) && strings.TrimSpace(v) != "" {
+			modelKeyValues = append(modelKeyValues, v)
+		}
+	}
+	for _, v := range opts.SecretValues {
+		if strings.TrimSpace(v) != "" {
+			modelKeyValues = append(modelKeyValues, v)
+		}
+	}
+	modelKeySecrets := secrets.NewSecretScrubberFromEnv(rawHostEnv, opts.SecretValues...)
+	for _, v := range modelKeyValues {
+		modelKeySecrets.RegisterValue(v)
+	}
+	scrubber := modelKeySecrets.Clone()
 	state := opts.WindowState
 	if state == nil {
 		state = newWindowState(guard, scrubber, opts)
-	} else if state.secrets != nil {
-		// Merge any workspace-supplied SecretValues into the reused WindowState's
-		// scrubber (so concurrent operations watching state.secrets observe them),
-		// while keeping w.secrets strictly registry-wide so other windows bound via
-		// WithWindowState never inherit this caller WindowState's private secrets.
-		for _, v := range opts.SecretValues {
-			state.secrets.AddValue(v)
+	} else {
+		// Keep w.secrets strictly registry-level (never alias w.secrets = state.secrets)
+		// so one caller WindowState's private secrets never bleed into other windows
+		// bound via WithWindowState on a shared Build. Still register shared config
+		// model keys in place on state's own scrubber and vault (so concurrent
+		// operations watching state.secrets observe them).
+		if state.secrets != nil {
+			for _, v := range modelKeyValues {
+				state.secrets.RegisterValue(v)
+			}
+		}
+		if state.vault != nil && len(opts.SecretValues) > 0 {
+			state.vault.RegisterModelKey(opts.SecretValues...)
+		}
+		if opts.Approval != nil && state.ApprovalEngine() == nil {
+			state.SetApprovalEngine(opts.Approval)
 		}
 	}
 
 	return &workspace{
-		guard:         guard,
-		state:         state,
-		externalState: opts.WindowState != nil,
-		childEnv:      childEnv,
-		secrets:       scrubber,
-		onExecOutput:  opts.OnExecOutput,
+		guard:           guard,
+		state:           state,
+		externalState:   opts.WindowState != nil,
+		childEnv:        childEnv,
+		secrets:         scrubber,
+		modelKeySecrets: modelKeySecrets,
+		modelKeyValues:  modelKeyValues,
+		approval:        opts.Approval,
+		onExecOutput:    opts.OnExecOutput,
 	}, nil
+}
+
+func (w *workspace) trackSpawnedState(st *WindowState) {
+	if st == nil {
+		return
+	}
+	w.spawnedMu.Lock()
+	w.spawned = append(w.spawned, st)
+	w.spawnedMu.Unlock()
+}
+
+func (w *workspace) closeOwnedResources() error {
+	w.spawnedMu.Lock()
+	spawned := w.spawned
+	w.spawned = nil
+	w.spawnedMu.Unlock()
+
+	var errs []error
+	for _, st := range spawned {
+		if err := st.CloseResources(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if w.state != nil {
+		if !w.externalState {
+			if err := w.state.CloseResources(); err != nil {
+				errs = append(errs, err)
+			}
+		} else {
+			if err := w.state.closeBGProc(2 * time.Second); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (w *workspace) activeState(ctx context.Context) *WindowState {
 	if ctx != nil {
 		if b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok {
-			return b.resolve(w.state, w.externalState)
+			return b.resolve(w.state, w.externalState, w.trackSpawnedState)
 		}
 	}
 	if ws := WindowStateFromContext(ctx); ws != nil {
@@ -245,6 +328,7 @@ func (w *workspace) readOnlyFSModule() map[string]any {
 			CaptureContext: w.withActiveCWD,
 		}, debuglog.Measure("fs.glob", w.fsGlob)),
 		"stat": w.asyncFS("fs.stat", fsStatUsage, w.fsStat),
+		"diff": w.asyncFS("fs.diff", fsDiffUsage, w.fsDiff),
 	}
 }
 
@@ -286,7 +370,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	}
 	ctx = w.withActiveCWD(ctx)
 	if len(args) < 2 {
-		return nil, fmt.Errorf("%w: fs.write(path, content) requires path and content", mode.ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: fs.write(path, content, opts?) requires path and content", mode.ErrInvalidArgument)
 	}
 	rawPath, ok := args[0].(string)
 	if !ok || strings.TrimSpace(rawPath) == "" {
@@ -297,49 +381,232 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.write content must be a string", mode.ErrInvalidArgument)
 	}
 
+	var expectedVersion string
+	dryRun := false
+	if len(args) >= 3 && args[2] != nil {
+		opts, ok := args[2].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: fs.write opts must be an object", mode.ErrInvalidArgument)
+		}
+		if v, exists := opts["expectedVersion"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: expectedVersion must be a string", mode.ErrInvalidArgument)
+			}
+			expectedVersion = strings.TrimSpace(s)
+		}
+		if v, exists := opts["dryRun"]; exists && v != nil {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%w: dryRun must be a boolean", mode.ErrInvalidArgument)
+			}
+			dryRun = b
+		}
+	}
+
 	absPath, displayPath, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, !dryRun, rawPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, !dryRun, displayPath)
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		return nil, err
+	}
+
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSWrite,
+		Mutating:       !dryRun,
+		OutOfWorkspace: w.isOutOfWorkspace(absPath),
+		Target:         displayPath,
+		Detail:         fmt.Sprintf("bytes=%d dryRun=%t", len(content), dryRun),
+	}, rh); err != nil {
 		return nil, err
 	}
 
 	parentDir := filepath.Dir(absPath)
 	if w.guard.Confined() {
 		if _, ok := w.guard.MatchRoot(parentDir); !ok {
-			return nil, fmt.Errorf("path %q escapes workspace", rawPath)
+			err := fmt.Errorf("path %q escapes workspace", rawPath)
+			rh.MarkDenied("path_guard", err.Error())
+			return nil, err
 		}
 	}
+
+	// Inspect pre-existing file before mutating disk so optimistic concurrency,
+	// permission/BOM/CRLF preservation, and dryRun never truncate or touch disk on error.
+	var existingRaw []byte
+	existed := false
+	existingOversized := false
+	existingStreamVer := ""
+	perm := fs.FileMode(0o644)
+	if info, statErr := os.Stat(absPath); statErr == nil {
+		if info.IsDir() {
+			err := fmt.Errorf("cannot overwrite directory %q with a file", displayPath)
+			rh.MarkFailed("invalid_target", err.Error(), nil)
+			return nil, err
+		}
+		existed = true
+		perm = info.Mode().Perm()
+		if info.Size() <= maxEditFileBytes {
+			raw, readErr := os.ReadFile(absPath)
+			if readErr != nil {
+				err := fmt.Errorf("read existing %q failed", displayPath)
+				rh.MarkFailed("io_error", err.Error(), nil)
+				return nil, err
+			}
+			existingRaw = raw
+		} else {
+			existingOversized = true
+			ver, verErr := computeFileVersionByPath(absPath)
+			if verErr != nil {
+				err := fmt.Errorf("read existing %q failed", displayPath)
+				rh.MarkFailed("io_error", err.Error(), nil)
+				return nil, err
+			}
+			existingStreamVer = ver
+		}
+	} else if !os.IsNotExist(statErr) {
+		err := fmt.Errorf("cannot stat %q", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
+	}
+
+	tracker := w.activeTracker(ctx)
+	if existingOversized {
+		if expectedVersion != "" && existingStreamVer != expectedVersion {
+			err := fmt.Errorf("%w (expected %s, current %s)", filediff.ErrConcurrentModification, expectedVersion, existingStreamVer)
+			rh.MarkFailed(receiptErrorCategory(err, "conflict"), err.Error(), nil)
+			return nil, err
+		}
+	} else {
+		if err := tracker.CheckPrecondition(absPath, expectedVersion, existingRaw, existed); err != nil {
+			rh.MarkFailed(receiptErrorCategory(err, "conflict"), err.Error(), nil)
+			return nil, err
+		}
+	}
+
+	finalBytes := []byte(content)
+	if existed && len(existingRaw) > 0 && !filediff.IsBinary(existingRaw) {
+		meta := filediff.DetectTextMeta(existingRaw)
+		if meta.HasBOM || meta.LineEnding == "\r\n" {
+			finalBytes = filediff.RestoreLineEndings(strings.TrimPrefix(content, "\ufeff"), meta)
+		}
+	}
+
+	changeType := "created"
+	if existed {
+		changeType = "modified"
+	}
+	newVer := filediff.VersionOf(finalBytes)
+
+	if dryRun {
+		diffRes := filediff.ComputeUnifiedDiff(displayPath, existingRaw, finalBytes, filediff.DiffOptions{
+			Redactor: w.activeSecrets(ctx),
+		})
+		rh.MarkCompleted(&receipts.DiffStat{
+			ChangeType: changeType,
+			Additions:  diffRes.Additions,
+			Deletions:  diffRes.Deletions,
+			Binary:     diffRes.Binary,
+			Version:    newVer,
+		}, nil)
+		return map[string]any{
+			"path":          displayPath,
+			"bytes":         int64(len(finalBytes)),
+			"version":       newVer,
+			"changeType":    changeType,
+			"additions":     int64(diffRes.Additions),
+			"deletions":     int64(diffRes.Deletions),
+			"diff":          diffRes.Unified,
+			"diffTruncated": diffRes.Truncated,
+			"dryRun":        true,
+		}, nil
+	}
+
+	rh.MarkStarted(nil)
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create parent directories for %q failed", displayPath)
+		err = fmt.Errorf("create parent directories for %q failed", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
 	}
 
 	// Re-verify parent symlinks after MkdirAll and ensure target is not protected or a directory.
 	absPath, displayPath, hops, err = w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
 		return nil, err
 	}
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
 		return nil, err
 	}
-	perm := fs.FileMode(0o644)
-	if info, statErr := os.Stat(absPath); statErr == nil {
-		if info.IsDir() {
-			return nil, fmt.Errorf("cannot overwrite directory %q with a file", displayPath)
+
+	if tracker != nil {
+		gitState := filediff.DetectGitStateWithGuard(ctx, absPath, w.guard)
+		baselineRaw := existingRaw
+		if existingOversized {
+			baselineRaw = make([]byte, filediff.DefaultMaxSnapshotBytes+1)
 		}
-		perm = info.Mode().Perm()
+		tracker.CaptureBaselineOnce(absPath, displayPath, baselineRaw, perm, existed, gitState)
 	}
 
-	data := []byte(content)
-	if err := os.WriteFile(absPath, data, perm); err != nil {
-		return nil, fmt.Errorf("write %q failed", displayPath)
+	if err := filediff.WriteFileAtomic(ctx, absPath, finalBytes, perm); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			rh.MarkFailed(receiptErrorCategory(err, "canceled"), err.Error(), nil)
+			return nil, err
+		}
+		safeErr := fmt.Errorf("write %q failed", displayPath)
+		rh.MarkFailed("io_error", safeErr.Error(), nil)
+		return nil, safeErr
 	}
+
+	var fd filediff.FileDiff
+	if tracker != nil {
+		fd = tracker.RecordMutation(absPath, displayPath, changeType, existingRaw, finalBytes, newVer)
+	} else {
+		diffRes := filediff.ComputeUnifiedDiff(displayPath, existingRaw, finalBytes, filediff.DiffOptions{
+			Redactor: w.activeSecrets(ctx),
+		})
+		fd = filediff.FileDiff{
+			Path:       displayPath,
+			ChangeType: changeType,
+			Additions:  diffRes.Additions,
+			Deletions:  diffRes.Deletions,
+			Binary:     diffRes.Binary,
+			Truncated:  diffRes.Truncated,
+			Unified:    diffRes.Unified,
+			NewVersion: newVer,
+		}
+	}
+	rh.MarkCompleted(&receipts.DiffStat{
+		ChangeType: fd.ChangeType,
+		Additions:  fd.Additions,
+		Deletions:  fd.Deletions,
+		Binary:     fd.Binary,
+		Version:    fd.NewVersion,
+		DiffID:     fd.ID,
+	}, nil)
 
 	return map[string]any{
-		"path":  displayPath,
-		"bytes": int64(len(data)),
+		"path":          displayPath,
+		"bytes":         int64(len(finalBytes)),
+		"version":       fd.NewVersion,
+		"changeType":    fd.ChangeType,
+		"additions":     int64(fd.Additions),
+		"deletions":     int64(fd.Deletions),
+		"diff":          fd.Unified,
+		"diffTruncated": fd.Truncated,
 	}, nil
+}
+
+type editHunk struct {
+	target      string
+	replacement string
+	replaceAll  bool
 }
 
 func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
@@ -347,89 +614,282 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 	ctx = w.withActiveCWD(ctx)
-	if len(args) < 3 {
-		return nil, fmt.Errorf("%w: fs.edit(path, target, replacement, opts?) requires path, target, and replacement", mode.ErrInvalidArgument)
+	if len(args) < 2 {
+		return nil, fmt.Errorf("%w: fs.edit(path, target, replacement, opts?) or fs.edit(path, { edits, expectedVersion?, dryRun? })", mode.ErrInvalidArgument)
 	}
 	rawPath, ok := args[0].(string)
 	if !ok || strings.TrimSpace(rawPath) == "" {
 		return nil, fmt.Errorf("%w: fs.edit path must be a non-empty string", mode.ErrInvalidArgument)
 	}
-	target, ok := args[1].(string)
-	if !ok || target == "" {
-		return nil, fmt.Errorf("%w: fs.edit target must be a non-empty string", mode.ErrInvalidArgument)
-	}
-	replacement, ok := args[2].(string)
-	if !ok {
-		return nil, fmt.Errorf("%w: fs.edit replacement must be a string", mode.ErrInvalidArgument)
-	}
 
-	replaceAll := false
-	if len(args) >= 4 && args[3] != nil {
-		opts, ok := args[3].(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("%w: fs.edit opts must be an object", mode.ErrInvalidArgument)
+	var (
+		hunks           []editHunk
+		expectedVersion string
+		dryRun          bool
+	)
+
+	// Overload 1: fs.edit(path, { edits: [{target, replacement, replaceAll?}], expectedVersion?, dryRun? })
+	if optsObj, isObj := args[1].(map[string]any); isObj {
+		rawEdits, hasEdits := optsObj["edits"].([]any)
+		if !hasEdits || len(rawEdits) == 0 {
+			return nil, fmt.Errorf("%w: fs.edit opts.edits must be a non-empty array of { target, replacement, replaceAll? }", mode.ErrInvalidArgument)
 		}
-		if v, exists := opts["replaceAll"]; exists && v != nil {
+		hunks = make([]editHunk, 0, len(rawEdits))
+		for i, item := range rawEdits {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: fs.edit opts.edits[%d] must be an object", mode.ErrInvalidArgument, i)
+			}
+			tStr, ok := m["target"].(string)
+			if !ok || tStr == "" {
+				return nil, fmt.Errorf("%w: fs.edit opts.edits[%d].target must be a non-empty string", mode.ErrInvalidArgument, i)
+			}
+			rStr, ok := m["replacement"].(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: fs.edit opts.edits[%d].replacement must be a string", mode.ErrInvalidArgument, i)
+			}
+			repAll := false
+			if v, exists := m["replaceAll"]; exists && v != nil {
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("%w: fs.edit opts.edits[%d].replaceAll must be a boolean", mode.ErrInvalidArgument, i)
+				}
+				repAll = b
+			}
+			hunks = append(hunks, editHunk{target: tStr, replacement: rStr, replaceAll: repAll})
+		}
+		if v, exists := optsObj["expectedVersion"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: expectedVersion must be a string", mode.ErrInvalidArgument)
+			}
+			expectedVersion = strings.TrimSpace(s)
+		}
+		if v, exists := optsObj["dryRun"]; exists && v != nil {
 			b, ok := v.(bool)
 			if !ok {
-				return nil, fmt.Errorf("%w: replaceAll must be a boolean", mode.ErrInvalidArgument)
+				return nil, fmt.Errorf("%w: dryRun must be a boolean", mode.ErrInvalidArgument)
 			}
-			replaceAll = b
+			dryRun = b
 		}
+	} else {
+		// Overload 2: fs.edit(path, target, replacement, opts?)
+		if len(args) < 3 {
+			return nil, fmt.Errorf("%w: fs.edit(path, target, replacement, opts?) requires path, target, and replacement", mode.ErrInvalidArgument)
+		}
+		target, ok := args[1].(string)
+		if !ok || target == "" {
+			return nil, fmt.Errorf("%w: fs.edit target must be a non-empty string", mode.ErrInvalidArgument)
+		}
+		replacement, ok := args[2].(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: fs.edit replacement must be a string", mode.ErrInvalidArgument)
+		}
+		replaceAll := false
+		if len(args) >= 4 && args[3] != nil {
+			opts, ok := args[3].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: fs.edit opts must be an object", mode.ErrInvalidArgument)
+			}
+			if v, exists := opts["replaceAll"]; exists && v != nil {
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("%w: replaceAll must be a boolean", mode.ErrInvalidArgument)
+				}
+				replaceAll = b
+			}
+			if v, exists := opts["expectedVersion"]; exists && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					return nil, fmt.Errorf("%w: expectedVersion must be a string", mode.ErrInvalidArgument)
+				}
+				expectedVersion = strings.TrimSpace(s)
+			}
+			if v, exists := opts["dryRun"]; exists && v != nil {
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("%w: dryRun must be a boolean", mode.ErrInvalidArgument)
+				}
+				dryRun = b
+			}
+		}
+		hunks = []editHunk{{target: target, replacement: replacement, replaceAll: replaceAll}}
 	}
 
 	absPath, displayPath, hops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSEdit, !dryRun, rawPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSEdit, !dryRun, displayPath)
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpEdit, rawPath, absPath, displayPath, hops); err != nil {
+		rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		return nil, err
+	}
+
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSEdit,
+		Mutating:       !dryRun,
+		OutOfWorkspace: w.isOutOfWorkspace(absPath),
+		Target:         displayPath,
+		Detail:         fmt.Sprintf("hunks=%d dryRun=%t", len(hunks), dryRun),
+	}, rh); err != nil {
 		return nil, err
 	}
 
 	info, err := os.Stat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found: %q", displayPath)
+			err = fmt.Errorf("file not found: %q", displayPath)
+		} else {
+			err = fmt.Errorf("cannot stat %q", displayPath)
 		}
-		return nil, fmt.Errorf("cannot stat %q", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("cannot edit directory %q", displayPath)
+		err := fmt.Errorf("cannot edit directory %q", displayPath)
+		rh.MarkFailed("invalid_target", err.Error(), nil)
+		return nil, err
 	}
 	if info.Size() > maxEditFileBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum editable size (%d bytes)", displayPath, maxEditFileBytes)
+		err := fmt.Errorf("file %q exceeds maximum editable size (%d bytes)", displayPath, maxEditFileBytes)
+		rh.MarkFailed("size_limit", err.Error(), nil)
+		return nil, err
 	}
 
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("read %q failed", displayPath)
+		err = fmt.Errorf("read %q failed", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
 	}
-	src := string(raw)
-	count := strings.Count(src, target)
-	if count == 0 {
-		return nil, fmt.Errorf("target text not found in %q", displayPath)
-	}
-	if count > 1 && !replaceAll {
-		return nil, fmt.Errorf("target text matched %d times in %q; provide more surrounding context or pass { replaceAll: true }", count, displayPath)
+	if filediff.IsBinary(raw) {
+		err := fmt.Errorf("%w: %q", filediff.ErrBinaryFile, displayPath)
+		rh.MarkFailed("binary_file", err.Error(), nil)
+		return nil, err
 	}
 
-	var updated string
-	var replacements int
-	if replaceAll {
-		updated = strings.ReplaceAll(src, target, replacement)
-		replacements = count
+	tracker := w.activeTracker(ctx)
+	if err := tracker.CheckPrecondition(absPath, expectedVersion, raw, true); err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "conflict"), err.Error(), nil)
+		return nil, err
+	}
+
+	cur, meta := filediff.NormalizeToLF(raw)
+	totalReplacements := 0
+	for i, hk := range hunks {
+		normTarget := filediff.NormalizeLineEndings(hk.target)
+		normReplacement := filediff.NormalizeLineEndings(hk.replacement)
+		count := strings.Count(cur, normTarget)
+		if count == 0 {
+			var err error
+			if len(hunks) > 1 {
+				err = fmt.Errorf("hunk %d target text not found in %q", i, displayPath)
+			} else {
+				err = fmt.Errorf("target text not found in %q", displayPath)
+			}
+			rh.MarkFailed("not_found", err.Error(), nil)
+			return nil, err
+		}
+		if count > 1 && !hk.replaceAll {
+			var err error
+			if len(hunks) > 1 {
+				err = fmt.Errorf("hunk %d target text matched %d times in %q; provide more surrounding context or pass { replaceAll: true }", i, count, displayPath)
+			} else {
+				err = fmt.Errorf("target text matched %d times in %q; provide more surrounding context or pass { replaceAll: true }", count, displayPath)
+			}
+			rh.MarkFailed("ambiguous_match", err.Error(), nil)
+			return nil, err
+		}
+		if hk.replaceAll {
+			cur = strings.ReplaceAll(cur, normTarget, normReplacement)
+			totalReplacements += count
+		} else {
+			cur = strings.Replace(cur, normTarget, normReplacement, 1)
+			totalReplacements++
+		}
+	}
+
+	finalBytes := filediff.RestoreLineEndings(cur, meta)
+	newVer := filediff.VersionOf(finalBytes)
+
+	if dryRun {
+		diffRes := filediff.ComputeUnifiedDiff(displayPath, raw, finalBytes, filediff.DiffOptions{
+			Redactor: w.activeSecrets(ctx),
+		})
+		rh.MarkCompleted(&receipts.DiffStat{
+			ChangeType: "modified",
+			Additions:  diffRes.Additions,
+			Deletions:  diffRes.Deletions,
+			Binary:     diffRes.Binary,
+			Version:    newVer,
+		}, nil)
+		return map[string]any{
+			"path":          displayPath,
+			"replacements":  int64(totalReplacements),
+			"version":       newVer,
+			"additions":     int64(diffRes.Additions),
+			"deletions":     int64(diffRes.Deletions),
+			"diff":          diffRes.Unified,
+			"diffTruncated": diffRes.Truncated,
+			"dryRun":        true,
+		}, nil
+	}
+
+	rh.MarkStarted(nil)
+	if tracker != nil {
+		gitState := filediff.DetectGitStateWithGuard(ctx, absPath, w.guard)
+		tracker.CaptureBaselineOnce(absPath, displayPath, raw, info.Mode().Perm(), true, gitState)
+	}
+
+	if err := filediff.WriteFileAtomic(ctx, absPath, finalBytes, info.Mode().Perm()); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			rh.MarkFailed(receiptErrorCategory(err, "canceled"), err.Error(), nil)
+			return nil, err
+		}
+		safeErr := fmt.Errorf("write edited %q failed", displayPath)
+		rh.MarkFailed("io_error", safeErr.Error(), nil)
+		return nil, safeErr
+	}
+
+	var fd filediff.FileDiff
+	if tracker != nil {
+		fd = tracker.RecordMutation(absPath, displayPath, "modified", raw, finalBytes, newVer)
 	} else {
-		updated = strings.Replace(src, target, replacement, 1)
-		replacements = 1
+		diffRes := filediff.ComputeUnifiedDiff(displayPath, raw, finalBytes, filediff.DiffOptions{
+			Redactor: w.activeSecrets(ctx),
+		})
+		fd = filediff.FileDiff{
+			Path:       displayPath,
+			ChangeType: "modified",
+			Additions:  diffRes.Additions,
+			Deletions:  diffRes.Deletions,
+			Binary:     diffRes.Binary,
+			Truncated:  diffRes.Truncated,
+			Unified:    diffRes.Unified,
+			NewVersion: newVer,
+		}
 	}
-
-	if err := os.WriteFile(absPath, []byte(updated), info.Mode().Perm()); err != nil {
-		return nil, fmt.Errorf("write edited %q failed", displayPath)
-	}
+	rh.MarkCompleted(&receipts.DiffStat{
+		ChangeType: fd.ChangeType,
+		Additions:  fd.Additions,
+		Deletions:  fd.Deletions,
+		Binary:     fd.Binary,
+		Version:    fd.NewVersion,
+		DiffID:     fd.ID,
+	}, nil)
 
 	return map[string]any{
-		"path":         displayPath,
-		"replacements": int64(replacements),
+		"path":          displayPath,
+		"replacements":  int64(totalReplacements),
+		"version":       fd.NewVersion,
+		"additions":     int64(fd.Additions),
+		"deletions":     int64(fd.Deletions),
+		"diff":          fd.Unified,
+		"diffTruncated": fd.Truncated,
 	}, nil
 }
 
@@ -482,21 +942,41 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 	activeCWD := w.readCWD(ctx)
 	absDir, displayDir, hops, err := w.guard.ResolvePathFrom(activeCWD, rawDir, true)
 	if err != nil {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSList, false, rawDir); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSList, false, displayDir)
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpList, rawDir, absDir, displayDir, hops); err != nil {
+		rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 		return nil, err
 	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: w.isOutOfWorkspace(absDir),
+		Target:         displayDir,
+		Detail:         "fs.list",
+	}, rh); err != nil {
+		return nil, err
+	}
+	rh.MarkStarted(nil)
 
 	info, err := os.Stat(absDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("directory not found: %q", displayDir)
+			err = fmt.Errorf("directory not found: %q", displayDir)
+		} else {
+			err = fmt.Errorf("cannot list %q", displayDir)
 		}
-		return nil, fmt.Errorf("cannot list %q", displayDir)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("path %q is not a directory", displayDir)
+		err := fmt.Errorf("path %q is not a directory", displayDir)
+		rh.MarkFailed("invalid_target", err.Error(), nil)
+		return nil, err
 	}
 
 	// WalkDir visits siblings in filename order. Prune after emitting a
@@ -542,11 +1022,14 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 		return nil
 	})
 	if err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "io_error"), err.Error(), nil)
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		rh.MarkFailed("canceled", err.Error(), nil)
 		return nil, err
 	}
+	rh.MarkCompleted(nil, nil)
 	return page.result("fs.list"), nil
 }
 
@@ -563,29 +1046,131 @@ func (w *workspace) fsStat(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: fs.stat path must be a string", mode.ErrInvalidArgument)
 	}
 
-	absPath, _, _, err := w.guard.ResolvePathFrom(w.readCWD(ctx), rawPath, true)
+	absPath, displayPath, _, err := w.guard.ResolvePathFrom(w.readCWD(ctx), rawPath, true)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, rawPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	targetDisp := displayPath
+	if targetDisp == "" {
+		targetDisp = rawPath
+	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, targetDisp)
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: w.isOutOfWorkspace(absPath),
+		Target:         targetDisp,
+		Detail:         "fs.stat",
+	}, rh); err != nil {
+		return nil, err
+	}
+	rh.MarkStarted(nil)
+
 	var info fs.FileInfo
 	if err == nil {
 		info, err = os.Stat(absPath)
 	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			rh.MarkCompleted(nil, nil)
 			return map[string]any{
 				"exists": false,
 				"isDir":  false,
 				"size":   int64(0),
 			}, nil
 		}
-		return nil, fmt.Errorf("stat %q failed", rawPath)
+		statErr := fmt.Errorf("stat %q failed", rawPath)
+		rh.MarkFailed("io_error", statErr.Error(), nil)
+		return nil, statErr
 	}
+	rh.MarkCompleted(nil, nil)
 	return map[string]any{
 		"exists": true,
 		"isDir":  info.IsDir(),
 		"size":   info.Size(),
 	}, nil
+}
+
+func (w *workspace) fsDiff(ctx context.Context, args []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = w.withActiveCWD(ctx)
+	tracker := w.activeTracker(ctx)
+
+	if len(args) == 0 || args[0] == nil {
+		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, "fs.diff")
+		if err := w.checkApproval(ctx, approval.Action{
+			Kind:     approval.ActionFSRead,
+			Mutating: false,
+			Target:   "fs.diff",
+			Detail:   "list current-task file diffs",
+		}, rh); err != nil {
+			return nil, err
+		}
+		changes := tracker.ListChanges()
+		out := make([]any, len(changes))
+		for i, ch := range changes {
+			out[i] = fileDiffToJSMap(ch)
+		}
+		rh.MarkCompleted(nil, nil)
+		return out, nil
+	}
+
+	rawPath, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: fs.diff path must be a string", mode.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(rawPath) == "" {
+		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, "fs.diff")
+		if err := w.checkApproval(ctx, approval.Action{
+			Kind:     approval.ActionFSRead,
+			Mutating: false,
+			Target:   "fs.diff",
+			Detail:   "list current-task file diffs",
+		}, rh); err != nil {
+			return nil, err
+		}
+		changes := tracker.ListChanges()
+		out := make([]any, len(changes))
+		for i, ch := range changes {
+			out[i] = fileDiffToJSMap(ch)
+		}
+		rh.MarkCompleted(nil, nil)
+		return out, nil
+	}
+
+	absPath, displayPath, hops, err := w.guard.ResolvePathFrom(w.readCWD(ctx), rawPath, false)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, rawPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
+		return nil, err
+	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, displayPath)
+	if err == nil {
+		if err := w.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+			return nil, err
+		}
+	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: w.isOutOfWorkspace(absPath),
+		Target:         displayPath,
+		Detail:         "fs.diff",
+	}, rh); err != nil {
+		return nil, err
+	}
+	rh.MarkCompleted(nil, nil)
+	if diff, found := tracker.GetDiff(absPath); found {
+		return fileDiffToJSMap(diff), nil
+	}
+	return nil, nil
 }
 
 func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
@@ -603,9 +1188,23 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 
 	targetPath, displayPath, hops, err := w.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, rawPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, displayPath)
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, targetPath, displayPath, hops); err != nil {
+		rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		return nil, err
+	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSDelete,
+		Mutating:       true,
+		OutOfWorkspace: w.isOutOfWorkspace(targetPath),
+		Target:         displayPath,
+		Detail:         "fs.remove",
+	}, rh); err != nil {
 		return nil, err
 	}
 
@@ -615,23 +1214,31 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			rh.MarkCompleted(nil, nil)
 			return map[string]any{
 				"path":    displayPath,
 				"removed": false,
 			}, nil
 		}
-		return nil, fmt.Errorf("remove %q failed", displayPath)
+		rmErr := fmt.Errorf("remove %q failed", displayPath)
+		rh.MarkFailed("io_error", rmErr.Error(), nil)
+		return nil, rmErr
 	}
 
 	// For symlinks and irregular reparse points (such as Windows junctions),
 	// verify confinement and unlink only the link itself rather than deleting its target.
 	if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
 		if err := w.guard.CheckUnlinkTarget(targetPath, rawPath); err != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 			return nil, err
 		}
+		rh.MarkStarted(nil)
 		if err := os.Remove(targetPath); err != nil {
-			return nil, fmt.Errorf("remove %q failed", displayPath)
+			rmErr := fmt.Errorf("remove %q failed", displayPath)
+			rh.MarkFailed("io_error", rmErr.Error(), nil)
+			return nil, rmErr
 		}
+		rh.MarkCompleted(&receipts.DiffStat{ChangeType: "deleted"}, nil)
 		return map[string]any{
 			"path":    displayPath,
 			"removed": true,
@@ -642,13 +1249,68 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	// a sensitive-path or write-protection guardrail (without following symlinks).
 	if linfo.IsDir() {
 		if err := w.guard.CheckRemoveTree(ctx, targetPath); err != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 			return nil, err
 		}
+		rh.MarkStarted(nil)
+		if err := os.RemoveAll(targetPath); err != nil {
+			rmErr := fmt.Errorf("remove %q failed", displayPath)
+			rh.MarkFailed("io_error", rmErr.Error(), nil)
+			return nil, rmErr
+		}
+		rh.MarkCompleted(&receipts.DiffStat{ChangeType: "deleted"}, nil)
+		return map[string]any{
+			"path":    displayPath,
+			"removed": true,
+		}, nil
 	}
 
-	if err := os.RemoveAll(targetPath); err != nil {
-		return nil, fmt.Errorf("remove %q failed", displayPath)
+	// Regular file deletion: capture pre-delete baseline for diff/undo when within snapshot cap.
+	// Never pass nil as a valid 0-byte snapshot when the file exceeded the cap or failed to read,
+	// otherwise Undo would truncate the file to 0 bytes instead of returning ErrUndoSnapshotTooLarge.
+	tracker := w.activeTracker(ctx)
+	var preRaw []byte
+	preOversized := false
+	if linfo.Mode().IsRegular() {
+		if linfo.Size() <= filediff.DefaultMaxSnapshotBytes {
+			if raw, rErr := os.ReadFile(targetPath); rErr == nil {
+				preRaw = raw
+			} else {
+				preOversized = true
+			}
+		} else {
+			preOversized = true
+		}
 	}
+	rh.MarkStarted(nil)
+	if tracker != nil && linfo.Mode().IsRegular() {
+		gitState := filediff.DetectGitStateWithGuard(ctx, targetPath, w.guard)
+		baselineRaw := preRaw
+		if preOversized {
+			baselineRaw = make([]byte, filediff.DefaultMaxSnapshotBytes+1)
+		}
+		tracker.CaptureBaselineOnce(targetPath, displayPath, baselineRaw, linfo.Mode().Perm(), true, gitState)
+	}
+	if err := os.Remove(targetPath); err != nil {
+		rmErr := fmt.Errorf("remove %q failed", displayPath)
+		rh.MarkFailed("io_error", rmErr.Error(), nil)
+		return nil, rmErr
+	}
+	var diffStat *receipts.DiffStat
+	if tracker != nil && linfo.Mode().IsRegular() {
+		fd := tracker.RecordMutation(targetPath, displayPath, "deleted", preRaw, nil, "missing")
+		diffStat = &receipts.DiffStat{
+			ChangeType: fd.ChangeType,
+			Additions:  fd.Additions,
+			Deletions:  fd.Deletions,
+			Binary:     fd.Binary,
+			Version:    fd.NewVersion,
+			DiffID:     fd.ID,
+		}
+	} else {
+		diffStat = &receipts.DiffStat{ChangeType: "deleted"}
+	}
+	rh.MarkCompleted(diffStat, nil)
 	return map[string]any{
 		"path":    displayPath,
 		"removed": true,

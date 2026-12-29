@@ -17,6 +17,8 @@ import (
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -161,7 +163,11 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		})
 	}
 
-	var compactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	var compactor agent.Compactor = &agent.DevCompactor{
+		Thinking: agent.NewThinkingPruner(agent.ThinkingPrunerConfig{}),
+		State:    win.TaskStateProvider(),
+		Redact:   opts.ModeOptions.Redact,
+	}
 	if opts.ModelConfig.EnvContextWindowSet && opts.ModelConfig.EnvContextWindow == 0 && opts.ModelConfig.CLIContextWindow == 0 {
 		// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
 		compactor = nil
@@ -753,6 +759,49 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 			capParts = append([]string{zeroCapPromptNotice(customModules)}, capParts...)
 		}
 		sections = append(sections, strings.Join(capParts, "\n"))
+	}
+
+	// Read-only project root, cascading AGENTS.md, and static tooling discovery (#409).
+	if caps.HasFS() && strings.TrimSpace(eff.WorkDir) != "" {
+		workDirs := slices.Clone(eff.WorkDirs)
+		if len(workDirs) == 0 {
+			workDirs = []string{eff.WorkDir}
+		}
+		guard, _ := pathguard.NewPathGuard(workDirs, eff.ConfineWorkDir, eff.guardrails)
+		pc := projectctx.Resolve(projectctx.ResolveOptions{
+			ActiveDir:      eff.WorkDir,
+			WorkDirs:       workDirs,
+			UserConfigDir:  eff.userConfigDir,
+			HomeDir:        eff.homeDir,
+			ConfineWorkDir: eff.ConfineWorkDir,
+			Guard:          guard,
+		})
+		hasDiscovery := pc != nil && (pc.IsGitRepo || len(pc.Instructions) > 0 || len(pc.Tooling.Languages) > 0 || len(pc.Tooling.BuildHints) > 0 || len(pc.Tooling.TestHints) > 0 || len(pc.Tooling.EntryPoints) > 0)
+		if hasDiscovery {
+			if sec := strings.TrimSpace(pc.PromptSection()); sec != "" {
+				// Avoid the phrase "read-only" when exec is also enabled so the
+				// system prompt never contradicts the fs:read+exec honest boundary.
+				if caps.Exec {
+					sec = strings.Replace(sec, "Project context (read-only discovery; no scripts executed):", "Project context (static discovery; no scripts executed):", 1)
+				}
+				sections = append(sections, sec)
+			}
+		}
+	}
+
+	// Default coding Agent guidance (#57) tailored strictly to mounted capabilities.
+	if caps.HasFSWrite() || caps.Exec {
+		var workflow []string
+		workflow = append(workflow, "Coding workflow:")
+		workflow = append(workflow, "- Inspect the project structure, conventions, and any pre-existing user changes before modifying files.")
+		if caps.HasFSWrite() {
+			workflow = append(workflow, "- Read files with `fs.read` before editing; prefer `fs.edit` / `fs.write` (version-checked, formatting-preserving) and review changes with `fs.diff()`.")
+		}
+		if caps.Exec {
+			workflow = append(workflow, "- Run relevant build, lint, or test checks after edits; if checks fail, diagnose and iterate until verified or report the exact remaining failure.")
+		}
+		workflow = append(workflow, "- Report strictly from observed receipts, diffs, and command outputs; never fabricate or claim unverified edits or test results.")
+		sections = append(sections, strings.Join(workflow, "\n"))
 	}
 
 	if trimmed := strings.TrimSpace(extra); trimmed != "" {

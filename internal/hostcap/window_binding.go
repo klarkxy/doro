@@ -6,7 +6,10 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/klarkxy/doro/internal/bgproc"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -70,7 +73,7 @@ func BindWindowWithOptions(opts BindWindowOptions) func(context.Context) context
 	}
 	return func(ctx context.Context) context.Context {
 		// Embedders may already supply a dedicated state for this call.
-		if WindowStateFromContext(ctx) != nil {
+		if explicitWindowStateFromContext(ctx) != nil {
 			return ctx
 		}
 		ctx = pathguard.WithLiveCWDProvider(ctx, b)
@@ -78,17 +81,19 @@ func BindWindowWithOptions(opts BindWindowOptions) func(context.Context) context
 	}
 }
 
-// A host operation such as session.save can capture the directory before
-// any preset method runs. Establish a caller-managed window at VM startup
-// instead of using the previous generation's possibly stale directory.
+// A host operation such as session.save, user.ask({secret:true}), or
+// HostBridge VM binding needs the resolved WindowState at VM startup
+// before any hostcap method runs.
 func (w *workspace) bindRegistry(reg *mode.StaticRegistry) {
-	if !w.externalState {
-		reg.SetHostContextInitializer(nil)
-		return
-	}
 	reg.SetHostContextInitializer(func(ctx context.Context) {
 		w.activeState(ctx)
 	})
+}
+
+func (b *windowBinding) resolvedState() *WindowState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.state
 }
 
 // CurrentCWD implements pathguard.CWDProvider.
@@ -105,7 +110,7 @@ func (b *windowBinding) currentCWD() string {
 	return b.cwd
 }
 
-func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
+func (b *windowBinding) resolve(base *WindowState, external bool, onSpawn func(*WindowState)) *WindowState {
 	b.mu.Lock()
 	if b.state != nil {
 		state := b.state
@@ -116,11 +121,13 @@ func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 	// A caller-owned state is authoritative across generations. Reapplying
 	// an old logical snapshot would overwrite later host-side mutations.
 	var validateExt func(string) (string, bool)
+	var spawned *WindowState
 	if external {
 		b.state = base
 		validateExt = b.validateExternalCWD
 	} else {
-		b.state = b.fromTemplate(base)
+		spawned = b.fromTemplate(base)
+		b.state = spawned
 	}
 	state := b.state
 	initial := state.CWD()
@@ -133,6 +140,9 @@ func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 			}
 			initial = resolved
 		}
+	}
+	if spawned != nil && onSpawn != nil {
+		onSpawn(spawned)
 	}
 	if b.changed != nil && initial != "" {
 		change := WindowChange{InitialCWD: initial, CaseInsensitive: state.caseFold}
@@ -149,10 +159,46 @@ func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 
 func (b *windowBinding) fromTemplate(base *WindowState) *WindowState {
 	base.mu.RLock()
+	clonedScrubber := base.secrets.Clone()
+	clonedVault := secrets.NewVault(clonedScrubber)
+	modelKeys := slices.Clone(base.modelKeyValues)
+	if len(modelKeys) > 0 {
+		clonedVault.RegisterModelKey(modelKeys...)
+	}
+	// Re-seed ONLY the initial template's hidden env vars from base.vault into
+	// this window's isolated vault. Runtime Vault.Put handles in other windows
+	// are never visible across concurrent windows sharing a registry.
+	var hiddenNames []string
+	if base.vault != nil && len(base.hiddenEnvNames) > 0 {
+		seedEnv := make([]string, 0, len(base.hiddenEnvNames))
+		for _, name := range base.hiddenEnvNames {
+			if val, ok, err := base.vault.ResolveForSubprocess(name); err == nil && ok {
+				seedEnv = append(seedEnv, name+"="+val)
+			}
+		}
+		if len(seedEnv) > 0 {
+			_, hiddenNames = clonedVault.SeedFromEnv(seedEnv, base.extraSecretNames)
+		}
+	}
 	s := &WindowState{
-		guard: base.guard, secrets: base.secrets, caseFold: base.caseFold,
-		cwd: base.cwd, env: maps.Clone(base.env),
-		argv: base.argv, stdin: base.stdin,
+		guard:            base.guard,
+		secrets:          clonedScrubber,
+		vault:            clonedVault,
+		sharedVault:      false,
+		tracker:          filediff.NewTracker(base.guard, clonedScrubber),
+		bgproc:           bgproc.NewManager(base.vmGen, base.maxBGProcs, clonedScrubber),
+		bgSecrets:        newBGSecretStore(),
+		approval:         base.approval,
+		extraSecretNames: slices.Clone(base.extraSecretNames),
+		hiddenEnvNames:   hiddenNames,
+		modelKeyValues:   modelKeys,
+		vmGen:            base.vmGen,
+		maxBGProcs:       base.maxBGProcs,
+		caseFold:         base.caseFold,
+		cwd:              base.cwd,
+		env:              maps.Clone(base.env),
+		argv:             base.argv,
+		stdin:            base.stdin,
 	}
 	base.mu.RUnlock()
 	// Capture must not perform filesystem I/O on the event loop. As with
@@ -189,8 +235,18 @@ func (w *workspace) captureChildContext(ctx context.Context) context.Context {
 	s := w.activeState(ctx)
 	s.mu.RLock()
 	child := &WindowState{
-		guard: s.guard, secrets: s.secrets, caseFold: s.caseFold,
-		cwd: s.cwd, env: maps.Clone(s.env),
+		guard:            s.guard,
+		secrets:          s.secrets,
+		vault:            s.vault,
+		sharedVault:      true,
+		tracker:          s.tracker,
+		bgproc:           s.bgproc,
+		bgSecrets:        s.bgSecrets,
+		approval:         s.approval,
+		extraSecretNames: s.extraSecretNames,
+		caseFold:         s.caseFold,
+		cwd:              s.cwd,
+		env:              maps.Clone(s.env),
 	}
 	s.mu.RUnlock()
 	return WithWindowState(ctx, child)

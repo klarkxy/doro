@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -57,20 +59,39 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	}
 
 	activeCWD := w.readCWD(w.withActiveCWD(ctx))
+	displayBase := "."
 	if strings.TrimSpace(baseDirRaw) != "" {
-		resolvedBase, displayBase, hops, err := w.guard.ResolvePathFrom(activeCWD, baseDirRaw, true)
+		resolvedBase, disp, hops, err := w.guard.ResolvePathFrom(activeCWD, baseDirRaw, true)
 		if err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, baseDirRaw); rh != nil {
+				rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+			}
 			return nil, err
 		}
-		if err := w.guard.CheckOperationWithHops(pathguard.PathOpList, baseDirRaw, resolvedBase, displayBase, hops); err != nil {
+		if err := w.guard.CheckOperationWithHops(pathguard.PathOpList, baseDirRaw, resolvedBase, disp, hops); err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, disp); rh != nil {
+				rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+			}
 			return nil, err
 		}
 		info, err := os.Stat(resolvedBase)
 		if err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("glob cwd %q is not an existing directory", displayBase)
+			return nil, fmt.Errorf("glob cwd %q is not an existing directory", disp)
 		}
 		activeCWD = resolvedBase
+		displayBase = disp
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, displayBase)
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: w.isOutOfWorkspace(activeCWD),
+		Target:         displayBase,
+		Detail:         "fs.glob",
+	}, rh); err != nil {
+		return nil, err
+	}
+	rh.MarkStarted(nil)
 
 	patterns, clipped := expandBraces(strings.TrimSpace(rawPattern))
 	page := globPage{entryPage: entries}
@@ -79,9 +100,11 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	}
 	for _, pat := range patterns {
 		if err := ctx.Err(); err != nil {
+			rh.MarkFailed("canceled", err.Error(), nil)
 			return nil, err
 		}
 		if err := w.globSinglePattern(ctx, activeCWD, pat, includeHidden, &page); err != nil {
+			rh.MarkFailed(receiptErrorCategory(err, "io_error"), err.Error(), nil)
 			return nil, err
 		}
 		if page.stopped() {
@@ -96,8 +119,10 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	// resumed without sorting or retaining the entire tree.
 	slices.SortFunc(page.items, func(a, b any) int { return strings.Compare(a.(string), b.(string)) })
 	if err := ctx.Err(); err != nil {
+		rh.MarkFailed("canceled", err.Error(), nil)
 		return nil, err
 	}
+	rh.MarkCompleted(nil, nil)
 	result := page.result("fs.glob")
 	if clipped && page.exhausted != "maxPatterns" && result.SourceWarning != nil {
 		result.SourceWarning.Hint += " Also split the clipped brace alternatives and deduplicate the results."

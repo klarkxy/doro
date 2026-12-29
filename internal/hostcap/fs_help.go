@@ -29,10 +29,10 @@ Example: const page = await require("fs").list(".", {recursive: true, maxEntries
 ` + entryLimitHelp() + "\n" + resultBudgetHelp + `
 Example: const page = await require("fs").glob("**/*.go"); ({files: page.slice(0, 5), complete: page.complete ?? null, nextOffset: page.nextOffset ?? null, reason: page.truncatedReason ?? null})`
 	case "fs.read":
-		return fmt.Sprintf(`Read text from a permitted file. Use .content for the string, .bytes for returned bytes after redaction. startLine and endLine are inclusive, 1-based (default first through last). numbered defaults to false.
+		return fmt.Sprintf(`Read text from a permitted file. Use .content for the string, .bytes for returned bytes after redaction, and .version for the optimistic concurrency token to pass as expectedVersion to fs.write/fs.edit. startLine and endLine are inclusive, 1-based (default first through last). numbered defaults to false.
 maxBytes is positive (default %d, clamped to %d). Ranges and numbered reads scan at most %d input bytes from the beginning. If .truncated, completeness is not guaranteed. Raise maxBytes or retry smaller line ranges for a byte limit. The scan ceiling still applies from the start even when startLine is later. Never use .bytes as a source offset.
 %s
-Example: const file = await require("fs").read("README.md", {endLine: 10}); ({text: file.content, partial: file.truncated})`, defaultReadMaxBytes, hardReadMaxBytes, maxLineScanFileBytes, resultBudgetHelp+sourceWarningHelp)
+Example: const file = await require("fs").read("README.md", {endLine: 10}); ({text: file.content, version: file.version, partial: file.truncated})`, defaultReadMaxBytes, hardReadMaxBytes, maxLineScanFileBytes, resultBudgetHelp+sourceWarningHelp)
 	case "fs.grep":
 		return fmt.Sprintf(`Search lines under path (default ".", file or directory). Nonempty literal by default. regex (Go syntax), caseInsensitive and noIgnore default to false. glob optionally filters relative paths (up to %d expansions). noIgnore bypasses .gitignore and node_modules filtering. .git and path guards still apply during traversal.
 mode defaults to "content" with {path, line, text} matches. context defaults to 0 (max %d). Positive context merges hunks into {path, startLine, endLine, matchLines, lines: [{line, text, match}]}. "files" returns paths and "count" returns {path, count} per matching file.
@@ -46,14 +46,17 @@ Example: const hits = await require("fs").grep("TODO", {glob: "**/*.go"}); ({sam
 	case "fs.stat":
 		return `Inspect a permitted path without reading its contents. size is in bytes. Missing paths return {exists: false, isDir: false, size: 0}.
 Example: await require("fs").stat("README.md")`
+	case "fs.diff":
+		return `Inspect bounded, secret-redacted unified diffs for files modified in the current task. Pass no arguments for an array of all current-task changes, or a path for a single file's diff (null if unchanged). Each entry includes pre_task_git, additions, deletions, unified, can_undo, and external_drift.
+Example: await require("fs").diff()`
 	case "fs.write":
-		return `Create parent directories and create or overwrite a permitted file with string content. bytes counts the bytes written.
-Example: await require("fs").write("notes.txt", "draft")`
+		return `Atomically create or overwrite a permitted file with string content (preserves existing permissions, UTF-8 BOM, and CRLF line endings; never truncates the original on cancel or error). Optional opts: { expectedVersion?, dryRun? }. Returns { path, bytes, version, changeType, additions, deletions, diff, diffTruncated, dryRun? }.
+Example: await require("fs").write("notes.txt", "draft", { dryRun: true })`
 	case "fs.edit":
-		return fmt.Sprintf(`Modify a permitted file up to %d bytes. The nonempty literal target must occur exactly once unless replaceAll is true (default false). No match rejects.
+		return fmt.Sprintf(`Atomically modify a permitted text file up to %d bytes (rejects binary files; normalizes CRLF/LF transparently while preserving file line endings and UTF-8 BOM). Supports single hunk fs.edit(path, target, replacement, { replaceAll?, expectedVersion?, dryRun? }?) or multi-hunk fs.edit(path, { edits: [{ target, replacement, replaceAll? }], expectedVersion?, dryRun? }). All hunks validate in memory before writing. Returns { path, replacements, version, additions, deletions, diff, diffTruncated, dryRun? }.
 Example: await require("fs").edit("notes.txt", "draft", "final")`, maxEditFileBytes)
 	case "fs.remove":
-		return `Delete a permitted file or directory recursively. A link is unlinked without deleting its target. Missing paths return removed: false.
+		return `Delete a permitted file or directory recursively. A link is unlinked without deleting its target. Regular files capture a pre-delete baseline for fs.diff(). Missing paths return removed: false.
 Example: await require("fs").remove("notes.txt")`
 	}
 	return ""

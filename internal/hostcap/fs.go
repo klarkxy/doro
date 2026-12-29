@@ -80,7 +80,7 @@ type workspace struct {
 	onExecOutput    func(stream, chunk string)
 
 	spawnedMu sync.Mutex
-	spawned   []*WindowState
+	spawned   map[*WindowState]struct{}
 
 	execMu     sync.Mutex
 	activeExec int
@@ -202,18 +202,37 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	}, nil
 }
 
-func (w *workspace) trackSpawnedState(st *WindowState) {
+func (w *workspace) trackSpawnedState(st *WindowState) func() error {
 	if st == nil {
-		return
+		return nil
 	}
 	w.spawnedMu.Lock()
-	w.spawned = append(w.spawned, st)
+	if w.spawned == nil {
+		w.spawned = make(map[*WindowState]struct{})
+	}
+	w.spawned[st] = struct{}{}
 	w.spawnedMu.Unlock()
+
+	var once sync.Once
+	var closeErr error
+	return func() error {
+		once.Do(func() {
+			w.spawnedMu.Lock()
+			delete(w.spawned, st)
+			w.spawnedMu.Unlock()
+			closeErr = st.CloseResources()
+		})
+		return closeErr
+	}
 }
 
 func (w *workspace) closeOwnedResources() error {
 	w.spawnedMu.Lock()
-	spawned := w.spawned
+	spawned := make([]*WindowState, 0, len(w.spawned))
+	for st := range w.spawned {
+		spawned = append(spawned, st)
+	}
+	clear(w.spawned)
 	w.spawned = nil
 	w.spawnedMu.Unlock()
 

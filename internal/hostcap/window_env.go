@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -143,6 +144,7 @@ type WindowState struct {
 	hiddenEnvNames   []string
 	modelKeyValues   []string
 	vmGen            int
+	nextSpawnGen     atomic.Int64
 	maxBGProcs       int
 	argv             []string
 	stdin            func() (string, error)
@@ -197,7 +199,7 @@ func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber
 		vmGen = 1
 	}
 
-	return &WindowState{
+	ws := &WindowState{
 		guard:            guard,
 		cwd:              cwd,
 		env:              envMap,
@@ -216,6 +218,8 @@ func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber
 		argv:             slices.Clone(opts.Argv),
 		stdin:            cachedStdin(opts.Stdin, scrubber),
 	}
+	ws.nextSpawnGen.Store(int64(vmGen))
+	return ws
 }
 
 // Vault returns the per-window in-memory developer secret vault.

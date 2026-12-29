@@ -2,12 +2,15 @@ package bgproc
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -15,10 +18,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/doro/internal/secrets"
 )
+
+var managerInstanceCounter atomic.Uint64
+
+func newManagerInstanceID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", managerInstanceCounter.Add(1))
+}
 
 const (
 	// DefaultMaxProcs is the default concurrent running process limit per window.
@@ -193,6 +207,7 @@ func (p *managedProc) snapshot() Info {
 // subsequent launches or handle reuse.
 type Manager struct {
 	ownerGen    int
+	instanceID  string
 	maxProcs    int
 	maxRetained int
 	scrubber    *secrets.SecretScrubber
@@ -204,13 +219,16 @@ type Manager struct {
 	order   []string
 }
 
-// NewManager creates a generation-bound background process Manager.
+// NewManager creates a generation-bound background process Manager with a
+// globally unique instance identity so handle IDs never collide across windows
+// or retired VM generations.
 func NewManager(ownerGen int, maxProcs int, scrubber *secrets.SecretScrubber) *Manager {
 	if maxProcs <= 0 {
 		maxProcs = DefaultMaxProcs
 	}
 	return &Manager{
 		ownerGen:    ownerGen,
+		instanceID:  newManagerInstanceID(),
 		maxProcs:    maxProcs,
 		maxRetained: max(maxProcs*4, 16),
 		scrubber:    scrubber,
@@ -251,7 +269,7 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 	}
 	m.nextSeq++
 	seq := m.nextSeq
-	id := fmt.Sprintf("bg_%d_%d", m.ownerGen, seq)
+	id := fmt.Sprintf("bg_%d_%s_%d", m.ownerGen, m.instanceID, seq)
 
 	proc := &managedProc{
 		id:         id,
@@ -281,32 +299,61 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 		cmd.Stdin = strings.NewReader(specCopy.Stdin)
 	}
 
-	stdoutPipe, err := cmd.StdoutPipe()
+	// Manage OS pipe pairs directly instead of cmd.StdoutPipe/cmd.StderrPipe so
+	// cmd.Wait() can observe leader exit independently even if a grandchild
+	// inherits the write ends, and so pipe teardown always has a bounded exit path.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		m.markLaunchFailed(proc)
 		return proc.snapshot(), fmt.Errorf("bgproc: stdout pipe: %w", err)
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		_ = stdoutPipe.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		m.markLaunchFailed(proc)
 		return proc.snapshot(), fmt.Errorf("bgproc: stderr pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
-	tree := prepareProcessTree(cmd)
+	tree, err := prepareProcessTree(cmd)
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		m.markLaunchFailed(proc)
+		return proc.snapshot(), fmt.Errorf("bgproc: prepare %s: %w", displayCmd, err)
+	}
 
 	if err := cmd.Start(); err != nil {
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		tree.close()
 		m.markLaunchFailed(proc)
 		return proc.snapshot(), fmt.Errorf("bgproc: start %s: %w", displayCmd, err)
 	}
+	// Close parent copies of write ends immediately so EOF propagates as soon
+	// as the child process tree closes its inherited descriptors.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	// Call tree.afterStart() BEFORE publishing proc.tree so concurrent Stop/CloseAll
-	// never observes an unassigned Windows Job Object, and check stopRequested / closed
-	// immediately after publishing so a Stop racing with Start cannot deadlock.
-	_ = tree.afterStart()
+	// never observes an unassigned Windows Job Object. Propagate any process-tree
+	// binding error cleanly and terminate the process instead of running unmanaged.
+	if err := tree.afterStart(); err != nil {
+		_ = cmd.Process.Kill()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		_ = cmd.Wait()
+		tree.markReaped()
+		tree.close()
+		m.markLaunchFailed(proc)
+		return proc.snapshot(), fmt.Errorf("bgproc: bind process tree %s: %w", displayCmd, err)
+	}
 
 	proc.mu.Lock()
 	proc.pid = cmd.Process.Pid
@@ -324,25 +371,43 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 		_ = tree.stopTree(context.Background(), 0, proc.doneCh)
 	}
 
-	// Drain stdout and stderr concurrently; finish both readers BEFORE closing doneCh.
+	// Drain stdout and stderr concurrently.
 	var pipeWG sync.WaitGroup
 	pipeWG.Add(2)
 	go func() {
 		defer pipeWG.Done()
-		drainPipe("stdout", stdoutPipe, proc.logs, m.scrubber)
+		drainPipe("stdout", stdoutR, proc.logs, m.scrubber)
 	}()
 	go func() {
 		defer pipeWG.Done()
-		drainPipe("stderr", stderrPipe, proc.logs, m.scrubber)
+		drainPipe("stderr", stderrR, proc.logs, m.scrubber)
+	}()
+	pipeDone := make(chan struct{})
+	go func() {
+		pipeWG.Wait()
+		close(pipeDone)
 	}()
 
 	go func() {
-		// Wait for pipe readers first (required by os/exec.Cmd.StdoutPipe contract
-		// before calling cmd.Wait, and guarantees all buffered logs land before doneCh).
-		pipeWG.Wait()
+		// Observe leader exit independently of pipe EOF so a grandchild holding
+		// stdout/stderr cannot keep an exited leader stuck in StateRunning forever.
 		waitErr := cmd.Wait()
+		// Clean up any surviving descendants in the process tree (both pipe-holding
+		// and stdio-redirected children) BEFORE marking the tree reaped/closed.
+		tree.killAfterLeaderExit()
 		tree.markReaped()
 		tree.close()
+
+		// Drain buffered pipe output with a bounded deadline; if any rogue
+		// process still holds a pipe descriptor, force-close read ends so
+		// drainPipe goroutines exit cleanly without deadlocking CloseAll.
+		select {
+		case <-pipeDone:
+		case <-time.After(2 * time.Second):
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			<-pipeDone
+		}
 
 		code := 0
 		if waitErr != nil {
@@ -429,23 +494,61 @@ func (m *Manager) Status(id string) (Info, error) {
 	return p.snapshot(), nil
 }
 
+// Spec returns a secret-free copy of the StartSpec used to launch process id
+// (Env and Stdin are omitted) so callers such as exec.restart approval cards
+// can display the resolved command, arguments, and working directory.
+func (m *Manager) Spec(id string) (StartSpec, error) {
+	p, err := m.getProc(id)
+	if err != nil {
+		return StartSpec{}, err
+	}
+	p.mu.Lock()
+	spec := StartSpec{
+		Command:        p.spec.Command,
+		DisplayCommand: p.spec.DisplayCommand,
+		Args:           slices.Clone(p.spec.Args),
+		CWD:            p.spec.CWD,
+		MaxLogBytes:    p.spec.MaxLogBytes,
+	}
+	p.mu.Unlock()
+	return spec, nil
+}
+
 // Logs reads bounded, redacted log chunks from process id.
 func (m *Manager) Logs(id string, opts LogsOptions) (LogsResult, error) {
+	return m.LogsWithScrubber(id, opts, m.scrubber)
+}
+
+// LogsWithScrubber reads bounded log chunks from process id after cross-chunk
+// re-redacting retained stream logs against scrubber (falling back to m.scrubber).
+func (m *Manager) LogsWithScrubber(id string, opts LogsOptions, scrubber *secrets.SecretScrubber) (LogsResult, error) {
 	p, err := m.getProc(id)
 	if err != nil {
 		return LogsResult{}, err
 	}
+	if scrubber == nil {
+		scrubber = m.scrubber
+	}
 	info := p.snapshot()
-	return p.logs.read(p.id, info.Status, opts), nil
+	return p.logs.read(p.id, info.Status, opts, scrubber), nil
 }
 
 // WaitReady waits until the target process satisfies a log pattern/regex,
 // loopback TCP port, or loopback HTTP URL probe, or exits early, or times out.
 // IMPORTANT: Timeout NEVER stops the process.
 func (m *Manager) WaitReady(ctx context.Context, id string, opts WaitReadyOptions) (WaitReadyResult, error) {
+	return m.WaitReadyWithScrubber(ctx, id, opts, m.scrubber)
+}
+
+// WaitReadyWithScrubber behaves like WaitReady while cross-chunk re-redacting
+// retained logs against scrubber before evaluating pattern/regex matches.
+func (m *Manager) WaitReadyWithScrubber(ctx context.Context, id string, opts WaitReadyOptions, scrubber *secrets.SecretScrubber) (WaitReadyResult, error) {
 	p, err := m.getProc(id)
 	if err != nil {
 		return WaitReadyResult{}, err
+	}
+	if scrubber == nil {
+		scrubber = m.scrubber
 	}
 	if opts.Pattern != "" && opts.Regex != "" {
 		return WaitReadyResult{}, fmt.Errorf("%w: pattern and regex are mutually exclusive", ErrInvalidWaitOptions)
@@ -534,7 +637,7 @@ func (m *Manager) WaitReady(ctx context.Context, id string, opts WaitReadyOption
 	}
 
 	checkReady := func() (bool, string, int64) {
-		chunks, latestSeq := p.logs.snapshotAfter(opts.Stream, opts.After)
+		chunks, latestSeq := p.logs.snapshotAfter(opts.Stream, opts.After, scrubber)
 		var matchedParts []string
 		if hasLog {
 			matched, ok := matchLogChunks(chunks, opts.Pattern, re)

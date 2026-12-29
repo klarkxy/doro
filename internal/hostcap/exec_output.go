@@ -103,12 +103,13 @@ func (l *liveSecretScrubber) sourceVersionSum() uint64 {
 
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, scrubber *secrets.SecretScrubber, interrupted bool) (string, bool) {
 	decoded, captureTruncated := buf.decoded(interrupted)
-	var stream secrets.Stream
-	redactedStr := stream.Finish(decoded, scrubber, false, captureTruncated || interrupted)
-	if len(redactedStr) > maxOutput {
-		return secrets.TruncateUTF8Bytes(redactedStr, maxOutput), true
-	}
-	return redactedStr, captureTruncated
+	var out strings.Builder
+	sr := secrets.NewStreamRedactor(&out, scrubber, secrets.StreamRedactorOptions{
+		MaxBytes: maxOutput,
+	})
+	_, _ = sr.WriteString(decoded)
+	_ = sr.Flush(captureTruncated || interrupted)
+	return out.String(), captureTruncated || sr.Truncated()
 }
 
 type redactingStreamWriter struct {
@@ -118,7 +119,10 @@ type redactingStreamWriter struct {
 	emit     func(stream, chunk string)
 	rawBuf   []byte
 	pending  []byte
-	redactor secrets.Stream
+	sr       *secrets.StreamRedactor
+	srVer    uint64
+	srSingle bool
+	carryBuf *strings.Builder
 	maxBytes int
 	emitted  int
 	capped   bool
@@ -129,11 +133,98 @@ func newRedactingStreamWriter(stream string, maxBytes int, scrubber *secrets.Sec
 }
 
 func newLiveRedactingStreamWriter(stream string, maxBytes int, scrubber *liveSecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
-	return &redactingStreamWriter{
+	w := &redactingStreamWriter{
 		stream:   stream,
 		secrets:  scrubber,
 		emit:     emit,
 		maxBytes: maxBytes,
+	}
+	w.initRedactorLocked()
+	return w
+}
+
+func (w *redactingStreamWriter) initRedactorLocked() {
+	if w.emit == nil {
+		return
+	}
+	var sc *secrets.SecretScrubber
+	var ver uint64
+	if w.secrets != nil {
+		if len(w.secrets.sources) == 1 {
+			// Single live scrubber: StreamRedactor reads its snapshot on every
+			// Write/Flush directly without ever needing reconstruction.
+			sc = w.secrets.sources[0]
+			ver = sc.Version()
+			w.srSingle = true
+		} else {
+			sc, ver = w.secrets.currentWithVersion()
+			w.srSingle = false
+		}
+	}
+	rem := 0
+	if w.maxBytes > 0 {
+		rem = w.maxBytes - w.emitted
+		if rem <= 0 {
+			w.capped = true
+			w.sr = nil
+			return
+		}
+	}
+	w.srVer = ver
+	w.sr = secrets.NewStreamRedactor(nil, sc, secrets.StreamRedactorOptions{
+		MaxBytes: rem,
+		OnEmit: func(chunk string) {
+			w.emitBoundedLocked(chunk)
+		},
+	})
+}
+
+func (w *redactingStreamWriter) ensureCurrentRedactorLocked() {
+	if w.capped || w.emit == nil {
+		return
+	}
+	if w.sr == nil {
+		w.initRedactorLocked()
+		return
+	}
+	if w.srSingle || w.secrets == nil {
+		return
+	}
+	curVer := w.secrets.sourceVersionSum()
+	if curVer == w.srVer {
+		return
+	}
+	// Multi-source live scrubber gained a new secret mid-stream: flush the
+	// old StreamRedactor's buffered tail into an intermediate buffer and feed
+	// it through a new StreamRedactor backed by the updated merged scrubber so
+	// no pending bytes escape the newly registered secret.
+	var carry strings.Builder
+	oldSR := w.sr
+	sc, newVer := w.secrets.currentWithVersion()
+	rem := 0
+	if w.maxBytes > 0 {
+		rem = w.maxBytes - w.emitted
+		if rem <= 0 {
+			w.capped = true
+			w.sr = nil
+			return
+		}
+	}
+	// Temporarily capture oldSR's flushed pending bytes without charging w.emitted
+	// or invoking the external emitter before re-redacting against the updated scrubber.
+	w.carryBuf = &carry
+	_ = oldSR.Flush(false)
+	w.carryBuf = nil
+
+	w.srVer = newVer
+	w.sr = secrets.NewStreamRedactor(nil, sc, secrets.StreamRedactorOptions{
+		MaxBytes: rem,
+		OnEmit: func(chunk string) {
+			w.emitBoundedLocked(chunk)
+		},
+	})
+	if carry.Len() > 0 {
+		_, _ = w.sr.WriteString(carry.String())
 	}
 }
 
@@ -192,7 +283,14 @@ func (w *redactingStreamWriter) Write(p []byte) (int, error) {
 }
 
 func (w *redactingStreamWriter) emitBoundedLocked(chunk string) {
-	if chunk == "" || w.capped {
+	if chunk == "" {
+		return
+	}
+	if w.carryBuf != nil {
+		w.carryBuf.WriteString(chunk)
+		return
+	}
+	if w.capped {
 		return
 	}
 	if w.maxBytes > 0 {
@@ -213,23 +311,41 @@ func (w *redactingStreamWriter) emitBoundedLocked(chunk string) {
 }
 
 func (w *redactingStreamWriter) pushDecodedLocked(decoded []byte) {
-	if len(decoded) == 0 {
+	if len(decoded) == 0 || w.capped || w.emit == nil {
+		return
+	}
+	w.ensureCurrentRedactorLocked()
+	if w.sr == nil || w.capped {
 		return
 	}
 	sc := w.secrets.current()
-	if sc.MaxSecretLen() == 0 {
-		w.emitBoundedLocked(string(decoded))
+	hold := sc.MaxSecretLen()
+	if hold == 0 {
+		if len(w.pending) > 0 {
+			_, _ = w.sr.Write(w.pending)
+			w.pending = w.pending[:0]
+		}
+		_, _ = w.sr.Write(decoded)
+		if w.sr.Truncated() && w.maxBytes > 0 && w.emitted >= w.maxBytes {
+			w.capped = true
+		}
 		return
 	}
-
-	// Retain the raw suffix until the longest possible match is known.
-	// Redacting a shorter prefix immediately would prevent a longer
-	// registered value spanning a write boundary from matching.
+	// Retain up to one extra maxSecretLen of raw decoded bytes ahead of
+	// StreamRedactor so dynamically registered secrets arriving mid-stream
+	// still recheck the pending raw tail (matching legacy Stream's reserve).
 	w.pending = append(w.pending, decoded...)
-	var out strings.Builder
-	used := w.redactor.WriteWindow(&out, w.pending, sc, false)
-	w.pending = w.pending[:copy(w.pending, w.pending[used:])]
-	w.emitBoundedLocked(out.String())
+	if len(w.pending) > hold {
+		cut := len(secrets.TruncateUTF8Bytes(w.pending, len(w.pending)-hold))
+		if cut > 0 {
+			_, _ = w.sr.Write(w.pending[:cut])
+			rem := copy(w.pending, w.pending[cut:])
+			w.pending = w.pending[:rem]
+		}
+	}
+	if w.sr.Truncated() && w.maxBytes > 0 && w.emitted >= w.maxBytes {
+		w.capped = true
+	}
 }
 
 func (w *redactingStreamWriter) Flush(truncated bool) {
@@ -240,12 +356,23 @@ func (w *redactingStreamWriter) Flush(truncated bool) {
 	defer w.mu.Unlock()
 
 	if !w.capped {
-		tail := string(w.pending) + decodeCapturedString(string(w.rawBuf), truncated)
-		tail = w.redactor.Finish(tail, w.secrets.current(), false, truncated)
-		w.emitBoundedLocked(tail)
+		w.ensureCurrentRedactorLocked()
+		if w.sr != nil {
+			if len(w.pending) > 0 {
+				_, _ = w.sr.Write(w.pending)
+			}
+			if len(w.rawBuf) > 0 {
+				tail := decodeCapturedString(string(w.rawBuf), truncated)
+				if tail != "" {
+					_, _ = w.sr.WriteString(tail)
+				}
+			}
+			_ = w.sr.Flush(truncated)
+		}
 	}
 	w.rawBuf = nil
 	w.pending = nil
+	w.sr = nil
 }
 
 // A capture limit can cut off a valid UTF-8 stream in the middle of a

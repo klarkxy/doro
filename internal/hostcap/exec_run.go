@@ -195,6 +195,12 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
+	execTarget := cmdName
+	if resolvedCmd != "" {
+		execTarget = resolvedCmd
+	}
+
 	cmdBase := commandBasename(cmdName)
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindExecRun, true, cmdBase)
 	if err := w.checkApproval(ctx, approval.Action{
@@ -202,18 +208,17 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		Mutating:       true,
 		OutOfWorkspace: w.isOutOfWorkspace(cwdAbs),
 		Target:         cmdBase,
-		Detail:         formatExecApprovalDetail(cmdName, cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
+		Detail:         formatExecApprovalDetail(w.safeDisplayExecTarget(ctx, execTarget), cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
 		SecretEnvNames: secretEnvNames,
 		BoundaryNote:   execBoundaryNote,
 	}, rh); err != nil {
 		return nil, err
 	}
 
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
 	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
-		safeCmd := scrubber.Redact(cmdName)
-		msg := scrubber.Redact(notFoundErr.Error())
+		safeCmd := scrubber.RedactOverlapping(cmdName)
+		msg := scrubber.RedactOverlapping(notFoundErr.Error())
 		rh.MarkFailed("not_found", msg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
 		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
@@ -240,10 +245,6 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	// injecting any explicitly authorized single-command secretEnv dev secrets.
 	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
 
-	execTarget := cmdName
-	if resolvedCmd != "" {
-		execTarget = resolvedCmd
-	}
 	cmd := exec.CommandContext(runCtx, execTarget, cmdArgs...)
 	if resolvedCmd != "" && len(cmd.Args) > 0 {
 		cmd.Args[0] = cmdName

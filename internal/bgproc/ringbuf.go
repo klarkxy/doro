@@ -52,14 +52,18 @@ type LogsResult struct {
 }
 
 type streamRing struct {
-	chunks       []LogChunk
-	liveBytes    int
-	totalBytes   int64
-	droppedBytes int64
-	maxBytes     int
+	chunks        []LogChunk
+	liveBytes     int
+	totalBytes    int64
+	droppedBytes  int64
+	maxBytes      int
+	hasEviction   bool
+	minEvictedVer uint64
+	redactedVer   uint64
+	lastScrubber  *secrets.SecretScrubber
 }
 
-func (r *streamRing) append(chunk LogChunk) {
+func (r *streamRing) append(chunk LogChunk, ingestVer uint64) {
 	if chunk.Text == "" {
 		return
 	}
@@ -71,6 +75,10 @@ func (r *streamRing) append(chunk LogChunk) {
 	if rawLen > r.maxBytes {
 		tail := tailUTF8Bytes(chunk.Text, r.maxBytes)
 		r.droppedBytes += int64(rawLen - len(tail))
+		if !r.hasEviction || ingestVer < r.minEvictedVer {
+			r.minEvictedVer = ingestVer
+		}
+		r.hasEviction = true
 		chunk.Text = tail
 	}
 
@@ -84,6 +92,10 @@ func (r *streamRing) append(chunk LogChunk) {
 		evicted++
 	}
 	if evicted > 0 {
+		if !r.hasEviction || ingestVer < r.minEvictedVer {
+			r.minEvictedVer = ingestVer
+		}
+		r.hasEviction = true
 		// Copy remaining chunks into a fresh slice when the head offset grows
 		// large so evicted strings can be GC'd promptly.
 		remaining := len(r.chunks) - evicted
@@ -127,6 +139,10 @@ func newLogBuffer(maxPerStream int) *logBuffer {
 }
 
 func (b *logBuffer) appendChunk(stream, text string, ts time.Time) {
+	b.appendChunkWithVer(stream, text, ts, 0)
+}
+
+func (b *logBuffer) appendChunkWithVer(stream, text string, ts time.Time, ingestVer uint64) {
 	if text == "" {
 		return
 	}
@@ -139,10 +155,10 @@ func (b *logBuffer) appendChunk(stream, text string, ts time.Time) {
 		Timestamp: ts,
 	}
 	if stream == "stderr" {
-		b.stderr.append(chunk)
+		b.stderr.append(chunk, ingestVer)
 	} else {
 		chunk.Stream = "stdout"
-		b.stdout.append(chunk)
+		b.stdout.append(chunk, ingestVer)
 	}
 	close(b.notifyCh)
 	b.notifyCh = make(chan struct{})
@@ -176,7 +192,146 @@ func (b *logBuffer) stats() logStats {
 	}
 }
 
-func (b *logBuffer) read(id string, status State, opts LogsOptions) LogsResult {
+// reRedactLocked ensures all retained chunks in this single stream have been
+// cross-chunk redacted against scrubber (covering newly registered dynamic
+// secrets that span two or more existing chunks, as well as conservative head
+// boundary masking if earlier bytes were already evicted before the new secret
+// was registered).
+func (r *streamRing) reRedactLocked(scrubber *secrets.SecretScrubber) {
+	if scrubber == nil || scrubber.MaxSecretLen() == 0 || len(r.chunks) == 0 {
+		return
+	}
+	ver := scrubber.Version()
+	if r.lastScrubber == scrubber && r.redactedVer == ver {
+		return
+	}
+
+	var joined strings.Builder
+	joined.Grow(r.liveBytes)
+	offsets := make([]int, len(r.chunks)+1)
+	for i, ch := range r.chunks {
+		offsets[i] = joined.Len()
+		joined.WriteString(ch.Text)
+	}
+	offsets[len(r.chunks)] = joined.Len()
+	raw := joined.String()
+
+	working := raw
+	headMasked := false
+	// If bytes were evicted from the head of the ring buffer BEFORE a newer
+	// secret version was registered, conservatively mask the unverified head
+	// boundary (up to maxSecretLen-1 bytes) so a secret straddling the eviction
+	// boundary cannot leak its surviving suffix.
+	if r.hasEviction && (r.lastScrubber != scrubber || ver > r.minEvictedVer) {
+		guard := min(len(working), scrubber.MaxSecretLen()-1)
+		if guard > 0 {
+			for guard < len(working) && !utf8.RuneStart(working[guard]) {
+				guard++
+			}
+			if !strings.HasPrefix(working, secrets.SecretMask) {
+				working = secrets.SecretMask + working[guard:]
+				headMasked = true
+			}
+		}
+		r.minEvictedVer = ver
+	}
+
+	redacted := scrubber.RedactOverlapping(working)
+	if !headMasked && redacted == raw {
+		r.lastScrubber = scrubber
+		r.redactedVer = ver
+		return
+	}
+
+	r.replaceWithRedactedSpanLocked(raw, redacted, offsets, scrubber)
+	r.lastScrubber = scrubber
+	r.redactedVer = ver
+}
+
+func (r *streamRing) replaceWithRedactedSpanLocked(raw, redacted string, offsets []int, scrubber *secrets.SecretScrubber) {
+	if len(r.chunks) == 0 {
+		return
+	}
+	// Longest common prefix (UTF-8 aligned).
+	lcp := 0
+	maxPre := min(len(raw), len(redacted))
+	for lcp < maxPre && raw[lcp] == redacted[lcp] {
+		lcp++
+	}
+	for lcp > 0 && lcp < len(raw) && !utf8.RuneStart(raw[lcp]) {
+		lcp--
+	}
+
+	// Longest common suffix not overlapping lcp (UTF-8 aligned).
+	lcs := 0
+	maxSuf := min(len(raw)-lcp, len(redacted)-lcp)
+	for lcs < maxSuf && raw[len(raw)-1-lcs] == redacted[len(redacted)-1-lcs] {
+		lcs++
+	}
+	for lcs > 0 && !utf8.RuneStart(raw[len(raw)-lcs]) {
+		lcs--
+	}
+
+	diffStart := lcp
+	diffEnd := len(raw) - lcs
+
+	// Find first and last chunk overlapping [diffStart, diffEnd).
+	firstIdx := 0
+	for firstIdx < len(r.chunks) && offsets[firstIdx+1] <= diffStart {
+		firstIdx++
+	}
+	if firstIdx >= len(r.chunks) {
+		firstIdx = len(r.chunks) - 1
+	}
+	lastIdx := len(r.chunks) - 1
+	for lastIdx > firstIdx && offsets[lastIdx] >= diffEnd {
+		lastIdx--
+	}
+
+	spanRawStart := offsets[firstIdx]
+	spanRawEnd := offsets[lastIdx+1]
+	redactedMidEnd := len(redacted) - (len(raw) - spanRawEnd)
+	if redactedMidEnd < spanRawStart {
+		redactedMidEnd = spanRawStart
+	}
+	midText := redacted[spanRawStart:redactedMidEnd]
+
+	next := make([]LogChunk, 0, len(r.chunks)-(lastIdx-firstIdx))
+	next = append(next, r.chunks[:firstIdx]...)
+	if midText != "" {
+		merged := r.chunks[firstIdx]
+		merged.Text = midText
+		next = append(next, merged)
+	}
+	next = append(next, r.chunks[lastIdx+1:]...)
+
+	// Mathematical fail-closed guarantee: verify joined chunks have zero remaining
+	// matches under fixed-point RedactOverlapping; if any cascade still spans
+	// chunk boundaries, coalesce into a single chunk keeping the newest Seq/Timestamp.
+	var check strings.Builder
+	for _, ch := range next {
+		check.WriteString(ch.Text)
+	}
+	if joinedAfter := check.String(); scrubber.RedactOverlapping(joinedAfter) != joinedAfter {
+		finalText := scrubber.RedactOverlapping(joinedAfter)
+		last := r.chunks[len(r.chunks)-1]
+		last.Text = finalText
+		if finalText != "" {
+			next = []LogChunk{last}
+		} else {
+			next = nil
+		}
+	}
+
+	r.chunks = next
+	live := 0
+	for _, ch := range r.chunks {
+		live += len(ch.Text)
+	}
+	r.liveBytes = live
+}
+
+func (b *logBuffer) read(id string, status State, opts LogsOptions, scrubber *secrets.SecretScrubber) LogsResult {
 	stream := strings.ToLower(strings.TrimSpace(opts.Stream))
 	if stream == "" {
 		stream = "all"
@@ -193,12 +348,16 @@ func (b *logBuffer) read(id string, status State, opts LogsOptions) LogsResult {
 
 	switch stream {
 	case "stdout":
+		b.stdout.reRedactLocked(scrubber)
 		dropped = b.stdout.droppedBytes
 		selected = filterAfter(b.stdout.chunks, opts.After)
 	case "stderr":
+		b.stderr.reRedactLocked(scrubber)
 		dropped = b.stderr.droppedBytes
 		selected = filterAfter(b.stderr.chunks, opts.After)
 	default:
+		b.stdout.reRedactLocked(scrubber)
+		b.stderr.reRedactLocked(scrubber)
 		dropped = b.stdout.droppedBytes + b.stderr.droppedBytes
 		selected = mergeAfter(b.stdout.chunks, b.stderr.chunks, opts.After)
 	}
@@ -269,8 +428,9 @@ func (b *logBuffer) read(id string, status State, opts LogsOptions) LogsResult {
 	}
 }
 
-// snapshotAfter returns all currently buffered chunks matching stream with Seq > after.
-func (b *logBuffer) snapshotAfter(stream string, after int64) ([]LogChunk, int64) {
+// snapshotAfter returns all currently buffered chunks matching stream with Seq > after,
+// re-redacting cross-chunk against scrubber first if new secrets were registered.
+func (b *logBuffer) snapshotAfter(stream string, after int64, scrubber *secrets.SecretScrubber) ([]LogChunk, int64) {
 	stream = strings.ToLower(strings.TrimSpace(stream))
 	if stream == "" {
 		stream = "all"
@@ -279,10 +439,14 @@ func (b *logBuffer) snapshotAfter(stream string, after int64) ([]LogChunk, int64
 	defer b.mu.Unlock()
 	switch stream {
 	case "stdout":
+		b.stdout.reRedactLocked(scrubber)
 		return filterAfter(b.stdout.chunks, after), b.nextSeq
 	case "stderr":
+		b.stderr.reRedactLocked(scrubber)
 		return filterAfter(b.stderr.chunks, after), b.nextSeq
 	default:
+		b.stdout.reRedactLocked(scrubber)
+		b.stderr.reRedactLocked(scrubber)
 		return mergeAfter(b.stdout.chunks, b.stderr.chunks, after), b.nextSeq
 	}
 }
@@ -446,18 +610,34 @@ func isValidUTF8Prefix(b []byte) bool {
 //     RedactOverlapping; Wave 2B can also drop in secrets.StreamRedactor), and
 //   - flushing safe complete lines (such as "READY addr=...\n") immediately so
 //     WaitReady never stalls waiting on lookahead bytes.
+//
+// safeStreamCommitter is an optional interface implemented by SecretScrubber
+// to compute the exact longest UTF-8-safe prefix of raw that cannot be altered
+// by any future bytes matching a registered secret or cascading "***" mask.
+type safeStreamCommitter interface {
+	SafeStreamCommitLen(raw []byte) int
+}
+
 type streamIngester struct {
-	stream   string
-	buf      *logBuffer
-	scrubber *secrets.SecretScrubber
-	pending  []byte
+	stream    string
+	buf       *logBuffer
+	scrubber  *secrets.SecretScrubber
+	committer safeStreamCommitter
+	pending   []byte
 }
 
 func newStreamIngester(stream string, buf *logBuffer, scrubber *secrets.SecretScrubber) *streamIngester {
+	var committer safeStreamCommitter
+	if scrubber != nil {
+		if c, ok := any(scrubber).(safeStreamCommitter); ok {
+			committer = c
+		}
+	}
 	return &streamIngester{
-		stream:   stream,
-		buf:      buf,
-		scrubber: scrubber,
+		stream:    stream,
+		buf:       buf,
+		scrubber:  scrubber,
+		committer: committer,
 	}
 }
 
@@ -473,10 +653,14 @@ func (in *streamIngester) Write(p []byte) {
 		return
 	}
 
+	ver := uint64(0)
+	if in.scrubber != nil {
+		ver = in.scrubber.Version()
+	}
 	if in.scrubber == nil || in.scrubber.MaxSecretLen() == 0 {
 		out := string(in.pending[:completeEnd])
 		in.consume(completeEnd)
-		in.buf.appendChunk(in.stream, out, now)
+		in.buf.appendChunkWithVer(in.stream, out, now, ver)
 		return
 	}
 
@@ -489,7 +673,7 @@ func (in *streamIngester) Write(p []byte) {
 		if in.canFlushLineDirectly(in.pending[:lineEnd]) {
 			redacted := in.scrubber.RedactOverlapping(string(in.pending[:lineEnd]))
 			in.consume(lineEnd)
-			in.buf.appendChunk(in.stream, redacted, now)
+			in.buf.appendChunkWithVer(in.stream, redacted, now, ver)
 			completeEnd = splitCompleteUTF8(in.pending)
 			if completeEnd == 0 {
 				return
@@ -497,24 +681,51 @@ func (in *streamIngester) Write(p []byte) {
 		}
 	}
 
-	// Newline-less or multiline-secret path: retain raw lookahead rather than
-	// committing intermediate single-pass masks so cross-chunk cascading "***"
-	// secrets (e.g. inner "12345678" + outer "abcd***efgh") never split across
-	// emitted chunks.
-	maxLen := in.scrubber.MaxSecretLen()
-	holdback := max(2*maxLen, 64)
-	if completeEnd > holdback {
-		raw := string(in.pending[:completeEnd])
-		if in.scrubber.RedactOverlapping(raw) == raw {
-			// Zero secret matches anywhere in pending; the prefix leaving at
-			// least holdback raw bytes at the tail cannot be touched by a future
-			// match or single-step leftward cascade.
-			safeEnd := splitCompleteUTF8(in.pending[:completeEnd-holdback])
-			if safeEnd > 0 {
+	// Exact prefix-overlap path: when the scrubber supports SafeStreamCommitLen,
+	// commit provably safe bytes immediately even for short newline-less prompts
+	// ("READY") or complete lines under multiline secrets ("READY\n"), retaining
+	// ONLY trailing bytes that actually match a secret prefix or left-cascade.
+	if in.committer != nil {
+		rawBytes := in.pending[:completeEnd]
+		raw := string(rawBytes)
+		redacted := in.scrubber.RedactOverlapping(raw)
+		if redacted == raw {
+			if safeEnd := splitCompleteUTF8(rawBytes[:in.committer.SafeStreamCommitLen(rawBytes)]); safeEnd > 0 {
 				out := string(in.pending[:safeEnd])
 				in.consume(safeEnd)
-				in.buf.appendChunk(in.stream, out, now)
+				in.buf.appendChunkWithVer(in.stream, out, now, ver)
 				return
+			}
+		} else {
+			// A secret matched inside pending. If the redacted tail has zero
+			// prefix overlap with any registered secret or cascade, the entire
+			// redacted segment is safe to commit immediately; otherwise hold raw
+			// bytes until more input resolves potential cascading masks.
+			redBytes := []byte(redacted)
+			if in.committer.SafeStreamCommitLen(redBytes) == len(redBytes) {
+				in.consume(completeEnd)
+				if redacted != "" {
+					in.buf.appendChunkWithVer(in.stream, redacted, now, ver)
+				}
+				return
+			}
+		}
+	} else {
+		// Conservative fallback when SafeStreamCommitLen is unavailable: retain
+		// raw lookahead rather than committing intermediate single-pass masks so
+		// cross-chunk cascading "***" secrets never split across emitted chunks.
+		maxLen := in.scrubber.MaxSecretLen()
+		holdback := max(2*maxLen, 64)
+		if completeEnd > holdback {
+			raw := string(in.pending[:completeEnd])
+			if in.scrubber.RedactOverlapping(raw) == raw {
+				safeEnd := splitCompleteUTF8(in.pending[:completeEnd-holdback])
+				if safeEnd > 0 {
+					out := string(in.pending[:safeEnd])
+					in.consume(safeEnd)
+					in.buf.appendChunkWithVer(in.stream, out, now, ver)
+					return
+				}
 			}
 		}
 	}
@@ -526,7 +737,7 @@ func (in *streamIngester) Write(p []byte) {
 		in.consume(completeEnd)
 		flushed := in.scrubber.RedactOverlapping(in.scrubber.RedactTrailingPrefix(raw))
 		if flushed != "" {
-			in.buf.appendChunk(in.stream, flushed, now)
+			in.buf.appendChunkWithVer(in.stream, flushed, now, ver)
 		}
 	}
 }
@@ -554,9 +765,10 @@ func (in *streamIngester) FlushEOF() {
 		in.buf.appendChunk(in.stream, raw, now)
 		return
 	}
+	ver := in.scrubber.Version()
 	flushed := in.scrubber.RedactOverlapping(raw)
 	if flushed != "" {
-		in.buf.appendChunk(in.stream, flushed, now)
+		in.buf.appendChunkWithVer(in.stream, flushed, now, ver)
 	}
 }
 

@@ -139,6 +139,12 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
+	execTarget := cmdName
+	if resolvedCmd != "" {
+		execTarget = resolvedCmd
+	}
+
 	cmdBase := commandBasename(cmdName)
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindExecStart, true, cmdBase)
 	if err := w.checkApproval(ctx, approval.Action{
@@ -146,14 +152,13 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 		Mutating:       true,
 		OutOfWorkspace: w.isOutOfWorkspace(cwdAbs),
 		Target:         cmdBase,
-		Detail:         formatExecApprovalDetail(cmdName, cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
+		Detail:         formatExecApprovalDetail(w.safeDisplayExecTarget(ctx, execTarget), cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
 		SecretEnvNames: secretEnvNames,
 		BoundaryNote:   execBoundaryNote,
 	}, rh); err != nil {
 		return nil, err
 	}
 
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
 	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
 		safeCmd := scrubber.RedactOverlapping(cmdName)
@@ -163,10 +168,6 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 			return nil, fmt.Errorf("exec.start %q failed: %s (hint: %s)", safeCmd, msg, hint)
 		}
 		return nil, fmt.Errorf("exec.start %q failed: %s", safeCmd, msg)
-	}
-	execTarget := cmdName
-	if resolvedCmd != "" {
-		execTarget = resolvedCmd
 	}
 	if runtime.GOOS == "windows" {
 		if err := ValidateBatchArgs(cmdName, execTarget, cmdArgs); err != nil {
@@ -211,6 +212,14 @@ func (w *workspace) execStatus(ctx context.Context, args []any) (any, error) {
 	}
 	id, err := parseBGProcID("exec.status", args)
 	if err != nil {
+		return nil, err
+	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:     approval.ActionFSRead,
+		Mutating: false,
+		Target:   id,
+		Detail:   fmt.Sprintf("exec.status %s", id),
+	}, nil); err != nil {
 		return nil, err
 	}
 	bgMgr := w.activeBGProc(ctx)
@@ -268,15 +277,23 @@ func (w *workspace) execLogs(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:     approval.ActionFSRead,
+		Mutating: false,
+		Target:   id,
+		Detail:   fmt.Sprintf("exec.logs %s", id),
+	}, nil); err != nil {
+		return nil, err
+	}
 	bgMgr := w.activeBGProc(ctx)
 	if bgMgr == nil {
 		return nil, bgproc.ErrManagerClosed
 	}
-	res, err := bgMgr.Logs(id, opts)
-	if err != nil {
-		return nil, w.sanitizeBGError(ctx, w.activeSecrets(ctx), "exec.logs", id, err)
-	}
 	scrubber := w.activeSecrets(ctx)
+	res, err := bgMgr.LogsWithScrubber(id, opts, scrubber)
+	if err != nil {
+		return nil, w.sanitizeBGError(ctx, scrubber, "exec.logs", id, err)
+	}
 	chunks := make([]any, len(res.Chunks))
 	for i, ch := range res.Chunks {
 		text := ch.Text
@@ -381,9 +398,48 @@ func (w *workspace) execWaitReady(ctx context.Context, args []any) (any, error) 
 	if bgMgr == nil {
 		return nil, bgproc.ErrManagerClosed
 	}
-	res, err := bgMgr.WaitReady(ctx, id, opts)
+	scrubber := w.activeSecrets(ctx)
+
+	hasNetProbe := opts.Port > 0 || strings.TrimSpace(opts.URL) != ""
+	if hasNetProbe {
+		var probeTargets []string
+		if opts.Port > 0 {
+			host := strings.TrimSpace(opts.Host)
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			probeTargets = append(probeTargets, fmt.Sprintf("tcp://%s:%d", host, opts.Port))
+		}
+		if u := strings.TrimSpace(opts.URL); u != "" {
+			probeTargets = append(probeTargets, u)
+		}
+		targetStr := strings.Join(probeTargets, ", ")
+		if scrubber != nil {
+			targetStr = scrubber.RedactOverlapping(targetStr)
+		}
+		if err := w.checkApproval(ctx, approval.Action{
+			Kind:         approval.ActionKind("exec.waitReady"),
+			Mutating:     false,
+			Target:       targetStr,
+			Detail:       fmt.Sprintf("exec.waitReady network probe for %s -> %s", id, targetStr),
+			BoundaryNote: "readiness probe initiates loopback TCP/HTTP requests",
+		}, nil); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := w.checkApproval(ctx, approval.Action{
+			Kind:     approval.ActionFSRead,
+			Mutating: false,
+			Target:   id,
+			Detail:   fmt.Sprintf("exec.waitReady log watch on %s", id),
+		}, nil); err != nil {
+			return nil, err
+		}
+	}
+
+	res, err := bgMgr.WaitReadyWithScrubber(ctx, id, opts, scrubber)
 	if err != nil {
-		return nil, w.sanitizeBGError(ctx, w.activeSecrets(ctx), "exec.waitReady", id, err)
+		return nil, w.sanitizeBGError(ctx, scrubber, "exec.waitReady", id, err)
 	}
 	out := map[string]any{
 		"ready":      res.Ready,
@@ -441,6 +497,14 @@ func (w *workspace) execWaitExit(ctx context.Context, args []any) (any, error) {
 		}
 	}
 
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:     approval.ActionFSRead,
+		Mutating: false,
+		Target:   id,
+		Detail:   fmt.Sprintf("exec.waitExit %s", id),
+	}, nil); err != nil {
+		return nil, err
+	}
 	bgMgr := w.activeBGProc(ctx)
 	if bgMgr == nil {
 		return nil, bgproc.ErrManagerClosed
@@ -520,10 +584,14 @@ func (w *workspace) execRestart(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
+	scrubber := w.activeSecrets(ctx)
 	secretNames := state.getBGSecretNames(id)
 	outOfWS := false
 	detail := fmt.Sprintf("restart background process %s", id)
-	if info, statErr := bgMgr.Status(id); statErr == nil {
+	if spec, specErr := bgMgr.Spec(id); specErr == nil {
+		outOfWS = w.isOutOfWorkspace(spec.CWD)
+		detail = fmt.Sprintf("restart %s: %s", id, formatExecApprovalDetail(w.safeDisplayExecTarget(ctx, spec.Command), spec.Args, w.safeDisplayDir(ctx, spec.CWD), scrubber))
+	} else if info, statErr := bgMgr.Status(id); statErr == nil {
 		outOfWS = w.isOutOfWorkspace(info.CWD)
 		detail = fmt.Sprintf("restart background process %s (%s)", id, info.Command)
 	}
@@ -556,6 +624,14 @@ func (w *workspace) execRestart(ctx context.Context, args []any) (any, error) {
 
 func (w *workspace) execList(ctx context.Context, _ []any) (any, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:     approval.ActionFSRead,
+		Mutating: false,
+		Target:   "exec.list",
+		Detail:   "exec.list",
+	}, nil); err != nil {
 		return nil, err
 	}
 	bgMgr := w.activeBGProc(ctx)

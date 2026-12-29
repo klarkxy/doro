@@ -30,6 +30,9 @@ type WindowChange struct {
 type windowBinding struct {
 	mu                  sync.Mutex
 	state               *WindowState
+	release             func() error
+	closed              bool
+	vmGen               int
 	cwd                 string
 	env                 map[string]string
 	unset               []string
@@ -43,6 +46,10 @@ type BindWindowOptions struct {
 	Env     map[string]string
 	Unset   []string
 	Changed func(WindowChange)
+	// VMGeneration optionally provides the physical VM generation bound to this
+	// window (used to namespace bgproc handles). When <= 0, each template-spawned
+	// WindowState allocates a strictly increasing generation automatically.
+	VMGeneration int
 	// ValidateExternalCWD optionally validates/reconciles the active CWD of an
 	// externally managed WindowState during VM binding (e.g. archive wake/reset).
 	// When ok is true and resolved != "", the external WindowState's CWD is
@@ -64,14 +71,24 @@ func BindWindow(cwd string, env map[string]string, unset []string, changed func(
 // BindWindowWithOptions returns a context decorator for one physical VM with
 // optional external WindowState CWD reconciliation.
 func BindWindowWithOptions(opts BindWindowOptions) func(context.Context) context.Context {
+	decorate, _ := BindWindowWithCleanup(opts)
+	return decorate
+}
+
+// BindWindowWithCleanup returns both the per-VM context decorator and an
+// idempotent cleanup callback that closes any template-spawned WindowState
+// (e.g. background processes and vault memory) and removes it from the shared
+// build registry's spawned list when the physical VM closes, archives, or resets.
+func BindWindowWithCleanup(opts BindWindowOptions) (func(context.Context) context.Context, func() error) {
 	b := &windowBinding{
+		vmGen:               opts.VMGeneration,
 		cwd:                 opts.CWD,
 		env:                 maps.Clone(opts.Env),
 		unset:               slices.Clone(opts.Unset),
 		changed:             opts.Changed,
 		validateExternalCWD: opts.ValidateExternalCWD,
 	}
-	return func(ctx context.Context) context.Context {
+	decorate := func(ctx context.Context) context.Context {
 		// Embedders may already supply a dedicated state for this call.
 		if explicitWindowStateFromContext(ctx) != nil {
 			return ctx
@@ -79,6 +96,34 @@ func BindWindowWithOptions(opts BindWindowOptions) func(context.Context) context
 		ctx = pathguard.WithLiveCWDProvider(ctx, b)
 		return context.WithValue(ctx, windowStateCtxKey{}, b)
 	}
+	return decorate, b.close
+}
+
+// CloseBoundWindow closes any template-spawned WindowState associated with a
+// context decorated by BindWindow / BindWindowWithOptions / BindWindowWithCleanup
+// and untracks it from the shared build registry. It is a safe no-op for
+// externally owned WindowStates or undecorated contexts.
+func CloseBoundWindow(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding)
+	if !ok || b == nil {
+		return nil
+	}
+	return b.close()
+}
+
+func (b *windowBinding) close() error {
+	b.mu.Lock()
+	b.closed = true
+	release := b.release
+	b.release = nil
+	b.mu.Unlock()
+	if release != nil {
+		return release()
+	}
+	return nil
 }
 
 // A host operation such as session.save, user.ask({secret:true}), or
@@ -110,7 +155,7 @@ func (b *windowBinding) currentCWD() string {
 	return b.cwd
 }
 
-func (b *windowBinding) resolve(base *WindowState, external bool, onSpawn func(*WindowState)) *WindowState {
+func (b *windowBinding) resolve(base *WindowState, external bool, onSpawn func(*WindowState) func() error) *WindowState {
 	b.mu.Lock()
 	if b.state != nil {
 		state := b.state
@@ -122,6 +167,7 @@ func (b *windowBinding) resolve(base *WindowState, external bool, onSpawn func(*
 	// an old logical snapshot would overwrite later host-side mutations.
 	var validateExt func(string) (string, bool)
 	var spawned *WindowState
+	alreadyClosed := b.closed
 	if external {
 		b.state = base
 		validateExt = b.validateExternalCWD
@@ -141,8 +187,23 @@ func (b *windowBinding) resolve(base *WindowState, external bool, onSpawn func(*
 			initial = resolved
 		}
 	}
-	if spawned != nil && onSpawn != nil {
-		onSpawn(spawned)
+	if spawned != nil {
+		var release func() error
+		if onSpawn != nil {
+			release = onSpawn(spawned)
+		} else {
+			release = spawned.CloseResources
+		}
+		b.mu.Lock()
+		if b.closed || alreadyClosed {
+			b.mu.Unlock()
+			if release != nil {
+				_ = release()
+			}
+		} else {
+			b.release = release
+			b.mu.Unlock()
+		}
 	}
 	if b.changed != nil && initial != "" {
 		change := WindowChange{InitialCWD: initial, CaseInsensitive: state.caseFold}
@@ -180,19 +241,23 @@ func (b *windowBinding) fromTemplate(base *WindowState) *WindowState {
 			_, hiddenNames = clonedVault.SeedFromEnv(seedEnv, base.extraSecretNames)
 		}
 	}
+	vmGen := b.vmGen
+	if vmGen <= 0 {
+		vmGen = int(base.nextSpawnGen.Add(1))
+	}
 	s := &WindowState{
 		guard:            base.guard,
 		secrets:          clonedScrubber,
 		vault:            clonedVault,
 		sharedVault:      false,
 		tracker:          filediff.NewTracker(base.guard, clonedScrubber),
-		bgproc:           bgproc.NewManager(base.vmGen, base.maxBGProcs, clonedScrubber),
+		bgproc:           bgproc.NewManager(vmGen, base.maxBGProcs, clonedScrubber),
 		bgSecrets:        newBGSecretStore(),
 		approval:         base.approval,
 		extraSecretNames: slices.Clone(base.extraSecretNames),
 		hiddenEnvNames:   hiddenNames,
 		modelKeyValues:   modelKeys,
-		vmGen:            base.vmGen,
+		vmGen:            vmGen,
 		maxBGProcs:       base.maxBGProcs,
 		caseFold:         base.caseFold,
 		cwd:              base.cwd,
@@ -200,6 +265,7 @@ func (b *windowBinding) fromTemplate(base *WindowState) *WindowState {
 		argv:             base.argv,
 		stdin:            base.stdin,
 	}
+	s.nextSpawnGen.Store(int64(vmGen))
 	base.mu.RUnlock()
 	// Capture must not perform filesystem I/O on the event loop. As with
 	// WithCWD, the workspace guard resolves this path when it is used.

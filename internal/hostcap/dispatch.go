@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -235,13 +236,62 @@ func (w *workspace) safeDisplayDir(ctx context.Context, absDir string) string {
 	return filepath.ToSlash(absDir)
 }
 
-func formatExecApprovalDetail(cmdName string, args []string, displayCWD string, scrubber *secrets.SecretScrubber) string {
-	detail := fmt.Sprintf("cmd=%s args=%d cwd=%s", commandBasename(cmdName), len(args), filepath.ToSlash(displayCWD))
+func (w *workspace) safeDisplayExecTarget(ctx context.Context, execTarget string) string {
+	if execTarget == "" {
+		return ""
+	}
+	if w.guard != nil && w.guard.Confined() && filepath.IsAbs(execTarget) {
+		if _, inWS := w.guard.MatchRoot(execTarget); inWS {
+			return w.guard.DisplayPath(execTarget, w.guard.EffectiveCWD(ctx))
+		}
+	}
+	return filepath.ToSlash(execTarget)
+}
+
+func formatExecApprovalDetail(execTarget string, args []string, displayCWD string, scrubber *secrets.SecretScrubber) string {
+	targetDisp := filepath.ToSlash(strings.TrimSpace(execTarget))
+	if scrubber != nil {
+		targetDisp = scrubber.RedactOverlapping(targetDisp)
+		displayCWD = scrubber.RedactOverlapping(displayCWD)
+	}
+
+	var argsBuf strings.Builder
+	argsBuf.WriteByte('[')
+	const maxArgsSummaryBytes = 256
+	truncatedArgs := false
+	for i, a := range args {
+		if i > 0 {
+			argsBuf.WriteString(", ")
+		}
+		redactedArg := a
+		if scrubber != nil {
+			redactedArg = scrubber.RedactOverlapping(redactedArg)
+		}
+		quoted := strconv.Quote(redactedArg)
+		if len(quoted) > 96 {
+			quoted = secrets.TruncateUTF8Bytes(quoted, 92) + `..."`
+		}
+		if argsBuf.Len()+len(quoted) > maxArgsSummaryBytes {
+			truncatedArgs = true
+			if i > 0 {
+				argsBuf.WriteString(fmt.Sprintf("+%d more", len(args)-i))
+			} else {
+				argsBuf.WriteString(secrets.TruncateUTF8Bytes(quoted, maxArgsSummaryBytes-16))
+				argsBuf.WriteString("...")
+			}
+			break
+		}
+		argsBuf.WriteString(quoted)
+	}
+	argsBuf.WriteByte(']')
+	_ = truncatedArgs
+
+	detail := fmt.Sprintf("bin=%s args=%s cwd=%s", targetDisp, argsBuf.String(), filepath.ToSlash(displayCWD))
 	if scrubber != nil {
 		detail = scrubber.RedactOverlapping(detail)
 	}
-	if len(detail) > 256 {
-		detail = secrets.TruncateUTF8Bytes(detail, 253) + "..."
+	if len(detail) > 512 {
+		detail = secrets.TruncateUTF8Bytes(detail, 509) + "..."
 	}
 	return detail
 }

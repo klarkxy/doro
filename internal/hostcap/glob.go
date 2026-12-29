@@ -81,29 +81,78 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		activeCWD = resolvedBase
 		displayBase = disp
 	}
-	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, displayBase)
-	if err := w.checkApproval(ctx, approval.Action{
-		Kind:           approval.ActionFSRead,
-		Mutating:       false,
-		OutOfWorkspace: w.isOutOfWorkspace(activeCWD),
-		Target:         displayBase,
-		Detail:         "fs.glob",
-	}, rh); err != nil {
-		return nil, err
+	patterns, clipped := expandBraces(strings.TrimSpace(rawPattern))
+	plans := make([]globPatternPlan, 0, len(patterns))
+	type approvalTarget struct {
+		root           string
+		display        string
+		outOfWorkspace bool
+	}
+	var approvalTargets []approvalTarget
+	seenRoots := make(map[string]struct{}, len(patterns)+1)
+	addApprovalTarget := func(root, disp string) {
+		if root == "" {
+			return
+		}
+		if _, dup := seenRoots[root]; dup {
+			return
+		}
+		seenRoots[root] = struct{}{}
+		if disp == "" {
+			disp = w.safeDisplayDir(ctx, root)
+		}
+		approvalTargets = append(approvalTargets, approvalTarget{
+			root:           root,
+			display:        disp,
+			outOfWorkspace: w.isOutOfWorkspace(root),
+		})
+	}
+
+	for _, pat := range patterns {
+		plan, planErr := w.planGlobPattern(activeCWD, pat)
+		if planErr != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, displayBase); rh != nil {
+				rh.MarkDenied(receiptErrorCategory(planErr, "path_guard"), planErr.Error())
+			}
+			return nil, planErr
+		}
+		plans = append(plans, plan)
+		if !plan.skip && plan.walkRoot != "" {
+			addApprovalTarget(plan.walkRoot, plan.displayRoot)
+		}
+	}
+	if len(approvalTargets) == 0 {
+		addApprovalTarget(activeCWD, displayBase)
+	}
+
+	rhTarget := displayBase
+	if len(approvalTargets) == 1 && approvalTargets[0].display != "" {
+		rhTarget = approvalTargets[0].display
+	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, rhTarget)
+	for _, tgt := range approvalTargets {
+		if err := w.checkApproval(ctx, approval.Action{
+			Kind:           approval.ActionFSRead,
+			Mutating:       false,
+			OutOfWorkspace: tgt.outOfWorkspace,
+			Target:         tgt.display,
+			Detail:         "fs.glob",
+		}, rh); err != nil {
+			return nil, err
+		}
 	}
 	rh.MarkStarted(nil)
 
-	patterns, clipped := expandBraces(strings.TrimSpace(rawPattern))
 	page := globPage{entryPage: entries}
-	if len(patterns) > 1 {
+	if len(plans) > 1 {
 		page.seen = make(map[string]bool)
 	}
-	for _, pat := range patterns {
+	for _, plan := range plans {
 		if err := ctx.Err(); err != nil {
 			rh.MarkFailed("canceled", err.Error(), nil)
 			return nil, err
 		}
-		if err := w.globSinglePattern(ctx, activeCWD, pat, includeHidden, &page); err != nil {
+		if err := w.executeGlobPlan(ctx, activeCWD, plan, includeHidden, &page); err != nil {
 			rh.MarkFailed(receiptErrorCategory(err, "io_error"), err.Error(), nil)
 			return nil, err
 		}
@@ -184,9 +233,18 @@ func (w *workspace) globDisplayPath(path, cwd string) string {
 	return w.guard.DisplayPath(path, cwd)
 }
 
-func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat string, includeHidden bool, page *globPage) error {
+type globPatternPlan struct {
+	slashed     string
+	patSegs     []string
+	walkRoot    string
+	displayRoot string
+	skip        bool
+	unknownIO   bool
+}
+
+func (w *workspace) planGlobPattern(activeCWD, rawPat string) (globPatternPlan, error) {
 	if strings.ContainsRune(rawPat, '\x00') {
-		return fmt.Errorf("%w: glob pattern contains NUL byte", pathguard.ErrPathGuardDenied)
+		return globPatternPlan{}, fmt.Errorf("%w: glob pattern contains NUL byte", pathguard.ErrPathGuardDenied)
 	}
 
 	slashed := strings.ReplaceAll(rawPat, `\`, `/`)
@@ -195,53 +253,66 @@ func (w *workspace) globSinglePattern(ctx context.Context, activeCWD, rawPat str
 		slashed = strings.ReplaceAll(w.guard.ExpandTilde(slashed), `\`, `/`)
 	}
 
-	// Split static prefix (no wildcards) from dynamic wildcard suffix so we start
-	// walking at the deepest static ancestor instead of scanning the entire filesystem.
+	// Split static prefix (no wildcards) from dynamic wildcard suffix so we resolve
+	// the deepest static ancestor BEFORE approval checking and traversal.
 	basePrefix, patRemainder := splitGlobStaticPrefix(slashed)
 
 	patSegs := pathguard.SplitSlashSegments(patRemainder)
 	excluded := globRequiresSkippedDir(patSegs)
 	walkRoot := activeCWD
+	displayRoot := "."
 	if basePrefix != "" {
 		if pathHasSkippedDir(basePrefix) {
-			return nil
+			return globPatternPlan{skip: true}, nil
 		}
-		var disp string
 		var hops []string
 		var err error
-		walkRoot, disp, hops, err = w.guard.ResolvePathFrom(activeCWD, basePrefix, true)
+		walkRoot, displayRoot, hops, err = w.guard.ResolvePathFrom(activeCWD, basePrefix, true)
 		if errors.Is(err, pathguard.ErrPathInspection) {
-			// A known hop or the raw prefix can already exclude the branch.
-			// Only an allowlist on the unknown target could override a denial.
 			if excluded || (!w.guard.HasAllowedRules() &&
 				errors.Is(w.guard.CheckOperationWithHops(pathguard.PathOpList, basePrefix, "", "", hops), pathguard.ErrPathGuardDenied)) {
-				return nil
+				return globPatternPlan{skip: true}, nil
 			}
-			page.unknown = "ioError"
-			return nil
+			return globPatternPlan{skip: true, unknownIO: true}, nil
 		}
 		if missingEntryTarget(err) {
-			return nil
+			return globPatternPlan{skip: true}, nil
 		}
 		if err != nil {
-			return err
+			return globPatternPlan{}, err
 		}
-		if err := w.guard.CheckOperationWithHops(pathguard.PathOpList, basePrefix, walkRoot, disp, hops); err != nil {
-			// Skip sensitive-path guardrail matches silently (consistent with traversal filtering);
-			// Confinement failures already returned an error from resolvePathFrom.
+		if err := w.guard.CheckOperationWithHops(pathguard.PathOpList, basePrefix, walkRoot, displayRoot, hops); err != nil {
 			if errors.Is(err, pathguard.ErrPathGuardDenied) {
-				return nil
+				return globPatternPlan{skip: true}, nil
 			}
-			return err
+			return globPatternPlan{}, err
 		}
 		if rel, relErr := filepath.Rel(activeCWD, walkRoot); relErr == nil && !strings.HasPrefix(rel, "..") && pathHasSkippedDir(rel) {
-			return nil
+			return globPatternPlan{skip: true}, nil
 		}
 	}
-	// Preserve syntax and confinement errors from the static prefix.
 	if excluded {
+		return globPatternPlan{skip: true}, nil
+	}
+	return globPatternPlan{
+		slashed:     slashed,
+		patSegs:     patSegs,
+		walkRoot:    walkRoot,
+		displayRoot: displayRoot,
+	}, nil
+}
+
+func (w *workspace) executeGlobPlan(ctx context.Context, activeCWD string, plan globPatternPlan, includeHidden bool, page *globPage) error {
+	if plan.unknownIO {
+		page.unknown = "ioError"
 		return nil
 	}
+	if plan.skip {
+		return nil
+	}
+	walkRoot := plan.walkRoot
+	patSegs := plan.patSegs
+	slashed := plan.slashed
 
 	info, statErr := os.Stat(walkRoot)
 	if statErr != nil {

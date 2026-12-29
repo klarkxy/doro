@@ -19,13 +19,20 @@ type processTree struct {
 // prepareProcessTree places the background process into its own Unix process
 // group (pgid == pid) so Stop and CloseAll can signal and reap the entire
 // process tree cleanly.
-func prepareProcessTree(cmd *exec.Cmd) *processTree {
+func prepareProcessTree(cmd *exec.Cmd) (*processTree, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	return &processTree{cmd: cmd}
+	return &processTree{cmd: cmd}, nil
 }
 
 func (pt *processTree) afterStart() error {
 	return nil
+}
+
+// killAfterLeaderExit terminates any surviving process-group members immediately
+// after the group leader exits (before markReaped closes off future PGID signals),
+// preventing orphaned grandchildren whether they inherited stdio or redirected it.
+func (pt *processTree) killAfterLeaderExit() {
+	_ = pt.killGroup(syscall.SIGKILL)
 }
 
 // markReaped records that cmd.Wait has reaped the process group leader, so

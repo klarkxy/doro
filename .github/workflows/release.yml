@@ -1,9 +1,10 @@
 name: Release
 
 # Dual-module independent tagging:
-# - CLI releases are tagged `vX.Y.Z` (triggers this workflow and publishes static Go binaries).
+# - CLI + Windows Desktop releases are tagged `vX.Y.Z` (triggers this workflow and publishes
+#   static Go CLI binaries, the Windows x64 Desktop portable ZIP, checksums, and licenses).
 # - Runtime library releases are tagged `mode/vX.Y.Z` (Go module tag only; does not match `v*`).
-# - No npm distribution is used; `doro` ships as pure-Go (`CGO_ENABLED=0`) single binaries.
+# - No npm distribution is used; `doro` CLI ships as pure-Go (`CGO_ENABLED=0`) single binaries.
 on:
   push:
     tags:
@@ -139,6 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
+      version: ${{ steps.meta.outputs.version }}
       full_commit: ${{ steps.meta.outputs.full_commit }}
     steps:
       - name: Checkout
@@ -247,14 +249,185 @@ jobs:
 
           ./dist/doro-linux-amd64 smoke
 
-      - name: Generate and verify SHA256SUMS.txt
+      - name: Upload CLI release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: doro-cli-artifacts-${{ github.run_attempt }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-desktop-windows:
+    name: build-desktop-windows
+    needs: [verify, build]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go (desktop module)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache-dependency-path: |
+            desktop/go.sum
+            go.sum
+            mode/go.sum
+
+      - name: Verify desktop module
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go mod tidy -diff
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -timeout=3m ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package and verify Windows x64 Desktop portable ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $env:RUNNER_TEMP 'doro-desktop-stage'
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'dist-desktop'
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $desktopVersion = $env:VERSION -replace '^v', ''
+          pwsh -File desktop/scripts/pack-windows.ps1 -OutDir $stageDir -Version $desktopVersion
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bundleDir = Get-ChildItem -LiteralPath $stageDir -Directory -Filter 'doro-desktop-windows-amd64-*' | Select-Object -First 1
+          if ($null -eq $bundleDir) {
+            throw "Expected bundle directory doro-desktop-windows-amd64-* under $stageDir"
+          }
+
+          $requiredFiles = @(
+            'doro Desktop.exe',
+            'doro.ico',
+            'CLI.md',
+            'LICENSE',
+            'desktop/README.md',
+            'desktop/NOTICES.md',
+            'BUILD.txt',
+            '快速开始.txt',
+            'sample.js',
+            'SHA256SUMS'
+          )
+          foreach ($rel in $requiredFiles) {
+            $path = Join-Path $bundleDir.FullName $rel
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing required portable bundle file: $rel"
+            }
+          }
+
+          # Verify every hash recorded in inner bundle SHA256SUMS.
+          $sumLines = Get-Content -LiteralPath (Join-Path $bundleDir.FullName 'SHA256SUMS') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($sumLines.Count -lt ($requiredFiles.Count - 1)) {
+            throw "Unexpectedly few entries in bundle SHA256SUMS: $($sumLines.Count)"
+          }
+          foreach ($line in $sumLines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed bundle SHA256SUMS line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $relPath = $Matches[2]
+            $targetPath = Join-Path $bundleDir.FullName $relPath
+            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+              throw "SHA256SUMS references missing file: $relPath"
+            }
+            $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "Bundle checksum mismatch for ${relPath}: got $actualHash, want $expectedHash"
+            }
+          }
+
+          $sourceZip = Join-Path $stageDir ($bundleDir.Name + '.zip')
+          if (-not (Test-Path -LiteralPath $sourceZip -PathType Leaf)) {
+            throw "Expected packaged ZIP at $sourceZip"
+          }
+
+          $releaseZipName = "doro-desktop-windows-amd64-$($env:VERSION).zip"
+          $releaseZipPath = Join-Path $outDir $releaseZipName
+          $releaseSumPath = "$releaseZipPath.sha256"
+
+          Copy-Item -LiteralPath $sourceZip -Destination $releaseZipPath -Force
+          $zipHash = (Get-FileHash -LiteralPath $releaseZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText($releaseSumPath, "$zipHash  $releaseZipName`n", [System.Text.UTF8Encoding]::new($false))
+
+          # Verify the copied ZIP can be extracted cleanly and contains the executable and notices.
+          $verifyDir = Join-Path $env:RUNNER_TEMP 'doro-desktop-unzip-verify'
+          if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+          Expand-Archive -LiteralPath $releaseZipPath -DestinationPath $verifyDir -Force
+          $extractedExe = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'doro Desktop.exe' | Select-Object -First 1
+          if ($null -eq $extractedExe) {
+            throw "Extracted ZIP does not contain doro Desktop.exe"
+          }
+          $extractedNotices = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'NOTICES.md' | Select-Object -First 1
+          if ($null -eq $extractedNotices) {
+            throw "Extracted ZIP does not contain desktop/NOTICES.md"
+          }
+
+          Get-ChildItem -LiteralPath $outDir | Format-Table Name, Length
+          Get-Content -LiteralPath $releaseSumPath
+
+      - name: Upload Windows Desktop portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: doro-desktop-windows-artifacts-${{ github.run_attempt }}
+          path: dist-desktop/*
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    name: assemble
+    needs: [build, build-desktop-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (for release license files)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download CLI release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: doro-cli-artifacts-${{ github.run_attempt }}
+          path: dist
+
+      - name: Download Windows Desktop portable ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: doro-desktop-windows-artifacts-${{ github.run_attempt }}
+          path: dist
+
+      - name: Copy license files and generate unified SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
+          cp LICENSE dist/LICENSE
+          cp desktop/NOTICES.md dist/NOTICES.md
+
+          desktop_zip="doro-desktop-windows-amd64-${VERSION}.zip"
+          desktop_sha="${desktop_zip}.sha256"
+
           (
             cd dist
+            sha256sum -c "$desktop_sha"
             LC_ALL=C sha256sum \
               doro-darwin-amd64 \
               doro-darwin-arm64 \
+              "$desktop_zip" \
               doro-linux-amd64 \
               doro-linux-arm64 \
               doro-windows-amd64.exe \
@@ -262,9 +435,11 @@ jobs:
               > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
+
+          ls -lh dist/
           cat dist/SHA256SUMS.txt
 
-      - name: Upload release artifacts
+      - name: Upload unified release bundle
         uses: actions/upload-artifact@v4
         with:
           name: doro-release-artifacts-${{ github.run_attempt }}
@@ -274,7 +449,7 @@ jobs:
 
   publish:
     name: publish
-    needs: build
+    needs: [build, assemble]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -283,16 +458,24 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download release artifacts
+      - name: Download unified release bundle
         uses: actions/download-artifact@v4
         with:
           name: doro-release-artifacts-${{ github.run_attempt }}
           path: dist
 
-      - name: Re-verify SHA256SUMS.txt
+      - name: Re-verify checksums and license files
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum -c SHA256SUMS.txt)
+          test -f dist/LICENSE
+          test -f dist/NOTICES.md
+          (
+            cd dist
+            sha256sum -c SHA256SUMS.txt
+            sha256sum -c "doro-desktop-windows-amd64-${VERSION}.zip.sha256"
+          )
 
       - name: Publish GitHub Release
         env:
@@ -322,7 +505,7 @@ jobs:
           fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            # Existing release: refresh binary/checksum assets while preserving manually edited release notes/draft state.
+            # Existing release: refresh binary/checksum/license assets while preserving manually edited release notes/draft state.
             gh release upload "$RELEASE_TAG" dist/* --clobber
           else
             extra_flags=()
@@ -340,4 +523,8 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: 'dist/doro-*'
+          subject-path: |
+            dist/doro-darwin-*
+            dist/doro-linux-*
+            dist/doro-windows-*
+            dist/doro-desktop-windows-amd64-*.zip

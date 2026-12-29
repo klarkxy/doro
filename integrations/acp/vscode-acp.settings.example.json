@@ -1,0 +1,13 @@
+{
+  "acp.autoApprovePermissions": "ask",
+  "acp.agents": {
+    "doro (dev)": {
+      "command": "doro",
+      "args": ["acp", "--cap", "fs,exec", "--confirm"]
+    },
+    "doro (readonly)": {
+      "command": "doro",
+      "args": ["acp", "--cap", "fs:read", "--confine-workdir"]
+    }
+  }
+}

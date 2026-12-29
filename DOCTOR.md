@@ -1,20 +1,23 @@
 # 用 `doro doctor` 排查接入问题
 
-先在准备运行 doro 的目录执行 `doro doctor`，再按需带上与目标入口相同的设置。命令默认离线，不需要模型或外部客户端。
+[首页](README.md) · [命令行设计](CLI.md) · [快速开始（MCP](docs/quickstart-mcp.md) / [ACP](docs/quickstart-acp.md) / [TUI](docs/quickstart-tui.md) / [GUI](docs/quickstart-gui.md)）· [升级与回退](docs/upgrade-and-rollback.md)
+
+先在准备运行 doro 的目录执行 `doro doctor`，再按需带上与目标入口相同的设置。命令默认离线，不需要模型或外部客户端，**绝不启动下游 MCP 或执行未授权外部命令**。
 
 ```sh
 doro doctor
-doro doctor --workdir . --cap fs:read
+doro doctor --workdir . --cap fs:read --approval readonly
 doro doctor --cap fs,exec --cli "git=查询提交记录"
-doro doctor --mcp-config ./mcp.json
-doro doctor --mcp-config ./mcp.json --max-summary-bytes 256
+doro doctor --mcp-config integrations/doro.mcp.example.json
+doro doctor --mcp-config integrations/doro.mcp.readonly.example.json --max-summary-bytes 256
 doro doctor --config ./user.json --mcp-config ./mcp.json
 doro doctor --help
 ```
 
-- `--config` 检查用户和模型设置，沿用 `DORO_CONFIG`、默认配置文件、工作区 `.doro.json` 与模型环境变量的解析规则。
-- `--mcp-config` 对应 `doro mcp --config`。MCP 单独解析工作目录、信任模式、归档作用域和 `host_caps` 能力设置。`--workdir` 同时作用于两组检查。检查结果不包含具体路径，目录编号从 1 开始。
-- `--cap`、`--cli`、`--modules-dir`、`--mcp-server`、`--trust-mode`、`--archive-dir` 和 `--no-archive` 可覆盖对应的 MCP 文件设置（`exec` 自动包含 `env`；旧参数 `--preset` 已移除，传入以退出码 `2` 报错并给出 `--cap` 迁移提示；配置文件中的旧 JSON 字段 `"presets"` 在 `doctor` 中以退出码 `1` 报 `FAIL  config` / `FAIL  mcp config` 并给出 `host_caps` 迁移提示，在普通运行入口以退出码 `2` 报错）。检查下游声明时建议使用文件，避免把凭据留在命令历史里。
+- `--config` 检查用户和模型设置，沿用 `DORO_CONFIG`、默认配置文件、工作区 `.doro.json`（严格拒绝提权字段与 `api_key`/`base_url`/`extra_secret_env_vars`）与模型环境变量的解析规则。
+- `--mcp-config` 对应 `doro mcp --config`，与运行时共享同一份严格校验（拒绝未知 JSON 字段、重名下游服务与旧 `"presets"`，报错自动脱敏）。MCP 单独解析工作目录、信任模式、审批模式（`approval`）、归档作用域、项目上下文提示与 `host_caps` 能力设置。`--workdir` 同时作用于两组检查。检查结果不包含具体路径或原始密钥，目录编号从 1 开始。
+- `--cap`、`--approval`、`--cli`、`--modules-dir`、`--mcp-server`、`--trust-mode`、`--archive-dir` 和 `--no-archive` 可覆盖对应的 MCP 文件设置（`exec` 自动包含 `env`；旧参数 `--preset` 已移除，传入以退出码 `2` 报错并给出 `--cap` 迁移提示；配置文件中的旧 JSON 字段 `"presets"` 在 `doctor` 中以退出码 `1` 报 `FAIL  config` / `FAIL  mcp config` 并给出 `host_caps` 迁移提示，在普通运行入口以退出码 `2` 报错）。检查下游声明时建议使用文件，避免把凭据留在命令历史里。
+- 也可配合 `doro mcp --config <path> --show-config` 核对运行时生效的 `host_caps`、`approval`、`archive_scope`、`max_summary_bytes` 与只读 `project_context` 摘要（同样零子进程、零脚本执行）。
 
 ## 看懂结果
 
@@ -26,6 +29,8 @@ doro doctor --help
 | `workdir` / `mcp workdir` | 检查目录是否存在、可列出和进入。MCP 文件中的相对目录以该文件所在目录为基准。 |
 | `storage` | 检查当前工作区的归档目录权限、同名文件阻挡以及逻辑命名空间与归档作用域摘要（包含规范化 `host_caps` 与资源边界指纹；旧版无边界指纹归档不会自动回退复用）。目录已存在时只读扫描当前作用域内的归档文件并统计有效会话，绝不写入或删除归档（单个归档文件不可读也会导致检查失败）；目录尚未创建时检查最近的已存在父目录能否创建子目录。检查无法验证磁盘配额、剩余空间或未遍历子目录的权限。禁用归档时跳过。 |
 | `trust` | 禁用信任时，当前版本的 `doro mcp` 会拒绝启动。只向可信调用方开放进程内执行。 |
+| `approval` | 核对生效的派发期审批模式（`yolo`/`mutating`/`all`/`readonly`）。注意：`doro mcp` 无交互审批通道，配置 `mutating`/`all` 时需审批操作会以结构化 `approval_required` 拒绝（0 副作用）；只读场景建议 `--cap fs:read --approval readonly`。 |
+| `project context` | `doro doctor` 对已配置工作目录执行只读静态检查（报告项目根与 `AGENTS.md` 发现状态，不执行脚本、不放宽权限、不打印文件内容）；在 `doro mcp` 运行时，仅当启用了文件系统能力（`fs:read` 或 `fs`）时才会附带紧凑 `project_context` 提示，未启用 `fs` 能力时运行时零磁盘探测。 |
 | `javascript` / `commonjs` | 固定表达式或内存模块执行失败时，核对版本和安装文件。用户脚本不参与检查。 |
 | `mcp initialize` / `mcp tools` | 确认本机允许启动子进程、临时目录可用、stdio 的 stdout 只有协议帧，且仅发现 `run_code`。 |
 | `mcp run_code` / `mcp reuse` | 检查结构化结果、同名窗口的状态保留和轮次。复用检查要求两轮的会话 ID 和 VM 代次一致。 |

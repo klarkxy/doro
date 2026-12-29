@@ -193,7 +193,7 @@ return match ? help(match.id) : page
 
 | 对象 / 方法 | 登记时机 | 语义 |
 | --- | --- | --- |
-| `session.status()` | 跨客户端统一提供 | 只读返回当前工作目录、已挂模块（`modules`）、规范化主机能力（`host_caps`）、信任状态、会话状态与 `vm_generation` |
+| `session.status()` | 跨客户端统一提供 | 只读返回会话状态（公共字段含 `session_id`、`state`、`vm_generation`、`turn_count`、`cwd`、`background_activity`）；交互式宿主（`doro` TUI / `repl`）额外返回 `modules`、`host_caps`、`trust_mode`、`floor_depth` 与显示配置；命名 MCP 会话额外返回 `namespace`、`name`、`vm_id`、`has_archive`、`archived_at`（MCP 脚本查询已挂模块与能力请用 `require.available()` / `help()` 或启动参数 `--show-config`） |
 | `session.history()`、`session.show(n)` | 跨客户端统一提供 | 查看公共执行历史，或展开第 n 轮完整记录 |
 | `session.save(file)` | TUI / 交互宿主（须具备写文件能力并受工作区与敏感路径护栏约束） | 按发起调用时的目录解析相对路径，将整个会话导出为带注释的合法 JS 文件；零模块 `doro mcp` 不提供隐式宿主写盘 |
 | `session.set({...})` | TUI / 交互宿主 | 调整显示折叠等非提权设置 |
@@ -213,11 +213,11 @@ return match ? help(match.id) : page
 - **`fs`**（启用 `fs:read` 或 `fs` 时挂载；同时导出全局 `fs` 与 `glob = fs.glob`）：`fs:read` 仅暴露 `read`、`list`、`grep`、`glob`、`stat`；`fs` 在此基础上额外暴露 `write`、`edit`、`remove`。同一份只读 `require("fs")` + `require("workspace")` 脚本可在 `fs:read`、`fs`、`fs,exec` 下零修改复用。
 - **`workspace`**（启用任意 `fs` 或 `exec` 能力时挂载；同时导出全局 `cd = workspace.cd`、`pwd = workspace.pwd`；不导出全局 `workspace` 对象）：仅提供 `{ cd, pwd }`。`cd(dir)` 同步改变当前窗口目录，`pwd()` 查询当前位置，不改变宿主进程工作目录或工作区边界。`fs.*`、`glob` 与 `exec.run` 在派发时确定目录，之后的 `cd()` 不影响在途调用。
 - **`exec` 与 `$`**（启用 `exec` 时挂载，并自动包含 `env` 能力；同时导出全局 `exec` 与 `$`）：
-  - `exec.run(command, args, options)` 提供结构化子进程执行，发起时捕获该窗口的当前工作目录与子进程环境，支持单次 `options.env` 覆盖且并发互不串扰、不修改窗口 `process.env`。
-  - `` $`...` `` 是 `exec.run` 之上的模板语法糖，**不经过 shell**（基于 `strings.raw` 保留反斜杠、按空白与单双引号拆分、数组插值展开为多参数、不做 glob/`$VAR`/`~` 展开，插值不注入，打断时终止整棵进程树），返回可链式调用的 thenable（支持 `.env(map)`、`.cwd(dir)`、`.stdin(str)`、`.timeout(ms)`、`.quiet()`、`.nothrow()`），结算结果为 `{stdout, stderr, exitCode}` 并提供 `.text()` / `.json()` / `.lines()` / `.bytes()`；非零退出默认 reject，`.nothrow()` 关闭默认拒绝。
+  - `exec.run(command, args, options)` 提供结构化子进程执行，发起时捕获该窗口的当前工作目录与子进程环境，支持单次 `options.cwd` 与 `options.env` 覆盖且并发互不串扰、不修改窗口 `cwd` 或 `process.env`。
+  - `` $`...` `` 是 `exec.run` 之上的模板语法糖，**不经过 shell**（基于 `strings.raw` 保留反斜杠、按空白与单双引号拆分、数组插值展开为多参数、不做 glob/`$VAR`/`~` 展开，插值不注入，打断时终止整棵进程树），返回可链式调用的 thenable（支持 `.env(map)`、`.stdin(str)`、`.timeout(ms)`、`.quiet()`、`.nothrow()`；需要单次覆盖工作目录时请使用 `exec.run(command, args, { cwd })` 或先调用 `cd(dir)`），结算结果为 `{stdout, stderr, exitCode}` 并提供 `.text()` / `.json()` / `.lines()` / `.bytes()`；非零退出默认 reject，`.nothrow()` 关闭默认拒绝。
 - **`process`**（`doro run` 始终挂载；其他入口仅在启用 `env` 或 `exec` 时挂载；同时导出全局 `process`）：
-  - 在启用 `env`（含 `exec`）时提供每窗口独立可写的 `process.env`（已剔除模型 API key）。
-  - 在 `doro run` 中额外提供 `argv`、`stdin`、`cwd()`、`platform`、`exit(code)`；执行 `doro run --cap none` 时仍挂载 `process`，但 `process.env === undefined` 且 `"env" in process === false`。
+  - 所有已挂载的 `process` 模块均提供 `cwd()` 与 `platform`；在启用 `env`（含 `exec`）时额外提供每窗口独立可写的 `process.env`（已剔除模型 API key）。
+  - 在 `doro run` 中额外提供 `argv`、`stdin`、`exit(code)`；执行 `doro run --cap none` 时仍挂载 `process`（含 `argv`、`stdin`、`cwd()`、`platform`、`exit(code)`），但 `process.env === undefined` 且 `"env" in process === false`。
   - 在非 `run` 入口且未启用 `env`/`exec` 时不挂载 `process`，访问或查询 `help("process")` / `help("process.env")` 会明确提示启用 `--cap env` 或 `--cap exec`。
 - 旧 `require("coding")`、`require("readonly")` 已移除并直接返回迁移提示，引导改用 `fs`、`workspace`、`exec` 与 `$`。
 

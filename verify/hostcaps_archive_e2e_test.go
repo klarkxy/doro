@@ -25,7 +25,7 @@ func TestHostCapsE2E_CrossConfigArchiveIsolation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 		out, stderr, exit, err := runDoroCmd(ctx, bin, env, ws, "",
-			"mcp", "--cap", capArg, "--workdir", ws, "--archive-dir", archive, "--show-config")
+			"mcp", "--cap", capArg, "--workdir", ".", "--archive-dir", archive, "--show-config")
 		if err != nil || exit != 0 {
 			t.Fatalf("--show-config --cap %s exit=%d err=%v stderr=%q", capArg, exit, err, stderr)
 		}
@@ -54,17 +54,18 @@ func TestHostCapsE2E_CrossConfigArchiveIsolation(t *testing.T) {
 	t.Logf("scopes: fs:read=%s fs,exec=%s host_caps=%v", readOnlyScope, fullScope, fullCaps)
 
 	type turn struct {
-		status string
-		result any
-		seq    int64
-		gen    int
+		status    string
+		sessionID string
+		result    any
+		seq       int64
+		gen       int
 	}
 	runOnce := func(capArg string, code string) turn {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 		proc := startRealMCPSubprocess(t, ctx, bin, env, ws,
-			"mcp", "--cap", capArg, "--workdir", ws, "--archive-dir", archive)
+			"mcp", "--cap", capArg, "--workdir", ".", "--archive-dir", archive)
 		reply, err := proc.session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "run_code",
 			Arguments: map[string]any{"session": "iso", "code": code},
@@ -77,27 +78,31 @@ func TestHostCapsE2E_CrossConfigArchiveIsolation(t *testing.T) {
 		if err := proc.CloseGracefully(5 * time.Second); err != nil {
 			t.Fatalf("close --cap %s: %v", capArg, err)
 		}
-		return turn{out.Status, out.Result, out.TurnSeq, out.VMGeneration}
+		return turn{out.Status, out.SessionID, out.Result, out.TurnSeq, out.VMGeneration}
 	}
 
 	// 1. Seed and archive a session under fs:read.
-	if got := runOnce("fs:read", `const marker = "ro"; marker`); got.status != "completed" || got.result != "ro" || got.seq != 1 {
-		t.Fatalf("seed fs:read: %+v", got)
+	roSeed := runOnce("fs:read", `const marker = "ro"; marker`)
+	if roSeed.status != "completed" || roSeed.result != "ro" || roSeed.seq != 1 || roSeed.sessionID == "" {
+		t.Fatalf("seed fs:read: %+v", roSeed)
 	}
-	// 2. Same name under fs,exec starts fresh: no wake, no visible history.
+	// 2. Same name under fs,exec starts fresh: no wake, no visible history, distinct SessionID.
 	fresh := runOnce("fs,exec", `({ marker: typeof marker, turns: (await session.history()).length })`)
-	if fresh.status != "completed" || fresh.seq != 1 || fresh.gen != 1 {
+	if fresh.status != "completed" || fresh.seq != 1 || fresh.gen != 1 || fresh.sessionID == "" {
 		t.Fatalf("fs,exec must not wake the fs:read archive: %+v", fresh)
+	}
+	if fresh.sessionID == roSeed.sessionID {
+		t.Fatalf("fs,exec reused fs:read session_id %q", roSeed.sessionID)
 	}
 	if m, _ := fresh.result.(map[string]any); m["marker"] != "undefined" || m["turns"] != float64(0) {
 		t.Fatalf("fs,exec leaked fs:read history or bindings: %+v", fresh.result)
 	}
-	// 3. Equivalent spelling exec,fs resumes the fs,exec archive (two-beat wake).
-	if wake := runOnce("exec,fs", `1`); wake.status != "session_archived" || wake.gen != 2 {
-		t.Fatalf("exec,fs should wake the fs,exec archive: %+v", wake)
+	// 3. Equivalent spelling exec,fs resumes the exact fs,exec SessionID (two-beat wake).
+	if wake := runOnce("exec,fs", `1`); wake.status != "session_archived" || wake.gen != 2 || wake.sessionID != fresh.sessionID {
+		t.Fatalf("exec,fs should wake the fs,exec archive (%q): %+v", fresh.sessionID, wake)
 	}
-	// 4. fs:read still owns its own archive and wakes it independently.
-	if wake := runOnce("fs:read", `1`); wake.status != "session_archived" || wake.gen != 2 {
-		t.Fatalf("fs:read should wake its own archive: %+v", wake)
+	// 4. fs:read still owns its own archive and wakes its own SessionID independently.
+	if wake := runOnce("fs:read", `1`); wake.status != "session_archived" || wake.gen != 2 || wake.sessionID != roSeed.sessionID {
+		t.Fatalf("fs:read should wake its own archive (%q): %+v", roSeed.sessionID, wake)
 	}
 }

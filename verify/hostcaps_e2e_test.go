@@ -34,17 +34,17 @@ func TestHostCapsE2E_NineCanonicalMatrix(t *testing.T) {
 	bin := buildSharedDoroBinary(t)
 
 	type matrixCase struct {
-		capArg          string
-		wantShowCaps    []string
-		wantModules     []string // excluding "session"
-		wantDoctorCaps  int
-		wantDoctorVis   int
-		hasFS           bool
-		hasFSWrite      bool
-		hasWorkspace    bool
-		hasExec         bool
-		hasEnv          bool
-		forbidReadOnly  bool
+		capArg         string
+		wantShowCaps   []string
+		wantModules    []string // excluding "session"
+		wantDoctorCaps int
+		wantDoctorVis  int
+		hasFS          bool
+		hasFSWrite     bool
+		hasWorkspace   bool
+		hasExec        bool
+		hasEnv         bool
+		forbidReadOnly bool
 	}
 
 	cases := []matrixCase{
@@ -154,7 +154,7 @@ func TestHostCapsE2E_NineCanonicalMatrix(t *testing.T) {
 
 			// 1. Verify --show-config canonical normalization.
 			showOut, showErr, showExit, err := runDoroCmd(ctx, bin, env, ws, "",
-				"mcp", "--cap", tc.capArg, "--workdir", ws, "--confine-workdir", "--no-archive", "--show-config")
+				"mcp", "--cap", tc.capArg, "--workdir", ".", "--confine-workdir", "--no-archive", "--show-config")
 			if err != nil || showExit != 0 {
 				t.Fatalf("mcp --show-config exit=%d err=%v stderr=%q", showExit, err, showErr)
 			}
@@ -179,7 +179,7 @@ func TestHostCapsE2E_NineCanonicalMatrix(t *testing.T) {
 
 			// 2. Verify doro doctor consistency for this capability combo.
 			docOut, docErr, docExit, err := runDoroCmd(ctx, bin, env, ws, "",
-				"doctor", "--workdir", ws, "--cap", tc.capArg, "--no-archive")
+				"doctor", "--workdir", ".", "--cap", tc.capArg, "--no-archive")
 			if err != nil || docExit != 0 {
 				t.Fatalf("doctor --cap %s exit=%d err=%v stdout=%q stderr=%q", tc.capArg, docExit, err, docOut, docErr)
 			}
@@ -206,7 +206,7 @@ func TestHostCapsE2E_NineCanonicalMatrix(t *testing.T) {
 
 			// 3. Verify live MCP stdio window exports, globals, help(), and migration errors.
 			proc := startRealMCPSubprocess(t, ctx, bin, env, ws,
-				"mcp", "--cap", tc.capArg, "--workdir", ws, "--confine-workdir", "--no-archive")
+				"mcp", "--cap", tc.capArg, "--workdir", ".", "--confine-workdir", "--no-archive")
 			defer func() {
 				if err := proc.CloseGracefully(5 * time.Second); err != nil {
 					t.Errorf("close mcp: %v", err)
@@ -220,7 +220,7 @@ func TestHostCapsE2E_NineCanonicalMatrix(t *testing.T) {
 			if tc.forbidReadOnly {
 				for _, surface := range []string{list.Tools[0].Description, proc.session.InitializeResult().Instructions} {
 					lower := strings.ToLower(surface)
-					if strings.Contains(lower, "read-only mode") || strings.Contains(lower, "readonly mode") {
+					if strings.Contains(lower, "read-only") || strings.Contains(lower, "readonly mode") {
 						t.Fatalf("MCP metadata for %s wrongly claims read-only:\n%s", tc.capArg, surface)
 					}
 				}
@@ -353,17 +353,21 @@ return {
 			}
 
 			helpText, _ := res["helpText"].(string)
+			modSection := extractHelpModulesSection(t, helpText)
 			for _, mod := range tc.wantModules {
-				if !strings.Contains(helpText, mod) {
-					t.Fatalf("help() for %s missing module %q:\n%s", tc.capArg, mod, helpText)
+				if !strings.Contains(modSection, "  - "+mod+" (") {
+					t.Fatalf("help() Modules section for %s missing module %q:\n%s", tc.capArg, mod, modSection)
 				}
 			}
 			if tc.forbidReadOnly {
-				lowerHelp := strings.ToLower(helpText)
-				if strings.Contains(lowerHelp, "read-only mode") || strings.Contains(lowerHelp, "readonly mode") {
-					t.Fatalf("help() for %s wrongly claims read-only:\n%s", tc.capArg, helpText)
-				}
 				helpFS, _ := res["helpFS"].(string)
+				for _, text := range []string{helpText, helpFS} {
+					lower := strings.ToLower(text)
+					if strings.Contains(lower, "read-only") || strings.Contains(lower, "readonly mode") ||
+						strings.Contains(lower, "read-only filesystem capability set") {
+						t.Fatalf("help output for %s wrongly claims read-only:\n%s", tc.capArg, text)
+					}
+				}
 				if tc.capArg == "fs:read,exec" && !strings.Contains(strings.ToLower(helpFS), "no os sandbox") {
 					t.Fatalf("help(\"fs\") for fs:read,exec should state the honest non-OS-sandbox boundary:\n%s", helpFS)
 				}
@@ -445,7 +449,7 @@ return {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			out, stderr, exit, err := runDoroCmd(ctx, bin, env, ws, "",
-				"run", "--cap", capArg, "--workdir", ws, "--confine-workdir", "--json", scriptPath)
+				"run", "--cap", capArg, "--workdir", ".", "--confine-workdir", "--json", scriptPath)
 			if err != nil || exit != 0 {
 				t.Fatalf("doro run --cap %s exit=%d err=%v stdout=%q stderr=%q", capArg, exit, err, out, stderr)
 			}
@@ -465,7 +469,7 @@ return {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			proc := startRealMCPSubprocess(t, ctx, bin, env, ws,
-				"mcp", "--cap", capArg, "--workdir", ws, "--confine-workdir", "--no-archive")
+				"mcp", "--cap", capArg, "--workdir", ".", "--confine-workdir", "--no-archive")
 			defer func() {
 				if err := proc.CloseGracefully(5 * time.Second); err != nil {
 					t.Errorf("close mcp: %v", err)
@@ -570,11 +574,25 @@ console.log("LIVE_AFTER_" + release);
 		}
 		stdoutPipe, err := cmd.StdoutPipe()
 		if err != nil {
+			_ = stdinPipe.Close()
 			t.Fatal(err)
 		}
 		if err := cmd.Start(); err != nil {
+			_ = stdinPipe.Close()
+			_ = stdoutPipe.Close()
 			t.Fatal(err)
 		}
+		waited := false
+		defer func() {
+			_ = stdinPipe.Close()
+			_ = stdoutPipe.Close()
+			if !waited {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				_ = cmd.Wait()
+			}
+		}()
 		reader := bufio.NewReader(stdoutPipe)
 		lineCh := make(chan string, 1)
 		errCh := make(chan error, 1)
@@ -589,14 +607,11 @@ console.log("LIVE_AFTER_" + release);
 		select {
 		case firstLine := <-lineCh:
 			if firstLine != "LIVE_BEFORE_STDIN" {
-				_ = cmd.Process.Kill()
 				t.Fatalf("expected LIVE_BEFORE_STDIN before stdin EOF, got %q", firstLine)
 			}
 		case rerr := <-errCh:
-			_ = cmd.Process.Kill()
 			t.Fatalf("failed reading live stream line: %v", rerr)
 		case <-time.After(10 * time.Second):
-			_ = cmd.Process.Kill()
 			t.Fatal("timed out waiting for live console.log before script completion (output was buffered)")
 		}
 		// Release the script by writing to stdin and closing it.
@@ -611,6 +626,7 @@ console.log("LIVE_AFTER_" + release);
 		if strings.TrimSpace(secondLine) != "LIVE_AFTER_GO" {
 			t.Fatalf("second streamed line = %q, want LIVE_AFTER_GO", secondLine)
 		}
+		waited = true
 		if err := cmd.Wait(); err != nil {
 			t.Fatalf("streaming run exit: %v", err)
 		}
@@ -671,7 +687,7 @@ return {
 			t.Fatal(err)
 		}
 		out, stderr, exit, err := runDoroCmd(ctx, bin, env, ws, "",
-			"run", "--cap", "fs,exec", "--workdir", ws, "--json", "--inputs", string(inputsJSON), parentScript)
+			"run", "--cap", "fs,exec", "--workdir", ".", "--json", "--inputs", string(inputsJSON), parentScript)
 		if err != nil || exit != 0 {
 			t.Fatalf("concurrency script exit=%d err=%v stderr=%q", exit, err, stderr)
 		}
@@ -714,7 +730,7 @@ return {
 		wsFS := t.TempDir()
 		stdinFS := "const savedVal = 42;\nawait session.save(\"exported.js\");\ntypeof globalThis.exec;\n"
 		outFS, errFS, exitFS, err := runDoroCmd(ctx, bin, env, wsFS, stdinFS,
-			"repl", "--cap", "fs", "--workdir", wsFS, "--confine-workdir")
+			"repl", "--cap", "fs", "--workdir", ".", "--confine-workdir")
 		if err != nil || exitFS != 0 {
 			t.Fatalf("repl --cap fs exit=%d err=%v stdout=%q stderr=%q", exitFS, err, outFS, errFS)
 		}
@@ -734,7 +750,7 @@ return {
 			wsDeny := t.TempDir()
 			stdinDeny := "let r; try { await session.save(\"blocked.js\"); r = \"ALLOWED\"; } catch (e) { r = \"DENIED:\" + e.message; }\nr\n"
 			outD, errD, exitD, err := runDoroCmd(ctx, bin, env, wsDeny, stdinDeny,
-				"repl", "--cap", capArg, "--workdir", wsDeny, "--confine-workdir")
+				"repl", "--cap", capArg, "--workdir", ".", "--confine-workdir")
 			if err != nil || exitD != 0 {
 				t.Fatalf("repl --cap %s exit=%d err=%v stderr=%q", capArg, exitD, err, errD)
 			}
@@ -821,10 +837,8 @@ func TestHostCapsE2E_LegacyPresetMigrationErrors(t *testing.T) {
 				t.Fatalf("run %v: %v", tc.args, err)
 			}
 			if tc.name == "doctor_mcp_config_presets" {
-				// doctor reports FAIL in its diagnostic report (exit 1) or exit 2 for invalid config.
-				combined := stdout + "\n" + stderr
-				if exit == 0 || !strings.Contains(combined, "FAIL") {
-					t.Fatalf("%v expected failure on legacy presets config, exit=%d out=%q err=%q", tc.args, exit, stdout, stderr)
+				if exit != 1 || stderr != "" || !strings.Contains(stdout, "FAIL  mcp config") {
+					t.Fatalf("%v expected exit 1 with FAIL  mcp config and empty stderr, got exit=%d out=%q err=%q", tc.args, exit, stdout, stderr)
 				}
 				return
 			}
@@ -839,7 +853,7 @@ func TestHostCapsE2E_LegacyPresetMigrationErrors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wsPoison, ".doro.json"), []byte(`{"presets":["coding"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, exit, err := runDoroCmd(ctx, bin, env, wsPoison, "", "mcp", "--workdir", wsPoison, "--no-archive")
+	stdout, stderr, exit, err := runDoroCmd(ctx, bin, env, wsPoison, "", "mcp", "--workdir", ".", "--no-archive")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -860,7 +874,7 @@ func TestHostCapsE2E_OfficialPluginAndMCPExampleSmoke(t *testing.T) {
 
 		pluginArgs := modeServerArgs(t, filepath.Join(root, "integrations", "doro-plugin", "mcp.json"), "mode")
 		ws := t.TempDir()
-		launchArgs := append(slices.Clone(pluginArgs), "--workdir", ws, "--confine-workdir", "--no-archive")
+		launchArgs := append(slices.Clone(pluginArgs), "--workdir", ".", "--confine-workdir", "--no-archive")
 
 		proc := startRealMCPSubprocess(t, ctx, bin, env, ws, launchArgs...)
 		reply, err := proc.session.CallTool(ctx, &mcp.CallToolParams{
@@ -899,7 +913,7 @@ return { content, wd: pwd(), hasDoro: ver.includes("doro"), env: process.env.PLU
 			t.Fatalf("plugin mcp.json missing --cap flag: %v", pluginArgs)
 		}
 		docOut, docErr, docExit, err := runDoroCmd(ctx, bin, env, ws, "",
-			"doctor", "--workdir", ws, "--cap", pluginArgs[capIdx+1], "--no-archive")
+			"doctor", "--workdir", ".", "--cap", pluginArgs[capIdx+1], "--no-archive")
 		if err != nil || docExit != 0 {
 			t.Fatalf("doctor for plugin args exit=%d err=%v stdout=%q stderr=%q", docExit, err, docOut, docErr)
 		}
@@ -940,14 +954,24 @@ return { content, wd: pwd(), hasDoro: ver.includes("doro"), env: process.env.PLU
 			t.Fatal(err)
 		}
 
-		// Substitute only the 3 example placeholder paths; keep all other template fields verbatim.
-		rendered := strings.NewReplacer(
-			"/path/to/primary-repo", filepath.ToSlash(primaryWS),
-			"/path/to/secondary-repo", filepath.ToSlash(secondaryWS),
-			"~/.doro/sessions", filepath.ToSlash(archiveDir),
-		).Replace(string(raw))
+		// Parse and update only the 3 example placeholder paths via JSON marshaling
+		// so TMPDIR values containing quotes or backslashes remain valid JSON.
+		var cfgDoc map[string]any
+		if err := json.Unmarshal(raw, &cfgDoc); err != nil {
+			t.Fatalf("unmarshal doro.mcp.example.json: %v", err)
+		}
+		cfgDoc["workdirs"] = []string{primaryWS, secondaryWS}
+		archMap, ok := cfgDoc["archive"].(map[string]any)
+		if !ok {
+			t.Fatalf("doro.mcp.example.json missing archive object: %#v", cfgDoc["archive"])
+		}
+		archMap["dir"] = archiveDir
+		rendered, err := json.MarshalIndent(cfgDoc, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal updated example config: %v", err)
+		}
 		cfgPath := filepath.Join(t.TempDir(), "doro.mcp.json")
-		if err := os.WriteFile(cfgPath, []byte(rendered), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, rendered, 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -978,7 +1002,7 @@ const prodRead = (await fs.read("deploy/prod/cfg.yaml")).content.trim();
 const secretReadErr = await tryErr(() => fs.read("secrets/token.txt"));
 const prodWriteErr = await tryErr(() => fs.write("deploy/prod/cfg.yaml", "mutated"));
 const ver = (await exec.run(inputs.bin, ["version"])).stdout.trim();
-return { okText, prodRead, secretBlocked: secretReadErr !== "", prodWriteBlocked: prodWriteErr !== "", hasDoro: ver.includes("doro") };
+return { okText, prodRead, secretReadErr, prodWriteErr, hasDoro: ver.includes("doro") };
 `,
 			},
 		})
@@ -990,15 +1014,113 @@ return { okText, prodRead, secretBlocked: secretReadErr !== "", prodWriteBlocked
 			t.Fatalf("example mcp run_code failed: %+v", out)
 		}
 		res, _ := out.Result.(map[string]any)
-		if res["okText"] != "example-ok" || res["prodRead"] != "env: prod" ||
-			res["secretBlocked"] != true || res["prodWriteBlocked"] != true || res["hasDoro"] != true {
+		secretReadErr, _ := res["secretReadErr"].(string)
+		prodWriteErr, _ := res["prodWriteErr"].(string)
+		if res["okText"] != "example-ok" || res["prodRead"] != "env: prod" || res["hasDoro"] != true {
 			t.Fatalf("unexpected example config smoke result: %+v", res)
+		}
+		if !strings.Contains(secretReadErr, "custom:protected-path:secrets/**") {
+			t.Fatalf("expected custom:protected-path:secrets/** error, got %q", secretReadErr)
+		}
+		if !strings.Contains(prodWriteErr, "custom:protected-write:deploy/prod/**") {
+			t.Fatalf("expected custom:protected-write:deploy/prod/** error, got %q", prodWriteErr)
+		}
+		afterBytes, err := os.ReadFile(filepath.Join(primaryWS, "deploy", "prod", "cfg.yaml"))
+		if err != nil || string(afterBytes) != "env: prod\n" {
+			t.Fatalf("blocked write mutated deploy/prod/cfg.yaml: err=%v content=%q", err, string(afterBytes))
 		}
 		if err := proc.CloseGracefully(5 * time.Second); err != nil {
 			t.Fatalf("close example mcp: %v", err)
 		}
 		assertPureJSONRPCStdout(t, proc.rawStdout.Bytes(), "doro.mcp.example.json")
 	})
+
+	// 3. Verify documented session.status() contract across interactive (repl) and named MCP sessions.
+	t.Run("session_status_contract_interactive_vs_mcp", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		ws := t.TempDir()
+
+		// Interactive (repl): exposes host_caps, modules, trust_mode, state, vm_generation, cwd, no legacy presets.
+		replOut, replErr, replExit, err := runDoroCmd(ctx, bin, env, ws,
+			"console.log(JSON.stringify(session.status()))\nexit(0)\n",
+			"repl", "--cap", "fs:read", "--workdir", ".")
+		if err != nil || replExit != 0 {
+			t.Fatalf("repl session.status() exit=%d err=%v stderr=%q stdout=%q", replExit, err, replErr, replOut)
+		}
+		var replStatus map[string]any
+		for _, line := range strings.Split(replOut, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+				if err := json.Unmarshal([]byte(trimmed), &replStatus); err == nil {
+					break
+				}
+			}
+		}
+		if replStatus == nil {
+			t.Fatalf("could not locate interactive session.status() JSON in stdout: %q", replOut)
+		}
+		for _, key := range []string{"session_id", "state", "vm_generation", "turn_count", "cwd", "modules", "host_caps", "trust_mode"} {
+			if _, ok := replStatus[key]; !ok {
+				t.Fatalf("interactive session.status() missing %q: %+v", key, replStatus)
+			}
+		}
+		if _, hasLegacy := replStatus["presets"]; hasLegacy {
+			t.Fatalf("interactive session.status() must not expose legacy presets: %+v", replStatus)
+		}
+
+		// Named MCP session: exposes SessionStatusView fields (namespace, name, vm_id, has_archive, etc.);
+		// module/capability introspection uses require.available().
+		proc := startRealMCPSubprocess(t, ctx, bin, env, ws,
+			"mcp", "--cap", "fs:read", "--workdir", ".", "--no-archive")
+		defer func() {
+			if err := proc.CloseGracefully(5 * time.Second); err != nil {
+				t.Errorf("close mcp: %v", err)
+			}
+		}()
+		reply, err := proc.session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "run_code",
+			Arguments: map[string]any{
+				"session": "status-check",
+				"code":    `({ status: await session.status(), avail: require.available().sort() })`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("mcp session.status(): %v", err)
+		}
+		out := decodeMCPOutput(t, reply)
+		if reply.IsError || out.Status != "completed" {
+			t.Fatalf("mcp session.status() failed: %+v", out)
+		}
+		resMap, _ := out.Result.(map[string]any)
+		mcpStatus, _ := resMap["status"].(map[string]any)
+		for _, key := range []string{"session_id", "namespace", "name", "state", "vm_generation", "turn_count", "cwd", "has_archive"} {
+			if _, ok := mcpStatus[key]; !ok {
+				t.Fatalf("named MCP session.status() missing %q: %+v", key, mcpStatus)
+			}
+		}
+		if mcpStatus["name"] != "status-check" {
+			t.Fatalf("named MCP session.status().name = %v, want status-check", mcpStatus["name"])
+		}
+		avail := toStringSlice(t, resMap["avail"])
+		if !slices.Contains(avail, "fs") || !slices.Contains(avail, "workspace") {
+			t.Fatalf("MCP require.available() missing fs/workspace: %v", avail)
+		}
+	})
+}
+
+func extractHelpModulesSection(t *testing.T, helpText string) string {
+	t.Helper()
+	const header = "Modules (load with require(\"<name>\")):"
+	idx := strings.Index(helpText, header)
+	if idx < 0 {
+		t.Fatalf("help() output missing %q header:\n%s", header, helpText)
+	}
+	rest := helpText[idx+len(header):]
+	if end := strings.Index(rest, "\n\n"); end >= 0 {
+		return rest[:end]
+	}
+	return rest
 }
 
 func toStringSlice(t *testing.T, v any) []string {

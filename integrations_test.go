@@ -169,8 +169,17 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 
 	// 4. Verify official MCP templates and Skill use HostCaps (--cap / host_caps)
 	// and never guide users to removed --preset / "presets" / coding / readonly facades.
+	hasLegacyPresetArg := func(args []string) bool {
+		for _, arg := range args {
+			if arg == "--preset" || strings.HasPrefix(arg, "--preset=") ||
+				arg == "-preset" || strings.HasPrefix(arg, "-preset=") {
+				return true
+			}
+		}
+		return false
+	}
 	for _, args := range [][]string{modeSrv.Args, compatSrv.Args} {
-		if slices.Contains(args, "--preset") {
+		if hasLegacyPresetArg(args) {
 			t.Fatalf("plugin MCP template must not pass removed --preset flag: %v", args)
 		}
 		if idx := slices.Index(args, "--cap"); idx < 0 || idx+1 >= len(args) || args[idx+1] != "fs,exec" {
@@ -191,7 +200,7 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	if err := json.Unmarshal(dotMCPRaw, &dotMCPDoc); err != nil {
 		t.Fatalf("unmarshal %s: %v", dotMCPPath, err)
 	}
-	if doroSrv, ok := dotMCPDoc.MCPServers["doro"]; !ok || slices.Contains(doroSrv.Args, "--preset") {
+	if doroSrv, ok := dotMCPDoc.MCPServers["doro"]; !ok || hasLegacyPresetArg(doroSrv.Args) {
 		t.Fatalf("%s must define doro server without --preset, got %+v", dotMCPPath, dotMCPDoc.MCPServers)
 	} else if idx := slices.Index(doroSrv.Args, "--cap"); idx < 0 || idx+1 >= len(doroSrv.Args) || doroSrv.Args[idx+1] != "fs,exec" {
 		t.Fatalf("%s must pass --cap fs,exec, got %v", dotMCPPath, doroSrv.Args)
@@ -215,9 +224,32 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	}
 
 	skillText := string(srcSkill)
-	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`} {
+	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`, ".cwd("} {
 		if strings.Contains(skillText, forbidden) {
-			t.Fatalf("%s still contains removed contract token %q", srcSkillPath, forbidden)
+			t.Fatalf("%s contains removed or nonexistent contract token %q", srcSkillPath, forbidden)
+		}
+	}
+
+	// Verify API.md also never advertises nonexistent $`...`.cwd(...) method and matches dollar.go exports.
+	apiRaw, err := os.ReadFile("API.md")
+	if err != nil {
+		t.Fatalf("read API.md: %v", err)
+	}
+	if strings.Contains(string(apiRaw), ".cwd(") {
+		t.Fatalf("API.md advertises nonexistent .cwd(...) method on $ template wrapper")
+	}
+	dollarRaw, err := os.ReadFile(filepath.Join("internal", "hostcap", "dollar.go"))
+	if err != nil {
+		t.Fatalf("read dollar.go: %v", err)
+	}
+	dollarSrc := string(dollarRaw)
+	for _, method := range []string{".env(", ".nothrow(", ".quiet(", ".timeout(", ".stdin(", ".text(", ".lines(", ".json(", ".bytes("} {
+		if !strings.Contains(skillText, method) {
+			t.Fatalf("%s missing documented $ method %q", srcSkillPath, method)
+		}
+		defName := strings.TrimPrefix(method, ".")
+		if !strings.Contains(dollarSrc, defName) {
+			t.Fatalf("dollar.go missing method %q documented in %s", method, srcSkillPath)
 		}
 	}
 }

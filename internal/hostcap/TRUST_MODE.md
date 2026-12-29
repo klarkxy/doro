@@ -19,8 +19,8 @@ In Phase 1 (`v0.1`), the `doro` CLI defaults to **YOLO mode** (`--trust-mode=tru
 | `doro -p "..."` (one-shot Agent) | Allowed (YOLO) | **Yes** | Runs model-generated JS in-process without isolation or approval |
 | `doro mcp` | Allowed (YOLO) | **Yes** | Runs caller-supplied (typically another Agent's) JS in-process |
 | `doro acp` | Allowed (YOLO) | **Yes** | Runs model-generated JS in-process via ACP without isolation |
-| `doro run <file>` / `doro repl` (no model, no explicit `--cap`) | Allowed (`fs,exec` under YOLO) | No (degrades to `none`) | Human-authored input/script; degrades to zero host capabilities when `--trust-mode=false` |
-| `--cap none` / `--cap fs:read` (in pure no-model `doro`/`repl`/`run`) | Allowed | No | Zero host capabilities or read-only `PathGuard`-bounded `fs` + `workspace` |
+| `doro run <file>` / `doro repl` (no model, no explicit `--cap` and no user-config `host_caps`) | Allowed (`fs,exec` under YOLO) | No (degrades to `none`; `doro run` retains base `process` without `env`) | Human-authored input/script; degrades only when neither `--cap` nor user-config `host_caps` explicitly requests trust-requiring capabilities (explicit user-config `host_caps` requiring trust mode fails closed with exit code `2`) |
+| `--cap none` / `--cap fs:read` (in pure no-model `doro`/`repl`/`run`) | Allowed | No | Zero optional host capabilities (`doro run --cap none` still mounts base `process` without `process.env`) or read-only `PathGuard`-bounded `fs` + `workspace` |
 | `--cap fs`, `--cap exec`, `--cap env` (in any mode) | Allowed (YOLO) | **Yes** | Registers local file mutation (`fs`), command execution (`exec`, `$`), or host environment (`process.env`); `exec` automatically implies `env` |
 | `--mcp-server <name>=<endpoint>` (in any mode) | Allowed (YOLO) | **Yes** | Connects to downstream MCP servers and exposes external tools (`mcp`, `mcp/<n>`) |
 

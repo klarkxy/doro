@@ -55,6 +55,8 @@ A 组 0/3，B 组 1/3。两侧都正确的配对为 0，无法比较同等质量
 
 按 [README](README.md) 构建 `shopctl` 并分别准备两个版本的 doro。把下列变量设为各自的绝对路径，在空目录中使用同一个获准的模型配置运行。每次将 `$question` 设为上表一项。命令会发出真实模型请求，普通 `go test` 不会自动运行这些试验。不要把未处理的事件流提交到仓库。
 
+> 注：当前 HEAD 使用 `--cap fs:read`；复跑上表历史对照提交（`37b476f`、`bd848cb`，早于 `--cap` 引入）时需将命令中的 `--cap fs:read` 替换为 `--preset readonly`。
+
 ```powershell
 & $binary -p $question --json --cap fs:read --workdir . --confine-workdir `
   --max-steps 8 --max-tool-calls 8 --max-duration 45s --timeout 15s `

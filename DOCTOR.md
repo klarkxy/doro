@@ -14,7 +14,7 @@ doro doctor --help
 
 - `--config` 检查用户和模型设置，沿用 `DORO_CONFIG`、默认配置文件、工作区 `.doro.json` 与模型环境变量的解析规则。
 - `--mcp-config` 对应 `doro mcp --config`。MCP 单独解析工作目录、信任模式、归档作用域和 `host_caps` 能力设置。`--workdir` 同时作用于两组检查。检查结果不包含具体路径，目录编号从 1 开始。
-- `--cap`、`--cli`、`--modules-dir`、`--mcp-server`、`--trust-mode`、`--archive-dir` 和 `--no-archive` 可覆盖对应的 MCP 文件设置（`exec` 自动包含 `env`；旧参数 `--preset` 与 JSON 字段 `"presets"` 已移除，传入会以退出码 `2` 报错并给出迁移提示）。检查下游声明时建议使用文件，避免把凭据留在命令历史里。
+- `--cap`、`--cli`、`--modules-dir`、`--mcp-server`、`--trust-mode`、`--archive-dir` 和 `--no-archive` 可覆盖对应的 MCP 文件设置（`exec` 自动包含 `env`；旧参数 `--preset` 已移除，传入以退出码 `2` 报错并给出 `--cap` 迁移提示；配置文件中的旧 JSON 字段 `"presets"` 在 `doctor` 中以退出码 `1` 报 `FAIL  config` / `FAIL  mcp config` 并给出 `host_caps` 迁移提示，在普通运行入口以退出码 `2` 报错）。检查下游声明时建议使用文件，避免把凭据留在命令历史里。
 
 ## 看懂结果
 
@@ -32,7 +32,7 @@ doro doctor --help
 
 ## 能力声明与实测范围
 
-`capabilities` 统计规范化主机能力（`HostCaps`：`fs:read`、`fs`、`exec`、`env`，其中 `exec` 自动包含 `env`）、下游 MCP、本地模块和 CLI 声明。未登记可选能力时，默认窗口仍支持纯 JS。已登记表示本地声明通过检查；启用 `exec`（含 `fs:read,exec`）时明确标注非只读且无 OS 沙箱隔离。遇到重名时，检查下游名称，以及本地模块是否占用了内置能力模块（`fs`、`workspace`、`exec`、`$`、`process`）、`session` 或已声明的 `mcp` 名称。报告只给统计和冲突类别，不打印私有名称、路径、端点、摘要正文或原始报错。
+`capabilities` 统计规范化主机能力（`HostCaps`：`fs:read`、`fs`、`exec`、`env`，其中 `exec` 自动包含 `env`）、下游 MCP、本地模块和 CLI 声明。未登记可选能力时，默认窗口仍支持纯 JS。已登记表示本地声明通过检查；报告只输出统计与冲突类别（不会将启用 `exec` 的窗口标为只读），具体 `PathGuard` 与 `exec` 无 OS 沙箱的执行边界说明由窗口内 `help("fs")`、Agent 系统提示词及 MCP `run_code` 描述 / Server Instructions 展示。遇到重名时，检查下游名称，以及本地模块是否占用了内置能力模块（`fs`、`workspace`、`exec`、`$`、`process`）、`session` 或已声明的 `mcp` 名称。报告不打印私有名称、路径、端点、摘要正文或原始报错。
 
 - `visibility` 统计离线目录中可见的模块名。禁用 MCP 信任时，只有通过共享目录名称检查的内置与本地模块才计入受限数量。`module names` 单独列出被目录过滤的名称数，以及未经核实的下游模块名称数（含 `mcp` 入口）。模块目录沿用运行时的有界扫描和名称过滤，最多列出 64 个包名。为判断入口是否可用，扫描可能检查更多候选项及其 `package.json`，不会读取或执行模块源码。能列出名称不保证模块能加载。`module scan` 标明子目录访问及完整性未核实，空扫描结果也可能来自过滤或读取限制。多个工作目录按同一组配置检查。
 - 配置 `--modules-dir` 后，doctor 会将 `session`、当前 `HostCaps` 实际挂载的内置模块及其公开入口和已启用的下游模块名统一排序，再用一次有界查询检查同名的本地入口。即使 `mcp/package.json` 只导出 `"./svc"`、没有导出包根，声明下游 `svc` 也会因 `mcp/svc` 重名而触发 `FAIL  capabilities`。未导出或受保护的入口不算冲突。检查只核对文件和读取包清单，不读取或执行脚本源码，子路径不额外计入可见模块数。

@@ -789,10 +789,29 @@ type interaction struct {
 	once           sync.Once
 }
 
+func (v *interaction) isDone() bool {
+	if v == nil || v.done == nil {
+		return false
+	}
+	select {
+	case <-v.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (v *interaction) scrubSecretReply() {
+	if v != nil && v.secretPrompt != nil && v.reply != nil {
+		v.reply.Set("")
+	}
+}
+
 func (v *interaction) rejectOnDrop() {
 	if v == nil {
 		return
 	}
+	v.scrubSecretReply()
 	if v.viewPrompt != nil {
 		v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
 	}
@@ -807,6 +826,67 @@ func (v *interaction) rejectOnDrop() {
 	}
 }
 
+// clearAllInteractions cancels/rejects the active interaction and every queued
+// interaction on the sheet, scrubbing any secret inputs. Must run on UI thread.
+func (s *sheet) clearAllInteractions() {
+	if s == nil {
+		return
+	}
+	cur := s.waiting.Peek()
+	queued := s.waitingQueue
+	s.waitingQueue = nil
+	s.waiting.Set(nil)
+	if cur != nil {
+		cur.rejectOnDrop()
+	}
+	for _, q := range queued {
+		if q != nil {
+			q.rejectOnDrop()
+		}
+	}
+}
+
+func (a *workspace) activateInteraction(p *sheet, v *interaction) {
+	if v.question != nil {
+		p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
+	} else if v.secretPrompt != nil {
+		p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{
+			FromActor: v.secretPrompt.FromActor,
+			Question:  v.secretQuestion,
+			Secret:    true,
+		}})
+	}
+	p.waiting.Set(v)
+	a.markUnreadIfInactive(p)
+	if p.list != nil && p.list.AtEnd() {
+		p.list.ScrollToEnd()
+	}
+}
+
+func (a *workspace) advanceWaitingQueue(p *sheet) {
+	if p == nil {
+		return
+	}
+	if a.closed.Load() || p.run.Peek() == nil {
+		p.clearAllInteractions()
+		return
+	}
+	for len(p.waitingQueue) > 0 {
+		next := p.waitingQueue[0]
+		p.waitingQueue = p.waitingQueue[1:]
+		if next == nil {
+			continue
+		}
+		if next.isDone() {
+			next.scrubSecretReply()
+			continue
+		}
+		a.activateInteraction(p, next)
+		return
+	}
+	p.waiting.Set(nil)
+}
+
 func (a *workspace) present(p *sheet, v *interaction) {
 	if a.closed.Load() || a.c == nil {
 		v.rejectOnDrop()
@@ -814,34 +894,23 @@ func (a *workspace) present(p *sheet, v *interaction) {
 	}
 	a.c.Post(func() {
 		if a.closed.Load() || p.run.Peek() == nil {
-			if v.secretPrompt != nil && v.reply != nil {
-				v.reply.Set("")
-			}
 			v.rejectOnDrop()
 			return
 		}
-		select {
-		case <-v.done:
-			if v.secretPrompt != nil && v.reply != nil {
-				v.reply.Set("")
-			}
+		if v.isDone() {
+			v.scrubSecretReply()
 			return
-		default:
 		}
-		if v.question != nil {
-			p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{Question: v.question.Request.Question}})
-		} else if v.secretPrompt != nil {
-			p.consume(console.WindowEvent{Type: console.EventAskPrompt, AskPrompt: &console.AskPromptEvent{
-				FromActor: v.secretPrompt.FromActor,
-				Question:  v.secretQuestion,
-				Secret:    true,
-			}})
+		if cur := p.waiting.Peek(); cur != nil && cur != v {
+			if !cur.isDone() {
+				p.waitingQueue = append(p.waitingQueue, v)
+				a.markUnreadIfInactive(p)
+				return
+			}
+			cur.scrubSecretReply()
+			p.waiting.Set(nil)
 		}
-		p.waiting.Set(v)
-		a.markUnreadIfInactive(p)
-		if p.list != nil && p.list.AtEnd() {
-			p.list.ScrollToEnd()
-		}
+		a.activateInteraction(p, v)
 	})
 }
 
@@ -850,11 +919,19 @@ func (a *workspace) dismiss(p *sheet, v *interaction) {
 		return
 	}
 	a.c.Post(func() {
-		if v != nil && v.secretPrompt != nil && v.reply != nil {
-			v.reply.Set("")
+		v.scrubSecretReply()
+		if a.closed.Load() {
+			return
 		}
-		if !a.closed.Load() && p.waiting.Peek() == v {
+		if p.waiting.Peek() == v {
 			p.waiting.Set(nil)
+			a.advanceWaitingQueue(p)
+			return
+		}
+		if len(p.waitingQueue) > 0 {
+			p.waitingQueue = slices.DeleteFunc(p.waitingQueue, func(item *interaction) bool {
+				return item == v
+			})
 		}
 	})
 }
@@ -906,6 +983,11 @@ func (a *workspace) settleView(p *sheet, v *interaction) {
 		}
 		if p.waiting.Peek() == v {
 			p.waiting.Set(nil)
+			a.advanceWaitingQueue(p)
+		} else if len(p.waitingQueue) > 0 {
+			p.waitingQueue = slices.DeleteFunc(p.waitingQueue, func(item *interaction) bool {
+				return item == v
+			})
 		}
 	})
 }

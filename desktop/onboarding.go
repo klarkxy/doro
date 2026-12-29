@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -78,6 +79,8 @@ func newOnboardingState() *onboardingState {
 	}
 }
 
+var errProbeCrossOriginRedirect = errors.New("连接测试已拒绝跨来源重定向，以防止 API 密钥泄露给其他主机。")
+
 func defaultBaseURLForProtocol(proto string) string {
 	switch strings.ToLower(strings.TrimSpace(proto)) {
 	case onboardingProtoAnthropic:
@@ -95,6 +98,195 @@ func effectiveProbeBaseURL(proto, rawBase string) string {
 	return defaultBaseURLForProtocol(proto)
 }
 
+func onboardingAuthFamily(proto string) string {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case onboardingProtoAnthropic:
+		return onboardingProtoAnthropic
+	case onboardingProtoOpenAI, onboardingProtoOpenAIResponses:
+		return onboardingProtoOpenAI
+	default:
+		return ""
+	}
+}
+
+func normalizedURLOrigin(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return fmt.Sprintf("%s://%s:%s", scheme, host, port), true
+}
+
+func sameProbeURLOrigin(a, b *url.URL) bool {
+	oa, okA := normalizedURLOrigin(a)
+	ob, okB := normalizedURLOrigin(b)
+	return okA && okB && oa == ob
+}
+
+func canonicalEndpointOrigin(proto, rawBase string) (origin string, authFamily string, ok bool) {
+	proto = strings.ToLower(strings.TrimSpace(proto))
+	if !slices.Contains(onboardingProtocols, proto) {
+		return "", "", false
+	}
+	effBase := effectiveProbeBaseURL(proto, rawBase)
+	parsed, err := url.Parse(effBase)
+	if err != nil {
+		return "", "", false
+	}
+	origin, ok = normalizedURLOrigin(parsed)
+	if !ok {
+		return "", "", false
+	}
+	return origin, onboardingAuthFamily(proto), true
+}
+
+func resolveRawMapProtocol(rawMap map[string]json.RawMessage) (proto string, explicitProvider string, supported bool) {
+	readStr := func(key string) string {
+		val, ok := rawMap[key]
+		if !ok {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(val, &s) == nil {
+			return strings.ToLower(strings.TrimSpace(s))
+		}
+		return ""
+	}
+	proto = readStr("protocol")
+	explicitProvider = readStr("provider")
+	if proto == "" {
+		proto = explicitProvider
+	}
+	return proto, explicitProvider, slices.Contains(onboardingProtocols, proto)
+}
+
+func evalPathResolvingParent(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(filepath.Clean(resolvedDir), base)
+	}
+	return clean
+}
+
+func sameConfigPath(a, b string) bool {
+	ca := evalPathResolvingParent(a)
+	cb := evalPathResolvingParent(b)
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(ca, cb) {
+			return true
+		}
+	} else if ca == cb {
+		return true
+	}
+	if fia, err := os.Stat(ca); err == nil {
+		if fib, err := os.Stat(cb); err == nil && os.SameFile(fia, fib) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWorkspaceConfigPathTarget(candidate string, wsDirs []string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return false
+	}
+	clean := filepath.Clean(trimmed)
+	resolved := evalPathResolvingParent(clean)
+	// `.doro.json` is reserved exclusively for project/workspace configs and
+	// must never receive plaintext API keys from the desktop wizard.
+	if strings.EqualFold(filepath.Base(clean), ".doro.json") || strings.EqualFold(filepath.Base(resolved), ".doro.json") {
+		return true
+	}
+	for _, dir := range wsDirs {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			continue
+		}
+		wsCfg := filepath.Join(d, ".doro.json")
+		if sameConfigPath(clean, wsCfg) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *workspace) workspaceConfigDirs() []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		key := clean
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		dirs = append(dirs, clean)
+	}
+	add(a.dir)
+	if a.projects != nil {
+		for _, proj := range a.projects.Peek() {
+			if proj == nil {
+				continue
+			}
+			add(proj.Dir)
+			add(proj.Boundary.PrimaryWorkDir)
+			for _, wd := range proj.Boundary.WorkDirs {
+				add(wd)
+			}
+		}
+	}
+	if a.sheets != nil {
+		for _, sh := range a.sheets.Peek() {
+			if sh == nil {
+				continue
+			}
+			add(sh.project)
+			if sh.cwd != nil {
+				add(sh.cwd.Peek())
+			}
+			add(sh.boundary.PrimaryWorkDir)
+			for _, wd := range sh.boundary.WorkDirs {
+				add(wd)
+			}
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		add(wd)
+	}
+	return dirs
+}
+
 func redactOnboardingError(msg, secret string) string {
 	out := redactErrorLiterals(msg, nil)
 	if sec := strings.TrimSpace(secret); sec != "" {
@@ -103,22 +295,34 @@ func redactOnboardingError(msg, secret string) string {
 	return out
 }
 
-func (a *workspace) resolveUserConfigPath() string {
+func (a *workspace) resolveUserConfigPathChecked() (cfgPath string, unsafeEnvPath string) {
+	wsDirs := a.workspaceConfigDirs()
 	if a.configPathFn != nil {
 		if p := strings.TrimSpace(a.configPathFn()); p != "" {
-			return p
+			return p, ""
 		}
 	}
 	if a.configGetenv != nil {
 		if p := strings.TrimSpace(a.configGetenv(cli.EnvConfigFile)); p != "" {
-			return p
+			if isWorkspaceConfigPathTarget(p, wsDirs) {
+				return cli.UserDoroConfigPath(a.configGetenv, true), p
+			}
+			return p, ""
 		}
-		return cli.UserDoroConfigPath(a.configGetenv, true)
+		return cli.UserDoroConfigPath(a.configGetenv, true), ""
 	}
 	if p := strings.TrimSpace(os.Getenv(cli.EnvConfigFile)); p != "" {
-		return p
+		if isWorkspaceConfigPathTarget(p, wsDirs) {
+			return cli.UserDoroConfigPath(os.Getenv, false), p
+		}
+		return p, ""
 	}
-	return cli.UserDoroConfigPath(os.Getenv, false)
+	return cli.UserDoroConfigPath(os.Getenv, false), ""
+}
+
+func (a *workspace) resolveUserConfigPath() string {
+	p, _ := a.resolveUserConfigPathChecked()
+	return p
 }
 
 func (a *workspace) openOnboardingDialog() {
@@ -141,9 +345,12 @@ func (a *workspace) openOnboardingDialog() {
 	ob.corruptPath.Set("")
 	ob.existingHasKey.Set(false)
 
-	cfgPath := a.resolveUserConfigPath()
+	cfgPath, unsafeEnvPath := a.resolveUserConfigPathChecked()
 	ob.configPath.Set(cfgPath)
 	a.loadExistingOnboardingConfig(cfgPath)
+	if unsafeEnvPath != "" && ob.errText.Peek() == "" {
+		ob.errText.Set("检测到环境变量 DORO_CONFIG 指向工作区配置文件（.doro.json 或其别名），已自动改用用户全局配置路径，不会向项目工作区写入 API 密钥。")
+	}
 	a.onboardingOpen.Set(true)
 }
 
@@ -233,14 +440,16 @@ func (a *workspace) loadExistingOnboardingConfig(cfgPath string) {
 		}
 		return ""
 	}
-	proto := strings.ToLower(readStr("protocol"))
-	if !slices.Contains(onboardingProtocols, proto) {
+	proto, _, supported := resolveRawMapProtocol(rawMap)
+	if !supported {
 		proto = onboardingProtoOpenAI
 	}
 	ob.protocol.Set(proto)
 	ob.baseURL.Set(readStr("base_url"))
 	ob.modelID.Set(readStr("model"))
-	ob.existingHasKey.Set(readStr("api_key") != "")
+	// Only advertise saved-key reuse when the existing key's protocol is supported
+	// so legacy/unrecognized providers never silently forward old keys to OpenAI.
+	ob.existingHasKey.Set(readStr("api_key") != "" && supported)
 
 	eff := llm.NormalizeEffort(readStr("effort"))
 	if eff == "" {
@@ -274,25 +483,59 @@ func normalizeModelIDList(in []string) []string {
 }
 
 func (a *workspace) readExistingAPIKey(cfgPath string) string {
+	proto := onboardingProtoOpenAI
+	baseURL := ""
+	if a.onboarding != nil {
+		proto = a.onboarding.protocol.Peek()
+		baseURL = a.onboarding.baseURL.Peek()
+	}
+	key, _, _ := a.readExistingAPIKeyForTarget(cfgPath, proto, baseURL)
+	return key
+}
+
+// readExistingAPIKeyForTarget returns the saved API key from cfgPath ONLY when
+// the target protocol family and canonical endpoint origin (scheme/host/port)
+// match the saved configuration's effective endpoint. If a saved key exists but
+// the origin or auth protocol changed, it returns originChanged=true and "" so
+// neither connection probes nor saves ever send an old key to a different host.
+func (a *workspace) readExistingAPIKeyForTarget(cfgPath, targetProto, targetBaseURL string) (key string, originChanged bool, hasSaved bool) {
 	if strings.TrimSpace(cfgPath) == "" {
-		return ""
+		return "", false, false
 	}
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
-		return ""
+		return "", false, false
 	}
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &rawMap); err != nil {
+	if err := json.Unmarshal(raw, &rawMap); err != nil || rawMap == nil {
+		return "", false, false
+	}
+	readStr := func(k string) string {
+		v, ok := rawMap[k]
+		if !ok {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			return strings.TrimSpace(s)
+		}
 		return ""
 	}
-	if v, ok := rawMap["api_key"]; ok {
-		var key string
-		if json.Unmarshal(v, &key) == nil {
-			return strings.TrimSpace(key)
-		}
+	savedKey := readStr("api_key")
+	if savedKey == "" {
+		return "", false, false
 	}
-	return ""
+	savedProto, _, savedSupported := resolveRawMapProtocol(rawMap)
+	if !savedSupported {
+		return "", true, true
+	}
+	savedOrigin, savedAuth, ok1 := canonicalEndpointOrigin(savedProto, readStr("base_url"))
+	targetOrigin, targetAuth, ok2 := canonicalEndpointOrigin(targetProto, targetBaseURL)
+	if !ok1 || !ok2 || savedOrigin != targetOrigin || savedAuth != targetAuth {
+		return "", true, true
+	}
+	return savedKey, false, true
 }
 
 func probeModelEndpoint(ctx context.Context, client *http.Client, proto, baseURL, apiKey, requestedModel string) ([]string, error) {
@@ -308,8 +551,26 @@ func probeModelEndpoint(ctx context.Context, client *http.Client, proto, baseURL
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("请先输入 API Key 再测试连接。")
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+	var probeClient http.Client
+	if client != nil {
+		probeClient = *client
+	} else {
+		probeClient = http.Client{Timeout: 10 * time.Second}
+	}
+	origCheck := probeClient.CheckRedirect
+	probeClient.CheckRedirect = func(redirReq *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !sameProbeURLOrigin(via[0].URL, redirReq.URL) {
+			redirReq.Header.Del("Authorization")
+			redirReq.Header.Del("X-Api-Key")
+			return errProbeCrossOriginRedirect
+		}
+		if origCheck != nil {
+			return origCheck(redirReq, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
 	}
 	reqURL := effBase + "/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
@@ -324,10 +585,13 @@ func probeModelEndpoint(ctx context.Context, client *http.Client, proto, baseURL
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := probeClient.Do(req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, context.Canceled
+		}
+		if errors.Is(err, errProbeCrossOriginRedirect) {
+			return nil, errProbeCrossOriginRedirect
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errors.New("连接超时：模型网关未在限定时间内响应，请检查网络、代理或 Base URL，或先进入纯 JS 模式。")
@@ -416,8 +680,17 @@ func (a *workspace) testOnboardingConnection() {
 	modelID := strings.TrimSpace(ob.modelID.Peek())
 	apiKey := strings.TrimSpace(ob.apiKey.Peek())
 	cfgPath := ob.configPath.Peek()
-	if apiKey == "" && ob.existingHasKey.Peek() {
-		apiKey = a.readExistingAPIKey(cfgPath)
+	if apiKey == "" {
+		savedKey, originChanged, hasSaved := a.readExistingAPIKeyForTarget(cfgPath, proto, baseURL)
+		if originChanged {
+			ob.testOK.Set(false)
+			ob.testStatus.Set("")
+			ob.errText.Set("目标协议或服务地址已变更，为防止凭据泄露，不会自动复用原有 API Key；请重新输入新服务对应的 API Key。")
+			return
+		}
+		if hasSaved {
+			apiKey = savedKey
+		}
 	}
 	if apiKey == "" {
 		ob.testOK.Set(false)
@@ -505,6 +778,11 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 		ob.errText.Set(err.Error())
 		return err
 	}
+	if isWorkspaceConfigPathTarget(cleanPath, a.workspaceConfigDirs()) {
+		err := errors.New("拒绝将 API 密钥写入项目工作区配置文件（.doro.json）或其路径别名；请取消或修正 DORO_CONFIG 环境变量。")
+		ob.errText.Set(err.Error())
+		return err
+	}
 
 	proto := strings.ToLower(strings.TrimSpace(ob.protocol.Peek()))
 	if !slices.Contains(onboardingProtocols, proto) {
@@ -556,11 +834,14 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	typedKey := strings.TrimSpace(ob.apiKey.Peek())
 	effectiveKey := typedKey
 	if effectiveKey == "" {
-		if rawKey, ok := rawMap["api_key"]; ok {
-			var existingKey string
-			if json.Unmarshal(rawKey, &existingKey) == nil {
-				effectiveKey = strings.TrimSpace(existingKey)
-			}
+		savedKey, originChanged, hasSaved := a.readExistingAPIKeyForTarget(cleanPath, proto, baseURL)
+		if originChanged {
+			err := errors.New("目标协议或服务地址已变更，为防止凭据泄露，不会自动复用原有 API Key；请重新输入新服务对应的 API Key。")
+			ob.errText.Set(err.Error())
+			return err
+		}
+		if hasSaved {
+			effectiveKey = savedKey
 		}
 	}
 	if effectiveKey == "" {
@@ -586,42 +867,43 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	}
 	mergedModels = normalizeModelIDList(mergedModels)
 
-	candidate := cli.ModelConfig{
-		Provider: proto,
-		Protocol: proto,
-		BaseURL:  baseURL,
-		Model:    modelID,
-		Models:   mergedModels,
-		APIKey:   effectiveKey,
-		Effort:   eff,
-		Source:   cleanPath,
+	nextRawMap := make(map[string]json.RawMessage, len(rawMap)+6)
+	for k, v := range rawMap {
+		nextRawMap[k] = v
 	}
-	if _, err := llm.NewClient(candidate.ToLLMConfig()); err != nil {
+	marshalField := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return json.RawMessage(b)
+	}
+	savedProto, savedProvider, _ := resolveRawMapProtocol(rawMap)
+	nextRawMap["protocol"] = marshalField(proto)
+	if savedProvider != "" && (slices.Contains(onboardingProtocols, savedProvider) || savedProto != proto) {
+		delete(nextRawMap, "provider")
+	}
+	if baseURL != "" {
+		nextRawMap["base_url"] = marshalField(baseURL)
+	} else {
+		delete(nextRawMap, "base_url")
+	}
+	nextRawMap["model"] = marshalField(modelID)
+	nextRawMap["models"] = marshalField(mergedModels)
+	nextRawMap["api_key"] = marshalField(effectiveKey)
+	if eff != "" && eff != llm.EffortDefault {
+		nextRawMap["effort"] = marshalField(string(eff))
+	} else {
+		delete(nextRawMap, "effort")
+	}
+
+	// Validate the fully merged config through the shared CLI resolution pipeline
+	// (including model_options, workspace .doro.json, env overrides, and effort/capability
+	// validation) BEFORE replacing the working config on disk.
+	if err := a.validateMergedOnboardingConfig(cleanPath, nextRawMap, effectiveKey); err != nil {
 		safeErr := redactOnboardingError(err.Error(), effectiveKey)
 		ob.errText.Set("配置校验未通过（未写入磁盘）：" + safeErr)
 		return errors.New(safeErr)
 	}
 
-	marshalField := func(v any) json.RawMessage {
-		b, _ := json.Marshal(v)
-		return json.RawMessage(b)
-	}
-	rawMap["protocol"] = marshalField(proto)
-	if baseURL != "" {
-		rawMap["base_url"] = marshalField(baseURL)
-	} else {
-		delete(rawMap, "base_url")
-	}
-	rawMap["model"] = marshalField(modelID)
-	rawMap["models"] = marshalField(mergedModels)
-	rawMap["api_key"] = marshalField(effectiveKey)
-	if eff != "" && eff != llm.EffortDefault {
-		rawMap["effort"] = marshalField(string(eff))
-	} else {
-		delete(rawMap, "effort")
-	}
-
-	if err := writeJSONMapAtomic0600(cleanPath, rawMap); err != nil {
+	if err := writeJSONMapAtomic0600(cleanPath, nextRawMap); err != nil {
 		safeErr := redactOnboardingError(err.Error(), effectiveKey)
 		ob.errText.Set("保存配置文件失败：" + safeErr)
 		return errors.New(safeErr)
@@ -646,6 +928,65 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	if a.c != nil && !a.closed.Load() {
 		a.c.Post(a.focus)
 	}
+	return nil
+}
+
+func (a *workspace) validateMergedOnboardingConfig(targetPath string, payload map[string]json.RawMessage, effectiveKey string) error {
+	var tmpPath string
+	var cleanup func()
+	targetDir := filepath.Dir(filepath.Clean(targetPath))
+	if fi, err := os.Stat(targetDir); err == nil && fi.IsDir() {
+		f, err := os.CreateTemp(targetDir, ".doro-validate-*.json.tmp")
+		if err != nil {
+			return err
+		}
+		tmpPath = f.Name()
+		_ = f.Close()
+		cleanup = func() { _ = os.Remove(tmpPath) }
+	} else {
+		tmpDir, err := os.MkdirTemp("", "doro-onboarding-validate-*")
+		if err != nil {
+			return err
+		}
+		tmpPath = filepath.Join(tmpDir, "config.json")
+		cleanup = func() { _ = os.RemoveAll(tmpDir) }
+	}
+	defer cleanup()
+
+	if err := writeJSONMapAtomic0600(tmpPath, payload); err != nil {
+		return err
+	}
+
+	workDir := a.dir
+	var workDirs []string
+	if a.sheets != nil {
+		if cur := a.activeOrNil(); cur != nil {
+			if cur.project != "" {
+				workDir = cur.project
+			}
+			if len(cur.boundary.WorkDirs) > 0 {
+				workDirs = slices.Clone(cur.boundary.WorkDirs)
+			}
+		}
+	}
+	getenv := a.configGetenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	resolved, err := cli.ResolveModelConfigWithOptions(cli.ModelConfigOptions{
+		ConfigPath:      tmpPath,
+		WorkDir:         workDir,
+		WorkDirs:        workDirs,
+		FallbackWorkDir: a.dir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := llm.NewClient(resolved.ToLLMConfig()); err != nil {
+		return err
+	}
+	_ = effectiveKey
 	return nil
 }
 

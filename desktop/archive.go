@@ -304,7 +304,7 @@ func (a *workspace) archiveSheet(windowID string) error {
 	p.state.Set(stateArchived)
 	p.live.Set(false)
 	p.snapshot.Set(nil)
-	p.waiting.Set(nil)
+	p.clearAllInteractions()
 	p.unread.Set(0)
 	a.ownedWindows[p.id] = true
 	if proj := a.projectByID(p.projectID); proj != nil {
@@ -339,7 +339,7 @@ func (a *workspace) closeSheet(windowID string) error {
 		// cannot mutate rows or re-mark unread after close starts.
 		e := p.run.Peek()
 		p.run.Set(nil)
-		p.waiting.Set(nil)
+		p.clearAllInteractions()
 		p.endStream()
 		p.state.Set(stateClosed)
 		if e != nil {
@@ -392,7 +392,7 @@ func (a *workspace) closeSheet(windowID string) error {
 	p.ended.Set(true)
 	p.live.Set(false)
 	p.snapshot.Set(nil)
-	p.waiting.Set(nil)
+	p.clearAllInteractions()
 	p.unread.Set(0)
 	p.archivedBindings = nil
 	p.archivedHistory = nil
@@ -467,7 +467,8 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	a.bumpSearchRevIfActive()
 	p.number = 0
 	p.ended.Set(false)
-	p.waiting.Set(nil)
+	p.clearAllInteractions()
+	p.clearFileDiffs()
 	clear(p.forms)
 	p.pendingFollowups.Set(nil)
 	p.stream = nil

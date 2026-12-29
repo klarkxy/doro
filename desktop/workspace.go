@@ -481,104 +481,110 @@ type row struct {
 }
 
 type sheet struct {
-	ws                      *workspace
-	id                      string
-	projectID               string
-	title                   *ui.Signal[string]
-	titleSource             titleSource
-	state                   *ui.Signal[windowState]
-	unread                  *ui.Signal[int]
-	sessionKey              host.SessionKey
-	legacyArchiveKey        host.SessionKey
-	legacyPresets           []string
-	boundary                capabilityBoundary
-	boundaryChanged         *ui.Signal[bool]
-	boundaryDiff            []string
-	identityCorrupt         bool
-	wokeFromArchive         bool
-	wokeArchive             *host.ArchiveRecord
-	wokeHistory             []host.TurnRecord
-	wokeReconcile           *host.ReconcileReport
-	reopenCWDNotice         string
-	probeOnly               bool
-	reopening               bool
-	mgr                     *host.Manager
-	ctrl                    *host.SessionControl
-	sessionLease            *sessionLease
-	legacySessionLease      *sessionLease
-	archiveHook             func(host.ArchiveReason) (bool, error)
-	closeHook               func() error
-	recovery                *ui.Signal[*archiveRecoveryState]
-	totalTurns              int
-	streamUnread            bool
-	archiveSaveFailed       bool
-	lastActiveAt            time.Time
-	archivedAt              time.Time
-	archiveReason           host.ArchiveReason
-	archivedBindings        []host.BindingSummary
-	filteredEnvKeys         []string
-	archivedHistory         []host.TurnRecord
-	win                     *window.Window
-	snapshot                *ui.Signal[*snapshot]
-	historical              *ui.Signal[*row]
-	redact                  func(string) string
-	redactRev               uint64
-	backend                 console.WindowBackend
-	release                 func()
-	model                   *ui.Signal[string]
-	modelRevision           *ui.Signal[int]
-	modelInfo               *ui.Signal[cli.WindowModelInfo]
-	modelState              *ui.Signal[modelAvailability]
-	modelError              *ui.Signal[string]
-	pendingModel            *ui.Signal[string]
-	pendingEffort           *ui.Signal[llm.ReasoningEffort]
-	pendingEffortSet        *ui.Signal[bool]
-	pendingEffortTarget     string
-	ai                      *ui.Signal[bool]
-	alternate               *editor.Buffer
-	otherHistory            []string
-	otherPos                int
-	otherSaved              string
-	project                 string
-	cwd                     *ui.Signal[string]
-	lastEnd                 *agent.TurnEndEvent
-	answerDisplayed         bool
-	comment                 bool
-	waiting                 *ui.Signal[*interaction]
-	forms                   map[string]*formState
-	pendingFollowups        *ui.Signal[[]string]
-	stream                  *row
-	editors                 map[*editor.Buffer]*editor.State
-	live                    *ui.Signal[bool]
-	list                    *ui.ListElement[docItem, string]
-	rows                    *ui.Signal[[]*row]
-	draft                   *editor.Buffer
-	field                   ui.Element
-	history                 []string
-	pos                     int
-	saved                   string
-	run                     *ui.Signal[*execution]
-	number                  int
-	generation              *ui.Signal[int]
-	ended                   *ui.Signal[bool]
-	traceExpanded           map[string]bool
-	traceRev                *ui.Signal[int]
-	focusedFailure          *ui.Signal[string]
-	activeExecs             map[string]*row
-	activeHumanExec         *row
-	cachedRows              []*row
-	cachedTraceRev          int
-	cachedItems             []docItem
-	cachedGroups            map[string]*traceGroup
-	cachedFailures          []failureTarget
-	fileDiffs               *ui.Signal[[]filediff.FileDiff]
-	diffSelectedPath        *ui.Signal[string]
-	diffUndoStatus          *ui.Signal[string]
-	diffUndoErr             *ui.Signal[string]
-	diffUndoing             *ui.Signal[bool]
-	projectCtxSummary       *ui.Signal[string]
-	approvalSummary         *ui.Signal[string]
-	suppressPromptAutoFocus bool
+	ws                         *workspace
+	id                         string
+	projectID                  string
+	title                      *ui.Signal[string]
+	titleSource                titleSource
+	state                      *ui.Signal[windowState]
+	unread                     *ui.Signal[int]
+	sessionKey                 host.SessionKey
+	legacyArchiveKey           host.SessionKey
+	legacyPresets              []string
+	boundary                   capabilityBoundary
+	boundaryChanged            *ui.Signal[bool]
+	boundaryDiff               []string
+	identityCorrupt            bool
+	wokeFromArchive            bool
+	wokeArchive                *host.ArchiveRecord
+	wokeHistory                []host.TurnRecord
+	wokeReconcile              *host.ReconcileReport
+	reopenCWDNotice            string
+	probeOnly                  bool
+	reopening                  bool
+	mgr                        *host.Manager
+	ctrl                       *host.SessionControl
+	sessionLease               *sessionLease
+	legacySessionLease         *sessionLease
+	archiveHook                func(host.ArchiveReason) (bool, error)
+	closeHook                  func() error
+	recovery                   *ui.Signal[*archiveRecoveryState]
+	totalTurns                 int
+	streamUnread               bool
+	archiveSaveFailed          bool
+	lastActiveAt               time.Time
+	archivedAt                 time.Time
+	archiveReason              host.ArchiveReason
+	archivedBindings           []host.BindingSummary
+	filteredEnvKeys            []string
+	archivedHistory            []host.TurnRecord
+	win                        *window.Window
+	snapshot                   *ui.Signal[*snapshot]
+	historical                 *ui.Signal[*row]
+	redact                     func(string) string
+	redactRev                  uint64
+	backend                    console.WindowBackend
+	release                    func()
+	model                      *ui.Signal[string]
+	modelRevision              *ui.Signal[int]
+	modelInfo                  *ui.Signal[cli.WindowModelInfo]
+	modelState                 *ui.Signal[modelAvailability]
+	modelError                 *ui.Signal[string]
+	pendingModel               *ui.Signal[string]
+	pendingEffort              *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet           *ui.Signal[bool]
+	pendingEffortTarget        string
+	ai                         *ui.Signal[bool]
+	alternate                  *editor.Buffer
+	otherHistory               []string
+	otherPos                   int
+	otherSaved                 string
+	project                    string
+	cwd                        *ui.Signal[string]
+	lastEnd                    *agent.TurnEndEvent
+	answerDisplayed            bool
+	comment                    bool
+	waiting                    *ui.Signal[*interaction]
+	waitingQueue               []*interaction
+	forms                      map[string]*formState
+	pendingFollowups           *ui.Signal[[]string]
+	stream                     *row
+	editors                    map[*editor.Buffer]*editor.State
+	live                       *ui.Signal[bool]
+	list                       *ui.ListElement[docItem, string]
+	rows                       *ui.Signal[[]*row]
+	draft                      *editor.Buffer
+	field                      ui.Element
+	history                    []string
+	pos                        int
+	saved                      string
+	run                        *ui.Signal[*execution]
+	number                     int
+	generation                 *ui.Signal[int]
+	ended                      *ui.Signal[bool]
+	traceExpanded              map[string]bool
+	traceRev                   *ui.Signal[int]
+	focusedFailure             *ui.Signal[string]
+	activeExecs                map[string]*row
+	activeHumanExec            *row
+	activeQuestion             *row
+	activeQuestionToolReceipts bool
+	turnStartCWD               string
+	cachedRows                 []*row
+	cachedTraceRev             int
+	cachedItems                []docItem
+	cachedGroups               map[string]*traceGroup
+	cachedFailures             []failureTarget
+	fileDiffs                  *ui.Signal[[]filediff.FileDiff]
+	diffRev                    *ui.Signal[int]
+	diffTargets                map[string]diffTargetInfo
+	diffSelectedPath           *ui.Signal[string]
+	diffUndoStatus             *ui.Signal[string]
+	diffUndoErr                *ui.Signal[string]
+	diffUndoing                *ui.Signal[bool]
+	projectCtxSummary          *ui.Signal[string]
+	approvalSummary            *ui.Signal[string]
+	suppressPromptAutoFocus    bool
 }
 
 func editorLanguageJS() *editor.Language {
@@ -637,6 +643,8 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		focusedFailure:    ui.NewSignal(""),
 		activeExecs:       map[string]*row{},
 		fileDiffs:         ui.NewSignalFunc([]filediff.FileDiff(nil), nil),
+		diffRev:           ui.NewSignal(0),
+		diffTargets:       map[string]diffTargetInfo{},
 		diffSelectedPath:  ui.NewSignal(""),
 		diffUndoStatus:    ui.NewSignal(""),
 		diffUndoErr:       ui.NewSignal(""),
@@ -1026,9 +1034,7 @@ func (a *workspace) close() {
 	}
 	a.closeOnboarding()
 	for _, s := range a.sheets.Peek() {
-		if w := s.waiting.Peek(); w != nil && w.secretPrompt != nil && w.reply != nil {
-			w.reply.Set("")
-		}
+		s.clearAllInteractions()
 		if s.state.Peek() != stateHot {
 			continue
 		}
@@ -1208,6 +1214,7 @@ func (a *workspace) submit(s *sheet) {
 	s.totalTurns++
 	a.applyAutoTitle(s, text, s.ai.Peek())
 	s.lastActiveAt = time.Now()
+	s.turnStartCWD = s.cwd.Peek()
 	s.streamUnread = false
 	s.lastEnd = nil
 	s.suppressPromptAutoFocus = false
@@ -1223,9 +1230,16 @@ func (a *workspace) submit(s *sheet) {
 		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
 	}
 	if s.ai.Peek() {
-		s.append("question", "user", text)
+		s.number++
+		q := &row{id: s.number, kind: "question", caption: "user", text: text}
+		s.rows.Set(append(s.rows.Peek(), q))
+		a.bumpSearchRevIfActive()
+		s.activeQuestion = q
+		s.activeQuestionToolReceipts = false
 		s.activeHumanExec = nil
 	} else {
+		s.activeQuestion = nil
+		s.activeQuestionToolReceipts = false
 		s.number++
 		r := &row{
 			id:        s.number,
@@ -1410,7 +1424,7 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.live.Set(false)
 	}
 	s.run.Set(nil)
-	s.waiting.Set(nil)
+	s.clearAllInteractions()
 	s.endStream()
 	if !out.Exit {
 		s.refreshStatus()
@@ -1457,6 +1471,8 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		}
 		s.activeHumanExec = nil
 	}
+	s.activeQuestion = nil
+	s.activeQuestionToolReceipts = false
 	if s.traceRev != nil {
 		s.traceRev.Update(func(n int) int { return n + 1 })
 	}
@@ -1787,10 +1803,18 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			if ev.Receipts != nil && ev.Receipts.Total > 0 {
 				owner.receipts = ev.Receipts
+				if callID != "" && s.activeQuestion != nil {
+					s.activeQuestionToolReceipts = true
+				}
 			}
 			if len(ev.FileDiffs) > 0 {
 				owner.fileDiffs = slices.Clone(ev.FileDiffs)
 			}
+			if s.traceRev != nil {
+				s.traceRev.Update(func(n int) int { return n + 1 })
+			}
+		} else if callID == "" && ev.FloorDepth == 0 && ev.Actor == "user" && s.activeQuestion != nil && ev.Receipts != nil && ev.Receipts.Total > 0 && !s.activeQuestionToolReceipts {
+			s.activeQuestion.receipts = ev.Receipts
 			if s.traceRev != nil {
 				s.traceRev.Update(func(n int) int { return n + 1 })
 			}

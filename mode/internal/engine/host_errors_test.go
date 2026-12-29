@@ -63,6 +63,24 @@ type wrapSliceErr []error
 func (wrapSliceErr) Error() string     { return "wrap-slice" }
 func (w wrapSliceErr) Unwrap() []error { return w }
 
+type capSliceWrapErr []error
+
+func (capSliceWrapErr) Error() string   { return "cap-slice" }
+func (w capSliceWrapErr) Unwrap() error { return w[:cap(w)][cap(w)-1] }
+
+type fnWrapErr func() error
+
+func (fnWrapErr) Error() string   { return "fn-wrap" }
+func (f fnWrapErr) Unwrap() error { return f() }
+
+type sliceStructWrapErr struct {
+	pad []byte
+	err error
+}
+
+func (sliceStructWrapErr) Error() string   { return "slice-struct" }
+func (s sliceStructWrapErr) Unwrap() error { return s.err }
+
 type nilExitAsError struct{}
 
 func (nilExitAsError) Error() string { return "custom nil exit match" }
@@ -175,6 +193,45 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	dsRes, err := r.Eval(ctx, `try { inputs.deepSharedExit() } catch (e) {} return "continued"`, map[string]any{"deepSharedExit": deepSharedExit})
 	if err != nil || !dsRes.ExitRequested || dsRes.ExitCode != 41 {
 		t.Fatalf("deep shared slice-wrapper RequestExit = (%+v, %v), want ExitRequested=true ExitCode=41", dsRes, err)
+	}
+
+	// Distinct-cap slices sharing the same backing pointer and length must not collide.
+	capSliceExit := NewSyncFunc("capSliceExit", func(ctx context.Context, _ []any) (any, error) {
+		backing := capSliceWrapErr{staleExitErr, RequestExit(ctx, 43)}
+		return nil, errors.Join(backing[:1:1], backing[:1:2])
+	})
+	capRes, err := r.Eval(ctx, `try { inputs.capSliceExit() } catch (e) {} return "continued"`, map[string]any{"capSliceExit": capSliceExit})
+	if err != nil || !capRes.ExitRequested || capRes.ExitCode != 43 {
+		t.Fatalf("distinct-cap slice wrapper RequestExit = (%+v, %v), want ExitRequested=true ExitCode=43", capRes, err)
+	}
+
+	// Distinct closures from the same function literal must not collide on code pointer.
+	closureExit := NewSyncFunc("closureExit", func(ctx context.Context, _ []any) (any, error) {
+		targets := []error{staleExitErr, RequestExit(ctx, 45)}
+		wrappers := make([]error, 0, len(targets))
+		for _, target := range targets {
+			tErr := target
+			wrappers = append(wrappers, fnWrapErr(func() error { return tErr }))
+		}
+		return nil, errors.Join(wrappers...)
+	})
+	clRes, err := r.Eval(ctx, `try { inputs.closureExit() } catch (e) {} return "continued"`, map[string]any{"closureExit": closureExit})
+	if err != nil || !clRes.ExitRequested || clRes.ExitCode != 45 {
+		t.Fatalf("distinct closure wrapper RequestExit = (%+v, %v), want ExitRequested=true ExitCode=45", clRes, err)
+	}
+
+	// Deep (>1024) non-comparable struct containing a slice field with no shallow path must still exit.
+	deepStructExit := NewSyncFunc("deepStructExit", func(ctx context.Context, _ []any) (any, error) {
+		e := RequestExit(ctx, 47)
+		pad := []byte("tag")
+		for range 1200 {
+			e = sliceStructWrapErr{pad: pad, err: e}
+		}
+		return nil, e
+	})
+	dstRes, err := r.Eval(ctx, `try { inputs.deepStructExit() } catch (e) {} return "continued"`, map[string]any{"deepStructExit": deepStructExit})
+	if err != nil || !dstRes.ExitRequested || dstRes.ExitCode != 47 {
+		t.Fatalf("deep non-comparable struct wrapper RequestExit = (%+v, %v), want ExitRequested=true ExitCode=47", dstRes, err)
 	}
 }
 

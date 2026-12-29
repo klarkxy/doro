@@ -872,7 +872,8 @@ func (a *App) runScript(args []string) int {
 		return 2
 	}
 
-	ctrl := &runControl{}
+	ctrl := newRunControl(a.stdout(), a.stderr())
+	defer ctrl.closeOutput()
 	argv := make([]string, 0, 2+len(scriptArgs))
 	argv = append(argv, "doro", scriptPath)
 	argv = append(argv, scriptArgs...)
@@ -890,9 +891,9 @@ func (a *App) runScript(args []string) int {
 		if liveStream {
 			opts.OnExecOutput = func(stream, chunk string) {
 				if stream == "stderr" {
-					ctrl.writeLocked(a.stderr(), chunk)
+					ctrl.writeStderr(chunk)
 				} else {
-					ctrl.writeLocked(a.stdout(), chunk)
+					ctrl.writeStdout(chunk)
 				}
 			}
 		}
@@ -905,6 +906,7 @@ func (a *App) runScript(args []string) int {
 		return 1
 	}
 	defer buildRes.Close()
+	ctrl.setDrain(buildRes.DrainExec)
 
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, presetDetails, buildRes.Modules)
 	modeOpts := a.buildModeOptions(common, buildRes)
@@ -917,9 +919,9 @@ func (a *App) runScript(args []string) int {
 				}
 				switch ev.Entry.Level {
 				case "warn", "error":
-					ctrl.writeLocked(a.stderr(), ev.Entry.Message+"\n")
+					ctrl.writeStderr(ev.Entry.Message + "\n")
 				default:
-					ctrl.writeLocked(a.stdout(), ev.Entry.Message+"\n")
+					ctrl.writeStdout(ev.Entry.Message + "\n")
 				}
 			}
 		}

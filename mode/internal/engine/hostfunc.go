@@ -280,6 +280,10 @@ func (e *exitRequestError) Error() string {
 // control-flow spoofing) and without imposing an arbitrary wrap-depth cutoff.
 // If any concrete non-nil *exitRequestError matches wantTok, it is preferred
 // over stale *exitRequestError branches from earlier invocations.
+// errorVisitKey returns a deduplication key for error values whose complete
+// identity is captured without false collisions. Functions (closures share code
+// pointers) and non-comparable structs/arrays are left untracked so distinct
+// wrappers are never collapsed.
 func errorVisitKey(err error) (any, bool) {
 	v := reflect.ValueOf(err)
 	if !v.IsValid() {
@@ -294,9 +298,10 @@ func errorVisitKey(err error) (any, bool) {
 			typ reflect.Type
 			ptr uintptr
 			len int
+			cap int
 		}
-		return sliceKey{typ: v.Type(), ptr: v.Pointer(), len: v.Len()}, true
-	case reflect.Map, reflect.Func:
+		return sliceKey{typ: v.Type(), ptr: v.Pointer(), len: v.Len(), cap: v.Cap()}, true
+	case reflect.Map:
 		type refKey struct {
 			typ reflect.Type
 			ptr uintptr
@@ -311,30 +316,23 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 	if root == nil {
 		return nil
 	}
-	const maxNonComparableBranchDepth = 1024
-	type errFrame struct {
-		err          error
-		nonCompDepth int
-	}
-	stack := []errFrame{{err: root}}
-	var seen map[any]int
+	stack := []error{root}
+	var seen map[any]struct{}
 	var stale *exitRequestError
 	for len(stack) > 0 {
-		frame := stack[len(stack)-1]
+		err := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		err := frame.err
 		if err == nil {
 			continue
 		}
-		visitKey, tracked := errorVisitKey(err)
-		if tracked {
+		if visitKey, tracked := errorVisitKey(err); tracked {
 			if seen == nil {
-				seen = make(map[any]int)
+				seen = make(map[any]struct{})
 			}
-			if prevDepth, dup := seen[visitKey]; dup && prevDepth <= frame.nonCompDepth {
+			if _, dup := seen[visitKey]; dup {
 				continue
 			}
-			seen[visitKey] = frame.nonCompDepth
+			seen[visitKey] = struct{}{}
 		}
 		switch e := err.(type) {
 		case *exitRequestError:
@@ -348,29 +346,15 @@ func findExitRequestError(root error, wantTok *syncHostCallToken) *exitRequestEr
 				stale = e
 			}
 		case interface{ Unwrap() []error }:
-			nextDepth := frame.nonCompDepth
-			if !tracked {
-				nextDepth++
-				if nextDepth > maxNonComparableBranchDepth {
-					continue
-				}
-			}
 			children := e.Unwrap()
 			for i := len(children) - 1; i >= 0; i-- {
 				if children[i] != nil {
-					stack = append(stack, errFrame{err: children[i], nonCompDepth: nextDepth})
+					stack = append(stack, children[i])
 				}
 			}
 		case interface{ Unwrap() error }:
-			nextDepth := frame.nonCompDepth
-			if !tracked {
-				nextDepth++
-				if nextDepth > maxNonComparableBranchDepth {
-					continue
-				}
-			}
 			if next := e.Unwrap(); next != nil {
-				stack = append(stack, errFrame{err: next, nonCompDepth: nextDepth})
+				stack = append(stack, next)
 			}
 		}
 	}

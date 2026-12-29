@@ -1107,6 +1107,63 @@ func TestRunCascadingStarMaskSecretRedaction(t *testing.T) {
 	}
 }
 
+func TestRunControlDrainAndRejectsLateOutputAfterClose(t *testing.T) {
+	var outBuf, errBuf bytes.Buffer
+	ctrl := newRunControl(&outBuf, &errBuf)
+
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+	ctrl.setDrain(func(timeout time.Duration) bool {
+		close(drainStarted)
+		// Write during drain must still reach the live output sink.
+		ctrl.writeStdout("drained-tail\n")
+		select {
+		case <-releaseDrain:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		ctrl.drainAndCloseOutput(50 * time.Millisecond)
+		close(done)
+	}()
+
+	<-drainStarted
+	close(releaseDrain)
+	<-done
+
+	// Late callbacks arriving after drainAndCloseOutput must be dropped.
+	ctrl.writeStdout("late-stdout\n")
+	ctrl.writeStderr("late-stderr\n")
+
+	if got := outBuf.String(); got != "drained-tail\n" {
+		t.Fatalf("stdout = %q, want %q", got, "drained-tail\n")
+	}
+	if got := errBuf.String(); got != "" {
+		t.Fatalf("stderr = %q, want empty", got)
+	}
+
+	// Bounded drain must still close output when an in-flight exec exceeds timeout.
+	var outBuf2 bytes.Buffer
+	ctrl2 := newRunControl(&outBuf2, nil)
+	ctrl2.setDrain(func(timeout time.Duration) bool {
+		time.Sleep(timeout)
+		return false
+	})
+	start := time.Now()
+	ctrl2.drainAndCloseOutput(20 * time.Millisecond)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drainAndCloseOutput blocked too long: %v", elapsed)
+	}
+	ctrl2.writeStdout("after-timeout\n")
+	if got := outBuf2.String(); got != "" {
+		t.Fatalf("late write after bounded drain leaked: %q", got)
+	}
+}
+
 type callbackWriter struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer

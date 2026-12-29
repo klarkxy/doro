@@ -1406,8 +1406,9 @@ func TestMode_PR404Round3MargoHardening(t *testing.T) {
 		if err != nil || resSep.Status != mode.StatusCompleted || len(liveSep) != 1 {
 			t.Fatalf("U+2028 key submit = (%+v, %v) live=%v", resSep, err, liveSep)
 		}
-		if strings.Contains(liveSep[0], "redacted_key_") || !strings.Contains(liveSep[0], "prefix\u2028field") {
-			t.Fatalf("safe U+2028 key was wrongly rewritten: %q", liveSep[0])
+		const wantSep = "{\"prefix\u2028field\":1}"
+		if liveSep[0] != wantSep {
+			t.Fatalf("safe U+2028 key output = %q, want %q", liveSep[0], wantSep)
 		}
 	})
 

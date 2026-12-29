@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -69,6 +71,52 @@ type workspace struct {
 	childEnv      func([]string) []string
 	secrets       *secrets.SecretScrubber
 	onExecOutput  func(stream, chunk string)
+	execMu        sync.Mutex
+	activeExec    int
+	execIdle      chan struct{}
+}
+
+func (w *workspace) beginExec() func() {
+	w.execMu.Lock()
+	w.activeExec++
+	w.execMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.execMu.Lock()
+			w.activeExec--
+			if w.activeExec == 0 && w.execIdle != nil {
+				close(w.execIdle)
+				w.execIdle = nil
+			}
+			w.execMu.Unlock()
+		})
+	}
+}
+
+func (w *workspace) drainExec(timeout time.Duration) bool {
+	w.execMu.Lock()
+	if w.activeExec == 0 {
+		w.execMu.Unlock()
+		return true
+	}
+	ch := w.execIdle
+	if ch == nil {
+		ch = make(chan struct{})
+		w.execIdle = ch
+	}
+	w.execMu.Unlock()
+	if timeout <= 0 {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func newWorkspace(opts ApplyOptions) (*workspace, error) {

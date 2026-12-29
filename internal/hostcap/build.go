@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
@@ -166,8 +167,19 @@ type BuildResult struct {
 	// UnavailableCapabilities lists intentionally omitted capabilities (e.g. process.env in run --cap none).
 	UnavailableCapabilities []mode.UnavailableCapability
 
-	closeMu  sync.Mutex
-	cleanups []func() error
+	closeMu   sync.Mutex
+	cleanups  []func() error
+	drainExec func(time.Duration) bool
+}
+
+// DrainExec waits up to timeout for any in-flight exec.run calls on this
+// workspace to finish cleanup and live-output flushing. It returns true when
+// no exec.run calls remain active.
+func (r *BuildResult) DrainExec(timeout time.Duration) bool {
+	if r == nil || r.drainExec == nil {
+		return true
+	}
+	return r.drainExec(timeout)
 }
 
 // Close releases any resources registered during Build or added via AddCleanup /
@@ -331,6 +343,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		if err != nil {
 			return fail(err)
 		}
+		res.drainExec = ws.drainExec
 		ws.fsAccess = caps.FS
 		ws.bindRegistry(static)
 

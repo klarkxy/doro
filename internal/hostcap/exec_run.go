@@ -34,6 +34,8 @@ func (w *workspace) execModule() map[string]any {
 }
 
 func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
+	endExec := w.beginExec()
+	defer endExec()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

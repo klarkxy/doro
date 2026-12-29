@@ -143,7 +143,7 @@ func checkModeStdio(t *testing.T, bin string, args []string, withCLI bool) {
 	}
 	checkModeDescription(t, "server instructions", init.Instructions, withCLI)
 	checkModeDescription(t, "run_code.description", list.Tools[0].Description, withCLI)
-	t.Logf("stdio protocol %s: server instructions and run_code.description include coding tasks, help.search, declared CLI=%t", init.ProtocolVersion, withCLI)
+	t.Logf("stdio protocol %s: server instructions and run_code.description include fs,exec tasks, help.search, declared CLI=%t", init.ProtocolVersion, withCLI)
 	call := func(args map[string]any) mcpserver.RunCodeOutput {
 		t.Helper()
 		res, err := p.session.CallTool(ctx, &mcp.CallToolParams{Name: "run_code", Arguments: args})

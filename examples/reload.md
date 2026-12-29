@@ -21,7 +21,7 @@ console.log(first(rows), sum(rows)) // 2 5
 
 ## 缓存与失败行为
 
-- 先调用 `require(name)`。支持本地 CommonJS 源文件与 JSON，模块内部可用 `require.reload("./config.json")` 更新已经加载的相对依赖。原生模块、预设内存源码和未提供重载支持的宿主来源会报错。
+- 先调用 `require(name)`。支持本地 CommonJS 源文件与 JSON，模块内部可用 `require.reload("./config.json")` 更新已经加载的相对依赖。原生模块、内置内存源码和未提供重载支持的宿主来源会报错。
 - 重载重新检查包入口、`exports` 和读取权限。虚拟路径、包边界、目录布局或链接指向的文件发生变化时拒绝替换。编辑器在原路径保存或替换文件可以正常重载。
 - 只重新初始化指定目标。已经缓存的依赖照常复用，新引入的依赖按普通 `require` 规则加载。重载过程中不能嵌套调用 `require.reload`。没有文件监视、递归刷新、远程查询或自动安装。
 - 语法错误、同步初始化异常、超额、文件缺失或访问被拒都会抛错。普通 `require` 继续返回旧版本。修好后再次显式调用 `require.reload(name)`。失败的候选及其新依赖不会进入缓存，初始化期间创建的定时器会取消，未完成的异步宿主调用会收到取消信号。
@@ -29,20 +29,20 @@ console.log(first(rows), sum(rows)) // 2 5
 
 ## 运行完整循环
 
-在仓库根目录使用 Go 1.26 运行 [reload.js](reload.js)。示例用 `coding` 的 `fs.write` 模拟编辑文件。`--modules-dir` 本身只提供读取能力。工作目录和模块目录都指向同一个新建的空目录，脚本会在其中留下修复后的 `analyzer.js`，发现同名文件时会停止。
+在仓库根目录使用 Go 1.27+ 运行 [reload.js](reload.js)。示例用 `fs` 能力提供的 `fs.write` 模拟编辑文件。`--modules-dir` 本身只提供读取能力。工作目录和模块目录都指向同一个新建的空目录，脚本会在其中留下修复后的 `analyzer.js`，发现同名文件时会停止。
 
 PowerShell 7
 
 ~~~powershell
 $dir = [System.IO.Directory]::CreateTempSubdirectory('doro-reload-').FullName
-go run . run --preset coding --workdir $dir --confine-workdir --modules-dir $dir examples/reload.js
+go run . run --cap fs --workdir $dir --confine-workdir --modules-dir $dir examples/reload.js
 ~~~
 
 Bash
 
 ~~~sh
 dir="$(mktemp -d)"
-go run . run --preset coding --workdir "$dir" --confine-workdir --modules-dir "$dir" examples/reload.js
+go run . run --cap fs --workdir "$dir" --confine-workdir --modules-dir "$dir" examples/reload.js
 ~~~
 
 结果中的 `cached` 和 `original` 分别验证普通加载与旧引用，`failed` 和 `retained` 验证初始化抛错后上一版仍在缓存中。

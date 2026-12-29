@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -69,6 +71,10 @@ type Config struct {
 	// ArchiveObserver optionally observes archive and wake lifecycle transitions.
 	ArchiveObserver ArchiveObserver
 
+	// SnapshotMetadataProvider optionally supplies ResumeMetadata (touched files,
+	// active bgprocs, unknown-outcome receipts) during session archiving (#416/#10).
+	SnapshotMetadataProvider SnapshotMetadataProvider
+
 	// RestorePolicy optionally hardens same-scope archive wake-up and binding restore
 	// (scope enforcement, PathGuard CWD re-validation, disabled-env dropping, and
 	// protected host/window globals).
@@ -100,6 +106,7 @@ type Manager struct {
 	vmFactory              VMFactory
 	store                  ArchiveStore
 	observer               ArchiveObserver
+	snapshotMetaProvider   SnapshotMetadataProvider
 	restorePolicy          *RestorePolicy
 	clock                  func() time.Time
 
@@ -184,6 +191,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		vmFactory:              factory,
 		store:                  cfg.ArchiveStore,
 		observer:               cfg.ArchiveObserver,
+		snapshotMetaProvider:   cfg.SnapshotMetadataProvider,
 		restorePolicy:          cloneRestorePolicy(cfg.RestorePolicy),
 		clock:                  clk,
 		closeCtx:               closeCtx,
@@ -290,7 +298,7 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 	}
 	defer m.inFlightWG.Done()
 
-	_, snap, created, woke, prevArchive, restoreNotice, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, false)
+	_, snap, created, woke, prevArchive, reconcileRep, restoreNotice, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, false)
 	if err != nil {
 		return AcquireResult{}, err
 	}
@@ -305,6 +313,7 @@ func (m *Manager) Acquire(ctx context.Context, key SessionKey, opts AcquireOptio
 		Created:         created,
 		WokeFromArchive: woke,
 		PreviousArchive: cloneArchiveRecord(prevArchive),
+		Reconcile:       reconcileRep.Clone(),
 		Notice:          notice,
 	}, nil
 }
@@ -402,7 +411,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 	defer m.inFlightWG.Done()
 
-	s, _, _, woke, prevArchive, restoreNotice, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, true)
+	s, _, _, woke, prevArchive, reconcileRep, restoreNotice, err := m.ensureHotSession(ctx, key, opts.CWD, opts.Env, true)
 	if err != nil {
 		return SubmitResult{}, err
 	}
@@ -424,15 +433,16 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 
 	// Check two-beat interception or continuation linearly inside a single critical section.
 	var (
-		interceptTwoBeat bool
-		twoBeatSnap      SessionSnapshot
-		vm               *managedVM
-		vmGen            int
-		sessionID        string
-		startTime        time.Time
-		effectivePrev    = prevArchive
-		pendingNotice    string
-		preExecErr       error
+		interceptTwoBeat   bool
+		twoBeatSnap        SessionSnapshot
+		vm                 *managedVM
+		vmGen              int
+		sessionID          string
+		startTime          time.Time
+		effectivePrev      = prevArchive
+		effectiveReconcile = reconcileRep
+		pendingNotice      string
+		preExecErr         error
 	)
 
 	execCtx, cancelExec := context.WithCancelCause(ctx)
@@ -476,6 +486,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.twoBeatPrevArchive = prevArchive
 			pendingNotice = s.pendingNotice
 			s.pendingNotice = ""
+			s.twoBeatReconcile = reconcileRep
 			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
@@ -487,8 +498,13 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			return
 		}
 
-		if continuingFromTwoBeat && s.twoBeatPrevArchive != nil {
-			effectivePrev = s.twoBeatPrevArchive
+		if continuingFromTwoBeat {
+			if s.twoBeatPrevArchive != nil {
+				effectivePrev = s.twoBeatPrevArchive
+			}
+			if s.twoBeatReconcile != nil && effectiveReconcile == nil {
+				effectiveReconcile = s.twoBeatReconcile
+			}
 		}
 
 		vm = s.vm
@@ -528,6 +544,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			CodeExecuted:    false,
 			Notice:          notice,
 			PreviousArchive: opts.previousArchive(prevArchive),
+			Reconcile:       reconcileRep.Clone(),
 			Result: mode.Result{
 				SessionID: twoBeatSnap.VMID,
 				Status:    StatusSessionArchived,
@@ -573,6 +590,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	m.withLock(func() {
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
+		s.twoBeatReconcile = nil
 		scheduledAct = s.postTurn
 		s.postTurn = postTurnNone
 
@@ -660,6 +678,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 				postArchive = &archiveWork{
 					session:         s,
 					vm:              vm,
+					window:          s.window,
 					vmAlreadyClosed: true,
 					persisted:       s.persistedLocked(rec),
 				}
@@ -720,6 +739,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		CodeExecuted:    true,
 		Notice:          notice,
 		PreviousArchive: opts.previousArchive(effectivePrev),
+		Reconcile:       effectiveReconcile.Clone(),
 		Result:          res,
 	}, submitErr
 }
@@ -1582,7 +1602,7 @@ func (m *Manager) ensureHotSession(
 	initCWD string,
 	initEnv map[string]string,
 	markBusy bool,
-) (s *logicalSession, snap SessionSnapshot, created bool, woke bool, prevArchive *ArchiveRecord, restoreNotice string, err error) {
+) (s *logicalSession, snap SessionSnapshot, created bool, woke bool, prevArchive *ArchiveRecord, reconcileRep *ReconcileReport, restoreNotice string, err error) {
 	for {
 		var (
 			waitCh          chan struct{}
@@ -1685,19 +1705,19 @@ func (m *Manager) ensureHotSession(
 		})
 
 		if retErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, "", retErr
+			return nil, SessionSnapshot{}, false, false, nil, nil, "", retErr
 		}
 		if fastHit {
-			return s, snap, false, false, nil, "", nil
+			return s, snap, false, false, nil, nil, "", nil
 		}
 		if waitCh != nil {
 			select {
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, "", ctx.Err()
+				return nil, SessionSnapshot{}, false, false, nil, nil, "", ctx.Err()
 			case <-m.closeCtx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, "", ErrHostClosed
+				return nil, SessionSnapshot{}, false, false, nil, nil, "", ErrHostClosed
 			}
 		}
 
@@ -1755,15 +1775,16 @@ func (m *Manager) ensureHotSession(
 				deadArchive = &archiveWork{
 					session:         checkSession,
 					vm:              checkVMClosed,
+					window:          checkSession.window,
 					vmAlreadyClosed: true,
 					persisted:       checkSession.persistedLocked(rec),
 				}
 			})
 			if retErr != nil {
-				return nil, SessionSnapshot{}, false, false, nil, "", retErr
+				return nil, SessionSnapshot{}, false, false, nil, nil, "", retErr
 			}
 			if confirmedHit {
-				return s, snap, false, false, nil, "", nil
+				return s, snap, false, false, nil, nil, "", nil
 			}
 			if deadArchive != nil {
 				archCtx, cancelArch := m.deriveRunContext(ctx)
@@ -1785,7 +1806,7 @@ func (m *Manager) ensureHotSession(
 		// Handle placeholder hydration from ArchiveStore outside m.mu with panic-safe cleanup.
 		persisted, loadErr := m.loadPlaceholderFromStore(ctx, key, loadPlaceholder)
 		if loadErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, "", loadErr
+			return nil, SessionSnapshot{}, false, false, nil, nil, "", loadErr
 		}
 
 		// Re-acquire lock to hydrate placeholder and reserve a hot slot.
@@ -1836,6 +1857,11 @@ func (m *Manager) ensureHotSession(
 				}
 				rec := persisted.Archive
 				loadPlaceholder.lastArchive = &rec
+				loadPlaceholder.lastResumeMeta = ResumeMetadata{
+					TouchedFiles:       slices.Clone(persisted.TouchedFiles),
+					HadRunningBGProcs:  max(0, persisted.HadRunningBGProcs),
+					HadUnknownReceipts: persisted.HadUnknownReceipts,
+				}
 				prev = &rec
 				isWoke = true
 			} else {
@@ -1867,20 +1893,20 @@ func (m *Manager) ensureHotSession(
 		})
 
 		if retErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, "", retErr
+			return nil, SessionSnapshot{}, false, false, nil, nil, "", retErr
 		}
 		if poolWait != nil {
 			select {
 			case <-poolWait:
 				continue
 			case <-ctx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, "", ctx.Err()
+				return nil, SessionSnapshot{}, false, false, nil, nil, "", ctx.Err()
 			case <-m.closeCtx.Done():
-				return nil, SessionSnapshot{}, false, false, nil, "", ErrHostClosed
+				return nil, SessionSnapshot{}, false, false, nil, nil, "", ErrHostClosed
 			}
 		}
 		if poolErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, "", poolErr
+			return nil, SessionSnapshot{}, false, false, nil, nil, "", poolErr
 		}
 
 		return m.attachFreshVM(ctx, loadPlaceholder, spec, victim, isCreated, isWoke, prev)
@@ -1930,6 +1956,7 @@ func (m *Manager) loadPlaceholderFromStore(ctx context.Context, key SessionKey, 
 			local.Env = cloneStringMap(persisted.Env)
 			local.UnsetEnv = slices.Clone(persisted.UnsetEnv)
 			local.Archive = *cloneArchiveRecord(&persisted.Archive)
+			local.TouchedFiles = slices.Clone(persisted.TouchedFiles)
 			persisted = &local
 		}
 		if !owned || (m.maxHistoryEntries > 0 && len(persisted.History) > m.maxHistoryEntries) {
@@ -2101,7 +2128,7 @@ func (m *Manager) attachFreshVM(
 	isCreated bool,
 	isWoke bool,
 	prevArchive *ArchiveRecord,
-) (*logicalSession, SessionSnapshot, bool, bool, *ArchiveRecord, string, error) {
+) (*logicalSession, SessionSnapshot, bool, bool, *ArchiveRecord, *ReconcileReport, string, error) {
 	completed := false
 	var createdVM *managedVM
 
@@ -2126,19 +2153,50 @@ func (m *Manager) attachFreshVM(
 	// Complete LRU victim archival (and close its physical VM) BEFORE creating the replacement VM
 	// so live physical VMs never exceed MaxHotVMs.
 	if err := m.evictForReplacement(ctx, victim); err != nil {
-		return nil, SessionSnapshot{}, false, false, nil, "", err
+		return nil, SessionSnapshot{}, false, false, nil, nil, "", err
 	}
 
 	var (
 		specMutated   bool
 		restoreNotice string
 		extResult     = func() (bool, string, error) { return false, "", nil }
+		reconcilePtr  *ReconcileReport
 	)
 	if isWoke && m.restorePolicy != nil {
 		var sanitizeErr error
 		specMutated, restoreNotice, sanitizeErr = m.sanitizeWakeSpec(&spec)
 		if sanitizeErr != nil {
-			return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, sanitizeErr)
+			return nil, SessionSnapshot{}, false, false, nil, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, sanitizeErr)
+		}
+	}
+
+	if isWoke {
+		var resumeMeta ResumeMetadata
+		m.withLock(func() {
+			resumeMeta = cloneResumeMetadata(s.lastResumeMeta)
+		})
+		var archCopy ArchiveRecord
+		if prevArchive != nil {
+			archCopy = *cloneArchiveRecord(prevArchive)
+		}
+		reconcileInput := PersistedSession{
+			Key:                s.key,
+			CWD:                spec.CWD,
+			Archive:            archCopy,
+			TouchedFiles:       resumeMeta.TouchedFiles,
+			HadRunningBGProcs:  resumeMeta.HadRunningBGProcs,
+			HadUnknownReceipts: resumeMeta.HadUnknownReceipts,
+		}
+		var pg *pathguard.PathGuard
+		var scrubber *secrets.SecretScrubber
+		if m.restorePolicy != nil {
+			pg = m.restorePolicy.PathGuard
+			scrubber = m.restorePolicy.Redactor
+		}
+		rep := ReconcileArchiveWithRedactor(&reconcileInput, pg, scrubber)
+		if !rep.IsEmpty() {
+			reconcilePtr = &rep
+			restoreNotice = appendNotice(restoreNotice, rep.Notice())
 		}
 		var extValidate func(string) (string, bool)
 		extValidate, extResult = m.makeExternalCWDValidator()
@@ -2148,12 +2206,16 @@ func (m *Manager) attachFreshVM(
 	var createErr error
 	createdVM, createErr = m.createManagedVM(ctx, spec)
 	if createErr != nil {
-		return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
+		return nil, SessionSnapshot{}, false, false, nil, nil, "", fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
 	}
 	if extCalled, extNotice, extErr := extResult(); extErr != nil {
-		return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, extErr)
+		return nil, SessionSnapshot{}, false, false, nil, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, extErr)
 	} else if extCalled {
-		restoreNotice = extNotice
+		if reconcilePtr != nil {
+			restoreNotice = appendNotice(extNotice, reconcilePtr.Notice())
+		} else {
+			restoreNotice = extNotice
+		}
 	}
 	now := m.now()
 
@@ -2179,6 +2241,9 @@ func (m *Manager) attachFreshVM(
 				s.unsetEnv = nil
 			}
 		}
+		if isWoke {
+			s.lastReconcile = reconcilePtr
+		}
 		s.publishVMLocked(createdVM)
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
@@ -2192,7 +2257,7 @@ func (m *Manager) attachFreshVM(
 	})
 
 	if retErr != nil {
-		return nil, SessionSnapshot{}, false, false, nil, "", retErr
+		return nil, SessionSnapshot{}, false, false, nil, nil, "", retErr
 	}
 
 	if isWoke && m.observer != nil {
@@ -2203,11 +2268,36 @@ func (m *Manager) attachFreshVM(
 		}()
 		completed = true
 		m.observer.OnWoken(snap, cloneArchiveRecord(prevArchive))
-		return s, snap, isCreated, isWoke, prevArchive, restoreNotice, nil
+		return s, snap, isCreated, isWoke, prevArchive, reconcilePtr, restoreNotice, nil
 	}
 
 	completed = true
-	return s, snap, isCreated, isWoke, prevArchive, restoreNotice, nil
+	return s, snap, isCreated, isWoke, prevArchive, reconcilePtr, restoreNotice, nil
+}
+
+// MarkUnknownReceipt records that key's currently active VM generation had an
+// interrupted or timed-out mutating host action whose final outcome is unknown,
+// ensuring subsequent archiving persists HadUnknownReceipts for safe resume.
+func (m *Manager) MarkUnknownReceipt(key SessionKey) {
+	if m == nil {
+		return
+	}
+	norm := key.Normalize()
+	m.withLock(func() {
+		if m.closed {
+			return
+		}
+		s := m.sessions[norm]
+		if s == nil {
+			return
+		}
+		if s.window != nil {
+			s.window.markUnknownReceipt()
+		}
+		if s.vm != nil {
+			markVMUnknownReceipt(s.vm.raw)
+		}
+	})
 }
 
 // ensureHotSlotForLocked guarantees a hot slot for target under m.mu.
@@ -2429,10 +2519,13 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		}
 		s.publishVMLocked(newVM)
 		s.lastArchive = nil
+		s.lastResumeMeta = ResumeMetadata{}
+		s.lastReconcile = nil
 		s.pendingPersist = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
 		s.pendingNotice = resetNotice
+		s.twoBeatReconcile = nil
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
 		s.finishOpLocked()

@@ -102,7 +102,7 @@ func TestReadOnlyPresetPositiveCapabilitiesAndStrictExclusion(t *testing.T) {
 		t.Fatalf("readonly operations failed: %v (res=%+v)", err, res)
 	}
 	m := res.Value.(map[string]any)
-	wantFSKeys := []any{"glob", "grep", "list", "read", "stat"}
+	wantFSKeys := []any{"diff", "glob", "grep", "list", "read", "stat"}
 	wantWSKeys := []any{"cd", "pwd"}
 	if m["sameFS"] != true ||
 		!reflect.DeepEqual(m["fsKeys"], wantFSKeys) ||

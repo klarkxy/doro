@@ -15,12 +15,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
-func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
+func (w *workspace) fsGrep(ctx context.Context, args []any) (res any, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -159,11 +161,33 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (any, error) {
 	activeCWD := w.readCWD(ctx)
 	absTarget, displayTarget, hops, err := w.guard.ResolvePathFrom(activeCWD, searchPath, true)
 	if err != nil {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGrep, false, searchPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGrep, false, displayTarget)
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpGrep, searchPath, absTarget, displayTarget, hops); err != nil {
+		rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 		return nil, err
 	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: w.isOutOfWorkspace(absTarget),
+		Target:         displayTarget,
+		Detail:         "fs.grep",
+	}, rh); err != nil {
+		return nil, err
+	}
+	rh.MarkStarted(nil)
+	defer func() {
+		if retErr != nil {
+			rh.MarkFailed(receiptErrorCategory(retErr, "io_error"), retErr.Error(), nil)
+		} else {
+			rh.MarkCompleted(nil, nil)
+		}
+	}()
 
 	info, err := os.Stat(absTarget)
 	if err != nil {

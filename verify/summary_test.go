@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Match the coding mount in verify/timings and check both paths into the
+// Match the fs,exec mount in verify/timings and check both paths into the
 // real stdio server, including a flag explicitly restoring the default.
 func TestMCPStartupSummaryBudget(t *testing.T) {
 	bin, dir := buildSharedDoroBinary(t), t.TempDir()
@@ -39,7 +39,7 @@ func TestMCPStartupSummaryBudget(t *testing.T) {
 	full := run()
 	small := run("--config", path)
 	override := run("--config", path, "--max-summary-bytes", "1024")
-	t.Logf("coding: default=%d bytes, budget=64 emitted=%d bytes", len(full), len(small))
+	t.Logf("fs,exec: default=%d bytes, budget=64 emitted=%d bytes", len(full), len(small))
 	if len(full) <= 64 || len(full) > 1024 || len(small) > 64 || full != override {
 		t.Fatalf("default %q, file %q, override %q", full, small, override)
 	}

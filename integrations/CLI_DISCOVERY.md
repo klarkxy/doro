@@ -1,6 +1,6 @@
 # Discovering a CLI
 
-A declaration gives an existing command a public name and purpose. It grants no permissions and installs nothing. For example, in a trusted working directory with filesystem and exec capabilities, run
+A declaration gives an existing command a public name and purpose. It grants no permissions and installs nothing. For example, in a trusted working directory with `--cap fs,exec` (or `--cap exec`), run
 
 ```sh
 doro mcp --cap fs,exec --cli "gh=GitHub issues and pull requests"
@@ -27,4 +27,4 @@ Repeat `--cli` to declare more commands. Supplying the flag replaces the file's 
 
 Discovery looks up only the named programs on the startup PATH, without executing them. A missing program is reported as `not_found`. The `on_path` status describes the startup snapshot only. The window’s PATH may change, and a particular operation can still fail. Restart the host after editing declarations. With no executable `exec.run` capability, including `--cap fs:read`, the declarations are hidden.
 
-With search enabled, try `help.search("议题")`, then `help(match.id)` for one of the candidates. The execution entry remains `await require("exec").run("gh", args)` with an array of argument strings. Verify the arguments and effects before calling. Enabling `--cap exec` allows local commands in a trusted environment.
+With search enabled, try `help.search("议题")`, then `help(match.id)` for one of the candidates. The execution entry remains `await require("exec").run("gh", args)` with an array of argument strings. Verify the arguments and effects before calling. Enabling `--cap exec` (such as `--cap fs,exec`) permits local commands in a trusted environment (`PathGuard` is not an OS sandbox).

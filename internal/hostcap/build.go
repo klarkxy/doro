@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
@@ -103,6 +104,25 @@ type ApplyOptions struct {
 	// state (e.g. preserved across VM generations in a host pool).
 	WindowState *WindowState
 
+	// ExtraSecretEnvVars optionally lists extra env var names to classify as
+	// developer secrets (hidden from process.env and stored in the per-window
+	// secrets.Vault for explicit secretEnv passing).
+	ExtraSecretEnvVars []string
+
+	// Approval optionally sets a default dispatch-time per-action confirmation
+	// engine for host operations in this build. A per-turn engine attached via
+	// approval.WithEngine(ctx, eng) overrides this fallback. When both are nil,
+	// ModeYOLO applies.
+	Approval *approval.Engine
+
+	// VMGeneration identifies the window/VM generation bound to the background
+	// process manager (defaults to 1 when <= 0).
+	VMGeneration int
+
+	// MaxBGProcs optionally caps concurrent background processes per window
+	// (defaults to bgproc.DefaultMaxProcs when <= 0).
+	MaxBGProcs int
+
 	onClose func(func() error)
 }
 
@@ -166,6 +186,10 @@ type BuildResult struct {
 
 	// UnavailableCapabilities lists intentionally omitted capabilities (e.g. process.env in run --cap none).
 	UnavailableCapabilities []mode.UnavailableCapability
+
+	// WindowState is the base per-window runtime state constructed for this build
+	// (nil when no host modules were mounted).
+	WindowState *WindowState
 
 	closeMu   sync.Mutex
 	cleanups  []func() error
@@ -353,6 +377,8 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		}
 		ws.fsAccess = caps.FS
 		ws.bindRegistry(static)
+		applyOpts.RegisterCleanup(ws.closeOwnedResources)
+		res.WindowState = ws.state
 
 		if caps.HasFS() {
 			var fsExports map[string]any
@@ -360,13 +386,13 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			switch {
 			case caps.HasFSWrite():
 				fsExports = ws.fsModule()
-				fsDesc = "filesystem read/write/edit/list/grep/glob/stat/remove with sensitive-path guardrails"
+				fsDesc = "filesystem read/write/edit/list/grep/glob/stat/remove/diff with atomic writes and sensitive-path guardrails"
 			case caps.Exec:
 				fsExports = ws.readOnlyFSModule()
-				fsDesc = "filesystem inspection API (read, list, grep, glob, stat; PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files)"
+				fsDesc = "filesystem inspection API (read, list, grep, glob, stat, diff; PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files)"
 			default:
 				fsExports = ws.readOnlyFSModule()
-				fsDesc = "filesystem inspection (read, list, grep, glob, stat) with PathGuard sensitive-path guardrails (interface restriction, not an OS sandbox)"
+				fsDesc = "filesystem inspection (read, list, grep, glob, stat, diff) with PathGuard sensitive-path guardrails (interface restriction, not an OS sandbox)"
 			}
 			if err := static.RegisterNativeWithDescription("fs", fsDesc, fsExports); err != nil {
 				return fail(fmt.Errorf("register fs module: %w", err))
@@ -387,7 +413,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		if caps.Exec {
 			if err := static.RegisterNativeWithDescription(
 				"exec",
-				"direct subprocess execution (exec.run) with secret scrubbing and output bounds",
+				"direct subprocess execution (exec.run, exec.start/status/logs/waitReady/waitExit/stop/restart/list) with secret scrubbing, secretEnv, and output bounds",
 				ws.execModule(),
 			); err != nil {
 				return fail(fmt.Errorf("register exec module: %w", err))
@@ -442,7 +468,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			HasSourceLoader:      sourceLoader != nil,
 			ModulesDirConfigured: modConfigured,
 			ModulesDirReal:       modReal,
-		}, static, res.Registry))
+		}, res.WindowState, static, res.Registry))
 	}
 	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess); script != "" {
 		res.BootstrapScripts = []string{script}

@@ -96,7 +96,8 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 	if caps.Exec {
 		sb.WriteString("- require(\"exec\") & require(\"$\") (not an OS sandbox; subprocesses run with host-user permissions and may modify files):\n")
 		sb.WriteString("  - " + execRunUsage + "\n")
-		sb.WriteString("  - $`cmd arg` (no shell; .env(), .text(), .json(), .lines(), .bytes(), .nothrow())\n")
+		sb.WriteString("  - " + execStartUsage + " (plus status, logs, waitReady, waitExit, stop, restart, list)\n")
+		sb.WriteString("  - $`cmd arg` (no shell; .env(), .secretEnv(), .text(), .json(), .lines(), .bytes(), .nothrow())\n")
 	}
 
 	if caps.HasWorkspace() {
@@ -149,6 +150,7 @@ func writeReadOnlyFSGuidance(sb *strings.Builder) {
 	sb.WriteString("  - " + fsGrepUsage + "\n")
 	sb.WriteString("  - " + fsGlobUsage + "\n")
 	sb.WriteString("  - " + fsStatUsage + "\n")
+	sb.WriteString("  - " + fsDiffUsage + "\n")
 }
 
 func writeReportingDisciplineGuidance(sb *strings.Builder) {

@@ -3,6 +3,8 @@ package hostcap
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
@@ -72,28 +76,60 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 	absPath, displayPath, hops, err := w.guard.ResolvePathFrom(w.readCWD(ctx), rawPath, false)
 	if err != nil {
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, rawPath); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
+		}
 		return nil, err
 	}
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, displayPath)
 	if err := w.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
+		rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 		return nil, err
 	}
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: w.isOutOfWorkspace(absPath),
+		Target:         displayPath,
+		Detail:         "fs.read",
+	}, rh); err != nil {
+		return nil, err
+	}
+	rh.MarkStarted(nil)
 
 	info, err := os.Stat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found: %q", displayPath)
+			err = fmt.Errorf("file not found: %q", displayPath)
+		} else {
+			err = fmt.Errorf("cannot read %q", displayPath)
 		}
-		return nil, fmt.Errorf("cannot read %q", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("cannot read directory %q as a file", displayPath)
+		err := fmt.Errorf("cannot read directory %q as a file", displayPath)
+		rh.MarkFailed("invalid_target", err.Error(), nil)
+		return nil, err
 	}
 
 	f, err := os.Open(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("open %q failed", displayPath)
+		err = fmt.Errorf("open %q failed", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
+		return nil, err
 	}
 	defer f.Close()
+
+	// Compute the full on-disk version token before redacting/slicing so
+	// expectedVersion matches fs.write/fs.edit even on line-range reads or
+	// files containing redacted secrets.
+	version := computeFileVersionAndRewind(f, info.Size())
+	if version != "" {
+		if tracker := w.activeTracker(ctx); tracker != nil {
+			tracker.RecordRead(absPath, displayPath, version)
+		}
+	}
 
 	liveSecrets := w.liveSecrets(ctx)
 	if startLine > 0 || endLine > 0 || numbered {
@@ -102,19 +138,37 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		}
 		content, coverage, err := readRangeCoverageLive(ctx, f, startLine, endLine, maxBytes, numbered, liveSecrets, info.Size())
 		if err != nil {
+			rh.MarkFailed(receiptErrorCategory(err, "io_error"), err.Error(), nil)
 			return nil, fmt.Errorf("read %q: %w", displayPath, err)
 		}
-		return readResult(displayPath, content, coverage), nil
+		rh.MarkCompleted(nil, nil)
+		return readResultWithVersion(displayPath, content, version, coverage), nil
 	}
 
 	// Read iteratively with lookahead so multiple redacted secrets shortening the
 	// buffer can never pull an incomplete second secret prefix across maxBytes.
 	content, coverage, err := readBoundedCoverageLive(ctx, f, maxBytes, liveSecrets, info.Size())
 	if err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "io_error"), err.Error(), nil)
 		return nil, fmt.Errorf("read %q failed", displayPath)
 	}
 
-	return readResult(displayPath, content, coverage), nil
+	rh.MarkCompleted(nil, nil)
+	return readResultWithVersion(displayPath, content, version, coverage), nil
+}
+
+func computeFileVersionAndRewind(f *os.File, size int64) string {
+	if f == nil || size < 0 || size > editMaxFileBytes {
+		return ""
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, editMaxFileBytes+1))
+	_, seekErr := f.Seek(0, io.SeekStart)
+	if err != nil || seekErr != nil || n > editMaxFileBytes {
+		return ""
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("v1:%s:%d", hex.EncodeToString(sum[:8]), n)
 }
 
 // Preserve the conservative JS flag while distinguishing confirmed loss
@@ -142,8 +196,15 @@ func lineLimitCoverage(secrets *secrets.SecretScrubber) readCoverage {
 // truncation. The byte or scan limit can cut through a line, so the
 // returned byte count is not a safe offset into the original file.
 func readResult(path, content string, coverage readCoverage) any {
+	return readResultWithVersion(path, content, "", coverage)
+}
+
+func readResultWithVersion(path, content, version string, coverage readCoverage) any {
 	truncated := coverage != readComplete
 	res := map[string]any{"path": path, "content": content, "bytes": int64(len(content)), "truncated": truncated}
+	if version != "" {
+		res["version"] = version
+	}
 	if !truncated {
 		return res
 	}
@@ -361,4 +422,19 @@ func readRangeCoverageLive(ctx context.Context, r io.Reader, startLine, endLine,
 			return out.String(), readComplete, nil
 		}
 	}
+}
+
+func computeFileVersionByPath(absPath string) (string, error) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", err
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("v1:%s:%d", hex.EncodeToString(sum[:8]), n), nil
 }

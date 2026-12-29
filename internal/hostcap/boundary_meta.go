@@ -43,7 +43,12 @@ func cloneBoundaryMetadata(in BoundaryMetadata) BoundaryMetadata {
 	}
 }
 
-var boundaryMetaStore sync.Map // map[mode.ModuleRegistry]BoundaryMetadata
+type boundaryMetaEntry struct {
+	meta  BoundaryMetadata
+	state *WindowState
+}
+
+var boundaryMetaStore sync.Map // map[mode.ModuleRegistry]boundaryMetaEntry
 
 func isComparableRegistry(reg mode.ModuleRegistry) bool {
 	if reg == nil {
@@ -53,14 +58,17 @@ func isComparableRegistry(reg mode.ModuleRegistry) bool {
 	return t != nil && t.Comparable()
 }
 
-func registerBoundaryMetadata(meta BoundaryMetadata, regs ...mode.ModuleRegistry) func() error {
-	cp := cloneBoundaryMetadata(meta)
+func registerBoundaryMetadata(meta BoundaryMetadata, state *WindowState, regs ...mode.ModuleRegistry) func() error {
+	entry := boundaryMetaEntry{
+		meta:  cloneBoundaryMetadata(meta),
+		state: state,
+	}
 	var keys []mode.ModuleRegistry
 	for _, r := range regs {
 		if !isComparableRegistry(r) || slices.Contains(keys, r) {
 			continue
 		}
-		boundaryMetaStore.Store(r, cp)
+		boundaryMetaStore.Store(r, entry)
 		keys = append(keys, r)
 	}
 	return func() error {
@@ -87,8 +95,8 @@ func BoundaryMetadataForRegistry(reg mode.ModuleRegistry) (BoundaryMetadata, boo
 		}
 		if isComparableRegistry(cur) {
 			if raw, ok := boundaryMetaStore.Load(cur); ok {
-				if meta, ok := raw.(BoundaryMetadata); ok {
-					return cloneBoundaryMetadata(meta), true
+				if entry, ok := raw.(boundaryMetaEntry); ok {
+					return cloneBoundaryMetadata(entry.meta), true
 				}
 			}
 		}
@@ -103,4 +111,38 @@ func BoundaryMetadataForRegistry(reg mode.ModuleRegistry) (BoundaryMetadata, boo
 		cur = next
 	}
 	return BoundaryMetadata{}, false
+}
+
+// WindowStateForRegistry resolves the base *WindowState associated with reg
+// (used by standalone/print-mode windows without BindWindow) without wrapping
+// *mode.StaticRegistry in an overlay type.
+func WindowStateForRegistry(reg mode.ModuleRegistry) *WindowState {
+	cur := reg
+	for range 16 {
+		if cur == nil {
+			return nil
+		}
+		if provider, ok := cur.(interface{ HostWindowState() *WindowState }); ok {
+			if ws := provider.HostWindowState(); ws != nil {
+				return ws
+			}
+		}
+		if isComparableRegistry(cur) {
+			if raw, ok := boundaryMetaStore.Load(cur); ok {
+				if entry, ok := raw.(boundaryMetaEntry); ok && entry.state != nil {
+					return entry.state
+				}
+			}
+		}
+		unwrapper, ok := cur.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
+		if !ok {
+			return nil
+		}
+		next := unwrapper.UnwrapModuleSources()
+		if next == nil || next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return nil
 }

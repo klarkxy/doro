@@ -24,6 +24,7 @@ import (
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -257,6 +258,10 @@ type RunCodeOutput struct {
 	// of the current result and its output budget.
 	BackgroundSourceWarnings        []mode.BackgroundSourceWarning `json:"background_source_warnings,omitempty"`
 	BackgroundSourceWarningsDropped int                            `json:"background_source_warnings_dropped,omitempty"`
+
+	// Receipts summarizes bounded, secret-redacted host operations executed in
+	// this turn (#419). Omitted when no host actions occurred or on Beat-1 wake.
+	Receipts *receipts.TurnSummary `json:"receipts,omitempty"`
 }
 
 func extractHostCapBoundary(reg mode.ModuleRegistry) (hostcap.BoundaryMetadata, bool) {
@@ -604,6 +609,7 @@ func (cfg Config) ResolveArchiveScope() host.ArchiveScope {
 type Server struct {
 	cfg            Config
 	modeOpts       mode.Options
+	scrubber       *secrets.SecretScrubber
 	defaultTimeout time.Duration
 	scope          host.ArchiveScope
 	namespace      string
@@ -818,9 +824,9 @@ func New(cfg Config) (server *Server, err error) {
 	}
 
 	redact := cfg.Redact
+	scrubber := cfg.Secrets
 	var redactEdge func(string, bool) (string, bool)
 	if redact == nil {
-		scrubber := cfg.Secrets
 		if scrubber == nil {
 			scrubber = secrets.NewSecretScrubberFromEnv(os.Environ())
 		}
@@ -919,6 +925,7 @@ func New(cfg Config) (server *Server, err error) {
 	s := &Server{
 		cfg:             cfg,
 		modeOpts:        baseModeOpts,
+		scrubber:        scrubber,
 		defaultTimeout:  timeout,
 		scope:           scope,
 		namespace:       ns,
@@ -1221,17 +1228,51 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		Timeout: callTimeout,
 	}
 
+	receiptBudget := mcpReceiptsBudgetForResultCap(s.modeOpts.MaxResultBytes)
+	runCtx, collector := receipts.Start(ctx, receipts.Options{
+		MaxJSONBytes: receiptBudget,
+		Redactor:     s.scrubber,
+	})
+	finalizeReceipts := func(out *RunCodeOutput, res mode.Result, namedKey *host.SessionKey) {
+		interrupted := res.Status == mode.StatusTimeout ||
+			res.Status == mode.StatusInterrupted ||
+			res.Status == mode.StatusCanceled ||
+			ctx.Err() != nil
+		summary := collector.Finalize(interrupted)
+		if summary.Total == 0 {
+			return
+		}
+		redacted := redactMCPTurnSummary(&summary, s.redactString)
+		out.Receipts = redacted
+		if redacted.HasUnknownWrite {
+			if namedKey != nil {
+				s.hostMgr.MarkUnknownReceipt(*namedKey)
+			}
+			const unknownWarn = "One or more mutating host or downstream operations were interrupted in flight with unknown outcome; inspect on-disk/downstream state before retrying mutating actions (no automatic retry was performed)."
+			if !strings.Contains(out.Notice, "unknown outcome") {
+				if out.Notice == "" {
+					out.Notice = unknownWarn
+				} else {
+					out.Notice = strings.TrimSpace(out.Notice) + " " + unknownWarn
+				}
+			}
+		}
+	}
+
 	// Ephemeral one-shot execution when session is omitted.
 	if rawSession == "" {
-		subRes, err := s.hostMgr.RunEphemeral(ctx, req, host.EphemeralOptions{})
+		subRes, err := s.hostMgr.RunEphemeral(runCtx, req, host.EphemeralOptions{})
 		if err != nil && subRes.Result.Status == "" {
 			out := s.buildHostErrorOutput("", err)
+			finalizeReceipts(&out, subRes.Result, nil)
+			out.Notice = s.redactString(out.Notice)
 			if debuglog.Enabled && s.debugRec != nil {
 				s.recordRunCode(start, in, out, true)
 			}
 			return buildToolResult(out, true)
 		}
 		out := buildRunCodeOutput("", subRes.SessionID, subRes.VMGeneration, subRes.Result, false, "")
+		finalizeReceipts(&out, subRes.Result, nil)
 		applyResultHints(&out, subRes)
 		out.Notice = s.redactString(out.Notice)
 		out.SessionClosed = true
@@ -1269,7 +1310,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 
 	priorDestroyed := s.peekDestroyedReason(key)
 
-	subRes, err := s.hostMgr.Submit(ctx, key, req, host.SubmitOptions{
+	subRes, err := s.hostMgr.Submit(runCtx, key, req, host.SubmitOptions{
 		WakePolicy:          host.WakeTwoBeat,
 		Participant:         "mcp",
 		LogicalTurnSeq:      true,
@@ -1345,6 +1386,9 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 	}
 
 	out := buildRunCodeOutput(key.Name, subRes.SessionID, subRes.VMGeneration, subRes.Result, rebuilt, notice)
+	if subRes.CodeExecuted {
+		finalizeReceipts(&out, subRes.Result, &key)
+	}
 	if subRes.ResetAfterTurn && subRes.State == host.StateHot {
 		// The previous VM may have been destroyed by a hard interrupt.
 		// Report the availability of the replacement logical session.
@@ -1616,4 +1660,63 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 		BackgroundSourceWarnings:        res.BackgroundSourceWarnings,
 		BackgroundSourceWarningsDropped: res.BackgroundSourceWarningsDropped,
 	}
+}
+
+func mcpReceiptsBudgetForResultCap(maxResultBytes int) int {
+	budget := receipts.DefaultMaxJSONBytes
+	if maxResultBytes > 0 && maxResultBytes < budget {
+		budget = maxResultBytes
+	}
+	return budget
+}
+
+func redactMCPTurnSummary(in *receipts.TurnSummary, redact func(string) string) *receipts.TurnSummary {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	apply := func(v string) string {
+		if redact == nil || v == "" {
+			return v
+		}
+		return redact(v)
+	}
+	if len(in.MutatedPaths) > 0 {
+		out.MutatedPaths = make([]string, len(in.MutatedPaths))
+		for i, p := range in.MutatedPaths {
+			out.MutatedPaths[i] = apply(p)
+		}
+	}
+	if len(in.UnknownPaths) > 0 {
+		out.UnknownPaths = make([]string, len(in.UnknownPaths))
+		for i, p := range in.UnknownPaths {
+			out.UnknownPaths[i] = apply(p)
+		}
+	}
+	if len(in.Items) > 0 {
+		out.Items = make([]receipts.Receipt, len(in.Items))
+		for i, item := range in.Items {
+			item.Target = apply(item.Target)
+			item.ErrorCategory = apply(item.ErrorCategory)
+			item.ErrorBrief = apply(item.ErrorBrief)
+			if item.Diff != nil {
+				diffCopy := *item.Diff
+				diffCopy.Version = apply(diffCopy.Version)
+				diffCopy.DiffID = apply(diffCopy.DiffID)
+				item.Diff = &diffCopy
+			}
+			if item.Command != nil {
+				cmdCopy := *item.Command
+				cmdCopy.Command = apply(cmdCopy.Command)
+				cmdCopy.ProcessID = apply(cmdCopy.ProcessID)
+				if cmdCopy.ExitCode != nil {
+					code := *cmdCopy.ExitCode
+					cmdCopy.ExitCode = &code
+				}
+				item.Command = &cmdCopy
+			}
+			out.Items[i] = item
+		}
+	}
+	return &out
 }

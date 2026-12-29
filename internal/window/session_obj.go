@@ -73,7 +73,7 @@ func PathGuardedSaveFileFunc(guard *pathguard.PathGuard) func(ctx context.Contex
 
 // setSessionDisplaySettings applies strictly display-only settings (`fold`,
 // `result_fold`, `agent_code_fold`, `color`). All security/capability keys
-// (`trust`, `presets`, `capabilities`, `modules`, `workdir`, `api_key`, etc.)
+// (`trust`, `host_caps`, `presets`, `capabilities`, `modules`, `workdir`, `api_key`, etc.)
 // and unknown keys are rejected with ErrPrivilegeEscalation.
 func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any, error) {
 	if len(opts) == 0 {
@@ -127,7 +127,7 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 			}
 			color = b
 			hasColor = true
-		case "trust", "trust_mode", "capabilities", "presets", "modules", "workdir", "workdirs", "api_key", "apiKey", "key", "endpoint", "base_url", "confine_workdir":
+		case "trust", "trust_mode", "host_caps", "capabilities", "presets", "modules", "workdir", "workdirs", "api_key", "apiKey", "key", "endpoint", "base_url", "confine_workdir":
 			return nil, fmt.Errorf("%w: session.set() cannot modify %q (trust and capabilities are read-only inside the window)", ErrPrivilegeEscalation, k)
 		default:
 			return nil, fmt.Errorf("%w: session.set() does not accept %q (only display settings fold/result_fold/agent_code_fold/color are permitted)", ErrPrivilegeEscalation, k)
@@ -198,8 +198,7 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 	vmGen := w.vmGeneration
 	closed := w.closed
 	cwd := w.cfg.WorkDir
-	presets := slices.Clone(w.cfg.Presets)
-	capabilities := slices.Clone(w.cfg.Capabilities)
+	hostCaps := slices.Clone(w.cfg.HostCaps)
 	trustMode := w.cfg.TrustMode
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
@@ -210,11 +209,8 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 		sess = w.cfg.HostBridge.CurrentSession()
 	}
 	modules := w.effectiveModules(owner)
-	if presets == nil {
-		presets = []string{}
-	}
-	if capabilities == nil {
-		capabilities = []string{}
+	if hostCaps == nil {
+		hostCaps = []string{}
 	}
 
 	floorDepth := 0
@@ -235,8 +231,7 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 		"vm_generation": vmGen,
 		"cwd":           cwd,
 		"modules":       modules,
-		"capabilities":  capabilities,
-		"presets":       presets,
+		"host_caps":     hostCaps,
 		"trust_mode":    trustMode,
 		"floor_depth":   floorDepth,
 		"turn_count":    w.record.Len(),

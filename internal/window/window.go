@@ -56,8 +56,7 @@ type Config struct {
 
 	// Read-only metadata surfaced by `session.status()`.
 	WorkDir           string
-	Presets           []string
-	Capabilities      []string
+	HostCaps          []string
 	RegisteredModules []string
 	TrustMode         bool
 

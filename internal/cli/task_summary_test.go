@@ -102,7 +102,7 @@ func TestSummaryBudgetInAgentPrompts(t *testing.T) {
 			model := llm.NewMockClient(func(context.Context, llm.Request, func(llm.Event) error) (llm.Response, error) {
 				return llm.Response{Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
 			})
-			args := []string{"--preset", "coding", "--max-summary-bytes", "64"}
+			args := []string{"--cap", "fs,exec", "--max-summary-bytes", "64"}
 			if strings.HasPrefix(entry, "acp-") {
 				if entry == "acp-pinned" {
 					args = append(args, "--workdir", wd)

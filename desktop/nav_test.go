@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -722,26 +724,27 @@ func TestCapabilityBoundaryFingerprintInvariants(t *testing.T) {
 	dirA := filepath.Join(root, "a")
 	dirB := filepath.Join(root, "b")
 
-	// Equivalent capability/preset order must produce identical namespace.
-	b1 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}}
-	b2 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"exec", "fs", "fs"}, Presets: []string{"coding"}}
+	// Equivalent capability/host_caps order must produce identical namespace.
+	b1 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}}
+	b2 := capabilityBoundary{PrimaryWorkDir: dirA, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"exec", "fs", "fs"}, HostCaps: []string{"env", "exec", "fs", "fs"}}
 	if b1.namespace() != b2.namespace() {
 		t.Fatalf("order-equivalent boundaries differed: %s vs %s", b1.namespace(), b2.namespace())
 	}
 
 	// Swapping PrimaryWorkDir must produce distinct namespace.
-	bPrimarySwap := capabilityBoundary{PrimaryWorkDir: dirB, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}}
+	bPrimarySwap := capabilityBoundary{PrimaryWorkDir: dirB, WorkDirs: []string{dirB, dirA}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}}
 	if b1.namespace() == bPrimarySwap.namespace() {
 		t.Fatal("different PrimaryWorkDir produced identical namespace")
 	}
 
-	// Changing TrustMode, ConfineWorkDir, GuardrailsHash, ModulesDir, or MCPDigest must isolate namespace.
+	// Changing TrustMode, ConfineWorkDir, HostCaps, GuardrailsHash, ModulesDir, or MCPDigest must isolate namespace.
 	variants := []capabilityBoundary{
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, TrustMode: true},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, ConfineWorkDir: true},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, GuardrailsHash: "g1"},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, ModulesDir: dirB},
-		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, Presets: []string{"coding"}, MCPDigest: "mcp-1"},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, TrustMode: true},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, ConfineWorkDir: true},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs:read"}},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, GuardrailsHash: "g1"},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, ModulesDir: dirB},
+		{PrimaryWorkDir: dirA, WorkDirs: []string{dirA, dirB}, Capabilities: []string{"fs", "exec"}, HostCaps: []string{"fs", "exec", "env"}, MCPDigest: "mcp-1"},
 	}
 	seen := []string{b1.namespace()}
 	for i, v := range variants {
@@ -1061,4 +1064,388 @@ func TestMargoRegressionSuite(t *testing.T) {
 	if err := rB.reopenArchivedSheet(seedID, nil); err != nil {
 		t.Fatalf("rB reopen after rA release failed: %v", err)
 	}
+}
+
+func TestDesktopUpgradeLegacyPresetsWorkspaceReopensSafely(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layoutPath := filepath.Join(root, "state", "layout.json")
+	statePath := workspaceStatePath(layoutPath)
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = archiveStoreDir(layoutPath)
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a genuine pre-upgrade v1 workspace.json with legacy `presets` + `pr` fingerprint.
+	legacyCodingBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		LegacyPresets:  []string{"coding"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: false,
+	}.normalize()
+	legacyCodingFP := legacyCodingBoundary.fingerprint()
+	legacyCodingKey := host.SessionKey{Namespace: legacyCodingBoundary.namespace(), Name: "win_legacy_coding"}
+
+	legacyReadOnlyBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		LegacyPresets:  []string{"readonly"},
+		Capabilities:   []string{"fs", "workspace"},
+		TrustMode:      false,
+		ConfineWorkDir: true,
+	}.normalize()
+	legacyROFP := legacyReadOnlyBoundary.fingerprint()
+	legacyROKey := host.SessionKey{Namespace: legacyReadOnlyBoundary.namespace(), Name: "win_legacy_ro"}
+
+	// Also seed a tampered legacy record (wrong fingerprint) to confirm tamper checks stay strict.
+	tamperedKey := host.SessionKey{Namespace: legacyCodingBoundary.namespace(), Name: "win_tampered"}
+
+	// Seed real persisted archive snapshots under the legacy `pr` namespace keys.
+	seedArchive := func(key host.SessionKey, varName, valJSON string) {
+		t.Helper()
+		_, err := store.Save(context.Background(), host.PersistedSession{
+			Key:          key,
+			CWD:          projDir,
+			VMGeneration: 1,
+			Archive: host.ArchiveRecord{
+				Reason:     host.ArchiveReasonManual,
+				ArchivedAt: time.Now().UTC(),
+				Bindings: []host.BindingSummary{
+					{Name: varName, Type: "string", Restorable: true},
+				},
+				Snapshots: map[string]json.RawMessage{
+					varName: json.RawMessage(valJSON),
+				},
+			},
+			History: []host.TurnRecord{{Turn: 1, VMGeneration: 1, ResultSummary: "legacy-turn"}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("seed archive %v: %v", key, err)
+		}
+	}
+	seedArchive(legacyCodingKey, "legacyToken", `"from-pre-upgrade-coding"`)
+	seedArchive(legacyROKey, "roVal", `"from-pre-upgrade-readonly"`)
+	seedArchive(tamperedKey, "tamperedVal", `"must-not-load"`)
+
+	projID := projectIDForDir(projDir)
+	persisted := persistedWorkspaceState{
+		Version:         desktopStateVersion,
+		Revision:        1,
+		NextSeq:         4,
+		SelectedProject: projID,
+		ActiveWindowID:  "win_legacy_coding",
+		Projects: []persistedProject{
+			{ID: projID, Dir: projDir, Boundary: legacyCodingBoundary},
+		},
+		Windows: []persistedWindow{
+			{
+				ID:                  "win_legacy_coding",
+				ProjectID:           projID,
+				Title:               "Legacy Coding",
+				TitleSource:         titleManual,
+				State:               stateArchived,
+				SessionKey:          legacyCodingKey,
+				Boundary:            legacyCodingBoundary,
+				BoundaryFingerprint: legacyCodingFP,
+				CWD:                 projDir,
+				VMGeneration:        1,
+			},
+			{
+				ID:                  "win_legacy_ro",
+				ProjectID:           projID,
+				Title:               "Legacy ReadOnly",
+				TitleSource:         titleManual,
+				State:               stateArchived,
+				SessionKey:          legacyROKey,
+				Boundary:            legacyReadOnlyBoundary,
+				BoundaryFingerprint: legacyROFP,
+				CWD:                 projDir,
+				VMGeneration:        1,
+			},
+			{
+				ID:                  "win_tampered",
+				ProjectID:           projID,
+				Title:               "Tampered Legacy",
+				TitleSource:         titleManual,
+				State:               stateArchived,
+				SessionKey:          tamperedKey,
+				Boundary:            legacyCodingBoundary,
+				BoundaryFingerprint: "000000000000000000000000",
+				CWD:                 projDir,
+				VMGeneration:        1,
+			},
+		},
+	}
+	if err := saveWorkspaceState(statePath, persisted); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reopen under upgraded equivalent HostCaps boundary (coding == fs,exec,env).
+	upgradedCodingBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs", "exec", "env"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: false,
+	}.normalize()
+
+	app1, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedCodingBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt1 := ui.NewTester(app1.view, 1180, 760)
+	tt1.Advance(300 * time.Millisecond)
+
+	sCoding := app1.sheetByID("win_legacy_coding")
+	if sCoding == nil || sCoding.identityCorrupt || sCoding.boundaryChanged.Peek() {
+		t.Fatalf("equivalent legacy coding archive should be compatible: sheet=%+v corrupt=%v changed=%v diff=%v",
+			sCoding, sCoding != nil && sCoding.identityCorrupt, sCoding != nil && sCoding.boundaryChanged.Peek(), sCoding.boundaryDiff)
+	}
+	// Legacy readonly window MUST remain isolated under coding boundary (never widen privileges!).
+	sRO := app1.sheetByID("win_legacy_ro")
+	if sRO == nil || !sRO.boundaryChanged.Peek() {
+		t.Fatalf("legacy readonly window must be isolated under wider coding boundary")
+	}
+	if err := app1.reopenArchivedSheet(sRO.id, []string{"roVal"}); !errors.Is(err, errBoundaryMismatch) {
+		t.Fatalf("reopening readonly legacy archive under coding boundary err=%v want errBoundaryMismatch", err)
+	}
+	// Tampered legacy window MUST remain corrupt and blocked.
+	sTampered := app1.sheetByID("win_tampered")
+	if sTampered == nil || !sTampered.identityCorrupt || !sTampered.boundaryChanged.Peek() {
+		t.Fatalf("tampered legacy window must stay identityCorrupt and isolated")
+	}
+	if err := app1.reopenArchivedSheet(sTampered.id, []string{"tamperedVal"}); !errors.Is(err, errBoundaryMismatch) {
+		t.Fatalf("reopening tampered legacy archive err=%v want errBoundaryMismatch", err)
+	}
+
+	// Reopen the compatible legacy coding archive and restore its pre-upgrade binding!
+	if err := app1.reopenArchivedSheet(sCoding.id, []string{"legacyToken"}); err != nil {
+		t.Fatalf("reopen legacy coding archive failed: %v", err)
+	}
+	tt1.Advance(250 * time.Millisecond)
+	runLine(t, tt1, sCoding, `legacyToken`)
+	if !tt1.HasText("from-pre-upgrade-coding") {
+		t.Fatalf("restored legacy binding missing after reopen: %v", tt1.Texts())
+	}
+
+	// Shut down cleanly -> migrates archive to new hc namespace and cleans up legacy key.
+	app1.close()
+	tt1.Close()
+
+	// 2. Restart again under the same upgraded HostCaps boundary: migrated archive still reopens cleanly!
+	app2, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedCodingBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt2 := ui.NewTester(app2.view, 1180, 760)
+	tt2.Advance(300 * time.Millisecond)
+	sCoding2 := app2.sheetByID("win_legacy_coding")
+	if sCoding2 == nil || sCoding2.identityCorrupt || sCoding2.boundaryChanged.Peek() {
+		t.Fatalf("post-migration restart broke compatibility: corrupt=%v changed=%v", sCoding2.identityCorrupt, sCoding2.boundaryChanged.Peek())
+	}
+	if err := app2.reopenArchivedSheet(sCoding2.id, []string{"legacyToken"}); err != nil {
+		t.Fatalf("reopen post-migration archive failed: %v", err)
+	}
+	tt2.Advance(250 * time.Millisecond)
+	runLine(t, tt2, sCoding2, `legacyToken`)
+	if !tt2.HasText("from-pre-upgrade-coding") {
+		t.Fatalf("post-migration binding missing: %v", tt2.Texts())
+	}
+	app2.close()
+	tt2.Close()
+
+	// 3. Restart under matching upgraded readonly HostCaps boundary: legacy readonly archive reopens cleanly,
+	// while coding archive is isolated!
+	upgradedROBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs:read"},
+		Capabilities:   []string{"fs", "workspace"},
+		TrustMode:      false,
+		ConfineWorkDir: true,
+	}.normalize()
+	app3, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedROBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app3.close()
+	tt3 := ui.NewTester(app3.view, 1180, 760)
+	defer tt3.Close()
+	tt3.Advance(300 * time.Millisecond)
+
+	sRO3 := app3.sheetByID("win_legacy_ro")
+	if sRO3 == nil || sRO3.identityCorrupt || sRO3.boundaryChanged.Peek() {
+		t.Fatalf("legacy readonly window should reopen under matching fs:read boundary: corrupt=%v changed=%v",
+			sRO3 != nil && sRO3.identityCorrupt, sRO3 != nil && sRO3.boundaryChanged.Peek())
+	}
+	if err := app3.reopenArchivedSheet(sRO3.id, []string{"roVal"}); err != nil {
+		t.Fatalf("reopen legacy readonly archive under fs:read failed: %v", err)
+	}
+	tt3.Advance(250 * time.Millisecond)
+	runLine(t, tt3, sRO3, `roVal`)
+	if !tt3.HasText("from-pre-upgrade-readonly") {
+		t.Fatalf("legacy readonly binding missing after reopen: %v", tt3.Texts())
+	}
+	sCoding3 := app3.sheetByID("win_legacy_coding")
+	if sCoding3 == nil || !sCoding3.boundaryChanged.Peek() {
+		t.Fatalf("coding archive must remain isolated under narrower fs:read boundary")
+	}
+}
+
+func TestLegacyMigration_ConflictingPresetsInterruptedSaveLeasesAndExit(t *testing.T) {
+	// F6: Conflicting legacy presets ["coding", "readonly"] must be rejected.
+	if caps, ok := mapLegacyPresetsToHostCaps([]string{"coding", "readonly"}); ok || len(caps) != 0 {
+		t.Fatalf("conflicting legacy presets [coding, readonly] should be rejected, got (%v, %t)", caps, ok)
+	}
+
+	// F2 & F8: Migration interrupted after saving new archive & deleting legacy archive,
+	// before workspace.json was updated -> restart must still find the migrated archive!
+	projDir := canonicalProjectDir(t.TempDir())
+	stateDir := t.TempDir()
+	layoutPath := filepath.Join(stateDir, "layout.json")
+	statePath := workspaceStatePath(layoutPath)
+	archDir := archiveStoreDir(layoutPath)
+
+	legacyBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		LegacyPresets:  []string{"coding"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: true,
+	}.normalize()
+	upgradedBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs", "exec", "env"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: true,
+	}.normalize()
+
+	legacyKey := host.SessionKey{Namespace: fmt.Sprintf("desk_v%d_%s", archiveScopeVersion, legacyBoundary.fingerprint()), Name: "win_interrupted"}
+	newKey := host.SessionKey{Namespace: upgradedBoundary.namespace(), Name: "win_interrupted"}
+
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: archDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Save ONLY under newKey (simulating crash right after new save + legacy delete, before workspace.json update).
+	if _, err := store.Save(context.Background(), host.PersistedSession{
+		SessionID:    "sess_interrupted",
+		Key:          newKey,
+		VMGeneration: 2,
+		CWD:          projDir,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   time.Now().UTC(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 2,
+			Bindings:     []host.BindingSummary{{Name: "migratedVal", Type: "string", Restorable: true}},
+			Snapshots:    map[string]json.RawMessage{"migratedVal": json.RawMessage(`"survived-crash"`)},
+		},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	projID := projectIDForDir(projDir)
+	wsState := persistedWorkspaceState{
+		Version:         desktopStateVersion,
+		Revision:        1,
+		NextSeq:         2,
+		SelectedProject: projID,
+		ActiveWindowID:  "win_interrupted",
+		Projects:        []persistedProject{{ID: projID, Dir: projDir, Boundary: legacyBoundary}},
+		Windows: []persistedWindow{{
+			ID:                  "win_interrupted",
+			ProjectID:           projID,
+			Title:               "interrupted",
+			State:               stateArchived,
+			SessionKey:          legacyKey,
+			Boundary:            legacyBoundary,
+			BoundaryFingerprint: legacyBoundary.fingerprint(),
+			CWD:                 projDir,
+			VMGeneration:        1,
+		}},
+	}
+	if err := saveWorkspaceState(statePath, wsState); err != nil {
+		t.Fatal(err)
+	}
+
+	app, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.close()
+	s := app.sheetByID("win_interrupted")
+	if s == nil {
+		t.Fatalf("missing restored sheet")
+	}
+	rec := s.recovery.Peek()
+	if rec == nil || rec.status != archiveStatusAvailable || len(rec.restorable) != 1 || rec.restorable[0].Name != "migratedVal" {
+		t.Fatalf("interrupted migration recovery state = %+v, want archiveStatusAvailable with migratedVal", rec)
+	}
+
+	// F3: Closing an archived legacy window must acquire the NEW key lease too, so an active
+	// instance holding newKey cannot have its archive deleted by an older instance holding legacyKey!
+	appB, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.close()
+	holdLease, err := tryAcquireSessionLease(archDir, newKey)
+	if err != nil {
+		t.Fatalf("acquire newKey lease: %v", err)
+	}
+	defer holdLease.Release()
+	// Simulate instance B still holding legacyArchiveKey pointing at the same window.
+	sB := appB.sheetByID("win_interrupted")
+	sB.legacyArchiveKey = legacyKey
+	sB.sessionKey = legacyKey
+	if err := appB.closeSheet("win_interrupted"); !errors.Is(err, errSessionLocked) {
+		t.Fatalf("closeSheet with active newKey lease = %v, want errSessionLocked", err)
+	}
+
+	// F5: wakeArchiveStore.Delete must propagate legacy delete errors and retain legacyKey.
+	failStore := &failingLegacyDeleteStore{base: store, failKey: legacyKey}
+	wStore := newWakeArchiveStore(failStore, newKey, legacyKey, projDir, true, nil)
+	if err := wStore.Delete(context.Background(), newKey); err == nil {
+		t.Fatalf("expected wakeArchiveStore.Delete to report legacy delete failure")
+	}
+	wStore.mu.Lock()
+	keptLegacy := wStore.legacyKey
+	wStore.mu.Unlock()
+	if keptLegacy != legacyKey {
+		t.Fatalf("wakeArchiveStore cleared legacyKey despite delete error: got %+v", keptLegacy)
+	}
+}
+
+type failingLegacyDeleteStore struct {
+	base    host.ArchiveStore
+	failKey host.SessionKey
+}
+
+func (f *failingLegacyDeleteStore) Save(ctx context.Context, snap host.PersistedSession, vm host.VM) (*host.ArchiveRecord, error) {
+	return f.base.Save(ctx, snap, vm)
+}
+func (f *failingLegacyDeleteStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
+	return f.base.Load(ctx, key)
+}
+func (f *failingLegacyDeleteStore) Delete(ctx context.Context, key host.SessionKey) error {
+	if key.Normalize() == f.failKey.Normalize() {
+		return errors.New("simulated legacy delete permission denied")
+	}
+	return f.base.Delete(ctx, key)
 }

@@ -89,14 +89,14 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 		t.Errorf("server instructions missing capability or subagent policy: %q", inst)
 	}
 
-	// Unmounted Presets / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
+	// Unmounted HostCaps / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
 	fooOnlyReg := mode.NewStaticRegistry(nil)
 	if err := fooOnlyReg.RegisterNative("foo", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	unmountedSrv, err := New(Config{
 		TrustMode:      true,
-		Presets:        []string{"coding"},
+		HostCaps:       hostcap.FullLocal(),
 		MCPServerNames: []string{"ghost"},
 		Modules:        fooOnlyReg,
 	})
@@ -110,8 +110,67 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 		t.Fatalf("ListTools unmounted: %v", err)
 	}
 	desc2 := listRes2.Tools[0].Description
-	if strings.Contains(desc2, "coding") || strings.Contains(desc2, "ghost") {
-		t.Fatalf("unmounted capabilities falsely advertised in description: %q", desc2)
+	inst2 := cs2.InitializeResult().Instructions
+	for label, text := range map[string]string{"description": desc2, "instructions": inst2} {
+		if !strings.Contains(text, "mounted modules (foo)") {
+			t.Fatalf("unmounted test %s missing exact mounted modules (foo): %q", label, text)
+		}
+		for _, forbidden := range []string{
+			"mounted modules (exec",
+			"mounted modules (fs",
+			"fs, workspace",
+			"workspace",
+			"ghost",
+			"coding",
+			"downstream MCP servers",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("unmounted capabilities falsely advertised (%q) in %s: %q", forbidden, label, text)
+			}
+		}
+	}
+
+	// F13: Named MCP sessions must return normalized host_caps and modules in session.status().
+	wsDir := t.TempDir()
+	buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
+		WorkDirs:  []string{wsDir},
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer buildRes.Close()
+	capSrv, err := New(Config{
+		TrustMode:        true,
+		HostCaps:         hostcap.FullLocal(),
+		WorkDirs:         []string{wsDir},
+		Modules:          buildRes.Registry,
+		BootstrapScripts: buildRes.BootstrapScripts,
+	})
+	if err != nil {
+		t.Fatalf("New capSrv: %v", err)
+	}
+	csCap, _, cleanupCap := connectTestClient(t, capSrv)
+	defer cleanupCap()
+	callRes, err := csCap.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "status-caps",
+			"code":    `const s = await session.status(); ({ host_caps: s.host_caps, modules: s.modules })`,
+		},
+	})
+	if err != nil || callRes.IsError {
+		t.Fatalf("session.status() call failed: res=%+v err=%v", callRes, err)
+	}
+	statusOut := decodeRunCodeOutput(t, callRes)
+	m, ok := statusOut.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected object result, got %#v", statusOut.Result)
+	}
+	gotCaps := fmt.Sprint(m["host_caps"])
+	gotMods := fmt.Sprint(m["modules"])
+	if gotCaps != "[fs exec env]" || gotMods != "[exec fs workspace]" {
+		t.Fatalf("MCP session.status() host_caps=%s modules=%s, want [fs exec env] / [exec fs workspace]", gotCaps, gotMods)
 	}
 }
 
@@ -1172,7 +1231,7 @@ func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
 		}
 		srv, err := New(Config{
 			TrustMode:        true,
-			Presets:          []string{"coding"},
+			HostCaps:         hostcap.FullLocal(),
 			BootstrapScripts: boot,
 			Modules:          buildRes.Registry,
 			WorkDirs:         []string{ws},

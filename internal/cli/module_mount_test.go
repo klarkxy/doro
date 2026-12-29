@@ -24,7 +24,7 @@ func TestModuleBuildCleanup(t *testing.T) {
 	t.Run("run", func(t *testing.T) {
 		app, stdout, stderr := newTestApp(`require("helper")`, emptyEnv)
 		app.WorkDir = dir
-		if code := app.Run([]string{"run", "--modules-dir", dir, "--preset", "readonly", "--trust-mode=false", "-"}); code != 0 {
+		if code := app.Run([]string{"run", "--modules-dir", dir, "--cap", "fs:read", "--trust-mode=false", "-"}); code != 0 {
 			t.Fatalf("run exit %d: %s", code, stderr)
 		}
 		if got := stdout.String(); got != "7\n" {
@@ -35,7 +35,7 @@ func TestModuleBuildCleanup(t *testing.T) {
 	t.Run("close_order_and_mount_teardown", func(t *testing.T) {
 		app, _, _ := newTestApp("", emptyEnv)
 		app.WorkDir = dir
-		res, err := app.buildModules(t.Context(), CommonFlags{ModulesDir: dir, Presets: []string{"readonly"}})
+		res, err := app.buildModules(t.Context(), CommonFlags{ModulesDir: dir, HostCaps: hostcap.ReadOnly()})
 		if err != nil {
 			t.Fatalf("buildModules: %v", err)
 		}
@@ -50,7 +50,7 @@ func TestModuleBuildCleanup(t *testing.T) {
 		}
 	})
 
-	for _, step := range []string{"preset error", "discovery error"} {
+	for _, step := range []string{"invalid cap error", "discovery error"} {
 		t.Run(step, func(t *testing.T) {
 			app, _, _ := newTestApp("", emptyEnv)
 			modDir := filepath.Join(t.TempDir(), "mods")
@@ -62,10 +62,10 @@ func TestModuleBuildCleanup(t *testing.T) {
 			}
 			app.WorkDir = modDir
 			flags := CommonFlags{ModulesDir: modDir, TrustMode: true}
-			if step == "preset error" {
-				flags.Presets = []string{"nonexistent"}
+			if step == "invalid cap error" {
+				flags.HostCaps = hostcap.HostCaps{FS: hostcap.FSAccess(99)}
 			} else {
-				flags.Presets = []string{"coding"}
+				flags.HostCaps = hostcap.FullLocal()
 				flags.CLI = []CLIDeclaration{{Command: "invalid command"}}
 			}
 			var reachedBuild bool
@@ -113,7 +113,7 @@ func TestExtraNativeModulesValidationAndReservedInternal(t *testing.T) {
 		var reachedBuild bool
 		res, mount, err := app.buildModulesAndMount(t.Context(), CommonFlags{
 			ModulesDir: modDir,
-			Presets:    []string{"coding"},
+			HostCaps:   hostcap.FullLocal(),
 			TrustMode:  true,
 		}, func(_ *hostcap.ApplyOptions) {
 			reachedBuild = true

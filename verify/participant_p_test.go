@@ -454,7 +454,7 @@ func TestVerify_P02(t *testing.T) {
 			}, "\n") + "\n"
 
 			app, stdout, stderr := pNewCLIApp(script, t.TempDir(), drv)
-			if code := app.Run([]string{"--preset", "coding"}); code != cli.ExitOK {
+			if code := app.Run([]string{"--cap", "fs,exec"}); code != cli.ExitOK {
 				t.Fatalf("cli window collab exit = %d, stderr = %q", code, stderr.String())
 			}
 			out := stdout.String()
@@ -913,7 +913,7 @@ func TestVerify_P05(t *testing.T) {
 			)
 
 			app, stdout, stderr := pNewCLIApp("", wsDir, drv)
-			if code := app.Run([]string{"-p", "read sample.txt", "--preset", "coding"}); code != cli.ExitOK {
+			if code := app.Run([]string{"-p", "read sample.txt", "--cap", "fs,exec"}); code != cli.ExitOK {
 				t.Fatalf("-p self-correct exit = %d, stderr = %q", code, stderr.String())
 			}
 			if !strings.Contains(stdout.String(), "SELF_CORRECTED:hello-p05-data:77") {

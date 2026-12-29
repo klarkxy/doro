@@ -63,14 +63,14 @@ type Config struct {
 	// TrustMode must be explicitly true to start the server (--trust-mode).
 	TrustMode bool
 
-	// Presets lists mounted preset names (e.g. ["coding"]) for dynamic tools/list introspection.
-	Presets []string
+	// HostCaps specifies the enabled built-in host capabilities (e.g. fs, exec, env).
+	HostCaps hostcap.HostCaps
 
-	// BootstrapScripts optionally specifies JS bootstrap snippets (such as preset
-	// convenience globals like `$`, `cd`, `pwd`, `glob`, `process`) to execute on
-	// every newly created VM (named, ephemeral, and after archive wake / reset).
-	// When empty, the coding and readonly presets install their convenience
-	// globals if the corresponding modules are mounted.
+	// BootstrapScripts optionally specifies JS bootstrap snippets (such as host
+	// convenience globals like `fs`, `glob`, `cd`, `pwd`, `exec`, `$`, `process`)
+	// to execute on every newly created VM (named, ephemeral, and after archive wake / reset).
+	// When empty and HostCaps is non-empty, convenience globals are inferred from
+	// the mounted modules in the VM registry.
 	BootstrapScripts []string
 
 	// MCPServerNames lists mounted downstream MCP server names for dynamic tools/list introspection.
@@ -454,7 +454,7 @@ func New(cfg Config) (server *Server, err error) {
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
 			ModeOpts:         baseModeOpts,
 			BaseRegistry:     baseReg,
-			Presets:          cfg.Presets,
+			HostCaps:         cfg.HostCaps,
 			BootstrapScripts: cfg.BootstrapScripts,
 			Cleanup:          cleanup,
 			HostMgr:          hostMgr,

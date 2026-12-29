@@ -79,7 +79,7 @@ func TestWindowCLI_PureREPLWithoutModelAndCodingGlobals(t *testing.T) {
 	// 4. `doro --trust-mode=false --preset coding` without model refuses with exit 2.
 	app, _, stderr = newTestApp("1 + 1\n", emptyEnv)
 	app.WorkDir = wsDir
-	if code := app.Run([]string{"--trust-mode=false", "--preset", "coding", "--no-setup"}); code != ExitSyntaxError {
+	if code := app.Run([]string{"--trust-mode=false", "--cap", "fs,exec", "--no-setup"}); code != ExitSyntaxError {
 		t.Fatalf("doro --trust-mode=false --preset coding exit = %d, want 2 (stderr=%q)", code, stderr.String())
 	}
 
@@ -520,7 +520,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 	appTUI.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&sumTUI)}
 	appTUI.LLMClient = makeParityClient()
 	appTUI.PermissionDecider = makeDecider(&permTUI)
-	if code := appTUI.Run([]string{"--preset", "coding"}); code != ExitOK {
+	if code := appTUI.Run([]string{"--cap", "fs,exec"}); code != ExitOK {
 		t.Fatalf("TUI parity exit = %d, stderr = %q", code, errTUI.String())
 	}
 	rawTUIFile, err := os.ReadFile(filepath.Join(wsTUI, "parity.txt"))
@@ -543,7 +543,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 	appPrint.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&sumPrint)}
 	appPrint.LLMClient = makeParityClient()
 	appPrint.PermissionDecider = makeDecider(&permPrint)
-	if code := appPrint.Run([]string{"-p", "run parity task", "--json", "--preset", "coding"}); code != ExitOK {
+	if code := appPrint.Run([]string{"-p", "run parity task", "--json", "--cap", "fs,exec"}); code != ExitOK {
 		t.Fatalf("-p --json parity exit = %d, stderr = %q", code, errPrint.String())
 	}
 	var printText strings.Builder
@@ -587,7 +587,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 	acpExit := make(chan int, 1)
 	go func() {
 		defer s2cW.Close()
-		acpExit <- appACP.Run([]string{"acp", "--preset", "coding"})
+		acpExit <- appACP.Run([]string{"acp", "--cap", "fs,exec"})
 	}()
 
 	acpClient := &cliTestACPClient{}
@@ -812,7 +812,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 
 		exitCh := make(chan int, 1)
 		go func() {
-			exitCh <- app.Run([]string{"--preset", "coding"})
+			exitCh <- app.Run([]string{"--cap", "fs,exec"})
 		}()
 
 		writeLine := func(s string) {
@@ -924,7 +924,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 				return llm.Response{Model: "m1", Content: "RESET_PARITY_OK", StopReason: llm.StopReasonEndTurn}, nil
 			},
 		)
-		if code := app.Run([]string{"-p", "reset and check", "--preset", "coding"}); code != ExitOK {
+		if code := app.Run([]string{"-p", "reset and check", "--cap", "fs,exec"}); code != ExitOK {
 			t.Fatalf("-p reset test exit = %d, stderr = %q", code, stderr.String())
 		}
 		if !sawTurn1Globals {

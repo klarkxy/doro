@@ -79,8 +79,8 @@ Get-FileHash .\doro-windows-amd64.exe -Algorithm SHA256
 # 使用配置文件启动 doro mcp（默认零模块；v0.1 默认启用 --trust-mode=true）
 doro mcp --config integrations/doro.mcp.example.json
 
-# 或直接以预设启动（ACP 编辑器集成可用 doro acp）
-doro mcp --preset coding --workdir .
+# 或直接按能力启动（ACP 编辑器集成可用 doro acp）
+doro mcp --cap fs,exec --workdir .
 ~~~
 
 ## 构建与运行
@@ -98,7 +98,7 @@ go test -count=1 ./... && (cd mode && go test -count=1 ./...)
 CGO_ENABLED=0 go build -o doro .
 ./doro smoke
 
-# 直接打开 IPython 式滚动窗口（未配置模型时即为纯 JS REPL；配置模型后人与 doro 共用同一窗口，默认启用 coding 预设）
+# 直接打开 IPython 式滚动窗口（未配置模型时即为纯 JS REPL；配置模型后人与 doro 共用同一窗口，默认启用 fs,exec,env）
 ./doro
 ./doro repl
 

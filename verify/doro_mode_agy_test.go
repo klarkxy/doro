@@ -109,7 +109,7 @@ func TestDoroModeAntigravity(t *testing.T) {
 			}
 			return
 		}
-		want := []string{"doro", "stdio", state, "doro", "mcp", "--preset", "coding"}
+		want := []string{"doro", "stdio", state, "doro", "mcp", "--cap", "fs,exec"}
 		if len(rows) != 1 || !slices.Equal(rows[0], want) {
 			t.Fatalf("expected exactly one standalone doro registration (%s)", state)
 		}
@@ -117,7 +117,7 @@ func TestDoroModeAntigravity(t *testing.T) {
 	}
 	standalone("")
 	for range 2 {
-		h.run("mcp", "add", "doro", "--", "doro", "mcp", "--preset", "coding")
+		h.run("mcp", "add", "doro", "--", "doro", "mcp", "--cap", "fs,exec")
 	}
 	standalone("enabled")
 	check(true, modeSkill)

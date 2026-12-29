@@ -23,7 +23,7 @@ func TestSourceWarningsInRunAndREPL(t *testing.T) {
 		exit          int
 	}{
 		{"run", []string{"run", "-"}, read, "1", ExitOK},
-		{"repl", []string{"repl", "--preset", "readonly"}, read + "\n42\n", "1\n42", ExitOK},
+		{"repl", []string{"repl", "--cap", "fs:read"}, read + "\n42\n", "1\n42", ExitOK},
 		{"exit", []string{"run", "-"}, read + "; exit(7)", "", 7},
 		{"error", []string{"run", "-"}, read + `; throw Error("after read")`, "", ExitRuntimeError},
 	} {

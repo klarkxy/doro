@@ -6,8 +6,8 @@
       "command": "doro",
       "args": [
         "mcp",
-        "--preset",
-        "coding",
+        "--cap",
+        "fs,exec",
         "--max-hot-vms",
         "64",
         "--idle-ttl",

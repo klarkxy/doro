@@ -16,7 +16,7 @@ func TestRunLocalReloadExample(t *testing.T) {
 		t.Helper()
 		app, stdout, stderr := newTestApp("", emptyEnv)
 		app.WorkDir = root
-		if code := app.Run([]string{"run", "--preset", "coding", "--workdir", root, "--confine-workdir", "--modules-dir", root, script}); code != wantExit {
+		if code := app.Run([]string{"run", "--cap", "fs,exec", "--workdir", root, "--confine-workdir", "--modules-dir", root, script}); code != wantExit {
 			t.Fatalf("exit=%d, stdout=%s stderr=%s", code, stdout, stderr)
 		}
 		return stdout.String()
@@ -54,7 +54,7 @@ func TestRunModulesDirRespectsReadGuardWithoutCoding(t *testing.T) {
 		refused && !require.available().includes("blocked") && old !== fresh && fresh.value === 7
 	`, emptyEnv)
 	app.WorkDir = root
-	code := app.Run([]string{"run", "--workdir", root, "--preset", "readonly", "--trust-mode=false", "--modules-dir", root, "-"})
+	code := app.Run([]string{"run", "--workdir", root, "--cap", "fs:read", "--trust-mode=false", "--modules-dir", root, "-"})
 	if code != ExitOK || strings.TrimSpace(stdout.String()) != "true" {
 		t.Fatalf("exit=%d, stdout=%s stderr=%s", code, stdout, stderr)
 	}

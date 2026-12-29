@@ -691,6 +691,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		MapRejection: func(reason moejs.Value) *EvalError {
 			return r.mapRejectedReason("<promise>", reason)
 		},
+		CheckScopeCanceled: r.syncScopeCanceled,
 	})
 
 	initErr := make(chan error, 1)

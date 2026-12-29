@@ -133,13 +133,14 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	state := w.activeState(ctx)
-	scrubber := w.activeSecrets(ctx).Clone()
-	scrubber.AddFromEnv(os.Environ())
+	cmdEnvSecrets := secrets.NewSecretScrubberFromEnv(os.Environ())
+	liveScrubber := newLiveSecretScrubber(w.secrets, state.secrets, cmdEnvSecrets)
+	scrubber := liveScrubber.current()
 	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
 	if err != nil {
 		return nil, err
 	}
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState)
+	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
 	if resolvedCmd == "" && !hasPathSeparator(cmdName) {
 		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
 		safeCmd := scrubber.Redact(cmdName)
@@ -181,20 +182,22 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	cmd.Dir = cwdAbs
-	cmd.Env = scrubber.ScrubEnv(w.childEnv(windowEnv))
+	cmd.Env = liveScrubber.current().ScrubEnv(w.childEnv(windowEnv))
 	cmd.WaitDelay = execProcessWaitDelay
 
 	procTree := prepareProcessTree(cmd)
 
-	lookahead := scrubber.MaxSecretLen()
-	captureLimit := min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
-	stdoutBuf := &limitedBuffer{limit: captureLimit}
-	stderrBuf := &limitedBuffer{limit: captureLimit}
+	captureLimit := func() int {
+		lookahead := liveScrubber.current().MaxSecretLen()
+		return min(maxOutput+lookahead, hardExecMaxOutput+lookahead)
+	}
+	stdoutBuf := &limitedBuffer{liveLimit: captureLimit}
+	stderrBuf := &limitedBuffer{liveLimit: captureLimit}
 
 	var stdoutStream, stderrStream *redactingStreamWriter
 	if w.onExecOutput != nil && !quiet {
-		stdoutStream = newRedactingStreamWriter("stdout", maxOutput, scrubber, w.onExecOutput)
-		stderrStream = newRedactingStreamWriter("stderr", maxOutput, scrubber, w.onExecOutput)
+		stdoutStream = newLiveRedactingStreamWriter("stdout", maxOutput, liveScrubber, w.onExecOutput)
+		stderrStream = newLiveRedactingStreamWriter("stderr", maxOutput, liveScrubber, w.onExecOutput)
 		cmd.Stdout = io.MultiWriter(stdoutBuf, stdoutStream)
 		cmd.Stderr = io.MultiWriter(stderrBuf, stderrStream)
 	} else {
@@ -216,11 +219,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 	durationMs := time.Since(start).Milliseconds()
 
-	// Capture the execution outcome once. The deadline can also elapse
-	// while we decode output after the process has already finished.
+	// Capture the execution outcome once. Re-read the live scrubber so secrets
+	// registered onto the registry or shared WindowState while the command ran
+	// are still redacted from both live streams and final captured outputs.
 	stopErr := runCtx.Err()
-	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, scrubber, stopErr != nil)
-	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, scrubber, stopErr != nil)
+	finalScrubber := liveScrubber.current()
+	stdoutStr, stdoutTruncated := finalizeExecStream(stdoutBuf, maxOutput, finalScrubber, stopErr != nil)
+	stderrStr, stderrTruncated := finalizeExecStream(stderrBuf, maxOutput, finalScrubber, stopErr != nil)
 
 	if stdoutStream != nil {
 		stdoutStream.Flush(stdoutTruncated || stopErr != nil)
@@ -250,8 +255,8 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		if errors.As(err, &exitErr) {
 			exitCode = int64(exitErr.ExitCode())
 		} else {
-			safeCmd := scrubber.Redact(cmdName)
-			msg := scrubber.Redact(err.Error())
+			safeCmd := finalScrubber.Redact(cmdName)
+			msg := finalScrubber.Redact(err.Error())
 			if errors.Is(err, exec.ErrNotFound) {
 				if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
 					return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
@@ -272,11 +277,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}, nil
 }
 
-func resolveCommandPath(cmdName, cwdAbs string, state *WindowState) string {
+func resolveCommandPath(cmdName, cwdAbs string, state *WindowState, scrubber *secrets.SecretScrubber) string {
 	if state == nil {
 		return ""
 	}
-	return lookupCommand(cmdName, cwdAbs, state.EnvGet)
+	return lookupCommand(cmdName, cwdAbs, func(key string) (string, bool) {
+		return state.envGetFiltered(key, scrubber)
+	})
 }
 
 // hasPathSeparator reports whether name contains an OS path separator

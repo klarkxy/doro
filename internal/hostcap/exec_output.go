@@ -3,12 +3,76 @@ package hostcap
 import (
 	"bytes"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/secrets"
 )
+
+// liveSecretScrubber composes registry-level, window-level, and per-command
+// SecretScrubbers without mutating any shared scrubber, automatically refreshing
+// its merged snapshot whenever any underlying scrubber registers new secrets.
+type liveSecretScrubber struct {
+	mu      sync.Mutex
+	sources []*secrets.SecretScrubber
+	vers    []uint64
+	cached  *secrets.SecretScrubber
+}
+
+func newLiveSecretScrubber(sources ...*secrets.SecretScrubber) *liveSecretScrubber {
+	var active []*secrets.SecretScrubber
+	for _, s := range sources {
+		if s == nil {
+			continue
+		}
+		if !slices.Contains(active, s) {
+			active = append(active, s)
+		}
+	}
+	ls := &liveSecretScrubber{
+		sources: active,
+		vers:    make([]uint64, len(active)),
+	}
+	ls.current()
+	return ls
+}
+
+func (l *liveSecretScrubber) current() *secrets.SecretScrubber {
+	if l == nil || len(l.sources) == 0 {
+		return nil
+	}
+	if len(l.sources) == 1 {
+		return l.sources[0]
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cached != nil {
+		stale := false
+		for i, s := range l.sources {
+			if s.Version() != l.vers[i] {
+				stale = true
+				break
+			}
+		}
+		if !stale {
+			return l.cached
+		}
+	}
+	// Read each source's Version() BEFORE reading its values so a concurrent
+	// AddValue always leaves Version() > l.vers[i] and forces a refresh next time.
+	v0 := l.sources[0].Version()
+	merged := l.sources[0].Clone()
+	l.vers[0] = v0
+	for i := 1; i < len(l.sources); i++ {
+		vi := l.sources[i].Version()
+		merged = merged.Merge(l.sources[i])
+		l.vers[i] = vi
+	}
+	l.cached = merged
+	return l.cached
+}
 
 func finalizeExecStream(buf *limitedBuffer, maxOutput int, scrubber *secrets.SecretScrubber, interrupted bool) (string, bool) {
 	decoded, captureTruncated := buf.decoded(interrupted)
@@ -23,7 +87,7 @@ func finalizeExecStream(buf *limitedBuffer, maxOutput int, scrubber *secrets.Sec
 type redactingStreamWriter struct {
 	mu       sync.Mutex
 	stream   string
-	secrets  *secrets.SecretScrubber
+	secrets  *liveSecretScrubber
 	emit     func(stream, chunk string)
 	rawBuf   []byte
 	pending  []byte
@@ -34,6 +98,10 @@ type redactingStreamWriter struct {
 }
 
 func newRedactingStreamWriter(stream string, maxBytes int, scrubber *secrets.SecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
+	return newLiveRedactingStreamWriter(stream, maxBytes, newLiveSecretScrubber(scrubber), emit)
+}
+
+func newLiveRedactingStreamWriter(stream string, maxBytes int, scrubber *liveSecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
 	return &redactingStreamWriter{
 		stream:   stream,
 		secrets:  scrubber,
@@ -121,7 +189,8 @@ func (w *redactingStreamWriter) pushDecodedLocked(decoded []byte) {
 	if len(decoded) == 0 {
 		return
 	}
-	if w.secrets.MaxSecretLen() == 0 {
+	sc := w.secrets.current()
+	if sc.MaxSecretLen() == 0 {
 		w.emitBoundedLocked(string(decoded))
 		return
 	}
@@ -131,7 +200,7 @@ func (w *redactingStreamWriter) pushDecodedLocked(decoded []byte) {
 	// registered value spanning a write boundary from matching.
 	w.pending = append(w.pending, decoded...)
 	var out strings.Builder
-	used := w.redactor.WriteWindow(&out, w.pending, w.secrets, false)
+	used := w.redactor.WriteWindow(&out, w.pending, sc, false)
 	w.pending = w.pending[:copy(w.pending, w.pending[used:])]
 	w.emitBoundedLocked(out.String())
 }
@@ -145,7 +214,7 @@ func (w *redactingStreamWriter) Flush(truncated bool) {
 
 	if !w.capped {
 		tail := string(w.pending) + decodeCapturedString(string(w.rawBuf), truncated)
-		tail = w.redactor.Finish(tail, w.secrets, false, truncated)
+		tail = w.redactor.Finish(tail, w.secrets.current(), false, truncated)
 		w.emitBoundedLocked(tail)
 	}
 	w.rawBuf = nil
@@ -168,29 +237,38 @@ func decodeCapturedString(text string, truncated bool) string {
 
 type limitedBuffer struct {
 	mu        sync.Mutex
-	limit     int // internal capture limit (includes secret lookahead)
+	limit     int // static capture limit when liveLimit is nil
+	liveLimit func() int
 	buf       strings.Builder
 	truncated bool
+}
+
+func (b *limitedBuffer) currentLimitLocked() int {
+	if b.liveLimit != nil {
+		return b.liveLimit()
+	}
+	return b.limit
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.limit <= 0 {
+	limit := b.currentLimitLocked()
+	if limit <= 0 {
 		if len(p) > 0 {
 			b.truncated = true
 		}
 		return len(p), nil
 	}
-	rem := b.limit - b.buf.Len()
+	rem := limit - b.buf.Len()
 	if rem > 0 {
 		take := min(len(p), rem)
 		if b.buf.Cap()-b.buf.Len() < take {
 			// Double capacity up to the capture limit. The default
 			// append growth path would copy large pipe writes repeatedly.
 			capacity := max(b.buf.Cap()*2, b.buf.Len()+take)
-			if capacity >= b.limit-take {
-				capacity = b.limit
+			if capacity >= limit-take {
+				capacity = limit
 			}
 			old := b.buf.String()
 			b.buf.Reset()

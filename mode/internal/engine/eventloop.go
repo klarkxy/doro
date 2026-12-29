@@ -75,6 +75,11 @@ type EventLoopConfig struct {
 
 	// MapRejection converts a rejected moejs.Value to a structured EvalError.
 	MapRejection func(reason moejs.Value) *EvalError
+
+	// CheckScopeCanceled synchronously checks whether a live foreground scope's
+	// context has already been canceled/expired and registers scope cancellation
+	// before a queued continuation executes.
+	CheckScopeCanceled func(scopeID int64) bool
 }
 
 type timerEntry struct {
@@ -180,6 +185,7 @@ type EventLoop struct {
 	onAsyncError       func(scopeID int64, err error)
 	mapError           func(err error) *EvalError
 	mapRejection       func(reason moejs.Value) *EvalError
+	checkScopeCanceled func(scopeID int64) bool
 }
 
 // NewEventLoop creates a new EventLoop with its own moejs.Runtime (mutable intrinsics,
@@ -225,6 +231,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 		onAsyncError:       cfg.OnAsyncError,
 		mapError:           cfg.MapError,
 		mapRejection:       cfg.MapRejection,
+		checkScopeCanceled: cfg.CheckScopeCanceled,
 	}
 	if l.mapError == nil {
 		l.mapError = defaultMapLoopError

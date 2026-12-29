@@ -87,12 +87,13 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 	if state == nil {
 		state = newWindowState(guard, scrubber, opts)
 	} else if state.secrets != nil {
-		// Merge any workspace-supplied SecretValues into the reused WindowState's scrubber
-		// and share it so fs.* and exec.run redact all window-level secrets consistently.
+		// Merge any workspace-supplied SecretValues into the reused WindowState's
+		// scrubber (so concurrent operations watching state.secrets observe them),
+		// while keeping w.secrets strictly registry-wide so other windows bound via
+		// WithWindowState never inherit this caller WindowState's private secrets.
 		for _, v := range opts.SecretValues {
 			state.secrets.AddValue(v)
 		}
-		scrubber = state.secrets
 	}
 
 	return &workspace{

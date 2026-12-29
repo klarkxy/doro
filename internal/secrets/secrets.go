@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -58,10 +59,20 @@ func IsProtectedInternalEnvVar(key string) bool {
 // Unrelated environment variables are left intact.
 type SecretScrubber struct {
 	mu           sync.RWMutex
+	version      atomic.Uint64
 	values       map[string]struct{}
 	sorted       []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
 	sortedBytes  [][]byte // byte-slice view of sorted for zero-allocation scanning
 	hasMultiline bool
+}
+
+// Version returns a monotonically increasing counter incremented whenever a new
+// secret value is added to s. Returns 0 for a nil scrubber.
+func (s *SecretScrubber) Version() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.version.Load()
 }
 
 // NewSecretScrubber creates a SecretScrubber pre-seeded with extraValues.
@@ -259,6 +270,7 @@ func (s *SecretScrubber) rebuildSortedLocked() {
 	// releasing the lock without cloning it for each line or chunk.
 	s.sorted = out
 	s.sortedBytes = outBytes
+	s.version.Add(1)
 }
 
 // ScrubEnv returns a new environment slice derived from base with all

@@ -12,6 +12,10 @@ package hostcap
 //   - Non-zero exit or timeout rejects by default unless .nothrow() is called.
 const dollarModuleSource = `"use strict";
 const execMod = require("exec");
+let procHost = null;
+try {
+  procHost = require("doro/internal/process");
+} catch (_) {}
 
 function utf8Encode(str) {
   const bytes = [];
@@ -194,7 +198,7 @@ function runCommand(cmd, args, baseOpts) {
   let quiet = false;
   let timeoutMs = null;
   let stdinStr = null;
-  let envOverrides = null;
+  let envBatches = null;
   let started = null;
 
   function ensureStarted() {
@@ -209,8 +213,26 @@ function runCommand(cmd, args, baseOpts) {
     if (stdinStr !== null) {
       opts.stdin = stdinStr;
     }
-    if (envOverrides !== null) {
-      opts.env = envOverrides;
+    if (envBatches !== null && envBatches.length > 0) {
+      if (envBatches.length === 1) {
+        opts.env = envBatches[0];
+      } else if (procHost && typeof procHost.mergeEnvBatches === "function") {
+        try {
+          opts.env = procHost.mergeEnvBatches(envBatches);
+        } catch (err) {
+          started = Promise.reject(err);
+          return started;
+        }
+      } else {
+        const merged = Object.create(null);
+        for (let b = 0; b < envBatches.length; b++) {
+          const ks = Object.keys(envBatches[b]);
+          for (let i = 0; i < ks.length; i++) {
+            merged[ks[i]] = envBatches[b][ks[i]];
+          }
+        }
+        opts.env = merged;
+      }
     }
     started = Promise.resolve(execMod.run(cmd, args, opts)).then(function (res) {
       if (!allowNonZero && (res.exitCode !== 0 || res.timedOut)) {
@@ -240,7 +262,7 @@ function runCommand(cmd, args, baseOpts) {
     },
     env(vars) {
       if (vars === undefined || vars === null) {
-        envOverrides = null;
+        envBatches = null;
         return wrapper;
       }
       if (typeof vars !== "object" || Array.isArray(vars)) {
@@ -251,21 +273,19 @@ function runCommand(cmd, args, baseOpts) {
         throw new TypeError("$.env(vars) expects a plain object mapping variable names to strings or null");
       }
       const keys = Object.keys(vars);
-      const staged = new Array(keys.length);
+      const batch = Object.create(null);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const v = vars[k];
         if (v !== null && typeof v !== "string") {
-          throw new TypeError("$.env() value for " + JSON.stringify(k) + " must be a string or null (use null to delete)");
+          throw new TypeError("$.env() value must be a string or null (use null to delete)");
         }
-        staged[i] = [k, v];
+        batch[k] = v;
       }
-      if (envOverrides === null) {
-        envOverrides = Object.create(null);
+      if (envBatches === null) {
+        envBatches = [];
       }
-      for (let i = 0; i < staged.length; i++) {
-        envOverrides[staged[i][0]] = staged[i][1];
-      }
+      envBatches.push(batch);
       return wrapper;
     },
     then(onFulfilled, onRejected) {

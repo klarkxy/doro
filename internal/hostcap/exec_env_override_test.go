@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -756,4 +757,315 @@ func TestHasPathSeparatorAndUnixBackslashCommandLookup(t *testing.T) {
 	if m["nullPathErr"] == "" {
 		t.Fatalf("exec.run(`a\\b`, {env:{PATH:null}}) unexpectedly succeeded instead of ErrNotFound")
 	}
+}
+
+func TestPR404Round2MargoHardening(t *testing.T) {
+	helperExe := parityHelperExe(t)
+
+	// 1. eab092518bfa: Windows/case-folding chained $.env() overrides & deletes work across
+	//    different casings while intra-batch conflicts still reject deterministically.
+	t.Run("chained_dollar_env_case_folding_batches", func(t *testing.T) {
+		wsDir := t.TempDir()
+		trueVal := true
+		res, err := runBootstrappedCodingScript(t, ApplyOptions{
+			WorkDir:            wsDir,
+			EnvCaseInsensitive: &trueVal,
+			InitialEnv:         append(filteredHostEnv("BUILD_MODE"), parityHelperEnv+"=1"),
+		}, `
+			const overridden = await $`+"`${inputs.exe} env-multi BUILD_MODE Build_Mode`"+`
+				.env({ Build_Mode: "debug" })
+				.env({ BUILD_MODE: "release" })
+				.json();
+			const deleted = await $`+"`${inputs.exe} env-multi BUILD_MODE Build_Mode`"+`
+				.env({ Build_Mode: "debug" })
+				.env({ BUILD_MODE: null })
+				.json();
+			let sameBatchErr = "";
+			try {
+				await $`+"`${inputs.exe} env-multi BUILD_MODE`"+`
+					.env({ Build_Mode: "debug", BUILD_MODE: "release" })
+					.env({ BUILD_MODE: "later" });
+			} catch (e) {
+				sameBatchErr = String(e.message || e);
+			}
+			({ overridden, deleted, sameBatchErr })
+		`, map[string]any{"exe": helperExe})
+		if err != nil || res.Status != mode.StatusCompleted {
+			t.Fatalf("chained dollar env case-folding failed: err=%v resErr=%+v", err, res.Error)
+		}
+		m := res.Value.(map[string]any)
+		over := m["overridden"].(map[string]any)
+		if over["BUILD_MODE"] != "release" {
+			t.Fatalf("chained case-folding override = %#v, want BUILD_MODE=release", over)
+		}
+		del := m["deleted"].(map[string]any)
+		if del["BUILD_MODE"] != nil || del["Build_Mode"] != nil {
+			t.Fatalf("chained case-folding delete = %#v, want nil", del)
+		}
+		if m["sameBatchErr"] == "" {
+			t.Fatalf("expected intra-batch case conflict to be rejected")
+		}
+	})
+
+	// 2. 96a98efada56: Validation errors never echo raw env key names (even without mode.Options.Redact).
+	t.Run("env_override_validation_errors_never_echo_secret_keys", func(t *testing.T) {
+		wsDir := t.TempDir()
+		trueVal := true
+		const secretKey = "sk-private-key-name-12345"
+		buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir:            wsDir,
+			TrustMode:          true,
+			EnvCaseInsensitive: &trueVal,
+			SecretValues:       []string{secretKey},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer buildRes.Close()
+		// Deliberately do NOT configure mode.Options.Redact (matches embedder scenario).
+		sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{}))
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		if err := BootstrapSession(context.Background(), sess, buildRes.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession: %v", err)
+		}
+		cases := []string{
+			`await exec.run(inputs.exe, ["env", "X"], { env: { [inputs.sk]: 42 } })`,
+			`await exec.run(inputs.exe, ["env", "X"], { env: { [inputs.sk]: "a", [inputs.sk.toUpperCase()]: "b" } })`,
+			`await $` + "`${inputs.exe} env X`" + `.env({ [inputs.sk]: 42 })`,
+			`await $` + "`${inputs.exe} env X`" + `.env({ [inputs.sk]: "a", [inputs.sk.toUpperCase()]: "b" }).env({ OK: "1" })`,
+		}
+		for i, code := range cases {
+			r, _ := sess.Submit(context.Background(), mode.Request{
+				Code:   code,
+				Inputs: map[string]any{"exe": helperExe, "sk": secretKey},
+			})
+			if r.Status == mode.StatusCompleted || r.Error == nil {
+				t.Fatalf("case %d unexpectedly succeeded: %+v", i, r)
+			}
+			if strings.Contains(strings.ToLower(r.Error.Message), strings.ToLower(secretKey)) {
+				t.Fatalf("case %d leaked secret key in error message: %q", i, r.Error.Message)
+			}
+		}
+	})
+
+	// 3. fbec94f3343d: Building shared registry with caller WindowState does not bleed
+	//    that window's private secrets into other windows bound via WithWindowState.
+	t.Run("caller_window_state_private_secrets_isolated_from_other_windows", func(t *testing.T) {
+		wsDir := t.TempDir()
+		const privA = "private-A-secret-12345"
+		baseEnv := append(filteredHostEnv("TAG"), parityHelperEnv+"=1")
+		stA, err := NewWindowState(ApplyOptions{
+			WorkDir:      wsDir,
+			SecretValues: []string{privA},
+			InitialEnv:   slices.Clone(baseEnv),
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState A: %v", err)
+		}
+		buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir:     wsDir,
+			TrustMode:   true,
+			WindowState: stA,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build with WindowState: %v", err)
+		}
+		defer buildRes.Close()
+
+		stB, err := NewWindowState(ApplyOptions{
+			WorkDir:    wsDir,
+			InitialEnv: append(slices.Clone(baseEnv), "TAG="+privA),
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState B: %v", err)
+		}
+		sessB, err := mode.New(buildRes.ApplyModeOptions(mode.Options{
+			WithHostContext: func(ctx context.Context) context.Context { return WithWindowState(ctx, stB) },
+		}))
+		if err != nil {
+			t.Fatalf("mode.New B: %v", err)
+		}
+		defer sessB.Close()
+		if err := BootstrapSession(context.Background(), sessB, buildRes.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession B: %v", err)
+		}
+		rB, err := sessB.Submit(context.Background(), mode.Request{
+			Code:   `const out = (await exec.run(inputs.exe, ["echo-args", inputs.v])).stdout; ({ tag: process.env.TAG, out })`,
+			Inputs: map[string]any{"exe": helperExe, "v": privA},
+		})
+		if err != nil || rB.Status != mode.StatusCompleted {
+			t.Fatalf("Window B failed: err=%v resErr=%+v", err, rB.Error)
+		}
+		mB := rB.Value.(map[string]any)
+		if mB["tag"] != privA || !strings.Contains(mB["out"].(string), privA) {
+			t.Fatalf("Window A private secret bled into Window B via w.secrets: %#v", mB)
+		}
+	})
+
+	// 4. c9ed30fc21fb: Secret-hidden PATH in independent WindowState cannot resolve executables.
+	t.Run("secret_hidden_path_cannot_resolve_command", func(t *testing.T) {
+		wsDir := t.TempDir()
+		secretBin := t.TempDir()
+		toolName := "doro_secret_path_probe"
+		if runtime.GOOS == "windows" {
+			if err := os.WriteFile(filepath.Join(secretBin, toolName+".cmd"), []byte("@echo SECRET_RAN\r\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.WriteFile(filepath.Join(secretBin, toolName), []byte("#!/bin/sh\necho SECRET_RAN\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir:      wsDir,
+			TrustMode:    true,
+			SecretValues: []string{secretBin},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer buildRes.Close()
+
+		st, err := NewWindowState(ApplyOptions{
+			WorkDir:    wsDir,
+			InitialEnv: []string{"PATH=" + secretBin, "PATHEXT=.CMD;.EXE"},
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState: %v", err)
+		}
+		sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{
+			WithHostContext: func(ctx context.Context) context.Context { return WithWindowState(ctx, st) },
+		}))
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		if err := BootstrapSession(context.Background(), sess, buildRes.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession: %v", err)
+		}
+		r, err := sess.Submit(context.Background(), mode.Request{
+			Code: `
+				let runErr = "";
+				try {
+					await exec.run(inputs.tool, [], { env: { EXTRA: "1" } });
+				} catch (e) { runErr = String(e.message || e); }
+				({ pathHidden: process.env.PATH === undefined && !("PATH" in process.env), runErr })
+			`,
+			Inputs: map[string]any{"tool": toolName},
+		})
+		if err != nil || r.Status != mode.StatusCompleted {
+			t.Fatalf("secret PATH test failed: err=%v resErr=%+v", err, r.Error)
+		}
+		m := r.Value.(map[string]any)
+		if m["pathHidden"] != true || m["runErr"] == "" {
+			t.Fatalf("secret-hidden PATH still resolved executable: %#v", m)
+		}
+	})
+
+	// 5. ecf2146d83ba: Secrets registered dynamically onto shared WindowState while a command
+	//    is running are redacted in both live OnExecOutput and final captured stdout.
+	t.Run("dynamic_secret_registered_mid_command_redacts_live_and_final_output", func(t *testing.T) {
+		wsDir := t.TempDir()
+		const lateSecret = "sk-late-registered-midrun-secret-404"
+		secretFile := filepath.Join(wsDir, "late-secret.txt")
+
+		st, err := NewWindowState(ApplyOptions{
+			WorkDir:    wsDir,
+			InitialEnv: append(filteredHostEnv("DORO_API_KEY"), parityHelperEnv+"=1"),
+		})
+		if err != nil {
+			t.Fatalf("NewWindowState: %v", err)
+		}
+
+		readyCh := make(chan struct{})
+		var readyOnce sync.Once
+		var streamMu sync.Mutex
+		var streamBuf strings.Builder
+		buildRes1, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir:     wsDir,
+			TrustMode:   true,
+			WindowState: st,
+			OnExecOutput: func(_ string, chunk string) {
+				streamMu.Lock()
+				streamBuf.WriteString(chunk)
+				got := streamBuf.String()
+				streamMu.Unlock()
+				if strings.Contains(got, "READY") {
+					readyOnce.Do(func() { close(readyCh) })
+				}
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build gen1: %v", err)
+		}
+		defer buildRes1.Close()
+
+		sess, err := mode.New(buildRes1.ApplyModeOptions(mode.Options{}))
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+		if err := BootstrapSession(context.Background(), sess, buildRes1.BootstrapScripts); err != nil {
+			t.Fatalf("BootstrapSession: %v", err)
+		}
+
+		type subRes struct {
+			res mode.Result
+			err error
+		}
+		doneCh := make(chan subRes, 1)
+		go func() {
+			r, e := sess.Submit(context.Background(), mode.Request{
+				Code:   `(await exec.run(inputs.exe, ["wait-and-read", inputs.file])).stdout`,
+				Inputs: map[string]any{"exe": helperExe, "file": secretFile},
+			})
+			doneCh <- subRes{res: r, err: e}
+		}()
+
+		select {
+		case <-readyCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for wait-and-read READY")
+		}
+
+		// Register a brand-new secret onto the shared WindowState while the command is running.
+		buildRes2, err := Build(context.Background(), FullLocal(), ApplyOptions{
+			WorkDir:      wsDir,
+			TrustMode:    true,
+			WindowState:  st,
+			SecretValues: []string{lateSecret},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Build gen2: %v", err)
+		}
+		defer buildRes2.Close()
+
+		// Now write the file containing lateSecret so the running command emits it.
+		if err := os.WriteFile(secretFile, []byte("payload="+lateSecret+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out subRes
+		select {
+		case out = <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("wait-and-read command hung")
+		}
+		if out.err != nil || out.res.Status != mode.StatusCompleted {
+			t.Fatalf("wait-and-read failed: err=%v resErr=%+v", out.err, out.res.Error)
+		}
+		stdout := out.res.Value.(string)
+		if strings.Contains(stdout, lateSecret) || !strings.Contains(stdout, "payload=***") {
+			t.Fatalf("final stdout did not redact dynamically registered secret: %q", stdout)
+		}
+		streamMu.Lock()
+		streamed := streamBuf.String()
+		streamMu.Unlock()
+		if strings.Contains(streamed, lateSecret) || !strings.Contains(streamed, "payload=***") {
+			t.Fatalf("live OnExecOutput did not redact dynamically registered secret: %q", streamed)
+		}
+	})
 }

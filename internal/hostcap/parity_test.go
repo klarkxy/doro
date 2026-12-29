@@ -40,6 +40,20 @@ func runParityHelper(args []string) int {
 	case "stderr-echo":
 		_, _ = os.Stderr.WriteString(strings.Join(args[1:], " "))
 		return 0
+	case "wait-and-read":
+		if len(args) < 2 {
+			return 2
+		}
+		_, _ = os.Stdout.WriteString("READY\n")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if data, err := os.ReadFile(args[1]); err == nil && len(data) > 0 {
+				_, _ = os.Stdout.Write(data)
+				return 0
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return 1
 	case "print-crlf":
 		_, _ = os.Stdout.WriteString("alpha\r\nbeta\ngamma\r\n")
 		return 0

@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -250,7 +252,72 @@ func tryJSONStringify(vm *moejs.Runtime, v moejs.Value, redact func(string) stri
 	}
 	out := res.AsString().GoString()
 	if redact != nil {
+		out = redactJSONStrings(out, redact)
 		out = redact(out)
 	}
 	return out, true, nil
+}
+
+// redactJSONStrings decodes every JSON string token (including Proxy and
+// non-plain object property names skipped by the replacer), applies redact to
+// the unescaped string, and re-encodes only tokens modified by redact without
+// re-invoking any JavaScript Proxy traps or getters.
+func redactJSONStrings(raw string, redact func(string) string) string {
+	if redact == nil || !strings.ContainsRune(raw, '"') {
+		return raw
+	}
+	var out strings.Builder
+	copied := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		start := i
+		hasEscape := false
+		i++
+		for i < len(raw) {
+			if raw[i] == '\\' {
+				hasEscape = true
+				i += 2
+				continue
+			}
+			if raw[i] == '"' {
+				break
+			}
+			i++
+		}
+		if i >= len(raw) {
+			break
+		}
+		tok := raw[start : i+1]
+		var decoded string
+		if !hasEscape {
+			decoded = tok[1 : len(tok)-1]
+		} else if err := json.Unmarshal([]byte(tok), &decoded); err != nil {
+			continue
+		}
+		redacted := redact(decoded)
+		if redacted == decoded {
+			continue
+		}
+		if out.Len() == 0 {
+			out.Grow(len(raw))
+		}
+		out.WriteString(raw[copied:start])
+		out.WriteString(encodeJSONString(redacted))
+		copied = i + 1
+	}
+	if copied == 0 {
+		return raw
+	}
+	out.WriteString(raw[copied:])
+	return out.String()
+}
+
+func encodeJSONString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
 }

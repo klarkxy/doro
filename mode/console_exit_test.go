@@ -605,6 +605,103 @@ func TestMode_OnConsoleNestedBorrowFloorAndCallbackSafety(t *testing.T) {
 		}
 	})
 
+	t.Run("background_on_console_interrupt_top_stops_queued_foreground_promise_under_gomaxprocs_1", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		var sess *mode.Session
+		var err error
+		sess, err = mode.New(mode.Options{
+			OnConsole: func(ev mode.ConsoleEvent) {
+				if ev.Background && ev.Entry.Message == "stop" {
+					sess.InterruptTop()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		// Turn 1 arms a background Promise reaction on p.
+		if _, err := sess.Submit(context.Background(), mode.Request{
+			Code: `globalThis.bgFinished = false; globalThis.p = new Promise(r => { globalThis.resolveP = r; }); p.then(() => { console.log("stop"); globalThis.bgFinished = true; }); "armed"`,
+		}); err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+
+		// Turn 2 queues a foreground Promise reaction right behind Turn 1's background reaction.
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: `globalThis.after = false; p.then(() => { globalThis.after = true; exit(7); }); resolveP(); await new Promise(() => {})`,
+		})
+		if !errors.Is(err, mode.ErrInterrupted) || res.Status != mode.StatusInterrupted || res.ExitRequested || res.ExitCode != 0 {
+			t.Fatalf("bg OnConsole InterruptTop = (%+v, %v), want ErrInterrupted without exit", res, err)
+		}
+		chk, err := sess.Submit(context.Background(), mode.Request{Code: `[globalThis.bgFinished, globalThis.after]`})
+		if err != nil || !reflect.DeepEqual(chk.Value, []any{true, false}) {
+			t.Fatalf("post-bg-interrupt state = (%+v, %v), want [true, false]", chk, err)
+		}
+	})
+
+	t.Run("on_console_redacts_json_escaped_proxy_and_nonplain_secret_keys", func(t *testing.T) {
+		const secretKey = `secret"tok`
+		const multiSecret = "sk-line1\n\"quoted\\secret\""
+		var (
+			mu       sync.Mutex
+			observed []mode.ConsoleEvent
+		)
+		sess, err := mode.New(mode.Options{
+			MaxLogBytes: 8, // force 2nd/3rd logs out of Result.Logs while still sent to OnConsole
+			Redact: func(s string) string {
+				s = strings.ReplaceAll(s, secretKey, "***")
+				s = strings.ReplaceAll(s, multiSecret, "***")
+				return s
+			},
+			OnConsole: func(ev mode.ConsoleEvent) {
+				mu.Lock()
+				observed = append(observed, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("mode.New: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Submit(context.Background(), mode.Request{
+			Code: fmt.Sprintf(`
+				let gets = 0;
+				const p = new Proxy({ [%q]: 1 }, {
+					get(target, prop, receiver) {
+						if (prop === %q) gets++;
+						return Reflect.get(target, prop, receiver);
+					}
+				});
+				console.log("abc");
+				console.log(p);
+				console.log(Object.assign(new Set(), { [%q]: 2 }));
+				gets
+			`, secretKey, secretKey, multiSecret),
+		})
+		if err != nil || res.Status != mode.StatusCompleted || res.Value != int64(1) {
+			t.Fatalf("proxy escaped-key redaction submit = (%+v, %v), want gets=1", res, err)
+		}
+		mu.Lock()
+		got := append([]mode.ConsoleEvent(nil), observed...)
+		mu.Unlock()
+		if len(got) != 3 {
+			t.Fatalf("observed %d events, want 3: %+v", len(got), got)
+		}
+		if got[1].Entry.Message != `{"***":1}` || got[2].Entry.Message != `{"***":2}` {
+			t.Fatalf("escaped secret property names not redacted in OnConsole: %+v", got)
+		}
+		for _, ev := range got {
+			if strings.Contains(ev.Entry.Message, "secret") || strings.Contains(ev.Entry.Message, "sk-line1") {
+				t.Fatalf("leaked secret in OnConsole event: %+v", ev)
+			}
+		}
+	})
+
 	t.Run("unscoped_internal_continuation_suppressed_from_on_console", func(t *testing.T) {
 		var (
 			mu       sync.Mutex

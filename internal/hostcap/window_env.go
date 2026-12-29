@@ -238,16 +238,16 @@ func (s *WindowState) applyCommandEnvOverrides(overrides map[string]any, scrubbe
 	}
 	keys := slices.Sorted(maps.Keys(overrides))
 	if child.caseFold {
-		seen := make(map[string]string, len(keys))
+		seen := make(map[string]struct{}, len(keys))
 		for _, k := range keys {
 			if err := validateEnvKey(k); err != nil {
 				return nil, err
 			}
 			ck := canonicalEnvKey(k, true)
-			if prev, dup := seen[ck]; dup {
-				return nil, fmt.Errorf("%w: conflicting environment variable names differing only in case (%q and %q)", mode.ErrInvalidArgument, prev, k)
+			if _, dup := seen[ck]; dup {
+				return nil, fmt.Errorf("%w: conflicting environment variable names differing only in case", mode.ErrInvalidArgument)
 			}
-			seen[ck] = k
+			seen[ck] = struct{}{}
 		}
 	}
 	for _, k := range keys {
@@ -261,13 +261,64 @@ func (s *WindowState) applyCommandEnvOverrides(overrides map[string]any, scrubbe
 		}
 		strVal, ok := rawVal.(string)
 		if !ok {
-			return nil, fmt.Errorf("%w: exec.run opts.env[%q] must be a string or null", mode.ErrInvalidArgument, k)
+			return nil, fmt.Errorf("%w: exec.run opts.env value must be a string or null", mode.ErrInvalidArgument)
 		}
 		if err := child.EnvSet(k, strVal); err != nil {
 			return nil, err
 		}
 	}
 	return child, nil
+}
+
+// mergeEnvBatches merges sequential $.env(...) override batches according to
+// caseFold while checking each individual batch for intra-batch case conflicts
+// and invalid key/value types without echoing raw key names in errors.
+func mergeEnvBatches(batches []any, caseFold bool) (map[string]any, error) {
+	merged := make(map[string]any)
+	var keyByFold map[string]string
+	if caseFold {
+		keyByFold = make(map[string]string)
+	}
+	for _, rawBatch := range batches {
+		batch, ok := rawBatch.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: env override batch must be an object", mode.ErrInvalidArgument)
+		}
+		keys := slices.Sorted(maps.Keys(batch))
+		if caseFold {
+			seen := make(map[string]struct{}, len(keys))
+			for _, k := range keys {
+				if err := validateEnvKey(k); err != nil {
+					return nil, err
+				}
+				ck := canonicalEnvKey(k, true)
+				if _, dup := seen[ck]; dup {
+					return nil, fmt.Errorf("%w: conflicting environment variable names differing only in case", mode.ErrInvalidArgument)
+				}
+				seen[ck] = struct{}{}
+			}
+		}
+		for _, k := range keys {
+			if err := validateEnvKey(k); err != nil {
+				return nil, err
+			}
+			rawVal := batch[k]
+			if rawVal != nil {
+				if _, ok := rawVal.(string); !ok {
+					return nil, fmt.Errorf("%w: exec.run opts.env value must be a string or null", mode.ErrInvalidArgument)
+				}
+			}
+			if caseFold {
+				ck := canonicalEnvKey(k, true)
+				if prevKey, existed := keyByFold[ck]; existed && prevKey != k {
+					delete(merged, prevKey)
+				}
+				keyByFold[ck] = k
+			}
+			merged[k] = rawVal
+		}
+	}
+	return merged, nil
 }
 
 func (s *WindowState) envSet(ctx context.Context, key, val string) error {
@@ -467,6 +518,16 @@ func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 				out[i] = k
 			}
 			return out, nil
+		})
+		exports["mergeEnvBatches"] = mode.NewSyncFunc("process.mergeEnvBatches", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return map[string]any{}, nil
+			}
+			batches, ok := args[0].([]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: mergeEnvBatches expects an array of override objects", mode.ErrInvalidArgument)
+			}
+			return mergeEnvBatches(batches, w.activeState(ctx).caseFold)
 		})
 	}
 	if runMode {

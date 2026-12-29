@@ -53,6 +53,45 @@ func TestAsyncArgumentWithTypedNilBranch(t *testing.T) {
 	}
 }
 
+func TestSyncFuncWithTypedNilBranch(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	detail := &InputError{Category: ErrInvalidArgument, Path: "arg[0].private", Message: "expected text"}
+	var empty *hostNilError
+	failure := errors.Join(detail, empty)
+	fn := NewSyncFunc("checkSync", func(context.Context, []any) (any, error) { return nil, failure })
+	exitJoin := NewSyncFunc("exitJoin", func(ctx context.Context, _ []any) (any, error) {
+		return nil, errors.Join(RequestExit(ctx, 19), empty)
+	})
+	inputs := map[string]any{"fn": fn, "exitJoin": exitJoin}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	_, err = r.Eval(ctx, "inputs.fn()", inputs)
+	var ev *EvalError
+	if !errors.As(err, &ev) || ev.Kind != ErrKindRuntime || !strings.Contains(ev.Message, "help()") ||
+		strings.Contains(ev.Message, "private") {
+		t.Fatalf("expected sync typed-nil error delivered safely, got %v", err)
+	}
+	if !errors.Is(err, failure) || !errors.Is(err, detail) || !errors.Is(err, ErrInvalidArgument) ||
+		!errors.Is(err, empty) || errors.Is(err, context.Canceled) {
+		t.Fatal("lost or misclassified sync joined host error with typed nil")
+	}
+	got, err := r.Eval(ctx, "try { inputs.fn() } catch (e) { return e instanceof GoError }", inputs)
+	if err != nil || got.Value != true {
+		t.Fatalf("sync typed-nil call did not throw GoError: %v, %v", got.Value, err)
+	}
+
+	// Joined RequestExit + typed-nil error must still exit cleanly without panicking.
+	exitRes, err := r.Eval(ctx, "inputs.exitJoin()", inputs)
+	if err != nil || !exitRes.ExitRequested || exitRes.ExitCode != 19 {
+		t.Fatalf("joined RequestExit + typed-nil = (%+v, %v), want ExitRequested=true ExitCode=19", exitRes, err)
+	}
+}
+
 type hostClassifiedError struct {
 	exception *moejs.Exception
 	detail    *InputError

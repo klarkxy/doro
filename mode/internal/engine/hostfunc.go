@@ -289,11 +289,46 @@ func RequestExit(ctx context.Context, code int) error {
 	return &exitRequestError{code: code, token: tok}
 }
 
+// syncCanceledScopes synchronously registers cancellation for any live
+// foreground evalScope whose context has already been canceled or expired
+// (for example when an OnConsole observer — including a background one — calls
+// InterruptTop()/InterruptAll() under GOMAXPROCS=1 before the scope's watcher
+// goroutine is scheduled). It never injects a foreground interrupt into an
+// unrelated running background task.
+func (r *Runtime) syncCanceledScopes() {
+	r.scopeMu.RLock()
+	var canceled []*evalScope
+	for _, sc := range r.scopes {
+		if sc != nil && !sc.outcomeSent.Load() && !sc.aborted.Load() {
+			if contextLimitError(sc.ctx) != nil {
+				canceled = append(canceled, sc)
+			}
+		}
+	}
+	r.scopeMu.RUnlock()
+	for _, sc := range canceled {
+		sc.canSettleHostCall()
+	}
+}
+
+func (r *Runtime) syncScopeCanceled(scopeID int64) bool {
+	if scopeID <= 0 {
+		return false
+	}
+	if sc := r.getScope(scopeID); sc != nil {
+		return !sc.canSettleHostCall()
+	}
+	return false
+}
+
 // checkConsoleAbort synchronously checks after an OnConsole observer returns
-// whether the runtime is closing or the active foreground scope's context was
+// whether the runtime is closing or any live foreground scope's context was
 // canceled/expired (e.g. by OnConsole calling InterruptTop() under GOMAXPROCS=1
-// before the watcher goroutine runs), triggering an immediate uncatchable interrupt.
+// before the watcher goroutine runs), registering scope cancellation and
+// triggering an immediate uncatchable interrupt if the current foreground scope
+// was canceled.
 func (r *Runtime) checkConsoleAbort(rm *moejs.Realm) error {
+	r.syncCanceledScopes()
 	if err := rm.CheckInterrupt(); err != nil {
 		return err
 	}
@@ -773,15 +808,16 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			if !ownerScope.canSettleHostCall() {
 				return moejs.Undefined(), syncAbortErr(ownerScope)
 			}
-			var exitReq *exitRequestError
-			if errors.As(err, &exitReq) {
-				if exitReq.token == syncTok {
-					return r.triggerExitOnLoop(exitReq.code)
-				}
-				err = fmt.Errorf("%w: RequestExit error does not belong to the active synchronous HostFunc invocation", ErrInvalidInput)
-			}
 			if err != nil {
-				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
+				safeErr := safeHostError(err)
+				var exitReq *exitRequestError
+				if errors.As(safeErr, &exitReq) {
+					if exitReq.token == syncTok {
+						return r.triggerExitOnLoop(exitReq.code)
+					}
+					safeErr = fmt.Errorf("%w: RequestExit error does not belong to the active synchronous HostFunc invocation", ErrInvalidInput)
+				}
+				return moejs.Undefined(), rm.Throw(objVal(hostError(safeErr)))
 			}
 			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
 			if retErr != nil {

@@ -940,3 +940,40 @@ func TestProtectedSecretInputFailClosedAndIsolated(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiptsAndDiffsRenderWhenToolResultIsNil(t *testing.T) {
+	ev := console.WindowEvent{
+		Type: console.EventToolCallResult,
+		Receipts: &receipts.TurnSummary{
+			Total:     1,
+			Completed: 1,
+			Items:     []receipts.Receipt{{Kind: receipts.KindFSEdit, Status: receipts.StatusCompleted, Target: "app.go"}},
+		},
+		FileDiffs: []filediff.FileDiff{{Path: "app.go", ChangeType: "modified", Additions: 2, Deletions: 1}},
+	}
+
+	var tuiBuf bytes.Buffer
+	tc := NewTUIConsumer(console.NewRenderer(&tuiBuf, console.RenderConfig{Color: false}))
+	if err := tc.Consume(ev); err != nil {
+		t.Fatalf("TUIConsumer.Consume: %v", err)
+	}
+	if !strings.Contains(tuiBuf.String(), "receipts: 1 edit · 0 denied") {
+		t.Fatalf("TUIConsumer output missing receipt summary:\n%s", tuiBuf.String())
+	}
+	if !strings.Contains(tuiBuf.String(), "M app.go (+2/-1)") {
+		t.Fatalf("TUIConsumer output missing diff summary:\n%s", tuiBuf.String())
+	}
+
+	var plainOut, plainErr bytes.Buffer
+	pc := NewPlainConsumer(&plainOut, &plainErr, console.RenderConfig{Color: false})
+	if err := pc.Consume(ev); err != nil {
+		t.Fatalf("PlainConsumer.Consume: %v", err)
+	}
+	combined := plainOut.String() + plainErr.String()
+	if !strings.Contains(combined, "receipts: 1 edit · 0 denied") {
+		t.Fatalf("PlainConsumer output missing receipt summary:\n%s", combined)
+	}
+	if !strings.Contains(combined, "M app.go (+2/-1)") {
+		t.Fatalf("PlainConsumer output missing diff summary:\n%s", combined)
+	}
+}

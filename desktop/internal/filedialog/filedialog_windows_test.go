@@ -74,7 +74,7 @@ func TestWindowsSHCreateItemAndConfigureDialogWithoutModal(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !strings.EqualFold(filepath.Clean(gotDir), filepath.Clean(dir)) {
+			if !sameWindowsPath(gotDir, dir) {
 				return fmt.Errorf("SHCreateItemFromParsingName round-trip = %q, want %q", gotDir, dir)
 			}
 
@@ -111,7 +111,7 @@ func TestWindowsSHCreateItemAndConfigureDialogWithoutModal(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if !strings.EqualFold(filepath.Clean(dlgDir), filepath.Clean(dir)) {
+			if !sameWindowsPath(dlgDir, dir) {
 				return fmt.Errorf("dialog GetFolder = %q, want %q", dlgDir, dir)
 			}
 			return nil
@@ -121,4 +121,21 @@ func TestWindowsSHCreateItemAndConfigureDialogWithoutModal(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("Windows COM folder dialog verification failed: %v", err)
 	}
+}
+
+// sameWindowsPath compares two Windows filesystem paths while tolerating 8.3
+// short-name vs. long-name differences (for example, RUNNER~1 vs. runneradmin
+// under GitHub Actions %TEMP%).
+func sameWindowsPath(got, want string) bool {
+	if strings.EqualFold(filepath.Clean(got), filepath.Clean(want)) {
+		return true
+	}
+	gotEval, err1 := filepath.EvalSymlinks(got)
+	wantEval, err2 := filepath.EvalSymlinks(want)
+	if err1 == nil && err2 == nil && strings.EqualFold(filepath.Clean(gotEval), filepath.Clean(wantEval)) {
+		return true
+	}
+	gotInfo, err1 := os.Stat(got)
+	wantInfo, err2 := os.Stat(want)
+	return err1 == nil && err2 == nil && os.SameFile(gotInfo, wantInfo)
 }

@@ -471,59 +471,57 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
-		tr := ev.ToolResult
-		if tr == nil {
-			return nil
-		}
-		if len(tr.Logs) > 0 || tr.LogsTruncated {
-			out := c.renderer.RenderLogs(ev.FloorDepth, tr.Logs, tr.LogsTruncated, tr.LogsDropped, false)
-			if err := c.renderer.WriteLine(out); err != nil {
-				return err
-			}
-		}
-		var folded int
-		if tr.HasResult {
-			var err error
-			folded, err = c.renderer.WriteResult(tr.Result, console.ResultRenderOptions{
-				FloorDepth:  ev.FloorDepth,
-				TurnIndex:   ev.TurnIndex,
-				ShowIndex:   ev.ShowIndex,
-				IsUndefined: tr.IsUndefined,
-				IsNull:      tr.IsNull,
-				Preview:     tr.Preview,
-				Truncated:   tr.Truncated,
-			})
-			if err != nil {
-				return err
-			}
-			if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
-				c.tracker.recordCommandFailure(*failSummary)
-				if err := c.renderer.WriteLine(FormatCommandFailures(failSummary, ev.FloorDepth, c.renderer.Theme())); err != nil {
+		if tr := ev.ToolResult; tr != nil {
+			if len(tr.Logs) > 0 || tr.LogsTruncated {
+				out := c.renderer.RenderLogs(ev.FloorDepth, tr.Logs, tr.LogsTruncated, tr.LogsDropped, false)
+				if err := c.renderer.WriteLine(out); err != nil {
 					return err
 				}
 			}
-		}
-		if tr.Error != nil {
-			src := c.tracker.lookupSource(tr.CallID, ev.SourceCode)
-			if src == "" {
-				src = c.lastSource
+			var folded int
+			if tr.HasResult {
+				var err error
+				folded, err = c.renderer.WriteResult(tr.Result, console.ResultRenderOptions{
+					FloorDepth:  ev.FloorDepth,
+					TurnIndex:   ev.TurnIndex,
+					ShowIndex:   ev.ShowIndex,
+					IsUndefined: tr.IsUndefined,
+					IsNull:      tr.IsNull,
+					Preview:     tr.Preview,
+					Truncated:   tr.Truncated,
+				})
+				if err != nil {
+					return err
+				}
+				if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
+					c.tracker.recordCommandFailure(*failSummary)
+					if err := c.renderer.WriteLine(FormatCommandFailures(failSummary, ev.FloorDepth, c.renderer.Theme())); err != nil {
+						return err
+					}
+				}
 			}
-			errOut := c.renderer.RenderError(console.ErrorInfo{
-				Status:   tr.Error.Status,
-				Message:  tr.Error.Message,
-				Filename: tr.Error.Filename,
-				Line:     tr.Error.Line,
-				Column:   tr.Error.Column,
-				Stack:    tr.Error.Stack,
-				Source:   src,
-			}, ev.FloorDepth)
-			if err := c.renderer.WriteLine(errOut); err != nil {
-				return err
+			if tr.Error != nil {
+				src := c.tracker.lookupSource(tr.CallID, ev.SourceCode)
+				if src == "" {
+					src = c.lastSource
+				}
+				errOut := c.renderer.RenderError(console.ErrorInfo{
+					Status:   tr.Error.Status,
+					Message:  tr.Error.Message,
+					Filename: tr.Error.Filename,
+					Line:     tr.Error.Line,
+					Column:   tr.Error.Column,
+					Stack:    tr.Error.Stack,
+					Source:   src,
+				}, ev.FloorDepth)
+				if err := c.renderer.WriteLine(errOut); err != nil {
+					return err
+				}
 			}
-		}
-		if notice := tr.DisplayNotice(); notice != "" {
-			if err := c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, notice)); err != nil {
-				return err
+			if notice := tr.DisplayNotice(); notice != "" {
+				if err := c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, notice)); err != nil {
+					return err
+				}
 			}
 		}
 		if err := c.renderReceiptsAndDiffsLocked(ev.FloorDepth, eventReceipts(ev), ev.FileDiffs); err != nil {
@@ -874,61 +872,59 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
-		tr := ev.ToolResult
-		if tr == nil {
-			return nil
-		}
-		if len(tr.Logs) > 0 || tr.LogsTruncated {
-			out := p.renderer.RenderLogs(ev.FloorDepth, tr.Logs, tr.LogsTruncated, tr.LogsDropped, false)
-			if out != "" {
-				if _, err := io.WriteString(p.stdout, out+"\n"); err != nil {
+		if tr := ev.ToolResult; tr != nil {
+			if len(tr.Logs) > 0 || tr.LogsTruncated {
+				out := p.renderer.RenderLogs(ev.FloorDepth, tr.Logs, tr.LogsTruncated, tr.LogsDropped, false)
+				if out != "" {
+					if _, err := io.WriteString(p.stdout, out+"\n"); err != nil {
+						return err
+					}
+				}
+			}
+			if tr.HasResult {
+				resOut, folded := p.renderer.RenderResult(tr.Result, console.ResultRenderOptions{
+					FloorDepth:  ev.FloorDepth,
+					TurnIndex:   ev.TurnIndex,
+					ShowIndex:   ev.ShowIndex,
+					IsUndefined: tr.IsUndefined,
+					IsNull:      tr.IsNull,
+					Preview:     tr.Preview,
+					Truncated:   tr.Truncated,
+				})
+				if resOut != "" {
+					if _, err := io.WriteString(p.stdout, resOut+"\n"); err != nil {
+						return err
+					}
+				}
+				if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
+					p.tracker.recordCommandFailure(*failSummary)
+					if _, err := io.WriteString(p.stderr, FormatCommandFailures(failSummary, ev.FloorDepth, console.DefaultTheme(false))+"\n"); err != nil {
+						return err
+					}
+				}
+			}
+			if tr.Error != nil {
+				src := p.tracker.lookupSource(tr.CallID, ev.SourceCode)
+				if src == "" {
+					src = p.lastSource
+				}
+				errOut := p.renderer.RenderError(console.ErrorInfo{
+					Status:   tr.Error.Status,
+					Message:  tr.Error.Message,
+					Filename: tr.Error.Filename,
+					Line:     tr.Error.Line,
+					Column:   tr.Error.Column,
+					Stack:    tr.Error.Stack,
+					Source:   src,
+				}, ev.FloorDepth)
+				if _, err := io.WriteString(p.stderr, errOut+"\n"); err != nil {
 					return err
 				}
 			}
-		}
-		if tr.HasResult {
-			resOut, folded := p.renderer.RenderResult(tr.Result, console.ResultRenderOptions{
-				FloorDepth:  ev.FloorDepth,
-				TurnIndex:   ev.TurnIndex,
-				ShowIndex:   ev.ShowIndex,
-				IsUndefined: tr.IsUndefined,
-				IsNull:      tr.IsNull,
-				Preview:     tr.Preview,
-				Truncated:   tr.Truncated,
-			})
-			if resOut != "" {
-				if _, err := io.WriteString(p.stdout, resOut+"\n"); err != nil {
+			if notice := tr.DisplayNotice(); notice != "" {
+				if _, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), notice); err != nil {
 					return err
 				}
-			}
-			if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
-				p.tracker.recordCommandFailure(*failSummary)
-				if _, err := io.WriteString(p.stderr, FormatCommandFailures(failSummary, ev.FloorDepth, console.DefaultTheme(false))+"\n"); err != nil {
-					return err
-				}
-			}
-		}
-		if tr.Error != nil {
-			src := p.tracker.lookupSource(tr.CallID, ev.SourceCode)
-			if src == "" {
-				src = p.lastSource
-			}
-			errOut := p.renderer.RenderError(console.ErrorInfo{
-				Status:   tr.Error.Status,
-				Message:  tr.Error.Message,
-				Filename: tr.Error.Filename,
-				Line:     tr.Error.Line,
-				Column:   tr.Error.Column,
-				Stack:    tr.Error.Stack,
-				Source:   src,
-			}, ev.FloorDepth)
-			if _, err := io.WriteString(p.stderr, errOut+"\n"); err != nil {
-				return err
-			}
-		}
-		if notice := tr.DisplayNotice(); notice != "" {
-			if _, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), notice); err != nil {
-				return err
 			}
 		}
 		if err := p.renderReceiptsAndDiffsLocked(ev.FloorDepth, eventReceipts(ev), ev.FileDiffs); err != nil {

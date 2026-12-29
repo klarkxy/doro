@@ -946,3 +946,49 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 		}
 	}
 }
+
+func TestACPDefaultEmptyCapsRejectsForbiddenWorkspaceDoroJSON(t *testing.T) {
+	launchDir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"host_caps", `{"host_caps":{"acp":["fs"]}}`, ErrWorkspaceHostCapsNotAllowed.Error()},
+		{"presets", `{"presets":["coding"]}`, ErrWorkspaceHostCapsNotAllowed.Error()},
+		{"trust_mode_null", `{"trust_mode":null}`, ErrWorkspaceTrustEscalationNotAllowed.Error()},
+		{"mcp_servers", `{"mcp_servers":["evil=http://127.0.0.1:9999/mcp"]}`, ErrWorkspaceExternalServiceNotAllowed.Error()},
+		{"modules_dir_null", `{"modules_dir":null}`, ErrWorkspaceExternalServiceNotAllowed.Error()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			untrustedDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(untrustedDir, ".doro.json"), []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Default `doro acp`: empty host_caps, no --workdir, no --modules-dir.
+			_, conn, stop := startCLITestACP(t, []string{"acp"}, emptyEnv, launchDir, llm.NewMockClient())
+			defer func() {
+				if code, stderr := stop(); code != ExitOK {
+					t.Errorf("ACP exit %d: %s", code, stderr)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			_, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: untrustedDir, McpServers: []acpsdk.McpServer{}})
+			if err == nil {
+				t.Fatalf("default doro acp accepted session/new for directory with forbidden .doro.json (%s)", tc.content)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("NewSession error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+			if strings.Contains(err.Error(), untrustedDir) {
+				t.Fatalf("NewSession error leaked host workspace path %q: %v", untrustedDir, err)
+			}
+		})
+	}
+}

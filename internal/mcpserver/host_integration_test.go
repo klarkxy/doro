@@ -110,8 +110,24 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 		t.Fatalf("ListTools unmounted: %v", err)
 	}
 	desc2 := listRes2.Tools[0].Description
-	if strings.Contains(desc2, "coding") || strings.Contains(desc2, "ghost") {
-		t.Fatalf("unmounted capabilities falsely advertised in description: %q", desc2)
+	inst2 := cs2.InitializeResult().Instructions
+	for label, text := range map[string]string{"description": desc2, "instructions": inst2} {
+		if !strings.Contains(text, "mounted modules (foo)") {
+			t.Fatalf("unmounted test %s missing exact mounted modules (foo): %q", label, text)
+		}
+		for _, forbidden := range []string{
+			"mounted modules (exec",
+			"mounted modules (fs",
+			"fs, workspace",
+			"workspace",
+			"ghost",
+			"coding",
+			"downstream MCP servers",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("unmounted capabilities falsely advertised (%q) in %s: %q", forbidden, label, text)
+			}
+		}
 	}
 }
 

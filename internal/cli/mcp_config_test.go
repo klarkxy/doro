@@ -296,3 +296,31 @@ func TestMCPProtectedPathsBlockArchiveAndConfigRead(t *testing.T) {
 		t.Fatalf("sibling file %q was falsely blocked by protected pattern: %v", siblingFile, err)
 	}
 }
+
+func TestLoadMCPConfigFileRedactsSecretsInHostCapsErrors(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name   string
+		body   string
+		secret string
+	}{
+		{"key_value_secret", `{"host_caps":["api_key=secret-tok-12345"]}`, "secret-tok-12345"},
+		{"raw_bearer_token", `{"host_caps":["sk-ant-api03-very-secret-999"]}`, "sk-ant-api03-very-secret-999"},
+		{"url_credentials", `{"host_caps":["https://user:superpass99@example.com/mcp"]}`, "superpass99"},
+		{"comma_secret", `{"host_caps":["fs,secret-comma-tok"]}`, "secret-comma-tok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(cfgPath, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadMCPConfigFile(cfgPath)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.body)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("host_caps error leaked secret %q: %v", tc.secret, err)
+			}
+		})
+	}
+}

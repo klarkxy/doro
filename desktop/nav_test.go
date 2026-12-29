@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1061,5 +1062,243 @@ func TestMargoRegressionSuite(t *testing.T) {
 	}
 	if err := rB.reopenArchivedSheet(seedID, nil); err != nil {
 		t.Fatalf("rB reopen after rA release failed: %v", err)
+	}
+}
+
+func TestDesktopUpgradeLegacyPresetsWorkspaceReopensSafely(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layoutPath := filepath.Join(root, "state", "layout.json")
+	statePath := workspaceStatePath(layoutPath)
+	cfg := host.DefaultFileArchiveStoreConfig()
+	cfg.Dir = archiveStoreDir(layoutPath)
+	store, err := host.NewFileArchiveStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a genuine pre-upgrade v1 workspace.json with legacy `presets` + `pr` fingerprint.
+	legacyCodingBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		LegacyPresets:  []string{"coding"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: false,
+	}.normalize()
+	legacyCodingFP := legacyCodingBoundary.fingerprint()
+	legacyCodingKey := host.SessionKey{Namespace: legacyCodingBoundary.namespace(), Name: "win_legacy_coding"}
+
+	legacyReadOnlyBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		LegacyPresets:  []string{"readonly"},
+		Capabilities:   []string{"fs", "workspace"},
+		TrustMode:      false,
+		ConfineWorkDir: true,
+	}.normalize()
+	legacyROFP := legacyReadOnlyBoundary.fingerprint()
+	legacyROKey := host.SessionKey{Namespace: legacyReadOnlyBoundary.namespace(), Name: "win_legacy_ro"}
+
+	// Also seed a tampered legacy record (wrong fingerprint) to confirm tamper checks stay strict.
+	tamperedKey := host.SessionKey{Namespace: legacyCodingBoundary.namespace(), Name: "win_tampered"}
+
+	// Seed real persisted archive snapshots under the legacy `pr` namespace keys.
+	seedArchive := func(key host.SessionKey, varName, valJSON string) {
+		t.Helper()
+		_, err := store.Save(context.Background(), host.PersistedSession{
+			Key:          key,
+			CWD:          projDir,
+			VMGeneration: 1,
+			Archive: host.ArchiveRecord{
+				Reason:     host.ArchiveReasonManual,
+				ArchivedAt: time.Now().UTC(),
+				Bindings: []host.BindingSummary{
+					{Name: varName, Type: "string", Restorable: true},
+				},
+				Snapshots: map[string]json.RawMessage{
+					varName: json.RawMessage(valJSON),
+				},
+			},
+			History: []host.TurnRecord{{Turn: 1, VMGeneration: 1, ResultSummary: "legacy-turn"}},
+		}, nil)
+		if err != nil {
+			t.Fatalf("seed archive %v: %v", key, err)
+		}
+	}
+	seedArchive(legacyCodingKey, "legacyToken", `"from-pre-upgrade-coding"`)
+	seedArchive(legacyROKey, "roVal", `"from-pre-upgrade-readonly"`)
+	seedArchive(tamperedKey, "tamperedVal", `"must-not-load"`)
+
+	projID := projectIDForDir(projDir)
+	persisted := persistedWorkspaceState{
+		Version:         desktopStateVersion,
+		Revision:        1,
+		NextSeq:         4,
+		SelectedProject: projID,
+		ActiveWindowID:  "win_legacy_coding",
+		Projects: []persistedProject{
+			{ID: projID, Dir: projDir, Boundary: legacyCodingBoundary},
+		},
+		Windows: []persistedWindow{
+			{
+				ID:                  "win_legacy_coding",
+				ProjectID:           projID,
+				Title:               "Legacy Coding",
+				TitleSource:         titleManual,
+				State:               stateArchived,
+				SessionKey:          legacyCodingKey,
+				Boundary:            legacyCodingBoundary,
+				BoundaryFingerprint: legacyCodingFP,
+				CWD:                 projDir,
+				VMGeneration:        1,
+			},
+			{
+				ID:                  "win_legacy_ro",
+				ProjectID:           projID,
+				Title:               "Legacy ReadOnly",
+				TitleSource:         titleManual,
+				State:               stateArchived,
+				SessionKey:          legacyROKey,
+				Boundary:            legacyReadOnlyBoundary,
+				BoundaryFingerprint: legacyROFP,
+				CWD:                 projDir,
+				VMGeneration:        1,
+			},
+			{
+				ID:                  "win_tampered",
+				ProjectID:           projID,
+				Title:               "Tampered Legacy",
+				TitleSource:         titleManual,
+				State:               stateArchived,
+				SessionKey:          tamperedKey,
+				Boundary:            legacyCodingBoundary,
+				BoundaryFingerprint: "000000000000000000000000",
+				CWD:                 projDir,
+				VMGeneration:        1,
+			},
+		},
+	}
+	if err := saveWorkspaceState(statePath, persisted); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reopen under upgraded equivalent HostCaps boundary (coding == fs,exec,env).
+	upgradedCodingBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs", "exec", "env"},
+		Capabilities:   []string{"exec", "fs", "workspace"},
+		TrustMode:      true,
+		ConfineWorkDir: false,
+	}.normalize()
+
+	app1, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedCodingBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt1 := ui.NewTester(app1.view, 1180, 760)
+	tt1.Advance(300 * time.Millisecond)
+
+	sCoding := app1.sheetByID("win_legacy_coding")
+	if sCoding == nil || sCoding.identityCorrupt || sCoding.boundaryChanged.Peek() {
+		t.Fatalf("equivalent legacy coding archive should be compatible: sheet=%+v corrupt=%v changed=%v diff=%v",
+			sCoding, sCoding != nil && sCoding.identityCorrupt, sCoding != nil && sCoding.boundaryChanged.Peek(), sCoding.boundaryDiff)
+	}
+	// Legacy readonly window MUST remain isolated under coding boundary (never widen privileges!).
+	sRO := app1.sheetByID("win_legacy_ro")
+	if sRO == nil || !sRO.boundaryChanged.Peek() {
+		t.Fatalf("legacy readonly window must be isolated under wider coding boundary")
+	}
+	if err := app1.reopenArchivedSheet(sRO.id, []string{"roVal"}); !errors.Is(err, errBoundaryMismatch) {
+		t.Fatalf("reopening readonly legacy archive under coding boundary err=%v want errBoundaryMismatch", err)
+	}
+	// Tampered legacy window MUST remain corrupt and blocked.
+	sTampered := app1.sheetByID("win_tampered")
+	if sTampered == nil || !sTampered.identityCorrupt || !sTampered.boundaryChanged.Peek() {
+		t.Fatalf("tampered legacy window must stay identityCorrupt and isolated")
+	}
+	if err := app1.reopenArchivedSheet(sTampered.id, []string{"tamperedVal"}); !errors.Is(err, errBoundaryMismatch) {
+		t.Fatalf("reopening tampered legacy archive err=%v want errBoundaryMismatch", err)
+	}
+
+	// Reopen the compatible legacy coding archive and restore its pre-upgrade binding!
+	if err := app1.reopenArchivedSheet(sCoding.id, []string{"legacyToken"}); err != nil {
+		t.Fatalf("reopen legacy coding archive failed: %v", err)
+	}
+	tt1.Advance(250 * time.Millisecond)
+	runLine(t, tt1, sCoding, `legacyToken`)
+	if !tt1.HasText("from-pre-upgrade-coding") {
+		t.Fatalf("restored legacy binding missing after reopen: %v", tt1.Texts())
+	}
+
+	// Shut down cleanly -> migrates archive to new hc namespace and cleans up legacy key.
+	app1.close()
+	tt1.Close()
+
+	// 2. Restart again under the same upgraded HostCaps boundary: migrated archive still reopens cleanly!
+	app2, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedCodingBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tt2 := ui.NewTester(app2.view, 1180, 760)
+	tt2.Advance(300 * time.Millisecond)
+	sCoding2 := app2.sheetByID("win_legacy_coding")
+	if sCoding2 == nil || sCoding2.identityCorrupt || sCoding2.boundaryChanged.Peek() {
+		t.Fatalf("post-migration restart broke compatibility: corrupt=%v changed=%v", sCoding2.identityCorrupt, sCoding2.boundaryChanged.Peek())
+	}
+	if err := app2.reopenArchivedSheet(sCoding2.id, []string{"legacyToken"}); err != nil {
+		t.Fatalf("reopen post-migration archive failed: %v", err)
+	}
+	tt2.Advance(250 * time.Millisecond)
+	runLine(t, tt2, sCoding2, `legacyToken`)
+	if !tt2.HasText("from-pre-upgrade-coding") {
+		t.Fatalf("post-migration binding missing: %v", tt2.Texts())
+	}
+	app2.close()
+	tt2.Close()
+
+	// 3. Restart under matching upgraded readonly HostCaps boundary: legacy readonly archive reopens cleanly,
+	// while coding archive is isolated!
+	upgradedROBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs:read"},
+		Capabilities:   []string{"fs", "workspace"},
+		TrustMode:      false,
+		ConfineWorkDir: true,
+	}.normalize()
+	app3, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedROBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app3.close()
+	tt3 := ui.NewTester(app3.view, 1180, 760)
+	defer tt3.Close()
+	tt3.Advance(300 * time.Millisecond)
+
+	sRO3 := app3.sheetByID("win_legacy_ro")
+	if sRO3 == nil || sRO3.identityCorrupt || sRO3.boundaryChanged.Peek() {
+		t.Fatalf("legacy readonly window should reopen under matching fs:read boundary: corrupt=%v changed=%v",
+			sRO3 != nil && sRO3.identityCorrupt, sRO3 != nil && sRO3.boundaryChanged.Peek())
+	}
+	if err := app3.reopenArchivedSheet(sRO3.id, []string{"roVal"}); err != nil {
+		t.Fatalf("reopen legacy readonly archive under fs:read failed: %v", err)
+	}
+	tt3.Advance(250 * time.Millisecond)
+	runLine(t, tt3, sRO3, `roVal`)
+	if !tt3.HasText("from-pre-upgrade-readonly") {
+		t.Fatalf("legacy readonly binding missing after reopen: %v", tt3.Texts())
+	}
+	sCoding3 := app3.sheetByID("win_legacy_coding")
+	if sCoding3 == nil || !sCoding3.boundaryChanged.Peek() {
+		t.Fatalf("coding archive must remain isolated under narrower fs:read boundary")
 	}
 }

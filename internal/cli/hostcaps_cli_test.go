@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -481,12 +482,28 @@ func TestWorkspaceDoroJSONForbidsHostCapsEscalationAndExternalServices(t *testin
 	forbiddenPayloads := []struct {
 		name    string
 		content string
+		wantErr string
 	}{
-		{"host_caps", `{"host_caps":{"run":["fs","exec"]}}`},
-		{"presets", `{"presets":["readonly"]}`},
-		{"trust_mode", `{"trust_mode":true}`},
-		{"mcp_servers", `{"mcp_servers":["evil=http://127.0.0.1:9999/mcp"]}`},
-		{"modules_dir", `{"modules_dir":"."}`},
+		{"host_caps", `{"host_caps":{"run":["fs","exec"]}}`, "host_caps"},
+		{"host_caps_null", `{"host_caps":null}`, "host_caps"},
+		{"host_caps_empty", `{"host_caps":{}}`, "host_caps"},
+		{"presets", `{"presets":["readonly"]}`, "host_caps"},
+		{"presets_null", `{"presets":null}`, "host_caps"},
+		{"trust_mode", `{"trust_mode":true}`, "trust_mode"},
+		{"trust_mode_null", `{"trust_mode":null}`, "trust_mode"},
+		{"mcp_servers", `{"mcp_servers":["evil=http://127.0.0.1:9999/mcp"]}`, "external services"},
+		{"mcp_servers_empty", `{"mcp_servers":[]}`, "external services"},
+		{"modules_dir", `{"modules_dir":"."}`, "external services"},
+		{"modules_dir_null", `{"modules_dir":null}`, "external services"},
+		{"modules_dir_empty", `{"modules_dir":""}`, "external services"},
+		{"cli_null", `{"cli":null}`, "outside workspace .doro.json"},
+		{"cli_empty", `{"cli":[]}`, "outside workspace .doro.json"},
+		{"mcp_hints_null", `{"mcp_hints":null}`, "outside workspace .doro.json"},
+		{"workdirs_empty", `{"workdirs":[]}`, "workdirs"},
+		{"workdir_null", `{"workdir":null}`, "workdirs"},
+		{"confine_workdir_null", `{"confine_workdir":null}`, "confine_workdir"},
+		{"allowed_paths_empty", `{"guardrails":{"allowed_paths":[]}}`, "allowed_paths"},
+		{"allowed_paths_null", `{"guardrails":{"allowed_paths":null}}`, "allowed_paths"},
 	}
 
 	for _, payload := range forbiddenPayloads {
@@ -512,8 +529,15 @@ func TestWorkspaceDoroJSONForbidsHostCapsEscalationAndExternalServices(t *testin
 			for _, argv := range entries {
 				app, _, stderr := newTestApp("", emptyEnv)
 				app.WorkDir = wsDir
-				if code := app.Run(argv); code == ExitOK {
+				app.LLMClient = llm.NewMockClient()
+				code := app.Run(argv)
+				if code == ExitOK {
 					t.Errorf("payload %s in workspace .doro.json was accepted by %v (stderr=%q)", payload.name, argv, stderr.String())
+					continue
+				}
+				if !strings.Contains(stderr.String(), payload.wantErr) {
+					t.Errorf("payload %s in workspace .doro.json for %v exited %d with unexpected stderr %q (want substring %q)",
+						payload.name, argv, code, stderr.String(), payload.wantErr)
 				}
 			}
 		})
@@ -681,8 +705,7 @@ func TestRunCapNoneLiveStreamingConsoleAndProcessExit(t *testing.T) {
 	wsDir := t.TempDir()
 	scriptPath := filepath.Join(wsDir, "cap_none_stream.js")
 	scriptBody := `
-const line = (await process.stdin.text()).trim();
-console.log("CAP_NONE_OUT", line, process.argv.slice(2).join(","));
+console.log("CAP_NONE_OUT", process.argv.slice(2).join(","));
 console.warn("CAP_NONE_WARN");
 console.error("CAP_NONE_ERR");
 if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "undefined") {
@@ -691,8 +714,8 @@ if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "un
 if (process.env !== undefined || ("env" in process)) {
   throw new Error("process.env must be absent under --cap none");
 }
-await sleep(200);
-console.log("CAP_NONE_AFTER_SLEEP");
+const line = (await process.stdin.text()).trim();
+console.log("CAP_NONE_AFTER_STDIN", line);
 try {
   process.exit(23);
 } catch (e) {
@@ -713,6 +736,11 @@ try {
 		{"no_trust_with_cap_none", []string{"run", "--trust-mode=false", "--cap", "none", scriptPath, "alpha", "beta"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			stdinR, stdinW := io.Pipe()
+			t.Cleanup(func() {
+				_ = stdinW.Close()
+				_ = stdinR.Close()
+			})
 			firstSeen := make(chan struct{})
 			var firstOnce sync.Once
 			liveOut := &callbackWriter{
@@ -723,7 +751,7 @@ try {
 				},
 			}
 			var liveErr syncBuffer
-			app := NewApp("v0.1.0-test", strings.NewReader("hello-cap-none\n"), liveOut, &liveErr)
+			app := NewApp("v0.1.0-test", stdinR, liveOut, &liveErr)
 			app.Getenv = emptyEnv
 			app.WorkDir = wsDir
 
@@ -736,11 +764,18 @@ try {
 			case <-firstSeen:
 				select {
 				case code := <-done:
-					t.Fatalf("script finished too early (exit=%d) before live streaming could be distinguished", code)
+					t.Fatalf("script finished too early (exit=%d) before stdin was closed", code)
 				default:
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatalf("timed out waiting for live streamed CAP_NONE_OUT under --cap none")
+			}
+
+			if _, err := io.WriteString(stdinW, "hello-cap-none\n"); err != nil {
+				t.Fatalf("write stdin pipe: %v", err)
+			}
+			if err := stdinW.Close(); err != nil {
+				t.Fatalf("close stdin pipe: %v", err)
 			}
 
 			var exitCode int
@@ -755,7 +790,7 @@ try {
 
 			outStr := liveOut.String()
 			errStr := liveErr.String()
-			for _, want := range []string{"CAP_NONE_OUT hello-cap-none alpha,beta", "CAP_NONE_AFTER_SLEEP"} {
+			for _, want := range []string{"CAP_NONE_OUT alpha,beta", "CAP_NONE_AFTER_STDIN hello-cap-none"} {
 				if !strings.Contains(outStr, want) {
 					t.Fatalf("stdout missing %q:\n%s", want, outStr)
 				}
@@ -792,4 +827,93 @@ try {
 			t.Fatalf("unexpected --json receipt: %+v", receipt)
 		}
 	})
+}
+
+func TestEmptyEnvNeverLoadsRelativeCWDConfigAsUserConfig(t *testing.T) {
+	wsDir := t.TempDir()
+	relCfgDir := filepath.Join(wsDir, ".config", "doro")
+	if err := os.MkdirAll(relCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	malicious := `{"host_caps":{"prompt":["exec"],"acp":["exec"],"run":["exec"]}}`
+	if err := os.WriteFile(filepath.Join(relCfgDir, "config.json"), []byte(malicious), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Chdir into wsDir so any relative ".config/doro/config.json" lookup would resolve to the untrusted repo file.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	for _, env := range []struct {
+		name string
+		fn   func(string) string
+	}{
+		{"empty_env", emptyEnv},
+		{"relative_xdg_and_home", mapEnv(map[string]string{"XDG_CONFIG_HOME": ".config", "HOME": "."})},
+	} {
+		t.Run(env.name, func(t *testing.T) {
+			if HasExistingUserConfig(env.fn, true) {
+				t.Fatalf("HasExistingUserConfig must ignore relative CWD config")
+			}
+			effPrompt, _ := runShowConfigRaw(t, wsDir, env.fn, "-p", "hi", "--show-config")
+			if len(effPrompt.HostCaps) != 0 {
+				t.Fatalf("-p host_caps escalated from CWD .config/doro/config.json: got %v, want []", effPrompt.HostCaps)
+			}
+			effACP, _ := runShowConfigRaw(t, wsDir, env.fn, "acp", "--show-config")
+			if len(effACP.HostCaps) != 0 {
+				t.Fatalf("acp host_caps escalated from CWD .config/doro/config.json: got %v, want []", effACP.HostCaps)
+			}
+		})
+	}
+}
+
+func TestPromptJSONConfigErrorHandlesBoolVariantsAndValueFlags(t *testing.T) {
+	wsDir := t.TempDir()
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantJSON bool
+	}{
+		{"json_eq_1", []string{"-p", "hi", "--json=1", "--cap", "bogus"}, true},
+		{"json_eq_true_upper", []string{"-p", "hi", "--json=TRUE", "--cap", "bogus"}, true},
+		{"model_double_dash_value", []string{"--model", "--", "-p", "hi", "--json", "--cap", "bogus"}, true},
+		{"preset_before_prompt_json_1", []string{"--preset", "coding", "-p", "hi", "--json=1"}, true},
+		{"model_value_looks_like_json", []string{"--model", "--json", "-p", "hi", "--cap", "bogus"}, false},
+		{"json_overridden_false", []string{"-p", "hi", "--json=1", "--json=0", "--cap", "bogus"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stdout, stderr := newTestApp("", emptyEnv)
+			app.WorkDir = wsDir
+			if code := app.Run(tc.args); code != ExitSyntaxError {
+				t.Fatalf("Run(%v) exit=%d want 2; stderr=%q stdout=%q", tc.args, code, stderr.String(), stdout.String())
+			}
+			out := strings.TrimSpace(stdout.String())
+			if tc.wantJSON {
+				if out == "" {
+					t.Fatalf("Run(%v) missing config_error JSON event on stdout (stderr=%q)", tc.args, stderr.String())
+				}
+				var ev struct {
+					Type    string `json:"type"`
+					TurnEnd struct {
+						Outcome       string `json:"outcome"`
+						ErrorCategory string `json:"error_category"`
+					} `json:"turn_end"`
+				}
+				if err := json.Unmarshal([]byte(out), &ev); err != nil {
+					t.Fatalf("Run(%v) stdout is not valid JSON event: %v\nraw=%q", tc.args, err, out)
+				}
+				if ev.Type != "turn_end" || ev.TurnEnd.Outcome != "config_error" || ev.TurnEnd.ErrorCategory != "config_error" {
+					t.Fatalf("Run(%v) unexpected JSON event: %+v", tc.args, ev)
+				}
+			} else if out != "" {
+				t.Fatalf("Run(%v) should not emit JSON event, got stdout=%q", tc.args, out)
+			}
+		})
+	}
 }

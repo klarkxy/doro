@@ -31,8 +31,8 @@ func TestDebugRecorderFileModeAndTruncation(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "nested", "usage.jsonl")
 	var errOut bytes.Buffer
 	rec := Open(logFile, Meta{
-		Mode:    "mcp",
-		Version: "v0.1.0-dev",
+		Mode:     "mcp",
+		Version:  "v0.1.0-dev",
 		WorkDir:  `H:\Code\doro`,
 		HostCaps: []string{"fs", "exec", "env"},
 	}, &errOut)

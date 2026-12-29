@@ -174,3 +174,39 @@ func checkDoctorStorage(t *testing.T, root string, want int) {
 		t.Fatalf("storage exit %d, want %d", r.exit, want)
 	}
 }
+
+func TestDoctorLegacyPresetsEmitsHostCapsMigrationHint(t *testing.T) {
+	t.Run("mcp_config_legacy_presets", func(t *testing.T) {
+		app, out, stderr := doctorFixture(t)
+		file := filepath.Join(app.WorkDir, "private-legacy.json")
+		if err := os.WriteFile(file, []byte(`{"presets":["private-secret-name"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code := app.Run([]string{"doctor", "--mcp-config", file}); code != 1 || stderr.Len() != 0 {
+			t.Fatalf("exit=%d want 1; stderr=%q out=%q", code, stderr.String(), out.String())
+		}
+		if strings.Contains(out.String(), "private") {
+			t.Fatalf("doctor leaked private filename or value: %q", out.String())
+		}
+		requireDoctorOutput(t, out.String(), "FAIL  mcp config", `"presets"`, `"host_caps"`)
+	})
+
+	t.Run("user_config_legacy_presets", func(t *testing.T) {
+		app, out, stderr := doctorFixture(t)
+		home := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(home, ".doro"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".doro", "config.json"), []byte(`{"presets":["private-secret-name"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		app.Getenv = mapEnv(map[string]string{"HOME": home, "USERPROFILE": home})
+		if code := app.Run([]string{"doctor"}); code != 1 || stderr.Len() != 0 {
+			t.Fatalf("exit=%d want 1; stderr=%q out=%q", code, stderr.String(), out.String())
+		}
+		if strings.Contains(out.String(), "private") || strings.Contains(out.String(), home) {
+			t.Fatalf("doctor leaked private home or value: %q", out.String())
+		}
+		requireDoctorOutput(t, out.String(), "FAIL  config", `"presets"`, `"host_caps"`)
+	})
+}

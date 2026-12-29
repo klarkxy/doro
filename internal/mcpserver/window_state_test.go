@@ -310,7 +310,7 @@ func TestMCPReadOnlyDoesNotEagerlyLoadLocalProcessOrDollar(t *testing.T) {
 		TrustMode:               true,
 		Modules:                 res.Registry,
 		HasLocalModules:         true,
-		Presets:                 []string{"readonly"},
+		HostCaps:                hostcap.ReadOnly(),
 		WorkDirs:                []string{root},
 		MisuseHints:             res.MisuseHints,
 		UnavailableCapabilities: res.UnavailableCapabilities,

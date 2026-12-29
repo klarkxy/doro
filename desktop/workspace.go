@@ -260,6 +260,13 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 			continue
 		}
 		b := pp.Boundary.normalize()
+		if len(b.HostCaps) == 0 && len(b.LegacyPresets) > 0 {
+			if caps, ok := mapLegacyPresetsToHostCaps(b.LegacyPresets); ok {
+				b.HostCaps = caps
+				b.LegacyPresets = nil
+				b = b.normalize()
+			}
+		}
 		if initialProj != nil && projectIDForDir(pp.Dir) == initialProj.ID && boundaryOverride != nil {
 			b = boundaryOverride.normalize()
 		} else if probed, ok := a.probeProjectBoundary(pp.Dir); ok {
@@ -285,14 +292,46 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 			st = stateArchived
 		}
 		var loadedHistory []host.TurnRecord
-		pwBoundary := pw.Boundary.normalize()
-		expectedKey := host.SessionKey{Namespace: pwBoundary.namespace(), Name: pw.ID}
-		identityCorrupt := (pw.SessionKey.Name != "" && pw.SessionKey.Normalize() != expectedKey) ||
-			(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != pwBoundary.fingerprint())
+		rawBoundary := pw.Boundary.normalize()
+		pwBoundary := rawBoundary
+		archiveLookupKey := host.SessionKey{Namespace: rawBoundary.namespace(), Name: pw.ID}
+		var legacyArchiveKey host.SessionKey
+		var legacyPresets []string
+		var identityCorrupt bool
+		switch {
+		case len(rawBoundary.HostCaps) > 0 && len(rawBoundary.LegacyPresets) > 0:
+			// Ambiguous hybrid record containing both host_caps and legacy presets.
+			identityCorrupt = true
+		case len(rawBoundary.HostCaps) == 0 && len(rawBoundary.LegacyPresets) > 0:
+			// Legacy v1 workspace.json with presets/pr fingerprint: verify integrity
+			// against the original `pr` fingerprint and map known presets safely.
+			legacyFP := rawBoundary.fingerprint()
+			legacyKey := host.SessionKey{Namespace: fmt.Sprintf("desk_v%d_%s", archiveScopeVersion, legacyFP), Name: pw.ID}
+			identityCorrupt = (pw.SessionKey.Name != "" && pw.SessionKey.Normalize() != legacyKey) ||
+				(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != legacyFP)
+			if !identityCorrupt {
+				if mappedCaps, ok := mapLegacyPresetsToHostCaps(rawBoundary.LegacyPresets); ok {
+					migrated := rawBoundary
+					migrated.HostCaps = mappedCaps
+					migrated.LegacyPresets = nil
+					pwBoundary = migrated.normalize()
+					if st == stateArchived {
+						legacyArchiveKey = legacyKey
+						legacyPresets = slices.Clone(rawBoundary.LegacyPresets)
+					}
+					archiveLookupKey = legacyKey
+				}
+			}
+		default:
+			expectedKey := host.SessionKey{Namespace: pwBoundary.namespace(), Name: pw.ID}
+			identityCorrupt = (pw.SessionKey.Name != "" && pw.SessionKey.Normalize() != expectedKey) ||
+				(pw.BoundaryFingerprint != "" && pw.BoundaryFingerprint != pwBoundary.fingerprint())
+			archiveLookupKey = expectedKey
+		}
 		if st == stateArchived && a.archiveStore != nil && !identityCorrupt &&
 			pwBoundary.fingerprint() == proj.Boundary.normalize().fingerprint() {
 			// Only load persisted archive details when identity & capability boundary match.
-			if loaded, loadErr := a.archiveStore.Load(context.Background(), expectedKey); loadErr == nil && loaded != nil {
+			if loaded, loadErr := a.archiveStore.Load(context.Background(), archiveLookupKey); loadErr == nil && loaded != nil {
 				pw.Bindings = loaded.Archive.Bindings
 				pw.FilteredEnvKeys = loaded.Archive.FilteredEnvKeys
 				loadedHistory = loaded.History
@@ -318,9 +357,11 @@ func (a *workspace) hydrateOrInit(initialDir string, boundaryOverride *capabilit
 		s.ws = a
 		s.sessionKey = pw.SessionKey
 		if s.sessionKey.Name == "" {
-			s.sessionKey = expectedKey
+			s.sessionKey = archiveLookupKey
 		}
 		s.boundary = pwBoundary
+		s.legacyArchiveKey = legacyArchiveKey
+		s.legacyPresets = legacyPresets
 		s.identityCorrupt = identityCorrupt
 		if pw.CWD != "" {
 			s.cwd.Set(pw.CWD)
@@ -404,6 +445,8 @@ type sheet struct {
 	state                   *ui.Signal[windowState]
 	unread                  *ui.Signal[int]
 	sessionKey              host.SessionKey
+	legacyArchiveKey        host.SessionKey
+	legacyPresets           []string
 	boundary                capabilityBoundary
 	boundaryChanged         *ui.Signal[bool]
 	boundaryDiff            []string
@@ -417,6 +460,7 @@ type sheet struct {
 	mgr                     *host.Manager
 	ctrl                    *host.SessionControl
 	sessionLease            *sessionLease
+	legacySessionLease      *sessionLease
 	archiveHook             func(host.ArchiveReason) (bool, error)
 	closeHook               func() error
 	recovery                *ui.Signal[*archiveRecoveryState]
@@ -590,6 +634,10 @@ func (s *sheet) releaseLease() {
 		s.sessionLease.Release()
 		s.sessionLease = nil
 	}
+	if s.legacySessionLease != nil {
+		s.legacySessionLease.Release()
+		s.legacySessionLease = nil
+	}
 }
 
 func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []host.TurnRecord {
@@ -651,11 +699,22 @@ func (s *sheet) collectRedactedHistory(gen int, existing []host.TurnRecord) []ho
 	return out
 }
 
+func (s *sheet) expectedArchiveKey() host.SessionKey {
+	if s.legacyArchiveKey.Name != "" {
+		return s.legacyArchiveKey.Normalize()
+	}
+	return host.SessionKey{Namespace: s.boundary.normalize().namespace(), Name: s.id}
+}
+
 func (s *sheet) archiveAndDetach(reason host.ArchiveReason) (bool, error) {
 	if s.archiveHook != nil {
 		archived, err := s.archiveHook(reason)
 		if !archived {
 			return false, err
+		}
+		if err == nil {
+			s.legacyArchiveKey = host.SessionKey{}
+			s.legacyPresets = nil
 		}
 		s.archiveHook = nil
 		s.closeHook = nil
@@ -711,6 +770,8 @@ func (s *sheet) closeAndPurge() error {
 	s.backend = nil
 	s.mgr = nil
 	s.ctrl = nil
+	s.legacyArchiveKey = host.SessionKey{}
+	s.legacyPresets = nil
 	s.releaseLease()
 	return err
 }

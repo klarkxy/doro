@@ -3,6 +3,8 @@ package verify
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -272,8 +274,12 @@ func testShopBoundaries(t *testing.T, dir string) {
 	// must be rejected outright without starting any downstream service.
 	ws := newExampleWorkspace(t, "mcp")
 	checkCLI := ws.useShopctl(t, dir)
-	var hostCalls atomic.Int32
-	hostOnly := exampleLookup(t, "查询退款", exampleProduct{Cents: 100}, &hostCalls)
+	var rejectHTTPRequests atomic.Int32
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rejectHTTPRequests.Add(1)
+		http.Error(w, "unmounted service must not be contacted", http.StatusInternalServerError)
+	}))
+	defer rejectSrv.Close()
 
 	for _, tc := range []struct {
 		name string
@@ -338,13 +344,13 @@ func testShopBoundaries(t *testing.T, dir string) {
 	}{
 		{
 			"workspace_host_caps_rejected_implicitly",
-			fmt.Sprintf(`{"host_caps":["fs","exec"],"modules_dir":"examples/mcp/modules","mcp_servers":["x9=%s"]}`, hostOnly.URL),
+			fmt.Sprintf(`{"host_caps":["fs","exec"],"modules_dir":"examples/mcp/modules","mcp_servers":["x9=%s"]}`, rejectSrv.URL),
 			[]string{"--cap", "fs,exec"},
 			"workspace .doro.json must not configure host_caps",
 		},
 		{
 			"workspace_host_caps_rejected_explicit_config",
-			fmt.Sprintf(`{"host_caps":["fs","exec"],"modules_dir":"examples/mcp/modules","mcp_servers":["x9=%s"]}`, hostOnly.URL),
+			fmt.Sprintf(`{"host_caps":["fs","exec"],"modules_dir":"examples/mcp/modules","mcp_servers":["x9=%s"]}`, rejectSrv.URL),
 			[]string{"--config", ".doro.json"},
 			"workspace .doro.json must not configure host_caps",
 		},
@@ -396,7 +402,7 @@ func testShopBoundaries(t *testing.T, dir string) {
 		}
 	})
 	checkCLI()
-	if n := hostCalls.Load(); n != 0 {
-		t.Fatalf("unmounted service received %d calls", n)
+	if n := rejectHTTPRequests.Load(); n != 0 {
+		t.Fatalf("rejected workspace MCP service received %d HTTP requests (including initialize/tools/list)", n)
 	}
 }

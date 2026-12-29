@@ -132,6 +132,8 @@ func (a *App) doctorModel(r *doctorReport, common CommonFlags) {
 			r.fail("config", "Remove workspace overrides of workdirs, confinement and allowed paths.")
 		case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed):
 			r.fail("config", "Remove workspace overrides of host_caps, trust_mode, external services, or local modules.")
+		case errors.Is(err, ErrLegacyPresetsConfig):
+			r.fail("config", `Field "presets" was removed. Migrate user config to per-entry "host_caps" (e.g. "host_caps": {"interactive": ["fs", "exec"], "prompt": ["fs:read"]}).`)
 		default:
 			r.fail("config", "Check user and workspace JSON, --config, DORO_CONFIG and model environment settings.")
 		}
@@ -157,7 +159,14 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
-			r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
+			switch {
+			case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed), errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
+				r.fail("mcp config", "Do not pass workspace .doro.json with host_caps, trust_mode, external services, workdir confinement, or local modules to --mcp-config.")
+			case errors.Is(err, ErrLegacyPresetsConfig):
+				r.fail("mcp config", `Field "presets" was removed. Replace "presets" with "host_caps" in the MCP config file (e.g. "host_caps": ["fs", "exec"] or ["fs:read"]).`)
+			default:
+				r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
+			}
 			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
 			r.skip("summary", "Fix MCP configuration first.")
 			return

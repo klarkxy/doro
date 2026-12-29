@@ -287,7 +287,8 @@ func (a *App) runACP(args []string) int {
 	}
 	defer buildRes.Close()
 
-	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (!hostCaps.IsEmpty() || mount != nil)
+	unpinnedWD := common.PrimaryWorkDir("") == ""
+	dynamicSessionWD := unpinnedWD && (!hostCaps.IsEmpty() || mount != nil)
 	eff := a.assembleEffectiveConfig(ModeACP, common, hostCaps, buildRes.Modules)
 	if !dynamicSessionWD {
 		eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
@@ -307,17 +308,17 @@ func (a *App) runACP(args []string) int {
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := slices.Clone(buildRes.BootstrapScripts)
 
-	// Build per-session mode.Options so NewSession.Cwd takes effect on host capabilities
-	// when --workdir / user workdirs were not explicitly pinned, preserving
-	// ConfineWorkDir, guardrails, explicit config/archive protections, SecretValues,
-	// and any shared downstream MCP native modules.
+	// Build per-session mode.Options so NewSession.Cwd always validates workspace
+	// <cwd>/.doro.json (even when host_caps is empty and mount is nil) and
+	// materializes per-session host capabilities/modules when unpinned.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
-	if dynamicSessionWD {
+	if unpinnedWD {
 		pinnedCaps := hostCaps
 		baseOpts := modeOpts
 		baseCommon := common
 		baseSecrets := slices.Clone(secretValues)
 		sharedRegistry := buildRes.Static
+		rebuildHostModules := dynamicSessionWD
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			// The workspace config follows session/new, never a later cd().
 			wd := strings.TrimSpace(spec.InitialCWD)
@@ -349,6 +350,10 @@ func (a *App) runACP(args []string) int {
 				} else if !errors.Is(statErr, os.ErrNotExist) {
 					return mode.Options{}, nil, errors.New("cannot inspect workspace .doro.json")
 				}
+			}
+
+			if !rebuildHostModules {
+				return baseOpts, nil, nil
 			}
 
 			var sessProtected []string

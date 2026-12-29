@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -376,7 +377,7 @@ func (a *App) runAgent(args []string) int {
 			a.printUsage(a.stdout())
 			return 0
 		}
-		if argsLookLikePromptJSON(args) {
+		if argsLookLikePromptJSON(fs, args) {
 			emitCLIConfigErrorJSON(a.stdout(), err.Error())
 		}
 		return 2
@@ -768,25 +769,75 @@ func promptRequestsHelp(fs *flag.FlagSet, args []string, value string) bool {
 	return show
 }
 
-func argsLookLikePromptJSON(args []string) bool {
+func argsLookLikePromptJSON(fs *flag.FlagSet, args []string) bool {
 	hasPrompt := false
 	hasJSON := false
+	hasShowConfig := false
+	prevUnknownFlag := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			break
 		}
-		switch {
-		case arg == "-p" || arg == "--prompt":
+		if len(arg) < 2 || arg[0] != '-' {
+			if prevUnknownFlag {
+				prevUnknownFlag = false
+				continue
+			}
+			break
+		}
+		prevUnknownFlag = false
+		numMinuses := 1
+		if arg[1] == '-' {
+			numMinuses = 2
+		}
+		nameVal := arg[numMinuses:]
+		if len(nameVal) == 0 || nameVal[0] == '-' || nameVal[0] == '=' {
+			continue
+		}
+		name, val, hasEq := strings.Cut(nameVal, "=")
+		switch name {
+		case "p", "prompt":
 			hasPrompt = true
-			i++ // skip flag value
-		case strings.HasPrefix(arg, "-p=") || strings.HasPrefix(arg, "--prompt="):
-			hasPrompt = true
-		case arg == "--json" || arg == "-json" || arg == "--json=true" || arg == "-json=true":
-			hasJSON = true
+			if !hasEq {
+				i++
+			}
+			continue
+		case "json":
+			if !hasEq {
+				hasJSON = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				hasJSON = b
+			}
+			continue
+		case "show-config":
+			if !hasEq {
+				hasShowConfig = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				hasShowConfig = b
+			}
+			continue
+		case "preset":
+			if !hasEq {
+				i++
+			}
+			continue
+		}
+		if fs != nil {
+			if f := fs.Lookup(name); f != nil {
+				if !hasEq {
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+						i++
+					}
+				}
+				continue
+			}
+		}
+		if !hasEq {
+			prevUnknownFlag = true
 		}
 	}
-	return hasPrompt && hasJSON
+	return hasPrompt && hasJSON && !hasShowConfig
 }
 
 func (a *App) runScript(args []string) int {

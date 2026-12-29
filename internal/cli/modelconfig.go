@@ -47,6 +47,9 @@ var (
 
 	// ErrWorkspaceExternalServiceNotAllowed indicates a workspace .doro.json file attempted to configure external services or module directories.
 	ErrWorkspaceExternalServiceNotAllowed = errors.New("workspace .doro.json must not configure external services or module directories")
+
+	// ErrLegacyPresetsConfig indicates a config file still contains the removed "presets" field.
+	ErrLegacyPresetsConfig = errors.New(`field "presets" was removed; configure "host_caps" instead`)
 )
 
 // ModelOption defines optional per-model overrides indexed by model name in
@@ -649,11 +652,13 @@ type loadedConfigFile struct {
 	workspace WorkspaceConfig
 }
 
-// DefaultConfigPath returns the default user-level doro config file path.
+// DefaultConfigPath returns the default user-level doro config file path, or ""
+// when no absolute user configuration directory can be resolved.
 func DefaultConfigPath() string {
 	dir, err := os.UserConfigDir()
-	if err != nil || strings.TrimSpace(dir) == "" {
-		return filepath.Join(".config", "doro", "config.json")
+	dir = strings.TrimSpace(dir)
+	if err != nil || dir == "" || !filepath.IsAbs(dir) {
+		return ""
 	}
 	return filepath.Join(dir, "doro", "config.json")
 }
@@ -662,19 +667,26 @@ func defaultConfigPathForEnv(getenv func(string) string) string {
 	if getenv == nil {
 		return DefaultConfigPath()
 	}
-	if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
+	if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
 		return filepath.Join(xdg, "doro", "config.json")
 	}
-	if appData := strings.TrimSpace(getenv("APPDATA")); appData != "" {
+	if appData := strings.TrimSpace(getenv("APPDATA")); appData != "" && filepath.IsAbs(appData) {
 		return filepath.Join(appData, "doro", "config.json")
 	}
-	if home := strings.TrimSpace(getenv("HOME")); home != "" {
+	if home := strings.TrimSpace(getenv("HOME")); home != "" && filepath.IsAbs(home) {
 		if runtime.GOOS == "darwin" {
 			return filepath.Join(home, "Library", "Application Support", "doro", "config.json")
 		}
 		return filepath.Join(home, ".config", "doro", "config.json")
 	}
-	return filepath.Join(".config", "doro", "config.json")
+	return ""
+}
+
+func displayUserConfigPath(p string) string {
+	if strings.TrimSpace(p) != "" {
+		return p
+	}
+	return "~/.config/doro/config.json"
 }
 
 func homeDirForEnv(getenv func(string) string, customEnv bool) string {
@@ -696,7 +708,7 @@ func userConfigCandidates(defaultPath string, getenv func(string) string, custom
 	seen := make(map[string]bool)
 	addCandidate := func(p string) {
 		p = strings.TrimSpace(p)
-		if p == "" {
+		if p == "" || !filepath.IsAbs(p) {
 			return
 		}
 		clean := filepath.Clean(p)
@@ -983,7 +995,7 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		return cfg, nil
 	}
 
-	checkedPath := defaultPath
+	checkedPath := displayUserConfigPath(defaultPath)
 	if explicitPath != "" {
 		checkedPath = explicitPath
 	}
@@ -1224,70 +1236,112 @@ func appendUniqueStrings(dst []string, items ...string) []string {
 	return dst
 }
 
+func hasJSONKey(m map[string]json.RawMessage, name string) bool {
+	for k := range m {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonKeyRaw(m map[string]json.RawMessage, name string) (json.RawMessage, bool) {
+	if v, ok := m[name]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, name) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func hasGuardrailsAllowedPathsKey(topKeys map[string]json.RawMessage) bool {
+	rawG, ok := jsonKeyRaw(topKeys, "guardrails")
+	if !ok {
+		return false
+	}
+	var gMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawG, &gMap); err != nil {
+		return false
+	}
+	return hasJSONKey(gMap, "allowed_paths")
+}
+
 func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefaultPath, homeDir string) (loadedConfigFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return loadedConfigFile{}, fmt.Errorf("read model config %q: %w", path, err)
+	}
+	var topKeys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &topKeys); err != nil {
+		return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
 	}
 	var raw fileModelConfig
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
 	}
 
-	if len(raw.LegacyPresets) > 0 {
+	displayDefault := displayUserConfigPath(userDefaultPath)
+
+	if hasJSONKey(topKeys, "presets") || len(raw.LegacyPresets) > 0 {
 		if isWorkspace {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): field \"presets\" was removed and workspace .doro.json cannot configure host capabilities; configure \"host_caps\" in user-level config (~/.doro/config.json or %s) or pass --cap instead",
-				ErrWorkspaceHostCapsNotAllowed, path, userDefaultPath,
+				ErrWorkspaceHostCapsNotAllowed, path, displayDefault,
 			)
 		}
 		return loadedConfigFile{}, fmt.Errorf(
-			"parse config %q: field \"presets\" was removed; configure per-entry \"host_caps\" instead (e.g. \"host_caps\": {\"interactive\": [\"fs\", \"exec\"], \"prompt\": [\"fs:read\"]})",
-			path,
+			"parse config %q: %w (e.g. \"host_caps\": {\"interactive\": [\"fs\", \"exec\"], \"prompt\": [\"fs:read\"]})",
+			path, ErrLegacyPresetsConfig,
 		)
 	}
 
 	if isWorkspace {
-		if validateModelFields && raw.APIKey != nil {
+		if validateModelFields && (raw.APIKey != nil || hasJSONKey(topKeys, "api_key")) {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): move api_key to user-level config (~/.doro/config.json or %s) or set DORO_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY",
-				ErrWorkspaceAPIKeyNotAllowed, path, userDefaultPath,
+				ErrWorkspaceAPIKeyNotAllowed, path, displayDefault,
 			)
 		}
-		if validateModelFields && raw.BaseURL != nil {
+		if validateModelFields && (raw.BaseURL != nil || hasJSONKey(topKeys, "base_url")) {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure base_url in user-level config (~/.doro/config.json or %s) or set DORO_BASE_URL / --base-url instead",
-				ErrWorkspaceBaseURLNotAllowed, path, userDefaultPath,
+				ErrWorkspaceBaseURLNotAllowed, path, displayDefault,
 			)
 		}
-		if len(raw.HostCaps) > 0 {
+		if len(raw.HostCaps) > 0 || hasJSONKey(topKeys, "host_caps") {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure host_caps in user-level config (~/.doro/config.json or %s) or via --cap instead",
-				ErrWorkspaceHostCapsNotAllowed, path, userDefaultPath,
+				ErrWorkspaceHostCapsNotAllowed, path, displayDefault,
 			)
 		}
-		if raw.TrustMode != nil {
+		if raw.TrustMode != nil || hasJSONKey(topKeys, "trust_mode") {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): pass --trust-mode on the CLI instead",
 				ErrWorkspaceTrustEscalationNotAllowed, path,
 			)
 		}
-		if len(raw.MCPServers) > 0 || raw.ModulesDir != nil || len(raw.CLI) > 0 || len(raw.MCPHints) > 0 {
+		if len(raw.MCPServers) > 0 || raw.ModulesDir != nil || len(raw.CLI) > 0 || len(raw.MCPHints) > 0 ||
+			hasJSONKey(topKeys, "mcp_servers") || hasJSONKey(topKeys, "modules_dir") ||
+			hasJSONKey(topKeys, "cli") || hasJSONKey(topKeys, "mcp_hints") {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure mcp_servers, modules_dir, cli, and mcp_hints outside workspace .doro.json",
 				ErrWorkspaceExternalServiceNotAllowed, path,
 			)
 		}
-		if raw.Guardrails != nil && len(raw.Guardrails.AllowedPaths) > 0 {
+		if (raw.Guardrails != nil && len(raw.Guardrails.AllowedPaths) > 0) || hasGuardrailsAllowedPathsKey(topKeys) {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure guardrails.allowed_paths in user-level config (~/.doro/config.json or %s) instead",
-				ErrWorkspaceAllowlistNotAllowed, path, userDefaultPath,
+				ErrWorkspaceAllowlistNotAllowed, path, displayDefault,
 			)
 		}
-		if raw.WorkDir != nil || len(raw.WorkDirs) > 0 || raw.ConfineWorkDir != nil {
+		if raw.WorkDir != nil || len(raw.WorkDirs) > 0 || raw.ConfineWorkDir != nil ||
+			hasJSONKey(topKeys, "workdir") || hasJSONKey(topKeys, "workdirs") || hasJSONKey(topKeys, "confine_workdir") {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure workdirs and confine_workdir in user-level config (~/.doro/config.json or %s) or via --workdir / --confine-workdir flags instead",
-				ErrWorkspaceConfinementNotAllowed, path, userDefaultPath,
+				ErrWorkspaceConfinementNotAllowed, path, displayDefault,
 			)
 		}
 	}
@@ -1666,7 +1720,7 @@ func parseUserHostCapsJSON(raw json.RawMessage, path string) (map[string]hostcap
 		}
 		caps, err := hostcap.ParseList(list)
 		if err != nil {
-			return nil, fmt.Errorf("parse config %q: host_caps[%q]: %w", path, entry, err)
+			return nil, fmt.Errorf("parse config %q: host_caps[%q]: %w", path, entry, sanitizeHostCapsListError(list, err))
 		}
 		out[entry] = caps
 	}

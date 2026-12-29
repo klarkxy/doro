@@ -150,6 +150,7 @@ func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 type wakeArchiveStore struct {
 	base       host.ArchiveStore
 	key        host.SessionKey
+	legacyKey  host.SessionKey
 	projectDir string
 	confine    bool
 	enrich     func(*host.PersistedSession)
@@ -161,10 +162,11 @@ type wakeArchiveStore struct {
 	lastHistory []host.TurnRecord
 }
 
-func newWakeArchiveStore(base host.ArchiveStore, key host.SessionKey, projectDir string, confine bool, enrich func(*host.PersistedSession)) *wakeArchiveStore {
+func newWakeArchiveStore(base host.ArchiveStore, key, legacyKey host.SessionKey, projectDir string, confine bool, enrich func(*host.PersistedSession)) *wakeArchiveStore {
 	return &wakeArchiveStore{
 		base:       base,
 		key:        key.Normalize(),
+		legacyKey:  legacyKey.Normalize(),
 		projectDir: projectDir,
 		confine:    confine,
 		enrich:     enrich,
@@ -202,17 +204,44 @@ func (w *wakeArchiveStore) Save(ctx context.Context, snap host.PersistedSession,
 	}
 	w.mu.Lock()
 	w.lastHistory = slices.Clone(snap.History)
+	legacyKey := w.legacyKey
 	w.mu.Unlock()
-	return w.base.Save(ctx, snap, vm)
+	rec, err := w.base.Save(ctx, snap, vm)
+	if err == nil && legacyKey.Name != "" && legacyKey != snap.Key.Normalize() {
+		_ = w.base.Delete(ctx, legacyKey)
+		w.mu.Lock()
+		w.legacyKey = host.SessionKey{}
+		w.mu.Unlock()
+	}
+	return rec, err
 }
 
 func (w *wakeArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
-	persisted, err := w.base.Load(ctx, key)
-	if err != nil || persisted == nil {
-		return persisted, err
+	normKey := key.Normalize()
+	persisted, err := w.base.Load(ctx, normKey)
+	if err != nil {
+		return nil, err
 	}
-	if key.Normalize() == w.key {
-		eff, notice := validateRestoreCWD(persisted.CWD, w.projectDir, w.confine)
+	w.mu.Lock()
+	targetKey := w.key
+	legacyKey := w.legacyKey
+	projectDir := w.projectDir
+	confine := w.confine
+	w.mu.Unlock()
+	if persisted == nil && legacyKey.Name != "" && normKey == targetKey && legacyKey != targetKey {
+		legacyPersisted, legacyErr := w.base.Load(ctx, legacyKey)
+		if legacyErr != nil || legacyPersisted == nil {
+			return legacyPersisted, legacyErr
+		}
+		cp := clonePersistedSession(*legacyPersisted)
+		cp.Key = targetKey
+		persisted = &cp
+	}
+	if persisted == nil {
+		return nil, nil
+	}
+	if normKey == targetKey {
+		eff, notice := validateRestoreCWD(persisted.CWD, projectDir, confine)
 		w.mu.Lock()
 		w.effective = eff
 		w.cwdNotice = notice
@@ -228,7 +257,19 @@ func (w *wakeArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host
 }
 
 func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) error {
-	return w.base.Delete(ctx, key)
+	normKey := key.Normalize()
+	err := w.base.Delete(ctx, normKey)
+	w.mu.Lock()
+	targetKey := w.key
+	legacyKey := w.legacyKey
+	w.mu.Unlock()
+	if legacyKey.Name != "" && normKey == targetKey && legacyKey != targetKey {
+		_ = w.base.Delete(ctx, legacyKey)
+		w.mu.Lock()
+		w.legacyKey = host.SessionKey{}
+		w.mu.Unlock()
+	}
+	return err
 }
 
 func standalone(a *workspace, p *sheet) error {
@@ -252,7 +293,7 @@ func standalone(a *workspace, p *sheet) error {
 	var store host.ArchiveStore = a.archiveStore
 	var wakeStore *wakeArchiveStore
 	if a.archiveStore != nil {
-		wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+		wakeStore = newWakeArchiveStore(a.archiveStore, key, p.legacyArchiveKey, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
 			snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
 		})
 		store = wakeStore
@@ -411,14 +452,14 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		var store host.ArchiveStore = a.archiveStore
 		var wakeStore *wakeArchiveStore
 		if a.archiveStore != nil {
-			wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+			wakeStore = newWakeArchiveStore(a.archiveStore, key, p.legacyArchiveKey, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
 				snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
 			})
 			store = wakeStore
 		}
-	var modelInfoMu sync.Mutex
-	var resolvedModelInfo cli.WindowModelInfo
-	app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
+		var modelInfoMu sync.Mutex
+		var resolvedModelInfo cli.WindowModelInfo
+		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
 		app.Frontend = &cli.WindowFrontend{

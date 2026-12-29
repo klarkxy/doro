@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	acpsdk "github.com/coder/acp-go-sdk"
+
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/llm"
@@ -135,6 +137,11 @@ func TestExtractACPDiff_NeverTruncatesOrSynthesizesEllipsis(t *testing.T) {
 	h := startPipeHarness(t, Config{LLMClient: llm.NewMockClient()})
 	state := &turnEmitState{}
 	ctx := context.Background()
+	if _, err := h.clientConn.Initialize(ctx, acpsdk.InitializeRequest{
+		ProtocolVersion: acpsdk.ProtocolVersionNumber,
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
 	wsDir := t.TempDir()
 	absPath := filepath.Join(wsDir, "app.go")
 	if err := os.WriteFile(absPath, []byte(newFull), 0o600); err != nil {

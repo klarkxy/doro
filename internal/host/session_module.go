@@ -84,6 +84,7 @@ type SessionActionResult struct {
 	SessionID    string       `json:"session_id"`
 	State        SessionState `json:"state"`
 	VMGeneration int          `json:"vm_generation"`
+	Notice       string       `json:"notice,omitempty"`
 }
 
 // SessionControl provides host-side control operations for a single logical Session,
@@ -336,6 +337,7 @@ func (c *SessionControl) Reset(ctx context.Context) (SessionActionResult, error)
 		SessionID:    snap.SessionID,
 		State:        snap.State,
 		VMGeneration: snap.VMGeneration,
+		Notice:       snap.Notice,
 	}, nil
 }
 

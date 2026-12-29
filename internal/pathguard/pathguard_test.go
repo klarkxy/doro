@@ -3,6 +3,7 @@ package pathguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 )
+
 func TestPathGuardBuiltinRulesWindowsAndPOSIX(t *testing.T) {
 	wsDir := t.TempDir()
 	homeDir := filepath.Join(t.TempDir(), "home", "alice")
@@ -516,4 +518,206 @@ func TestPathGuardEntryAllowed(t *testing.T) {
 	}
 }
 
+func TestPathGuardNestedWorkdirOrderIndependence(t *testing.T) {
+	mainDir := t.TempDir()
+	repoDir := t.TempDir()
+	nestedDir := filepath.Join(repoDir, "nested")
+	deepDir := filepath.Join(nestedDir, "deep")
+	privateDir := filepath.Join(nestedDir, "plugins", "private")
+	writableDir := filepath.Join(nestedDir, "plugins", "writable")
+	deepSecretDir := filepath.Join(deepDir, "vault")
+	for _, d := range []string{mainDir, repoDir, nestedDir, deepDir, privateDir, writableDir, deepSecretDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 
+	privateFile := filepath.Join(privateDir, "secret.txt")
+	writableFile := filepath.Join(writableDir, "cfg.yaml")
+	deepSecretFile := filepath.Join(deepSecretDir, "token.txt")
+	publicFile := filepath.Join(nestedDir, "public.txt")
+	for _, f := range []string{privateFile, writableFile, deepSecretFile, publicFile} {
+		if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// EvalSymlinks to match canonical roots stored by PathGuard.
+	eval := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return p
+	}
+	mainCanon := eval(mainDir)
+	privateFile = eval(privateFile)
+	writableFile = eval(writableFile)
+	deepSecretFile = eval(deepSecretFile)
+	publicFile = eval(publicFile)
+
+	// 1. Swapping nested secondary workdirs must never weaken protected_paths or protected_write_paths.
+	cfg := PathGuardConfig{
+		ProtectedPaths:      []string{"plugins/private", "nested/deep/vault"},
+		ProtectedWritePaths: []string{"plugins/writable"},
+	}
+	orders := [][]string{
+		{mainDir, repoDir, nestedDir, deepDir},
+		{mainDir, nestedDir, repoDir, deepDir},
+		{mainDir, deepDir, nestedDir, repoDir},
+		{mainDir, repoDir, deepDir, nestedDir},
+	}
+	for i, dirs := range orders {
+		g, err := NewPathGuard(dirs, true, cfg)
+		if err != nil {
+			t.Fatalf("order %d NewPathGuard: %v", i, err)
+		}
+		if canonicalPathKey(g.PrimaryRoot()) != canonicalPathKey(mainCanon) {
+			t.Fatalf("order %d PrimaryRoot = %q, want %q", i, g.PrimaryRoot(), mainCanon)
+		}
+		for _, op := range []PathOp{PathOpRead, PathOpWrite, PathOpEdit, PathOpRemove, PathOpList, PathOpGrep} {
+			if err := g.CheckOperation(op, privateFile, privateFile, "secret.txt"); !errors.Is(err, ErrPathGuardDenied) {
+				t.Fatalf("order %d op=%s privateFile: want ErrPathGuardDenied, got %v", i, op, err)
+			}
+			if err := g.CheckOperation(op, deepSecretFile, deepSecretFile, "token.txt"); !errors.Is(err, ErrPathGuardDenied) {
+				t.Fatalf("order %d op=%s deepSecretFile: want ErrPathGuardDenied, got %v", i, op, err)
+			}
+		}
+		if !g.IsSensitiveForTraversal(privateFile) {
+			t.Fatalf("order %d IsSensitiveForTraversal(privateFile) = false, want true", i)
+		}
+		if !g.IsSensitiveForTraversal(deepSecretFile) {
+			t.Fatalf("order %d IsSensitiveForTraversal(deepSecretFile) = false, want true", i)
+		}
+		// Write-only protected path: read allowed, write/edit/remove denied in every order.
+		if err := g.CheckOperation(PathOpRead, writableFile, writableFile, "cfg.yaml"); err != nil {
+			t.Fatalf("order %d read writableFile: unexpected error %v", i, err)
+		}
+		for _, op := range []PathOp{PathOpWrite, PathOpEdit, PathOpRemove} {
+			if err := g.CheckOperation(op, writableFile, writableFile, "cfg.yaml"); !errors.Is(err, ErrPathGuardDenied) {
+				t.Fatalf("order %d op=%s writableFile: want ErrPathGuardDenied, got %v", i, op, err)
+			}
+		}
+		// Hop passing through nested protected path must be denied in every order.
+		if err := g.CheckOperationWithHops(PathOpRead, publicFile, publicFile, "public.txt", []string{privateFile}); !errors.Is(err, ErrPathGuardDenied) {
+			t.Fatalf("order %d protected hop: want ErrPathGuardDenied, got %v", i, err)
+		}
+		// Ordinary public file remains allowed in every order.
+		if err := g.CheckOperation(PathOpWrite, publicFile, publicFile, "public.txt"); err != nil {
+			t.Fatalf("order %d write publicFile: unexpected error %v", i, err)
+		}
+	}
+
+	// 2. Allowlist interaction: same-workspace exception still overrides, while an
+	//    outer-workspace allowlist never weakens inner-workspace protection in any order.
+	sameWSAllowCfg := PathGuardConfig{
+		ProtectedPaths: []string{"plugins/private"},
+		AllowedPaths:   []string{"plugins/private"},
+	}
+	outerOnlyAllowCfg := PathGuardConfig{
+		ProtectedPaths: []string{"plugins/private"},
+		AllowedPaths:   []string{"nested/plugins/private"},
+	}
+	for _, dirs := range [][]string{{mainDir, repoDir, nestedDir}, {mainDir, nestedDir, repoDir}} {
+		gAllow, err := NewPathGuard(dirs, true, sameWSAllowCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := gAllow.CheckOperation(PathOpRead, privateFile, privateFile, "secret.txt"); err != nil {
+			t.Fatalf("same-workspace allowlist %v: unexpected error %v", dirs, err)
+		}
+
+		gDeny, err := NewPathGuard(dirs, true, outerOnlyAllowCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := gDeny.CheckOperation(PathOpRead, privateFile, privateFile, "secret.txt"); !errors.Is(err, ErrPathGuardDenied) {
+			t.Fatalf("outer-only allowlist %v weakened nested protection: got %v", dirs, err)
+		}
+	}
+}
+
+func TestPathGuard_ManyNestedSubWorkDirsLinearMemoryAndFastCheck(t *testing.T) {
+	parent := t.TempDir()
+	const subCount = 250
+	dirs := make([]string, 0, subCount+1)
+	dirs = append(dirs, parent)
+	for i := range subCount {
+		sub := filepath.Join(parent, fmt.Sprintf("sub-%03d", i))
+		if err := os.MkdirAll(filepath.Join(sub, "vault"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, sub)
+	}
+	g, err := NewPathGuard(dirs, true, PathGuardConfig{
+		ProtectedPaths: []string{"vault/**"},
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	if len(g.normRoots) != subCount+1 {
+		t.Fatalf("len(normRoots) = %d, want %d", len(g.normRoots), subCount+1)
+	}
+	if len(g.nestedRoots) != subCount {
+		t.Fatalf("len(nestedRoots) = %d, want %d", len(g.nestedRoots), subCount)
+	}
+	target := filepath.Join(dirs[subCount], "vault", "secret.txt")
+	if err := g.CheckOperation(PathOpRead, target, target, "secret.txt"); !errors.Is(err, ErrPathGuardDenied) {
+		t.Fatalf("expected nested vault file to be denied, got %v", err)
+	}
+	pub := filepath.Join(dirs[subCount], "public.txt")
+	if err := g.CheckOperation(PathOpRead, pub, pub, "public.txt"); err != nil {
+		t.Fatalf("expected public file to be allowed, got %v", err)
+	}
+}
+
+func TestResolveImplicitGuardDirsMatchesNewPathGuard(t *testing.T) {
+	ws := t.TempDir()
+	customHome := t.TempDir()
+	customCfg := t.TempDir()
+	cfg := PathGuardConfig{
+		HomeDir:       customHome,
+		UserConfigDir: customCfg,
+	}
+	gotHome, gotCfg := ResolveImplicitGuardDirs(cfg)
+	g, err := NewPathGuard([]string{ws}, true, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHome != g.HomeDir() || gotCfg != g.UserConfigDir() {
+		t.Fatalf("ResolveImplicitGuardDirs = (%q, %q), PathGuard = (%q, %q)", gotHome, gotCfg, g.HomeDir(), g.UserConfigDir())
+	}
+	if gotHome == "" || gotCfg == "" {
+		t.Fatalf("expected non-empty resolved implicit dirs: home=%q cfg=%q", gotHome, gotCfg)
+	}
+}
+
+func TestPathGuard_ResolveNativePathPreservesUnixBackslash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is the native path separator on Windows")
+	}
+	base := t.TempDir()
+	backslashDir := filepath.Join(base, `proj\demo`)
+	nestedDir := filepath.Join(base, "proj", "demo")
+	for _, d := range []string{backslashDir, nestedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realBackslash, err := filepath.EvalSymlinks(backslashDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, confined := range []bool{false, true} {
+		g, err := NewPathGuard([]string{backslashDir}, confined, PathGuardConfig{})
+		if err != nil {
+			t.Fatalf("NewPathGuard(confined=%t): %v", confined, err)
+		}
+		abs, _, _, err := g.ResolveNativePath(realBackslash, true)
+		if err != nil {
+			t.Fatalf("ResolveNativePath(confined=%t): %v", confined, err)
+		}
+		if abs != realBackslash {
+			t.Fatalf("ResolveNativePath(confined=%t) = %q, want literal %q", confined, abs, realBackslash)
+		}
+	}
+}

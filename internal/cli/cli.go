@@ -1193,12 +1193,27 @@ func (a *App) runMCP(args []string) int {
 	defer stop()
 
 	if common.ShowConfig {
-		eff, err := a.EffectiveConfig(ctx, ModeMCP, common)
+		eff, resolvedCommon, err := a.effectiveConfigWithResolvedFlags(ctx, ModeMCP, common)
+		if err != nil {
+			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+			return 2
+		}
+		var mount *mcpserver.ModuleMount
+		if strings.TrimSpace(resolvedCommon.ModulesDir) != "" {
+			mount, err = mcpserver.NewModuleMount(resolvedCommon.ModulesDir)
+			if err != nil {
+				fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+				return 2
+			}
+			defer mount.Close()
+		}
+		scope, _, _, err := a.resolveMCPArchiveScopeWithMount(resolvedCommon, pool, mount)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
 		}
 		eff.MaxSessions = pool.MaxHotVMs
+		eff.ArchiveScope = effectiveArchiveScopeFromHost(scope, pool.NoArchive)
 		return a.writeEffectiveConfig(eff)
 	}
 
@@ -1214,22 +1229,34 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	archiveDir := a.protectMCPPaths(&common, pool)
-	workDirs := common.EffectiveWorkDirs(a.workDir())
+	mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
 
-	buildRes, err := a.buildModules(ctx, common)
+	protectedCommon := cloneCommonGuardrails(common)
+	archiveDir := a.protectMCPPaths(&protectedCommon, pool)
+	workDirs := protectedCommon.EffectiveWorkDirs(a.workDir())
+
+	buildRes, mount, err := a.buildModulesAndMount(ctx, protectedCommon, nil)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
 		return 1
 	}
 	defer buildRes.Close()
 
+	scope, _, common, err := a.resolveMCPArchiveScopeWithMount(protectedCommon, pool, mount)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
+
 	var modulesReg mode.ModuleRegistry
 	if buildRes.Registry != nil {
 		modulesReg = buildRes.Registry
 	}
 
-	mcpSpecs, _ := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
 	mcpNames := make([]string, 0, len(mcpSpecs))
 	for _, spec := range mcpSpecs {
 		mcpNames = append(mcpNames, spec.Name)
@@ -1238,6 +1265,7 @@ func (a *App) runMCP(args []string) int {
 	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
 
+	boundary := scope.Boundary
 	srv, err := mcpserver.New(mcpserver.Config{
 		Version:                 a.version(),
 		TrustMode:               common.TrustMode,
@@ -1246,11 +1274,15 @@ func (a *App) runMCP(args []string) int {
 		MisuseHints:             buildRes.MisuseHints,
 		UnavailableCapabilities: buildRes.UnavailableCapabilities,
 		MCPServerNames:          mcpNames,
+		MCPServerIdentities:     scope.Boundary.MCPServers,
 		ModulesDir:              common.ModulesDir,
 		Modules:                 modulesReg,
 		HasLocalModules:         strings.TrimSpace(common.ModulesDir) != "",
 		WorkDirs:                workDirs,
+		ConfineWorkDir:          common.ConfineWorkDir,
+		Guardrails:              common.Guardrails,
 		Namespace:               pool.Namespace,
+		ArchiveBoundary:         &boundary,
 		MaxHotVMs:               pool.MaxHotVMs,
 		UnlimitedHotVMs:         pool.MaxHotVMs == 0,
 		IdleTTL:                 pool.IdleTTL,

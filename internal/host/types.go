@@ -243,6 +243,7 @@ type SessionSnapshot struct {
 	CreatedAt    time.Time         `json:"created_at"`
 	LastActiveAt time.Time         `json:"last_active_at"`
 	LastArchive  *ArchiveRecord    `json:"last_archive,omitempty"`
+	Notice       string            `json:"notice,omitempty"`
 }
 
 // Stats reports point-in-time host pool counters and configuration.

@@ -411,6 +411,24 @@ func (m *ModuleMount) Loader(workDirs []string, cfg pathguard.PathGuardConfig) (
 	return m.newLoader(workDirs, cfg)
 }
 
+// ConfiguredRoot returns the cleaned absolute directory path configured for
+// this mount without following symlinks.
+func (m *ModuleMount) ConfiguredRoot() string {
+	if m == nil {
+		return ""
+	}
+	return m.configuredRoot
+}
+
+// RealRoot returns the symlink-resolved canonical directory path verified when
+// opening this mount.
+func (m *ModuleMount) RealRoot() string {
+	if m == nil {
+		return ""
+	}
+	return m.realRoot
+}
+
 // The root handle enforces confinement independently of the rule matcher.
 // For mounts outside all workspaces, match relative to the mount.
 func (m *ModuleMount) newLoader(workDirs []string, cfg pathguard.PathGuardConfig) (DirSourceLoader, error) {

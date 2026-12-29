@@ -168,16 +168,23 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		return nil, err
 	}
 
+	ok := false
 	vm := &mcpSessionVM{
 		inner:   host.NewModeVM(sess),
 		cleanup: cfg.Cleanup,
 	}
+	defer func() {
+		if !ok {
+			_ = vm.Close()
+		}
+	}()
 
+	vm.inner = host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay))
 	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
 	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
-		_ = vm.Close()
 		return nil, err
 	}
+	ok = true
 	return vm, nil
 }
 
@@ -238,15 +245,88 @@ func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, hostS
 			return fmt.Errorf("mcpserver: bootstrap session global: %w", err)
 		}
 	}
+	var nonEmpty []string
 	for _, script := range hostScripts {
-		if strings.TrimSpace(script) == "" {
-			continue
+		if strings.TrimSpace(script) != "" {
+			nonEmpty = append(nonEmpty, script)
 		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil
+	}
+	before, err := v.snapshotGlobalNames(ctx)
+	if err != nil {
+		return fmt.Errorf("mcpserver: inspect pre-bootstrap globals: %w", err)
+	}
+	for _, script := range nonEmpty {
 		if err := v.runBootstrapScript(ctx, script); err != nil {
 			return fmt.Errorf("mcpserver: bootstrap host globals: %w", err)
 		}
 	}
+	after, err := v.snapshotGlobalNames(ctx)
+	if err != nil {
+		return fmt.Errorf("mcpserver: inspect post-bootstrap globals: %w", err)
+	}
+	var added []string
+	for name := range after {
+		if _, existed := before[name]; !existed {
+			added = append(added, name)
+		}
+	}
+	if len(added) > 0 {
+		slices.Sort(added)
+		v.inner.AddProtectedGlobals(added...)
+	}
 	return nil
+}
+
+func (v *mcpSessionVM) snapshotGlobalNames(ctx context.Context) (map[string]struct{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := v.inner.Submit(ctx, mode.Request{
+		Code:     `Object.getOwnPropertyNames(globalThis)`,
+		Internal: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]struct{})
+	if !res.Truncated {
+		if arr, ok := res.Value.([]any); ok {
+			for _, item := range arr {
+				if s, ok := item.(string); ok {
+					names[s] = struct{}{}
+				}
+			}
+			return names, nil
+		}
+	}
+	// Fallback when a tiny MaxResultBytes truncated the full array: read in small pages.
+	const pageSize = 8
+	for offset := 0; ; offset += pageSize {
+		pageRes, pageErr := v.inner.Submit(ctx, mode.Request{
+			Code:     `Object.getOwnPropertyNames(globalThis).slice(inputs.offset, inputs.offset + inputs.limit)`,
+			Inputs:   map[string]any{"offset": offset, "limit": pageSize},
+			Internal: true,
+		})
+		if pageErr != nil {
+			return nil, pageErr
+		}
+		arr, ok := pageRes.Value.([]any)
+		if !ok || len(arr) == 0 {
+			break
+		}
+		for _, item := range arr {
+			if s, ok := item.(string); ok {
+				names[s] = struct{}{}
+			}
+		}
+		if len(arr) < pageSize {
+			break
+		}
+	}
+	return names, nil
 }
 
 // runBootstrapScript silently executes VM bootstrap scripts without incrementing

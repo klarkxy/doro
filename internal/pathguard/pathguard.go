@@ -1,6 +1,7 @@
 package pathguard
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -153,7 +154,8 @@ type PathGuardConfig struct {
 // PathGuard is immutable after construction and safe for concurrent use across sessions.
 type PathGuard struct {
 	roots          []string // canonical workspace roots (roots[0] is primary)
-	normRoots      []string // normalizeForMatch(r) for each root
+	normRoots      []string // normalizeForMatch(r) for each root, sorted outer-first
+	nestedRoots    []string // subset of normRoots nested inside another root (shares string backing)
 	confineWorkDir bool
 
 	homeDir           string
@@ -200,12 +202,84 @@ func NewPathGuard(workDirs []string, confineWorkDir bool, cfg PathGuardConfig) (
 	if err != nil {
 		return nil, err
 	}
-	return newPathGuard(roots, confineWorkDir, cfg), nil
+	g := newPathGuard(roots, confineWorkDir, cfg)
+	g.initNestedViews()
+	return g, nil
 }
 
-// newPathGuard compiles rules for already canonicalized roots.
-func newPathGuard(roots []string, confineWorkDir bool, cfg PathGuardConfig) *PathGuard {
-	homeDir := strings.TrimSpace(cfg.HomeDir)
+// initNestedViews makes relative guardrail evaluation independent of workspace
+// root ordering when one workspace root is nested inside another. Like
+// ModuleReadGuard, it sorts normRoots outer-first and records the subset of
+// roots nested inside another root in O(N) memory so relative rules are checked
+// for every containing workspace root without weakening protection.
+func (g *PathGuard) initNestedViews() {
+	if len(g.normRoots) <= 1 {
+		return
+	}
+	ordered := slices.Clone(g.normRoots)
+	slices.SortFunc(ordered, func(a, b string) int {
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	g.normRoots = ordered
+	if len(g.allowed) == 0 && len(g.protectedRead) == 0 && len(g.protectedWrite) == 0 {
+		return
+	}
+	byFoldKey := make(map[string][]string, len(ordered))
+	for _, root := range ordered {
+		nested := false
+		for parent := slashParent(root); parent != ""; parent = slashParent(parent) {
+			if cands := byFoldKey[strings.ToLower(parent)]; len(cands) > 0 {
+				for _, cand := range cands {
+					if _, ok := relativeToPreNorm(cand, root); ok {
+						nested = true
+						break
+					}
+				}
+			}
+			if nested {
+				break
+			}
+		}
+		if nested {
+			g.nestedRoots = append(g.nestedRoots, root)
+		}
+		k := strings.ToLower(root)
+		byFoldKey[k] = append(byFoldKey[k], root)
+	}
+}
+
+func slashParent(norm string) string {
+	if norm == "" || norm == "/" {
+		return ""
+	}
+	if len(norm) == 3 && isWindowsDrivePath(norm) && norm[2] == '/' {
+		return ""
+	}
+	if len(norm) == 2 && isWindowsDrivePath(norm) {
+		return ""
+	}
+	idx := strings.LastIndexByte(norm, '/')
+	if idx < 0 {
+		return ""
+	}
+	if idx == 0 {
+		return "/"
+	}
+	parent := norm[:idx]
+	if len(parent) == 2 && isWindowsDrivePath(parent) {
+		return parent + "/"
+	}
+	return parent
+}
+
+// ResolveImplicitGuardDirs resolves the canonical HomeDir and UserConfigDir
+// actually used by NewPathGuard for built-in credential/config protections and
+// "~/" pattern expansion.
+func ResolveImplicitGuardDirs(cfg PathGuardConfig) (homeDir, userConfigDir string) {
+	homeDir = strings.TrimSpace(cfg.HomeDir)
 	if homeDir == "" {
 		if h, err := os.UserHomeDir(); err == nil {
 			homeDir = strings.TrimSpace(h)
@@ -213,13 +287,25 @@ func newPathGuard(roots []string, confineWorkDir bool, cfg PathGuardConfig) *Pat
 	}
 	homeDir = canonicalizeOptionalDir(homeDir)
 
-	userCfgDir := strings.TrimSpace(cfg.UserConfigDir)
-	if userCfgDir == "" {
+	userConfigDir = strings.TrimSpace(cfg.UserConfigDir)
+	if userConfigDir == "" {
 		if d, err := os.UserConfigDir(); err == nil {
-			userCfgDir = strings.TrimSpace(d)
+			userConfigDir = strings.TrimSpace(d)
 		}
 	}
-	userCfgDir = canonicalizeOptionalDir(userCfgDir)
+	userConfigDir = canonicalizeOptionalDir(userConfigDir)
+	return homeDir, userConfigDir
+}
+
+// CanonicalizeOptionalDir normalizes an optional host base directory identically
+// to PathGuard's HomeDir and UserConfigDir handling.
+func CanonicalizeOptionalDir(dir string) string {
+	return canonicalizeOptionalDir(dir)
+}
+
+// newPathGuard compiles rules for already canonicalized roots.
+func newPathGuard(roots []string, confineWorkDir bool, cfg PathGuardConfig) *PathGuard {
+	homeDir, userCfgDir := ResolveImplicitGuardDirs(cfg)
 
 	var sysRoots []string
 	for _, envKey := range []string{"SystemRoot", "WINDIR"} {
@@ -355,6 +441,31 @@ func (g *PathGuard) PrimaryRoot() string {
 	return g.roots[0]
 }
 
+// Roots returns a defensive copy of the canonical configured workspace roots
+// in configured order (PrimaryRoot first).
+func (g *PathGuard) Roots() []string {
+	if g == nil {
+		return nil
+	}
+	return slices.Clone(g.roots)
+}
+
+// HomeDir returns the canonical effective home directory compiled into g.
+func (g *PathGuard) HomeDir() string {
+	if g == nil {
+		return ""
+	}
+	return g.homeDir
+}
+
+// UserConfigDir returns the canonical effective user config directory compiled into g.
+func (g *PathGuard) UserConfigDir() string {
+	if g == nil {
+		return ""
+	}
+	return g.userConfigDir
+}
+
 // Confined reports whether strict multi-workspace confinement (--confine-workdir) is active.
 func (g *PathGuard) Confined() bool {
 	return g.confineWorkDir
@@ -374,6 +485,50 @@ func (g *PathGuard) EffectiveCWDDir(override string) string {
 // ResolvePathFrom resolves rawPath relative to an explicit cwd directory.
 func (g *PathGuard) ResolvePathFrom(cwd, rawPath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
 	return g.resolvePathFrom(cwd, rawPath, allowRoot)
+}
+
+// ResolveNativePath validates a host-native path (such as a persisted session
+// CWD or resolved workspace fallback directory) without rewriting legal native
+// filename characters like '\' on Unix, while still enforcing confinement,
+// symlink/junction hop walking, and path syntax checks.
+func (g *PathGuard) ResolveNativePath(nativePath string, allowRoot bool) (absPath string, displayPath string, hops []string, err error) {
+	if strings.ContainsRune(nativePath, '\x00') {
+		return "", "", nil, fmt.Errorf("%w: path %q contains NUL byte", ErrPathGuardDenied, nativePath)
+	}
+	if strings.TrimSpace(nativePath) == "" {
+		return "", "", nil, fmt.Errorf("%w: empty path", ErrPathGuardDenied)
+	}
+	if err := validatePathSyntax(nativePath); err != nil {
+		return "", "", nil, err
+	}
+	cwd := g.PrimaryRoot()
+	var candidate string
+	if filepath.IsAbs(nativePath) {
+		candidate = filepath.Clean(nativePath)
+	} else {
+		candidate = filepath.Join(cwd, nativePath)
+	}
+	if g.confineWorkDir {
+		if !filepath.IsAbs(candidate) {
+			return "", "", nil, fmt.Errorf("%w: path %q is outside workspace (rule: builtin:confine-workdir)", ErrPathGuardDenied, nativePath)
+		}
+		resolved, linkHops, err := g.resolveConfinedWithHops(candidate, nativePath)
+		if err != nil {
+			return "", "", linkHops, err
+		}
+		if !allowRoot && g.isWorkspaceRoot(resolved) {
+			return "", "", nil, fmt.Errorf("%w: path %q refers to workspace root (rule: builtin:workspace-root)", ErrPathGuardDenied, nativePath)
+		}
+		return resolved, g.displayPath(resolved, cwd), linkHops, nil
+	}
+	resolved, linkHops, err := g.resolveLinksUnconfinedWithHops(candidate, nativePath)
+	if err != nil {
+		return "", "", linkHops, err
+	}
+	if !allowRoot && (g.isWorkspaceRoot(resolved) || isFilesystemRoot(resolved)) {
+		return "", "", nil, fmt.Errorf("%w: path %q refers to workspace or filesystem root (rule: builtin:workspace-root)", ErrPathGuardDenied, nativePath)
+	}
+	return resolved, g.displayPath(resolved, cwd), linkHops, nil
 }
 
 // CheckEntry validates a directory traversal entry against confinement and sensitive-path rules.
@@ -646,8 +801,46 @@ func (g *PathGuard) CheckOperationWithHops(op PathOp, rawPath, absPath, displayP
 	if label == "" {
 		label = rawPath
 	}
-
 	candidates := g.guardCandidates(rawPath, absPath, hopPaths)
+	if err := g.checkOperationCandidates(op, label, candidates); err != nil {
+		return err
+	}
+	if len(g.nestedRoots) == 0 || len(candidates) == 0 {
+		return nil
+	}
+	var viewCandidates []guardCandidate
+	for _, nestedRoot := range g.nestedRoots {
+		matched := false
+		for i := range candidates {
+			if _, ok := relativeToPreNorm(nestedRoot, candidates[i].full); ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if viewCandidates == nil {
+			viewCandidates = make([]guardCandidate, len(candidates))
+		}
+		copy(viewCandidates, candidates)
+		for i := range viewCandidates {
+			if relFromNested, ok := relativeToPreNorm(nestedRoot, viewCandidates[i].full); ok {
+				viewCandidates[i].rel = relFromNested
+				viewCandidates[i].relSegsPlain = nil
+				viewCandidates[i].relSegsPlainSet = false
+				viewCandidates[i].relSegsWin = nil
+				viewCandidates[i].relSegsWinSet = false
+			}
+		}
+		if err := g.checkOperationCandidates(op, label, viewCandidates); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *PathGuard) checkOperationCandidates(op PathOp, label string, candidates []guardCandidate) error {
 
 	// 1. Explicit allowlist overrides built-in & custom sensitive-path rules
 	// (confinement was already enforced prior to CheckOperation).
@@ -1214,7 +1407,11 @@ func splitRootAndComponents(absCleaned string) (string, []string) {
 	rest := absCleaned[len(vol):]
 	if strings.HasPrefix(rest, string(filepath.Separator)) || strings.HasPrefix(rest, "/") {
 		root := vol + string(filepath.Separator)
-		rest = strings.TrimLeft(rest, `/\`)
+		if runtime.GOOS == "windows" {
+			rest = strings.TrimLeft(rest, `/\`)
+		} else {
+			rest = strings.TrimLeft(rest, "/")
+		}
 		if rest == "" {
 			return root, nil
 		}

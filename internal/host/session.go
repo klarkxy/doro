@@ -81,6 +81,9 @@ type logicalSession struct {
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
 
+	// One-shot restore/reset directory fallback notice queued for the next Submit.
+	pendingNotice string
+
 	busy           bool
 	busyDone       chan struct{}
 	submitCancel   context.CancelCauseFunc
@@ -341,6 +344,18 @@ func formatWakeNotice(key SessionKey, prev *ArchiveRecord, newGen int, codeExecu
 		}
 	}
 	return b.String()
+}
+
+func appendNotice(base, extra string) string {
+	extra = strings.TrimSpace(extra)
+	if extra == "" {
+		return base
+	}
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return extra
+	}
+	return base + " " + extra
 }
 
 func formatBoundedList(items []string) string {

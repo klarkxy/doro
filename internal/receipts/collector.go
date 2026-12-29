@@ -258,7 +258,7 @@ func (h *Handle) MarkCompleted(diff *DiffStat, cmd *CommandMeta) {
 	if !h.ent.stored {
 		delete(c.droppedActive, h.ent)
 		c.droppedCompleted++
-		if (hasDiff || isFileMutationKind(h.ent.rec.Kind)) && h.ent.rec.Target != "" {
+		if h.ent.rec.Mutating && (hasDiff || h.ent.rec.Kind == KindSessionSave) && h.ent.rec.Target != "" {
 			c.recordDroppedMutatedPathLocked(h.ent.rec.Target)
 		}
 		h.ent.rec = Receipt{}
@@ -515,10 +515,7 @@ func (c *Collector) buildSummaryLocked() TurnSummary {
 }
 
 func isFileMutation(r Receipt) bool {
-	if r.Diff != nil {
-		return true
-	}
-	return isFileMutationKind(r.Kind)
+	return r.Mutating && (r.Diff != nil || r.Kind == KindSessionSave)
 }
 
 func isFileMutationKind(kind Kind) bool {
@@ -621,7 +618,7 @@ func sanitizeCommandMeta(in *CommandMeta, redactor *secrets.SecretScrubber) *Com
 	out := &CommandMeta{
 		Command:   sanitizeCommandName(in.Command, redactor),
 		ArgCount:  max(0, in.ArgCount),
-		ProcessID: sanitizeToken(in.ProcessID, 64),
+		ProcessID: sanitizeTokenWithRedactor(in.ProcessID, redactor, 64),
 		TimedOut:  in.TimedOut,
 		Truncated: in.Truncated,
 	}
@@ -653,9 +650,16 @@ func sanitizeCommandName(raw string, redactor *secrets.SecretScrubber) string {
 }
 
 func sanitizeToken(raw string, maxBytes int) string {
+	return sanitizeTokenWithRedactor(raw, nil, maxBytes)
+}
+
+func sanitizeTokenWithRedactor(raw string, redactor *secrets.SecretScrubber, maxBytes int) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
+	}
+	if redactor != nil {
+		s = redactor.RedactOverlapping(s)
 	}
 	var b strings.Builder
 	b.Grow(min(len(s), maxBytes))

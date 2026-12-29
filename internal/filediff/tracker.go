@@ -90,6 +90,17 @@ type TrackerOptions struct {
 	MaxDiffBytes          int
 }
 
+type pendingBaseline struct {
+	absPath          string
+	displayPath      string
+	preTaskGit       GitState
+	existed          bool
+	perm             fs.FileMode
+	raw              []byte
+	version          string
+	snapshotTooLarge bool
+}
+
 type trackedFile struct {
 	id                 string
 	absPath            string
@@ -101,6 +112,7 @@ type trackedFile struct {
 	baselineRaw        []byte
 	baselineVersion    string
 	snapshotTooLarge   bool
+	hadExternalDrift   bool
 	lastChangeType     string
 	lastWrittenHash    string
 	lastWrittenDeleted bool
@@ -123,6 +135,7 @@ type Tracker struct {
 	nextID         int
 	totalSnapBytes int
 	lastReadVer    map[string]string
+	pending        map[string]*pendingBaseline
 	files          map[string]*trackedFile
 	order          []string
 }
@@ -158,6 +171,7 @@ func NewTrackerWithOptions(guard *pathguard.PathGuard, scrubber *secrets.SecretS
 		maxDiffLines: maxLines,
 		maxDiffBytes: maxBytes,
 		lastReadVer:  make(map[string]string),
+		pending:      make(map[string]*pendingBaseline),
 		files:        make(map[string]*trackedFile),
 	}
 }
@@ -202,9 +216,11 @@ func (t *Tracker) CheckPrecondition(absPath, expectedVersion string, currentRaw 
 	return nil
 }
 
-// CaptureBaselineOnce captures the pre-task state of absPath the FIRST time
-// this task mutates it, keeping pre-existing user changes intact for diffing
-// and conflict-checked undo. Subsequent calls for the same path are no-ops.
+// CaptureBaselineOnce stages the pre-task state of absPath before a mutation
+// attempt. Staged baselines are promoted into committed tracking only when
+// RecordMutation succeeds; if a first write fails, no tracked record is
+// published and a later attempt refreshes the staged baseline from live disk.
+// Once a file has a committed baseline, subsequent calls are no-ops.
 func (t *Tracker) CaptureBaselineOnce(absPath, displayPath string, raw []byte, perm fs.FileMode, existed bool, gitState GitState) {
 	if t == nil || absPath == "" {
 		return
@@ -214,28 +230,46 @@ func (t *Tracker) CaptureBaselineOnce(absPath, displayPath string, raw []byte, p
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	tf := t.ensureTrackedLocked(key, absPath, displayPath)
-	if tf.baselineCaptured {
+	if existing, committed := t.files[key]; committed && existing.baselineCaptured {
 		return
 	}
-	tf.baselineCaptured = true
-	tf.baselineExisted = existed
-	tf.baselinePerm = perm.Perm()
-	if tf.baselinePerm == 0 {
-		tf.baselinePerm = 0o644
+	mode := perm.Perm()
+	if mode == 0 {
+		mode = 0o644
 	}
-	tf.preTaskGit = gitState
+	pb := &pendingBaseline{
+		absPath:     absPath,
+		displayPath: displayPath,
+		preTaskGit:  gitState,
+		existed:     existed,
+		perm:        mode,
+	}
 	if existed {
-		tf.baselineVersion = VersionOf(raw)
+		pb.version = VersionOf(raw)
 		if len(raw) <= t.maxSnapBytes && t.totalSnapBytes+len(raw) <= t.maxTotalSnap {
-			tf.baselineRaw = bytes.Clone(raw)
-			t.totalSnapBytes += len(raw)
+			pb.raw = bytes.Clone(raw)
 		} else {
-			tf.snapshotTooLarge = true
+			pb.snapshotTooLarge = true
 		}
 	} else {
-		tf.baselineVersion = "missing"
+		pb.version = "missing"
 	}
+	if t.pending == nil {
+		t.pending = make(map[string]*pendingBaseline)
+	}
+	t.pending[key] = pb
+}
+
+// DiscardPendingBaseline drops any uncommitted staged baseline for absPath
+// without affecting already-committed tracked records.
+func (t *Tracker) DiscardPendingBaseline(absPath string) {
+	if t == nil || absPath == "" {
+		return
+	}
+	key := canonicalTrackKey(absPath)
+	t.mu.Lock()
+	delete(t.pending, key)
+	t.mu.Unlock()
 }
 
 // RecordMutation records an authorized write/edit/remove mutation, updates the
@@ -260,22 +294,71 @@ func (t *Tracker) RecordMutation(absPath, displayPath, changeType string, oldRaw
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	tf := t.ensureTrackedLocked(key, absPath, displayPath)
-	if !tf.baselineCaptured {
-		// Defensive fallback if caller skipped CaptureBaselineOnce.
+	tf, alreadyCommitted := t.files[key]
+	if !alreadyCommitted {
+		tf = t.ensureTrackedLocked(key, absPath, displayPath)
+		pb := t.pending[key]
+		delete(t.pending, key)
+
+		pbMatches := pb != nil
+		if pbMatches {
+			if !pb.existed && (len(oldRaw) > 0 || changeType != "created") {
+				pbMatches = false
+			} else if pb.existed && !pb.snapshotTooLarge && !bytes.Equal(pb.raw, oldRaw) {
+				pbMatches = false
+			}
+		}
+
 		tf.baselineCaptured = true
-		tf.baselineExisted = len(oldRaw) > 0 || changeType != "created"
-		tf.baselinePerm = 0o644
-		if tf.baselineExisted {
-			tf.baselineVersion = VersionOf(oldRaw)
-			if len(oldRaw) <= t.maxSnapBytes && t.totalSnapBytes+len(oldRaw) <= t.maxTotalSnap {
-				tf.baselineRaw = bytes.Clone(oldRaw)
-				t.totalSnapBytes += len(oldRaw)
-			} else {
-				tf.snapshotTooLarge = true
+		if pbMatches {
+			if displayPath == "" && pb.displayPath != "" {
+				tf.displayPath = pb.displayPath
+			}
+			tf.baselineExisted = pb.existed
+			tf.baselinePerm = pb.perm
+			tf.preTaskGit = pb.preTaskGit
+			tf.baselineVersion = pb.version
+			if pb.existed {
+				if !pb.snapshotTooLarge && len(pb.raw) <= t.maxSnapBytes && t.totalSnapBytes+len(pb.raw) <= t.maxTotalSnap {
+					tf.baselineRaw = pb.raw
+					t.totalSnapBytes += len(pb.raw)
+				} else {
+					tf.snapshotTooLarge = true
+				}
 			}
 		} else {
-			tf.baselineVersion = "missing"
+			tf.baselineExisted = len(oldRaw) > 0 || changeType != "created"
+			tf.baselinePerm = 0o644
+			if pb != nil && pb.preTaskGit != "" {
+				tf.preTaskGit = pb.preTaskGit
+			}
+			if tf.baselineExisted {
+				tf.baselineVersion = VersionOf(oldRaw)
+				if len(oldRaw) <= t.maxSnapBytes && t.totalSnapBytes+len(oldRaw) <= t.maxTotalSnap {
+					tf.baselineRaw = bytes.Clone(oldRaw)
+					t.totalSnapBytes += len(oldRaw)
+				} else {
+					tf.snapshotTooLarge = true
+				}
+			} else {
+				tf.baselineVersion = "missing"
+			}
+		}
+	} else {
+		if displayPath != "" {
+			tf.displayPath = displayPath
+		}
+		// Detect external edits between our previous write and this mutation so
+		// re-reading external drift and editing again never clears ExternalDrift
+		// or allows Undo to wipe out the user's mid-task changes.
+		if tf.lastWrittenDeleted {
+			if changeType != "created" || len(oldRaw) > 0 {
+				tf.hadExternalDrift = true
+			}
+		} else if tf.lastWrittenHash != "" {
+			if changeType == "created" || HashOf(oldRaw) != tf.lastWrittenHash {
+				tf.hadExternalDrift = true
+			}
 		}
 	}
 
@@ -321,10 +404,12 @@ func (t *Tracker) RecordMutation(absPath, displayPath, changeType string, oldRaw
 		safePath = t.scrubber.RedactOverlapping(safePath)
 	}
 
-	canUndo := !tf.snapshotTooLarge
+	canUndo := !tf.snapshotTooLarge && !tf.hadExternalDrift
 	blockedWhy := ""
 	if tf.snapshotTooLarge {
 		blockedWhy = "pre-edit snapshot exceeded size cap"
+	} else if tf.hadExternalDrift {
+		blockedWhy = "file modified externally between edits; manual revert required to preserve user changes"
 	}
 
 	tf.diff = FileDiff{
@@ -341,6 +426,7 @@ func (t *Tracker) RecordMutation(absPath, displayPath, changeType string, oldRaw
 		NewVersion:     tf.lastVersion,
 		CanUndo:        canUndo,
 		UndoBlockedWhy: blockedWhy,
+		ExternalDrift:  tf.hadExternalDrift,
 	}
 	return tf.diff
 }
@@ -385,6 +471,107 @@ func (t *Tracker) GetDiff(absPath string) (FileDiff, bool) {
 	return t.applyLiveDrift(&cp), true
 }
 
+// AbsPathByID returns the canonical absolute path for a tracked diff ID.
+func (t *Tracker) AbsPathByID(id string) (string, bool) {
+	if t == nil || id == "" {
+		return "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, tf := range t.files {
+		if tf.id == id {
+			return tf.absPath, true
+		}
+	}
+	return "", false
+}
+
+// LastWrittenHashByID returns the last written content hash and deletion flag
+// for a tracked diff ID without re-reading disk.
+func (t *Tracker) LastWrittenHashByID(id string) (hash string, deleted bool, ok bool) {
+	if t == nil || id == "" {
+		return "", false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, tf := range t.files {
+		if tf.id == id {
+			return tf.lastWrittenHash, tf.lastWrittenDeleted, true
+		}
+	}
+	return "", false, false
+}
+
+// RedactedTextsByID returns bounded, secret-redacted pre-task and current-disk
+// full file texts (preserving trailing newlines) for a tracked diff ID.
+// Returns complete=false when the diff is missing, binary, exceeded snapshot or
+// maxBytes limits, or has experienced external drift.
+func (t *Tracker) RedactedTextsByID(id string, maxBytes int) (oldText, newText string, complete bool) {
+	if t == nil || id == "" {
+		return "", "", false
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDiffBytes
+	}
+
+	t.mu.Lock()
+	var tf *trackedFile
+	for _, cand := range t.files {
+		if cand.id == id {
+			cp := *cand
+			if cand.baselineRaw != nil {
+				cp.baselineRaw = bytes.Clone(cand.baselineRaw)
+			}
+			tf = &cp
+			break
+		}
+	}
+	scrubber := t.scrubber
+	t.mu.Unlock()
+
+	if tf == nil || tf.snapshotTooLarge || tf.hadExternalDrift || tf.diff.Binary {
+		return "", "", false
+	}
+
+	var oldRaw []byte
+	if tf.baselineExisted {
+		oldRaw = tf.baselineRaw
+	}
+
+	var newRaw []byte
+	if !tf.lastWrittenDeleted {
+		lfi, err := os.Lstat(tf.absPath)
+		if err != nil || !lfi.Mode().IsRegular() {
+			return "", "", false
+		}
+		diskRaw, err := os.ReadFile(tf.absPath)
+		if err != nil || HashOf(diskRaw) != tf.lastWrittenHash {
+			return "", "", false
+		}
+		newRaw = diskRaw
+	} else if _, err := os.Lstat(tf.absPath); !errors.Is(err, os.ErrNotExist) {
+		return "", "", false
+	}
+
+	if IsBinary(oldRaw) || IsBinary(newRaw) {
+		return "", "", false
+	}
+	if len(oldRaw) > maxBytes || len(newRaw) > maxBytes {
+		return "", "", false
+	}
+
+	oldStr := string(oldRaw)
+	newStr := string(newRaw)
+	if scrubber != nil {
+		oldStr = scrubber.RedactOverlapping(scrubber.RedactLinesPreservingNewlines(oldStr))
+		newStr = scrubber.RedactOverlapping(scrubber.RedactLinesPreservingNewlines(newStr))
+	}
+	if len(oldStr) > maxBytes || len(newStr) > maxBytes {
+		return "", "", false
+	}
+	return oldStr, newStr, true
+}
+
 // Undo reverts a single file verifiably modified during the current task.
 // Before modifying disk, Undo re-validates the live path with os.Lstat and
 // PathGuard (refusing swapped symlinks/junctions or out-of-bounds targets) and
@@ -425,8 +612,9 @@ func (t *Tracker) Undo(ctx context.Context, absPath string) (UndoResult, error) 
 		return UndoResult{}, err
 	}
 
-	// Verify disk state matches our last written state before touching anything.
-	if hasExternalDrift(tf) {
+	// Verify disk state matches our last written state and no mid-task external
+	// edits occurred between earlier mutations before touching anything.
+	if tf.hadExternalDrift || hasExternalDrift(tf) {
 		return UndoResult{}, fmt.Errorf("%w: %s", ErrUndoConflict, tf.displayPath)
 	}
 
@@ -467,6 +655,7 @@ func (t *Tracker) Clear() {
 	}
 	t.mu.Lock()
 	clear(t.lastReadVer)
+	clear(t.pending)
 	clear(t.files)
 	t.order = nil
 	t.totalSnapBytes = 0
@@ -516,6 +705,12 @@ func (t *Tracker) applyLiveDrift(tf *trackedFile) FileDiff {
 		d.ExternalDrift = true
 		d.CanUndo = false
 		d.UndoBlockedWhy = "undo blocked by path guard or symlink check"
+		return d
+	}
+	if tf.hadExternalDrift {
+		d.ExternalDrift = true
+		d.CanUndo = false
+		d.UndoBlockedWhy = "file modified externally between edits; manual revert required to preserve user changes"
 		return d
 	}
 	if hasExternalDrift(tf) {
@@ -586,10 +781,23 @@ func DetectGitState(ctx context.Context, absPath string) GitState {
 	return DetectGitStateWithGuard(ctx, absPath, nil)
 }
 
+// DetectGitState performs a bounded, strictly read-only Git status check for
+// absPath using the tracker's PathGuard and secret scrubber.
+func (t *Tracker) DetectGitState(ctx context.Context, absPath string) GitState {
+	if t == nil {
+		return DetectGitStateWithGuard(ctx, absPath, nil)
+	}
+	return detectGitStateWithEnv(ctx, absPath, t.guard, gitSafeEnv(os.Environ(), t.scrubber, nil))
+}
+
 // DetectGitStateWithGuard performs a bounded, strictly read-only Git status
 // check for absPath while respecting confined PathGuard workspace boundaries
 // so parent Git repos outside the workspace are never inspected.
 func DetectGitStateWithGuard(ctx context.Context, absPath string, guard *pathguard.PathGuard) GitState {
+	return detectGitStateWithEnv(ctx, absPath, guard, gitSafeEnv(os.Environ(), nil, nil))
+}
+
+func detectGitStateWithEnv(ctx context.Context, absPath string, guard *pathguard.PathGuard, env []string) GitState {
 	repoRoot := findGitRoot(absPath, guard)
 	if repoRoot == "" {
 		return GitStateNonGit
@@ -606,12 +814,66 @@ func DetectGitStateWithGuard(ctx context.Context, absPath string, guard *pathgua
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, "git", "-C", repoRoot, "status", "--porcelain=v1", "-z", "--", filepath.ToSlash(rel))
-	cmd.Env = append(os.Environ(), "GIT_LITERAL_PATHSPECS=1", "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return GitStateUnknown
 	}
 	return parsePorcelainGitState(out)
+}
+
+var gitAllowedEnvKeys = map[string]struct{}{
+	"PATH":                             {},
+	"SYSTEMROOT":                       {},
+	"WINDIR":                           {},
+	"COMSPEC":                          {},
+	"PATHEXT":                          {},
+	"TEMP":                             {},
+	"TMP":                              {},
+	"TMPDIR":                           {},
+	"HOME":                             {},
+	"USERPROFILE":                      {},
+	"HOMEDRIVE":                        {},
+	"HOMEPATH":                         {},
+	"APPDATA":                          {},
+	"LOCALAPPDATA":                     {},
+	"XDG_CONFIG_HOME":                  {},
+	"USER":                             {},
+	"USERNAME":                         {},
+	"LOGNAME":                          {},
+	"LANG":                             {},
+	"LC_ALL":                           {},
+	"LC_CTYPE":                         {},
+	"TZ":                               {},
+	"GIT_CONFIG_GLOBAL":                {},
+	"GIT_CONFIG_NOSYSTEM":              {},
+	"GIT_CONFIG_SYSTEM":                {},
+	"GIT_DIR":                          {},
+	"GIT_WORK_TREE":                    {},
+	"GIT_INDEX_FILE":                   {},
+	"GIT_OBJECT_DIRECTORY":             {},
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": {},
+	"GIT_CEILING_DIRECTORIES":          {},
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM":  {},
+}
+
+// gitSafeEnv constructs a minimal, allowlisted environment for read-only git
+// baseline detection, stripping all model provider API keys, developer secrets,
+// and custom --secret-env variables before spawning git.
+func gitSafeEnv(base []string, scrubber *secrets.SecretScrubber, extraSecretNames []string) []string {
+	cleaned := secrets.CleanSubprocessEnv(base, scrubber, extraSecretNames)
+	out := make([]string, 0, len(cleaned)+2)
+	for _, entry := range cleaned {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(k))
+		if _, allowed := gitAllowedEnvKeys[upper]; allowed {
+			out = append(out, entry)
+		}
+	}
+	return append(out, "GIT_LITERAL_PATHSPECS=1", "GIT_TERMINAL_PROMPT=0")
 }
 
 func parsePorcelainGitState(out []byte) GitState {

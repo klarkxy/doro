@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"sync"
@@ -151,6 +152,31 @@ func (s *SecretScrubber) Merge(other *SecretScrubber) *SecretScrubber {
 	return out
 }
 
+// CopyFrom copies all registered secret values from src into s without
+// mutating src. Safe to call when either s or src is nil or identical.
+func (s *SecretScrubber) CopyFrom(src *SecretScrubber) {
+	if s == nil || src == nil || s == src {
+		return
+	}
+	src.mu.RLock()
+	vals := slices.Clone(src.sorted)
+	src.mu.RUnlock()
+	if len(vals) == 0 {
+		return
+	}
+	s.mu.Lock()
+	changed := false
+	for _, v := range vals {
+		if s.addValueLocked(v) {
+			changed = true
+		}
+	}
+	if changed {
+		s.rebuildSortedLocked()
+	}
+	s.mu.Unlock()
+}
+
 // AddValue registers a literal secret value for redaction and value-based env
 // stripping when its trimmed length is at least MinRedactSecretLen bytes.
 func (s *SecretScrubber) AddValue(val string) {
@@ -186,6 +212,95 @@ func (s *SecretScrubber) AddFromEnv(environ []string) {
 		s.rebuildSortedLocked()
 	}
 	s.mu.Unlock()
+}
+
+// SafeStreamCommitLen returns the longest UTF-8-safe prefix length of raw
+// that is guaranteed not to be modified by future bytes appended to raw under
+// s's registered secrets (including exact partial tail matches 1..len(v)-1 and
+// cascading '*' mask pullbacks when any registered secret contains '*').
+func (s *SecretScrubber) SafeStreamCommitLen(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	commit := utf8SafeCommitPrefix(raw, len(raw))
+	if s == nil {
+		return commit
+	}
+	_, valsBytes := s.snapshot()
+	if len(valsBytes) == 0 {
+		return commit
+	}
+	hasStar := false
+	for _, sec := range valsBytes {
+		if bytes.IndexByte(sec, '*') >= 0 {
+			hasStar = true
+			break
+		}
+	}
+	// Check exact partial secret prefixes at the tail of raw, iterating left
+	// if cascading '*' secrets could combine with an adjacent secret/mask.
+	for commit > 0 {
+		prefix := raw[:commit]
+		hold := 0
+		for _, sec := range valsBytes {
+			maxK := min(len(sec)-1, len(prefix))
+			for k := maxK; k >= 1; k-- {
+				if bytes.HasSuffix(prefix, sec[:k]) {
+					if k > hold {
+						hold = k
+					}
+					break
+				}
+			}
+			// If any secret contains '*', a complete secret ending right at commit
+			// will redact to "***" which could prefix a cascading secret starting
+			// with '*' once subsequent bytes arrive.
+			if hasStar && len(sec) <= len(prefix) && bytes.HasSuffix(prefix, sec) {
+				if len(sec) > hold {
+					hold = len(sec)
+				}
+			}
+		}
+		if hold == 0 {
+			break
+		}
+		nextCommit := utf8SafeCommitPrefix(raw, commit-hold)
+		if nextCommit >= commit {
+			commit = 0
+			break
+		}
+		commit = nextCommit
+		if !hasStar {
+			break
+		}
+	}
+	return commit
+}
+
+func utf8SafeCommitPrefix(raw []byte, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	if limit > len(raw) {
+		limit = len(raw)
+	}
+	// If limit splits raw in the middle of a multi-byte rune, back up to rune start.
+	if limit < len(raw) {
+		for limit > 0 && !utf8.RuneStart(raw[limit]) {
+			limit--
+		}
+		return limit
+	}
+	// If raw ends with an incomplete trailing UTF-8 sequence, hold those 1..3 bytes.
+	for back := 1; back <= 3 && back <= limit; back++ {
+		if utf8.RuneStart(raw[limit-back]) {
+			if !utf8.FullRune(raw[limit-back : limit]) {
+				return limit - back
+			}
+			break
+		}
+	}
+	return limit
 }
 
 // MaxSecretLen returns the byte length of the longest registered secret value
@@ -240,14 +355,26 @@ func (s *SecretScrubber) addValueLocked(raw string) bool {
 	if s.values == nil {
 		s.values = make(map[string]struct{})
 	}
-	if _, exists := s.values[v]; exists {
-		return false
+	added := false
+	addOne := func(item string) {
+		if len(item) < MinRedactSecretLen {
+			return
+		}
+		if _, exists := s.values[item]; exists {
+			return
+		}
+		s.values[item] = struct{}{}
+		if strings.ContainsAny(item, "\r\n") {
+			s.hasMultiline = true
+		}
+		added = true
 	}
-	s.values[v] = struct{}{}
-	if strings.ContainsAny(v, "\r\n") {
-		s.hasMultiline = true
+	addOne(v)
+	if strings.ContainsRune(v, '\r') {
+		lf := strings.ReplaceAll(strings.ReplaceAll(v, "\r\n", "\n"), "\r", "\n")
+		addOne(lf)
 	}
-	return true
+	return added
 }
 
 func (s *SecretScrubber) rebuildSortedLocked() {
@@ -310,6 +437,196 @@ func (s *SecretScrubber) ScrubEnv(base []string) []string {
 		out = append(out, entry)
 	}
 	return out
+}
+
+// CleanSubprocessEnv returns a new environment slice derived from environ with
+// all ClassModelKey variables (plus any alias carrying a model key value), all
+// ClassDevSecret variables (matching DetectSecretEnvName, DetectSecretValue, or
+// extraSecretNames), and any non-internal entry matching scrubber removed.
+// Protected recursion-guard env vars (DORO_NESTED, DORO_NESTING_DEPTH) and
+// unrelated ordinary variables are preserved verbatim. It never mutates environ.
+func CleanSubprocessEnv(environ []string, scrubber *SecretScrubber, extraSecretNames []string) []string {
+	if len(environ) == 0 {
+		return nil
+	}
+	modelKeyVals := make(map[string]struct{})
+	for _, entry := range environ {
+		k, val, ok := strings.Cut(entry, "=")
+		if !ok || !IsSecretEnvVar(k) {
+			continue
+		}
+		for _, variant := range escapedVariants(val) {
+			modelKeyVals[variant] = struct{}{}
+		}
+	}
+
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		k, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		if IsProtectedInternalEnvVar(k) {
+			out = append(out, entry)
+			continue
+		}
+		if ClassifyEnvVar(k, val, extraSecretNames) != ClassNone {
+			continue
+		}
+		if len(modelKeyVals) > 0 {
+			trimmed := strings.TrimSpace(val)
+			if len(trimmed) >= MinRedactSecretLen {
+				if _, exact := modelKeyVals[trimmed]; exact {
+					continue
+				}
+				matchedModel := false
+				for mk := range modelKeyVals {
+					if strings.Contains(val, mk) {
+						matchedModel = true
+						break
+					}
+				}
+				if matchedModel {
+					continue
+				}
+			}
+		}
+		if scrubber != nil && scrubber.MatchesValue(val) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// RedactLinesPreservingNewlines redacts all registered secrets (including
+// multiline secrets spanning one or more '\n' line breaks) while preserving
+// every '\n' byte in text so line-indexed consumers such as unified diffs keep
+// exact 1-to-1 line correspondence without leaking partial lines of a secret.
+func (s *SecretScrubber) RedactLinesPreservingNewlines(text string) string {
+	if s == nil || text == "" {
+		return text
+	}
+	vals, _ := s.snapshot()
+	if len(vals) == 0 {
+		return text
+	}
+	out, changed := maskPreservingNewlines(text, vals)
+	if !changed {
+		return out
+	}
+	for _, key := range vals {
+		if strings.Contains(key, "*") {
+			for pass := 0; changed; pass++ {
+				if pass == 32 {
+					return maskAllNonNewlines(out)
+				}
+				out, changed = maskPreservingNewlines(out, vals)
+			}
+			break
+		}
+	}
+	return out
+}
+
+func maskPreservingNewlines(text string, vals []string) (string, bool) {
+	var small [8]int
+	next := small[:]
+	if len(vals) > len(small) {
+		next = make([]int, len(vals))
+	}
+	next = next[:len(vals)]
+	find := func(i, off int) {
+		at := strings.Index(text[off:], vals[i])
+		if at < 0 {
+			next[i] = len(text)
+		} else {
+			next[i] = off + at
+		}
+	}
+	for i := range vals {
+		find(i, 0)
+	}
+
+	var out strings.Builder
+	pos := 0
+	matched := false
+	for pos < len(text) {
+		start, index := len(text), -1
+		for i, at := range next {
+			if at < start {
+				start, index = at, i
+			}
+		}
+		if index < 0 {
+			break
+		}
+		end := start + len(vals[index])
+		// Merge overlapping matches in original coordinates.
+		for {
+			extended := false
+			for i := range vals {
+				for next[i] < end {
+					if next[i]+len(vals[i]) > end {
+						end = next[i] + len(vals[i])
+						extended = true
+					}
+					find(i, next[i]+1)
+				}
+			}
+			if !extended {
+				break
+			}
+		}
+		if !matched {
+			out.Grow(len(text))
+			matched = true
+		}
+		if start > pos {
+			out.WriteString(text[pos:start])
+		}
+		writeMaskedSpanPreservingNewlines(&out, text[start:end])
+		pos = end
+		for i := range vals {
+			if next[i] < pos {
+				find(i, pos)
+			}
+		}
+	}
+	if !matched {
+		return text, false
+	}
+	if pos < len(text) {
+		out.WriteString(text[pos:])
+	}
+	return out.String(), true
+}
+
+func writeMaskedSpanPreservingNewlines(out *strings.Builder, span string) {
+	if !strings.ContainsRune(span, '\n') {
+		out.WriteString(SecretMask)
+		return
+	}
+	parts := strings.Split(span, "\n")
+	for i, part := range parts {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		if part != "" || (i > 0 && i < len(parts)-1) {
+			out.WriteString(SecretMask)
+		}
+	}
+}
+
+func maskAllNonNewlines(text string) string {
+	parts := strings.Split(text, "\n")
+	for i, part := range parts {
+		if part != "" {
+			parts[i] = SecretMask
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 // Redact replaces every occurrence of any registered secret value in text with "***".

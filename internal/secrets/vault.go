@@ -1,6 +1,8 @@
 package secrets
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -20,7 +23,15 @@ var (
 	// user.ask({secret:true})) is requested on a non-interactive surface (ACP,
 	// -p, run, or non-TTY) rather than falling back to echoed plaintext.
 	ErrSecretInputUnavailable = errors.New("secrets: protected secret input is unavailable in this environment")
+
+	// ErrSecretTooShort is returned when a caller attempts to inject a secret
+	// shorter than MinRedactSecretLen into a subprocess via secretEnv, because
+	// values below the redaction length floor cannot be safely scrubbed from
+	// subprocess outputs without corrupting ordinary text.
+	ErrSecretTooShort = errors.New("secrets: secret value is shorter than minimum redaction length and cannot be safely injected into subprocesses")
 )
+
+var vaultFallbackCounter atomic.Uint64
 
 const redactedHandleString = "[REDACTED_SECRET]"
 
@@ -103,6 +114,7 @@ type vaultEntry struct {
 type Vault struct {
 	mu            sync.RWMutex
 	scrubber      *SecretScrubber
+	instanceID    string
 	nextID        uint64
 	entries       map[string]*vaultEntry
 	byEnvName     map[string]string   // exact env var name -> handle ID
@@ -113,6 +125,14 @@ type Vault struct {
 	closed        bool
 }
 
+func newVaultInstanceID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("v%d", vaultFallbackCounter.Add(1))
+}
+
 // NewVault constructs an empty per-window Vault linked to scrubber.
 // If scrubber is nil, a fresh SecretScrubber is allocated.
 func NewVault(scrubber *SecretScrubber) *Vault {
@@ -121,6 +141,7 @@ func NewVault(scrubber *SecretScrubber) *Vault {
 	}
 	return &Vault{
 		scrubber:      scrubber,
+		instanceID:    newVaultInstanceID(),
 		entries:       make(map[string]*vaultEntry),
 		byEnvName:     make(map[string]string),
 		byEnvNameFold: make(map[string]string),
@@ -383,12 +404,15 @@ func (v *Vault) ResolveForSubprocess(ref string) (value string, ok bool, err err
 	if IsSecretEnvVar(ent.label) || v.isModelKeyValueLocked(val) {
 		return "", false, ErrModelKeyForbidden
 	}
+	if len(strings.TrimSpace(val)) < MinRedactSecretLen {
+		return "", false, fmt.Errorf("%w (%d bytes minimum)", ErrSecretTooShort, MinRedactSecretLen)
+	}
 	return val, true, nil
 }
 
 // HasHandle reports whether id corresponds to an active, resolvable secret
-// stored in v. Returns false for closed vaults, unknown IDs, or handles
-// blocked due to model-key matching.
+// stored in v. Returns false for closed vaults, unknown IDs, values too short
+// to be safely redacted, or handles blocked due to model-key matching.
 func (v *Vault) HasHandle(id string) bool {
 	if v == nil || id == "" {
 		return false
@@ -402,7 +426,11 @@ func (v *Vault) HasHandle(id string) bool {
 	if !ok || ent == nil {
 		return false
 	}
-	if IsSecretEnvVar(ent.label) || v.isModelKeyNameLocked(ent.label) || v.isModelKeyValueLocked(string(ent.value)) {
+	val := string(ent.value)
+	if IsSecretEnvVar(ent.label) || v.isModelKeyNameLocked(ent.label) || v.isModelKeyValueLocked(val) {
+		return false
+	}
+	if len(strings.TrimSpace(val)) < MinRedactSecretLen {
 		return false
 	}
 	return true
@@ -450,7 +478,10 @@ func (v *Vault) Close() {
 
 func (v *Vault) allocIDLocked() string {
 	v.nextID++
-	return fmt.Sprintf("sec_%d", v.nextID)
+	if v.instanceID == "" {
+		v.instanceID = newVaultInstanceID()
+	}
+	return fmt.Sprintf("sec_%s_%d", v.instanceID, v.nextID)
 }
 
 func (v *Vault) recordModelKeyLocked(raw string) {

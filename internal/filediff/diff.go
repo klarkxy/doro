@@ -109,6 +109,22 @@ func ComputeUnifiedDiff(displayPath string, oldRaw, newRaw []byte, opts DiffOpti
 		return UnifiedDiffResult{Additions: adds, Deletions: dels}
 	}
 
+	// Redact full normalized documents BEFORE splitting into hunk lines so
+	// multiline secrets (spanning \n or \r\n) are masked across every affected
+	// line while keeping real addition/deletion statistics intact.
+	displayOldLines := oldLines
+	displayNewLines := newLines
+	if opts.Redactor != nil {
+		redactedOld := splitDiffLines(opts.Redactor.RedactLinesPreservingNewlines(oldNorm))
+		if len(redactedOld) == len(oldLines) {
+			displayOldLines = redactedOld
+		}
+		redactedNew := splitDiffLines(opts.Redactor.RedactLinesPreservingNewlines(newNorm))
+		if len(redactedNew) == len(newLines) {
+			displayNewLines = redactedNew
+		}
+	}
+
 	var rendered []string
 	oldHeader := "a/" + safePath
 	newHeader := "b/" + safePath
@@ -124,6 +140,16 @@ func ComputeUnifiedDiff(displayPath string, oldRaw, newRaw []byte, opts DiffOpti
 		rendered = append(rendered, fmt.Sprintf("@@ -%d,%d +%d,%d @@", h.oldStart, h.oldCount, h.newStart, h.newCount))
 		for _, op := range h.ops {
 			line := op.text
+			switch op.kind {
+			case opEqual, opDelete:
+				if op.oldLine >= 1 && op.oldLine <= len(displayOldLines) {
+					line = displayOldLines[op.oldLine-1]
+				}
+			case opInsert:
+				if op.newLine >= 1 && op.newLine <= len(displayNewLines) {
+					line = displayNewLines[op.newLine-1]
+				}
+			}
 			if opts.Redactor != nil {
 				line = opts.Redactor.RedactOverlapping(line)
 			}

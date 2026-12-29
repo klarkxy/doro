@@ -377,6 +377,19 @@ func escapedVariants(raw string) []string {
 	}
 
 	addWithEscapes(v)
+	// For multiline secrets, register both LF-normalized and CRLF-normalized
+	// forms so CRLF<->LF normalization (e.g. unified diffs, Windows pipes)
+	// never breaks literal matching.
+	if strings.ContainsAny(v, "\r\n") {
+		lf := strings.ReplaceAll(strings.ReplaceAll(v, "\r\n", "\n"), "\r", "\n")
+		if lf != v {
+			addWithEscapes(lf)
+		}
+		crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+		if crlf != v && crlf != lf {
+			addWithEscapes(crlf)
+		}
+	}
 
 	// If v is a credential-bearing URL (e.g. DATABASE_URL) or a MySQL/libpq DSN,
 	// also register its embedded password (both raw and URL-decoded) when

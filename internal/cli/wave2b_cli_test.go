@@ -13,6 +13,8 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/mode"
 )
 
 func TestWave2B_ApprovalFlagAndSecretEnvConfig(t *testing.T) {
@@ -297,5 +299,130 @@ func TestModelConfig_UTF8BOMToleranceAndWorkspaceEnforcement(t *testing.T) {
 				t.Fatalf("BOM workspace .doro.json (%s) err=%v, want %v", tc.name, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestCLI_SecretEnvRedactsConsoleAndJSOutputAndMCPBridgeEnv(t *testing.T) {
+	wsDir := t.TempDir()
+	const customCred = "synthetic-custom-cred-987654"
+	const deployCred = "synthetic-deploy-cred-456789"
+	t.Setenv("CUSTOM_CRED", customCred)
+	t.Setenv("DEPLOY_CRED", deployCred)
+
+	homeDir := t.TempDir()
+	env := mapEnv(map[string]string{
+		"HOME":            homeDir,
+		"USERPROFILE":     homeDir,
+		"XDG_CONFIG_HOME": homeDir,
+	})
+
+	script := `console.log("log:" + "` + customCred + `"); "val:" + "` + customCred + `"`
+
+	// 1. Live streaming mode (`doro run --secret-env CUSTOM_CRED -`): console.log must be redacted.
+	appLive, outLive, errLive := newTestApp(script, env)
+	appLive.WorkDir = wsDir
+	if code := appLive.Run([]string{"run", "--trust-mode=false", "--secret-env", "CUSTOM_CRED", "-"}); code != ExitOK {
+		t.Fatalf("run live exit=%d out=%q err=%q", code, outLive.String(), errLive.String())
+	}
+	if strings.Contains(outLive.String(), customCred) {
+		t.Fatalf("run live stdout leaked --secret-env CUSTOM_CRED: %q", outLive.String())
+	}
+	if !strings.Contains(outLive.String(), "***") {
+		t.Fatalf("run live stdout missing redaction mask: %q", outLive.String())
+	}
+
+	// 2. JSON mode (`doro run --json --secret-env CUSTOM_CRED -`): both Result.Logs and Result.Value redacted.
+	appJSON, outJSON, errJSON := newTestApp(script, env)
+	appJSON.WorkDir = wsDir
+	if code := appJSON.Run([]string{"run", "--trust-mode=false", "--json", "--secret-env", "CUSTOM_CRED", "-"}); code != ExitOK {
+		t.Fatalf("run json exit=%d out=%q err=%q", code, outJSON.String(), errJSON.String())
+	}
+	if strings.Contains(outJSON.String(), customCred) {
+		t.Fatalf("run json leaked --secret-env CUSTOM_CRED: %q", outJSON.String())
+	}
+	var receipt mode.Result
+	if err := json.Unmarshal(outJSON.Bytes(), &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	if len(receipt.Logs) != 1 || receipt.Logs[0].Message != "log:***" || receipt.Value != "val:***" {
+		t.Fatalf("unexpected redacted receipt: logs=%+v value=%#v", receipt.Logs, receipt.Value)
+	}
+
+	// 3. Dynamic Vault.Put secrets registered on buildRes.WindowState must be visible to buildModeOptions.Redact.
+	common := DefaultCommonFlagsForMode(ModeRun)
+	common.TrustMode = true
+	common.HostCaps = common.finalizeHostCaps(ModeRun)
+	common.ExtraSecretEnvVars = []string{"CUSTOM_CRED", "DEPLOY_CRED"}
+	buildRes, err := appLive.buildModules(context.Background(), common)
+	if err != nil {
+		t.Fatalf("buildModules: %v", err)
+	}
+	defer buildRes.Close()
+	mOpts := appLive.buildModeOptions(common, buildRes)
+	const dynamicSec = "dynamic-vault-put-secret-5555"
+	buildRes.WindowState.Vault().Put("DYN_TOKEN", dynamicSec)
+	if got := mOpts.Redact("prefix " + dynamicSec + " " + customCred); strings.Contains(got, dynamicSec) || strings.Contains(got, customCred) {
+		t.Fatalf("buildModeOptions.Redact missed dynamic or --secret-env secret: %q", got)
+	}
+
+	// 4. 615cc131cc45: stdio MCP bridge scrubber & ChildEnv strip DEPLOY_CRED and redact its literal.
+	bridgeScrubber := appLive.buildSecretScrubberForFlags(common)
+	if !bridgeScrubber.MatchesValue(deployCred) {
+		t.Fatalf("buildSecretScrubberForFlags did not register --secret-env DEPLOY_CRED")
+	}
+	filteredMCP := ChildEnv(secrets.CleanSubprocessEnv(os.Environ(), bridgeScrubber, common.ExtraSecretEnvVars))
+	for _, entry := range filteredMCP {
+		if strings.HasPrefix(entry, "DEPLOY_CRED=") || strings.Contains(entry, deployCred) {
+			t.Fatalf("filtered MCP bridge env leaked DEPLOY_CRED: %q", entry)
+		}
+	}
+}
+
+func TestCLI_InteractiveActionDeciderPromptsAndFailsClosedNonInteractive(t *testing.T) {
+	const secVal = "approval-prompt-secret-12345"
+	sc := secrets.NewSecretScrubber(secVal)
+
+	// 1. Non-interactive (forcePrompt=false, pipe stdin) fails closed with ErrNoChannel.
+	var errOut bytes.Buffer
+	appNonInt := &App{
+		Stdin:  strings.NewReader("y\n"),
+		Stderr: &errOut,
+	}
+	decNonInt := appNonInt.interactiveActionDecider(false, sc)
+	if _, err := decNonInt.DecideAction(context.Background(), approval.Action{
+		Kind:   approval.ActionFSWrite,
+		Target: "notes.txt",
+	}); !errors.Is(err, approval.ErrNoChannel) {
+		t.Fatalf("non-interactive DecideAction err = %v, want ErrNoChannel", err)
+	}
+
+	// 2. Interactive (forcePrompt=true): "y\n" allows once, "n\n" denies once, and prompt redacts secrets.
+	var promptOut bytes.Buffer
+	appInt := &App{
+		Stdin:  strings.NewReader("y\nn\n"),
+		Stderr: &promptOut,
+	}
+	decInt := appInt.interactiveActionDecider(true, sc)
+	r1, err := decInt.DecideAction(context.Background(), approval.Action{
+		Kind:           approval.ActionExecRun,
+		Target:         "deploy " + secVal,
+		Detail:         "token=" + secVal,
+		SecretEnvNames: []string{"DEPLOY_KEY"},
+	})
+	if err != nil || r1.Decision != approval.AllowOnce {
+		t.Fatalf("first DecideAction = (%+v, %v), want AllowOnce", r1, err)
+	}
+	if strings.Contains(promptOut.String(), secVal) {
+		t.Fatalf("approval prompt leaked secret: %q", promptOut.String())
+	}
+	if !strings.Contains(promptOut.String(), "secretEnv: DEPLOY_KEY") {
+		t.Fatalf("approval prompt missing secretEnv names: %q", promptOut.String())
+	}
+	r2, err := decInt.DecideAction(context.Background(), approval.Action{
+		Kind:   approval.ActionFSWrite,
+		Target: "notes.txt",
+	})
+	if err != nil || r2.Decision != approval.DenyOnce {
+		t.Fatalf("second DecideAction = (%+v, %v), want DenyOnce", r2, err)
 	}
 }

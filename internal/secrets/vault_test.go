@@ -273,7 +273,17 @@ func TestVaultWindowIsolationAndConcurrency(t *testing.T) {
 	h1 := v1.Put("TOKEN", "window1-secret-aaaa1111")
 	h2 := v2.Put("TOKEN", "window2-secret-bbbb2222")
 
-	// Same ID sequence ("sec_1") in separate vaults must resolve to their own window's secret only.
+	// Separate vaults must allocate distinct high-entropy IDs and never resolve another window's handle (ceae71735a36).
+	if h1.ID == h2.ID {
+		t.Fatalf("separate vaults produced colliding handle ID: %q", h1.ID)
+	}
+	if val, ok, err := v2.ResolveForSubprocess(h1.ID); err != nil || ok || val != "" {
+		t.Fatalf("v2 resolved v1 handle %q: (%q, %v, %v), want empty/false/nil", h1.ID, val, ok, err)
+	}
+	if v2.HasHandle(h1.ID) {
+		t.Fatalf("v2.HasHandle(%q) = true, want false for foreign vault handle", h1.ID)
+	}
+
 	val1, ok1, err1 := v1.ResolveForSubprocess(h1.ID)
 	val2, ok2, err2 := v2.ResolveForSubprocess(h2.ID)
 	if err1 != nil || !ok1 || val1 != "window1-secret-aaaa1111" ||
@@ -334,5 +344,82 @@ func TestVaultSeedDuplicateEnvOverwritesAndZeroesPrevious(t *testing.T) {
 	// Both old and new values remain registered in scrubber for redaction.
 	if !scrubber.MatchesValue("ghp_oldtokenvalue12345") || !scrubber.MatchesValue("ghp_newtokenvalue67890") {
 		t.Fatalf("scrubber should retain both old and new secret values")
+	}
+}
+
+func TestVaultRefusesShortDevSecretInjection(t *testing.T) {
+	scrubber := NewSecretScrubber()
+	vault := NewVault(scrubber)
+	defer vault.Close()
+
+	clean, hidden := vault.SeedFromEnv([]string{
+		"TEST_PIN=123456",
+		"SAFE_VAR=hello",
+	}, []string{"TEST_PIN"})
+	if !slices.Equal(clean, []string{"SAFE_VAR=hello"}) {
+		t.Fatalf("clean env leaked short dev secret: %v", clean)
+	}
+	if !slices.Equal(hidden, []string{"TEST_PIN"}) {
+		t.Fatalf("hidden = %v, want [TEST_PIN]", hidden)
+	}
+	if val, ok, err := vault.ResolveForSubprocess("TEST_PIN"); !errors.Is(err, ErrSecretTooShort) || ok || val != "" {
+		t.Fatalf("ResolveForSubprocess(short seeded TEST_PIN) = (%q, %v, %v), want ErrSecretTooShort", val, ok, err)
+	}
+
+	hShort := vault.Put("PIN_HANDLE", "654321")
+	if vault.HasHandle(hShort.ID) {
+		t.Fatalf("HasHandle returned true for short unredactable secret")
+	}
+	if val, ok, err := vault.ResolveForSubprocess(hShort.ID); !errors.Is(err, ErrSecretTooShort) || ok || val != "" {
+		t.Fatalf("ResolveForSubprocess(short Put handle) = (%q, %v, %v), want ErrSecretTooShort", val, ok, err)
+	}
+}
+
+func TestCleanSubprocessEnvAndMultilineAndStreamCommit(t *testing.T) {
+	sc := NewSecretScrubber("config-model-secret-9999")
+	env := []string{
+		"PATH=/usr/bin",
+		"DORO_NESTED=1",
+		"OPENAI_API_KEY=sk-model-live-12345678",
+		"MODEL_ALIAS=sk-model-live-12345678",
+		"GITHUB_TOKEN=ghp_devsecret12345678",
+		"DEPLOY_CRED=custom-deploy-cred-1234",
+		"SHORT_CRED=123456",
+		"CONFIG_ALIAS=config-model-secret-9999",
+		"PLAIN_FLAG=enabled",
+	}
+	cleaned := CleanSubprocessEnv(env, sc, []string{"DEPLOY_CRED", "SHORT_CRED"})
+	want := []string{"PATH=/usr/bin", "DORO_NESTED=1", "PLAIN_FLAG=enabled"}
+	if !slices.Equal(cleaned, want) {
+		t.Fatalf("CleanSubprocessEnv = %v, want %v", cleaned, want)
+	}
+
+	// Multiline redaction preserving exact line count (LF and CRLF secrets).
+	msc := NewSecretScrubber()
+	msc.AddValue("BEGIN-SECRET-L1\r\nMIDDLE-SECRET-L2\r\nEND-SECRET-L3")
+	doc := "ok\npre BEGIN-SECRET-L1\nMIDDLE-SECRET-L2\nEND-SECRET-L3 post\ndone"
+	redacted := msc.RedactLinesPreservingNewlines(doc)
+	wantDoc := "ok\npre ***\n***\n*** post\ndone"
+	if redacted != wantDoc {
+		t.Fatalf("RedactLinesPreservingNewlines = %q, want %q", redacted, wantDoc)
+	}
+
+	// SafeStreamCommitLen: unrelated ready line commits immediately; partial secret & '*' cascade hold tail; UTF-8 safe.
+	ssc := NewSecretScrubber("my-secret-line1\nline2", "***aaaaa")
+	readyLine := []byte("READY on port 8080\n")
+	if n := ssc.SafeStreamCommitLen(readyLine); n != len(readyLine) {
+		t.Fatalf("SafeStreamCommitLen(readyLine) = %d, want %d", n, len(readyLine))
+	}
+	partial := []byte("log: my-secret")
+	if n := ssc.SafeStreamCommitLen(partial); n != len("log: ") {
+		t.Fatalf("SafeStreamCommitLen(partial) = %d, want %d", n, len("log: "))
+	}
+	cascadeTail := []byte("log: ***aaa")
+	if n := ssc.SafeStreamCommitLen(cascadeTail); n != len("log: ") {
+		t.Fatalf("SafeStreamCommitLen(cascadeTail) = %d, want %d", n, len("log: "))
+	}
+	incompleteUTF8 := []byte{'o', 'k', 0xe4, 0xb8} // incomplete 3-byte rune
+	if n := ssc.SafeStreamCommitLen(incompleteUTF8); n != 2 {
+		t.Fatalf("SafeStreamCommitLen(incompleteUTF8) = %d, want 2", n)
 	}
 }

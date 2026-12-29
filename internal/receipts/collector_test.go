@@ -296,3 +296,49 @@ func TestCollectorDroppedBurstBoundsMemoryAndPreservesCounts(t *testing.T) {
 		t.Fatalf("unexpected bounded slices: items=%d mutated=%d truncated=%v", len(final.Items), len(final.MutatedPaths), final.Truncated)
 	}
 }
+
+func TestCollectorRedactsCommandProcessIDAndFiltersNonMutatingPaths(t *testing.T) {
+	const secretID = "sample-secret-12345"
+	sc := secrets.NewSecretScrubber(secretID)
+	c := NewCollector(Options{MaxItems: 4, Redactor: sc})
+
+	// eb5c25c2d9c7: failed exec.stop/restart with arbitrary string containing a secret must scrub ProcessID.
+	hStop := c.Attempt(KindExecStop, true, secretID)
+	hStop.MarkStarted(&CommandMeta{Command: "exec.stop", ProcessID: secretID})
+	hStop.MarkFailed("not_found", "unknown process "+secretID, &CommandMeta{Command: "exec.stop", ProcessID: secretID})
+
+	// Dry-run write (Mutating=false, Diff=nil) and non-existent remove (Mutating=true, Diff=nil)
+	// must NOT pollute MutatedPaths.
+	hDry := c.Attempt(KindFSWrite, false, "dry-run.txt")
+	hDry.MarkStarted(nil)
+	hDry.MarkCompleted(nil, nil)
+
+	hMissingRm := c.Attempt(KindFSRemove, true, "does-not-exist.txt")
+	hMissingRm.MarkStarted(nil)
+	hMissingRm.MarkCompleted(nil, nil)
+
+	// Session save with Mutating=true DOES count as mutated path.
+	hSave := c.Attempt(KindSessionSave, true, "saved.json")
+	hSave.MarkStarted(nil)
+	hSave.MarkCompleted(nil, nil)
+
+	// Overflow non-existent remove must also NOT pollute droppedMutatedPaths.
+	hOverflowMissing := c.Attempt(KindFSRemove, true, "overflow-missing.txt")
+	hOverflowMissing.MarkStarted(nil)
+	hOverflowMissing.MarkCompleted(nil, nil)
+
+	final := c.Finalize(false)
+	rawJSON, err := json.Marshal(final)
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	if strings.Contains(string(rawJSON), secretID) {
+		t.Fatalf("receipt summary leaked secret in CommandMeta.ProcessID: %s", string(rawJSON))
+	}
+	if len(final.Items) == 0 || final.Items[0].Command == nil || final.Items[0].Command.ProcessID != secrets.SecretMask {
+		t.Fatalf("expected redacted ProcessID ***, got %+v", final.Items)
+	}
+	if len(final.MutatedPaths) != 1 || final.MutatedPaths[0] != "saved.json" {
+		t.Fatalf("MutatedPaths = %v, want [saved.json] only", final.MutatedPaths)
+	}
+}

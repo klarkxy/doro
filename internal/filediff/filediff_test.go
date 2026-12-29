@@ -397,3 +397,174 @@ func TestUndoEnforcesPathGuardAndRejectsSwappedSymlinkOrDirectory(t *testing.T) 
 		t.Fatalf("outside victim file was unexpectedly modified: %q err=%v", string(gotVictim), err)
 	}
 }
+
+func TestComputeUnifiedDiffRedactsMultilineSecrets(t *testing.T) {
+	const line1 = "SECRET-MULTILINE-PART-ONE"
+	const line2 = "SECRET-MULTILINE-PART-TWO"
+	sc := secrets.NewSecretScrubber()
+	sc.RegisterValue(line1 + "\r\n" + line2)
+
+	oldRaw := []byte("header\r\n" + line1 + "\r\n" + line2 + "\r\nfooter\r\n")
+	newRaw := []byte("header\nplain-replacement\nfooter\n")
+	res := ComputeUnifiedDiff("config.env", oldRaw, newRaw, DiffOptions{Redactor: sc})
+	if res.Deletions != 2 || res.Additions != 1 {
+		t.Fatalf("diff stats = (+%d -%d), want (+1 -2)", res.Additions, res.Deletions)
+	}
+	if strings.Contains(res.Unified, line1) || strings.Contains(res.Unified, line2) {
+		t.Fatalf("unified diff leaked multiline secret:\n%s", res.Unified)
+	}
+	if !strings.Contains(res.Unified, "-***\n-***") {
+		t.Fatalf("expected both multiline secret lines masked as -***:\n%s", res.Unified)
+	}
+}
+
+func TestTrackerFailedFirstWriteDoesNotDeleteUserCreatedFileOnUndo(t *testing.T) {
+	ws := t.TempDir()
+	target := filepath.Join(ws, "a.txt")
+	tr := NewTracker(nil, nil)
+
+	// 1. First write attempt captures staged baseline (existed=false), then write FAILS (RecordMutation not called).
+	tr.CaptureBaselineOnce(target, "a.txt", nil, 0o644, false, GitStateUntracked)
+	if changes := tr.ListChanges(); len(changes) != 0 {
+		t.Fatalf("failed first write published tracked change: %+v", changes)
+	}
+	if _, ok := tr.GetDiff(target); ok {
+		t.Fatalf("failed first write exposed diff via GetDiff")
+	}
+
+	// 2. User creates a.txt independently.
+	userOrig := []byte("user-created-important-content\n")
+	if err := os.WriteFile(target, userOrig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Agent reads and edits a.txt successfully.
+	tr.RecordRead(target, "a.txt", VersionOf(userOrig))
+	tr.CaptureBaselineOnce(target, "a.txt", userOrig, 0o644, true, GitStateUntracked)
+	agentEdit := []byte("agent-edited-content\n")
+	if err := os.WriteFile(target, agentEdit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd := tr.RecordMutation(target, "a.txt", "modified", userOrig, agentEdit, VersionOf(agentEdit))
+	if fd.ChangeType != "modified" || !fd.CanUndo {
+		t.Fatalf("unexpected FileDiff after user creation + edit: %+v", fd)
+	}
+
+	// 4. Undo MUST restore userOrig instead of deleting a.txt!
+	ur, err := tr.Undo(context.Background(), target)
+	if err != nil || ur.Action != "restored" {
+		t.Fatalf("Undo = (%+v, %v), want action=restored", ur, err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, userOrig) {
+		t.Fatalf("after Undo disk = (%q, %v), want %q", string(got), err, string(userOrig))
+	}
+}
+
+func TestTrackerReReadAfterExternalDriftBlocksUndoToPreserveUserEdits(t *testing.T) {
+	ws := t.TempDir()
+	target := filepath.Join(ws, "calc.txt")
+	initRaw := []byte("a=1\nb=1\n")
+	if err := os.WriteFile(target, initRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := NewTracker(nil, nil)
+	tr.CaptureBaselineOnce(target, "calc.txt", initRaw, 0o644, true, GitStateClean)
+	edit1 := []byte("a=2\nb=1\n")
+	if err := os.WriteFile(target, edit1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr.RecordMutation(target, "calc.txt", "modified", initRaw, edit1, VersionOf(edit1))
+
+	// User modifies b=2 externally between agent edits.
+	userEdit := []byte("a=2\nb=2\n")
+	if err := os.WriteFile(target, userEdit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent re-reads and applies a second edit (a=3 while preserving b=2).
+	tr.RecordRead(target, "calc.txt", VersionOf(userEdit))
+	edit2 := []byte("a=3\nb=2\n")
+	if err := os.WriteFile(target, edit2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd := tr.RecordMutation(target, "calc.txt", "modified", userEdit, edit2, VersionOf(edit2))
+	if !fd.ExternalDrift || fd.CanUndo {
+		t.Fatalf("second edit after external drift cleared drift flag: %+v", fd)
+	}
+	if live, ok := tr.GetDiff(target); !ok || !live.ExternalDrift || live.CanUndo {
+		t.Fatalf("GetDiff after mid-task drift = (%+v, %v), want ExternalDrift=true CanUndo=false", live, ok)
+	}
+	if _, err := tr.Undo(context.Background(), target); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("Undo after mid-task external drift err = %v, want ErrUndoConflict", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, edit2) {
+		t.Fatalf("Undo overwrote user's mid-task edit: got=%q err=%v", string(got), err)
+	}
+	// RedactedTextsByID must report complete=false after drift.
+	if _, _, complete := tr.RedactedTextsByID(fd.ID, DefaultMaxDiffBytes); complete {
+		t.Fatalf("RedactedTextsByID returned complete=true despite ExternalDrift")
+	}
+}
+
+func TestGitSafeEnvStripsModelKeysDevSecretsAndCustomEnvVars(t *testing.T) {
+	sc := secrets.NewSecretScrubber("explicit-scrubber-secret-1234")
+	env := []string{
+		"PATH=/usr/bin",
+		"HOME=/home/dev",
+		"OPENAI_API_KEY=sk-model-secret-12345678",
+		"GITHUB_TOKEN=ghp_devsecret12345678",
+		"CUSTOM_CRED=custom-value-12345678",
+		"GIT_ASKPASS=/evil/askpass",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"UNRELATED_SECRET_HOLDER=explicit-scrubber-secret-1234",
+	}
+	safe := gitSafeEnv(env, sc, []string{"CUSTOM_CRED"})
+	joined := strings.Join(safe, "\n")
+	for _, forbidden := range []string{"OPENAI_API_KEY", "GITHUB_TOKEN", "CUSTOM_CRED", "GIT_ASKPASS", "UNRELATED_SECRET_HOLDER"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("gitSafeEnv leaked %q:\n%s", forbidden, joined)
+		}
+	}
+	for _, want := range []string{"PATH=/usr/bin", "HOME=/home/dev", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_LITERAL_PATHSPECS=1", "GIT_TERMINAL_PROMPT=0"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("gitSafeEnv dropped required entry %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestTrackerLookupAndRedactedTextsByID(t *testing.T) {
+	ws := t.TempDir()
+	target := filepath.Join(ws, "app.go")
+	sc := secrets.NewSecretScrubber("super-secret-value-12345")
+	orig := []byte("const k = \"super-secret-value-12345\"\n")
+	updated := []byte("const k = \"super-secret-value-12345\"\nconst ok = true\n")
+	if err := os.WriteFile(target, updated, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(nil, sc)
+	tr.CaptureBaselineOnce(target, "app.go", orig, 0o644, true, GitStateClean)
+	fd := tr.RecordMutation(target, "app.go", "modified", orig, updated, VersionOf(updated))
+
+	if abs, ok := tr.AbsPathByID(fd.ID); !ok || abs != target {
+		t.Fatalf("AbsPathByID = (%q, %v), want (%q, true)", abs, ok, target)
+	}
+	if h, del, ok := tr.LastWrittenHashByID(fd.ID); !ok || del || h != HashOf(updated) {
+		t.Fatalf("LastWrittenHashByID = (%q, %v, %v), want (%q, false, true)", h, del, ok, HashOf(updated))
+	}
+	oldTxt, newTxt, complete := tr.RedactedTextsByID(fd.ID, DefaultMaxDiffBytes)
+	if !complete {
+		t.Fatalf("RedactedTextsByID returned complete=false for small clean text diff")
+	}
+	if strings.Contains(oldTxt, "super-secret-value-12345") || strings.Contains(newTxt, "super-secret-value-12345") {
+		t.Fatalf("RedactedTextsByID leaked secret: old=%q new=%q", oldTxt, newTxt)
+	}
+	if !strings.HasSuffix(oldTxt, "\n") || !strings.HasSuffix(newTxt, "\n") {
+		t.Fatalf("RedactedTextsByID dropped trailing newline: old=%q new=%q", oldTxt, newTxt)
+	}
+	if _, _, smallOK := tr.RedactedTextsByID(fd.ID, 4); smallOK {
+		t.Fatalf("RedactedTextsByID returned complete=true despite exceeding maxBytes=4")
+	}
+}

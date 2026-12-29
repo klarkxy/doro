@@ -274,6 +274,63 @@ await fs.remove("missing.txt");
 	if ds != nil {
 		t.Fatalf("buildDiffSummary included dryRun/missing remove: %+v", ds)
 	}
+
+	// Finding 029e3daaa67e: Even when receipts are truncated/dropped (Dropped > 0),
+	// buildDiffSummary and hasReceiptFileMutation must NOT re-inject dry-run writes
+	// or missing-file removes from MutatedPaths, while still surfacing genuinely
+	// dropped mutations (including files that were also read in retained items).
+	truncatedNoOp := receipts.TurnSummary{
+		Total:        7,
+		Completed:    7,
+		Dropped:      5,
+		Truncated:    true,
+		MutatedPaths: []string{"dry.txt", "missing.txt"},
+		Items: []receipts.Receipt{
+			{
+				Kind:     receipts.KindFSWrite,
+				Mutating: false,
+				Status:   receipts.StatusCompleted,
+				Target:   "dry.txt",
+				Diff:     &receipts.DiffStat{ChangeType: "created", Additions: 1},
+			},
+			{
+				Kind:     receipts.KindFSRemove,
+				Mutating: true,
+				Status:   receipts.StatusCompleted,
+				Target:   "missing.txt",
+				Diff:     nil,
+			},
+		},
+	}
+	if ds2 := buildDiffSummary(truncatedNoOp, false, 8*1024, nil); ds2 != nil {
+		t.Fatalf("truncated buildDiffSummary re-injected dryRun/missing remove: %+v", ds2)
+	}
+	if hasReceiptFileMutation(truncatedNoOp) {
+		t.Fatalf("hasReceiptFileMutation returned true for dryRun/missing remove under Dropped>0")
+	}
+
+	truncatedMixed := receipts.TurnSummary{
+		Total:        10,
+		Completed:    10,
+		Dropped:      7,
+		Truncated:    true,
+		MutatedPaths: []string{"dry.txt", "missing.txt", "read_then_written.txt", "dropped_real.txt"},
+		Items: []receipts.Receipt{
+			{Kind: receipts.KindFSWrite, Mutating: false, Status: receipts.StatusCompleted, Target: "dry.txt"},
+			{Kind: receipts.KindFSRemove, Mutating: true, Status: receipts.StatusCompleted, Target: "missing.txt", Diff: nil},
+			{Kind: receipts.KindFSRead, Mutating: false, Status: receipts.StatusCompleted, Target: "read_then_written.txt"},
+		},
+	}
+	dsMixed := buildDiffSummary(truncatedMixed, false, 8*1024, nil)
+	if dsMixed == nil || len(dsMixed.Files) != 2 {
+		t.Fatalf("truncatedMixed DiffSummary = %+v, want 2 real overflow files", dsMixed)
+	}
+	if dsMixed.Files[0].Path != "read_then_written.txt" || dsMixed.Files[1].Path != "dropped_real.txt" {
+		t.Fatalf("unexpected truncatedMixed files: %+v", dsMixed.Files)
+	}
+	if !hasReceiptFileMutation(truncatedMixed) {
+		t.Fatalf("hasReceiptFileMutation returned false for real dropped mutations")
+	}
 }
 
 // TestMCPServer_DiffSummaryNoDoubleCountOnRepeatedEdits verifies finding #12 (444d2e00cb0a):

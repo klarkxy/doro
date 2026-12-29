@@ -946,3 +946,179 @@ func TestFix426R2_DryRunWriteAndMissingRemoveNotCountedAsEdits(t *testing.T) {
 		t.Fatalf("expected exactly 1 real edit (excluding dryRun write & no-op remove), got %+v", got)
 	}
 }
+
+// Finding 75d14ef640ef (critical): When a lower-priority user config provides a
+// third-party gateway base_url and ~/.doro/config.json specifies protocol/model/api_key
+// without base_url, onboarding MUST resolve the effective layered gateway origin so
+// connection tests never forward the gateway key to official OpenAI/Anthropic.
+func TestFix426R3_OnboardingLayeredGatewayKeyNeverSentToOfficialHost(t *testing.T) {
+	homeDir := t.TempDir()
+	appDataDir := t.TempDir()
+	workDir := t.TempDir()
+	const gatewayKey = "sk-layered-gateway-secret-75d14"
+
+	getenv := func(k string) string {
+		switch k {
+		case "HOME", "USERPROFILE":
+			return homeDir
+		case "APPDATA":
+			return appDataDir
+		case "XDG_CONFIG_HOME":
+			return appDataDir
+		}
+		return ""
+	}
+
+	lowerCfgPath := defaultUserConfigPathForEnv(getenv, true)
+	userCfgPath := cli.UserDoroConfigPath(getenv, true)
+	if lowerCfgPath == "" || userCfgPath == "" || sameConfigPath(lowerCfgPath, userCfgPath) {
+		t.Skip("platform default user config path equals ~/.doro/config.json")
+	}
+	if err := os.MkdirAll(filepath.Dir(lowerCfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(userCfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lowerCfgPath, []byte(`{"base_url":"https://layered-gateway.example/v1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userCfgPath, []byte(`{"protocol":"openai","model":"gw-model","api_key":"`+gatewayKey+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := newWorkspace(workDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+	a.configGetenv = getenv
+
+	// 1. Opening the wizard must initialize base_url from the effective merged config,
+	// NOT leave it blank (which would target official OpenAI).
+	a.openOnboardingDialog()
+	if got := a.onboarding.baseURL.Peek(); got != "https://layered-gateway.example/v1" {
+		t.Fatalf("wizard baseURL = %q, want inherited gateway URL", got)
+	}
+	if !a.onboarding.existingHasKey.Peek() {
+		t.Fatal("expected existingHasKey=true when effective gateway origin matches")
+	}
+
+	// 2. Trying to reuse the saved key against blank/official OpenAI MUST be blocked!
+	if key, changed, hasSaved := a.readExistingAPIKeyForTarget(userCfgPath, onboardingProtoOpenAI, ""); !changed || !hasSaved || key != "" {
+		t.Fatalf("blank/official target allowed gateway key reuse: key=%q changed=%v hasSaved=%v", key, changed, hasSaved)
+	}
+	// 3. Reusing the saved key against its true inherited gateway origin is permitted.
+	if key, changed, hasSaved := a.readExistingAPIKeyForTarget(userCfgPath, onboardingProtoOpenAI, "https://layered-gateway.example/v1"); changed || !hasSaved || key != gatewayKey {
+		t.Fatalf("matching inherited gateway origin failed: key=%q changed=%v hasSaved=%v", key, changed, hasSaved)
+	}
+	// 4. Corrupt lower-priority user config must fail closed (never guess official origin).
+	if err := os.WriteFile(lowerCfgPath, []byte(`{corrupt-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if key, changed, hasSaved := a.readExistingAPIKeyForTarget(userCfgPath, onboardingProtoOpenAI, ""); !changed || !hasSaved || key != "" {
+		t.Fatalf("corrupt lower config failed open: key=%q changed=%v hasSaved=%v", key, changed, hasSaved)
+	}
+}
+
+// Finding e9a9bb98cf0e (error): Desktop diff panel undo must pass the selected
+// tracked diff ID to session.undo(absPath, expectedID) so replacing a tracked
+// file with a symlink to another tracked file NEVER reverts the wrong file.
+func TestFix426R3_DiffPanelUndoRejectsWrongIDAndSymlinkSwap(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.txt")
+	bPath := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(aPath, []byte("origA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("origB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	open := configured(func(app *cli.App) {
+		app.LLMClient = mockAgent()
+	}, "--cap", "fs", "--workdir", dir, "--trust-mode")
+
+	a, err := workspaceWith(dir, "", open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+
+	tt := ui.NewTester(a.view, 1200, 820)
+	t.Cleanup(tt.Close)
+	p := a.active()
+	p.ai.Set(false)
+	tt.Frame()
+
+	approveOnce := func(label string) {
+		awaitCondition(t, tt, 5*time.Second, "approval "+label, func() bool {
+			return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
+		})
+		if err := tt.Click("允许本次"); err != nil {
+			t.Fatalf("approve %s: %v", label, err)
+		}
+	}
+
+	// Modify both a.txt and b.txt in the same task.
+	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "modA\n"); await require("fs").write("b.txt", "modB\n")`)
+	approveOnce("write a.txt")
+	approveOnce("write b.txt")
+	awaitCondition(t, tt, 5*time.Second, "two diffs tracked", func() bool {
+		return p.run.Peek() == nil && len(p.fileDiffs.Peek()) == 2
+	})
+
+	diffs := p.fileDiffs.Peek()
+	var diffA, diffB filediff.FileDiff
+	for _, d := range diffs {
+		switch filepath.Base(filepath.FromSlash(d.Path)) {
+		case "a.txt":
+			diffA = d
+		case "b.txt":
+			diffB = d
+		}
+	}
+	if diffA.ID == "" || diffB.ID == "" || diffA.ID == diffB.ID {
+		t.Fatalf("expected distinct diff IDs for a.txt and b.txt, got %+v", diffs)
+	}
+
+	// 1. Direct identity mismatch (passing b.txt's path with a.txt's ID) MUST fail
+	// with conflict and leave b.txt untouched (works without OS symlink privileges).
+	encB, _ := json.Marshal(bPath)
+	encIDA, _ := json.Marshal(diffA.ID)
+	var mismatchDone bool
+	var mismatchErr string
+	a.runNoDraftJS(p, "undo mismatch", "await session.undo("+string(encB)+", "+string(encIDA)+")", func(errMsg string) {
+		mismatchErr = errMsg
+		mismatchDone = true
+	})
+	awaitCondition(t, tt, 5*time.Second, "mismatch undo completion", func() bool {
+		return mismatchDone
+	})
+	if mismatchErr == "" {
+		t.Fatal("expected session.undo with mismatched expectedID to fail")
+	}
+	if got, _ := os.ReadFile(bPath); string(got) != "modB\n" {
+		t.Fatalf("b.txt was modified by mismatched-ID undo: got %q, want modB", string(got))
+	}
+
+	// 2. Real symlink swap (a.txt -> b.txt): clicking panel Undo on a.txt must
+	// refuse and leave b.txt untouched.
+	t.Run("symlink_swap", func(t *testing.T) {
+		if err := os.Remove(aPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(bPath, aPath); err != nil {
+			_ = os.WriteFile(aPath, []byte("modA\n"), 0o644)
+			t.Skipf("os.Symlink unavailable on this host (%v)", err)
+		}
+		aKey := diffStableKey(diffA)
+		a.undoTrackedFile(p, aKey)
+		awaitCondition(t, tt, 5*time.Second, "symlink swap undo error", func() bool {
+			return !p.diffUndoing.Peek() && p.diffUndoErr.Peek() != ""
+		})
+		if got, _ := os.ReadFile(bPath); string(got) != "modB\n" {
+			t.Fatalf("symlink-swapped panel undo reverted b.txt! got %q, want modB", string(got))
+		}
+	})
+}

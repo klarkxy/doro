@@ -91,6 +91,18 @@ func isEffectiveFileMutation(item receipts.Receipt) bool {
 	return item.Kind == receipts.KindSessionSave
 }
 
+func isNoOpFileMutationReceipt(item receipts.Receipt) bool {
+	if isEffectiveFileMutation(item) {
+		return false
+	}
+	switch item.Kind {
+	case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove:
+		return true
+	default:
+		return false
+	}
+}
+
 func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int, redact func(string) string) *DiffSummary {
 	if summary.Total == 0 {
 		return nil
@@ -104,14 +116,16 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 
 	idxByKey := make(map[string]int)
 	seenMutatedPaths := make(map[string]struct{})
-	seenNonMutatedPaths := make(map[string]struct{})
+	seenNoOpMutationPaths := make(map[string]struct{})
 	files := make([]DiffFileSummary, 0, len(summary.MutatedPaths))
 	truncated := summary.Truncated
 
 	for _, item := range summary.Items {
 		if !isEffectiveFileMutation(item) {
-			if p := clean(strings.TrimSpace(item.Target)); p != "" {
-				seenNonMutatedPaths[p] = struct{}{}
+			if isNoOpFileMutationReceipt(item) {
+				if p := clean(strings.TrimSpace(item.Target)); p != "" {
+					seenNoOpMutationPaths[p] = struct{}{}
+				}
 			}
 			continue
 		}
@@ -169,8 +183,8 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 	}
 
 	// Include any overflow paths captured in MutatedPaths ONLY when item retention
-	// actually truncated/dropped receipts (never re-injecting dry-run writes or
-	// missing-file removes from un-truncated turns).
+	// actually truncated/dropped receipts, while never re-injecting paths observed
+	// only as dry-run writes or missing-file removes.
 	if summary.Truncated || summary.Dropped > 0 {
 		for _, rawPath := range summary.MutatedPaths {
 			path := clean(strings.TrimSpace(rawPath))
@@ -180,7 +194,7 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			if _, exists := seenMutatedPaths[path]; exists {
 				continue
 			}
-			if _, nonMut := seenNonMutatedPaths[path]; nonMut && summary.Dropped == 0 {
+			if _, noOp := seenNoOpMutationPaths[path]; noOp {
 				continue
 			}
 			seenMutatedPaths[path] = struct{}{}
@@ -478,6 +492,7 @@ func compactProjectContextForStatus(pc *projectctx.Context, confined bool, redac
 }
 
 func hasReceiptFileMutation(summary receipts.TurnSummary) bool {
+	var noOpPaths map[string]struct{}
 	for _, item := range summary.Items {
 		if isEffectiveFileMutation(item) {
 			return true
@@ -488,9 +503,26 @@ func hasReceiptFileMutation(summary receipts.TurnSummary) bool {
 				return true
 			}
 		}
+		if isNoOpFileMutationReceipt(item) {
+			if p := strings.TrimSpace(item.Target); p != "" {
+				if noOpPaths == nil {
+					noOpPaths = make(map[string]struct{})
+				}
+				noOpPaths[p] = struct{}{}
+			}
+		}
 	}
 	if (summary.Truncated || summary.Dropped > 0) && len(summary.MutatedPaths) > 0 {
-		return true
+		for _, rawPath := range summary.MutatedPaths {
+			p := strings.TrimSpace(rawPath)
+			if p == "" {
+				continue
+			}
+			if _, noOp := noOpPaths[p]; noOp {
+				continue
+			}
+			return true
+		}
 	}
 	return false
 }

@@ -555,8 +555,8 @@ func (a *workspace) undoTrackedFile(p *sheet, targetKey string) {
 	if p.diffTargets != nil {
 		target = p.diffTargets[resolvedKey]
 	}
-	if target.ambiguous || strings.TrimSpace(target.absPath) == "" {
-		p.diffUndoErr.Set("无法唯一确定该变更文件的实际路径（可能因切换工作目录产生同名歧义），已拒绝撤销以避免误改其他文件。")
+	if target.ambiguous || strings.TrimSpace(target.absPath) == "" || strings.TrimSpace(entry.ID) == "" {
+		p.diffUndoErr.Set("无法唯一确定该变更文件的实际路径或跟踪身份，已拒绝撤销以避免误改其他文件。")
 		return
 	}
 	displayLabel := p.diffDisplayPath(entry)
@@ -565,12 +565,17 @@ func (a *workspace) undoTrackedFile(p *sheet, targetKey string) {
 		p.diffUndoErr.Set("文件路径编码失败。")
 		return
 	}
+	encodedID, err := json.Marshal(entry.ID)
+	if err != nil {
+		p.diffUndoErr.Set("变更标识编码失败。")
+		return
+	}
 	safePath := redactPreviewText(p, displayLabel)
 	p.diffUndoErr.Set("")
 	p.diffUndoStatus.Set("正在撤销 " + safePath + "…")
 	p.diffUndoing.Set(true)
 
-	code := fmt.Sprintf("await session.undo(%s)", string(encodedPath))
+	code := fmt.Sprintf("await session.undo(%s, %s)", string(encodedPath), string(encodedID))
 	a.runNoDraftJS(p, "撤销变更", code, func(errMsg string) {
 		p.diffUndoing.Set(false)
 		if errMsg == "" {
@@ -590,11 +595,14 @@ func (a *workspace) undoTrackedFile(p *sheet, targetKey string) {
 		p.diffUndoStatus.Set("")
 		lower := strings.ToLower(errMsg)
 		switch {
-		case strings.Contains(lower, "conflict") || strings.Contains(lower, "modified externally") || strings.Contains(lower, "external"):
+		case strings.Contains(lower, "conflict") || strings.Contains(lower, "modified externally") || strings.Contains(lower, "external") || strings.Contains(lower, "redirect") || strings.Contains(lower, "symbolic link") || strings.Contains(lower, "symlink") || strings.Contains(lower, "different tracked file"):
 			if !p.syncFileDiffsFromTracker() {
 				p.markDiffExternalDrift(resolvedKey)
 			}
-			p.diffUndoErr.Set(fmt.Sprintf("撤销受阻（外部冲突）：%s 在 doro 修改后被外部修改，已保留当前文件未覆盖。", safePath))
+			p.diffUndoErr.Set(fmt.Sprintf("撤销受阻（外部冲突/路径重定向）：%s 在 doro 修改后被外部修改或替换，已拒绝撤销并刷新列表。", safePath))
+		case strings.Contains(lower, "not modified") || strings.Contains(lower, "not tracked"):
+			_ = p.syncFileDiffsFromTracker()
+			p.diffUndoErr.Set(fmt.Sprintf("撤销受阻：%s 已不在当前任务的变更跟踪记录中，已刷新变更列表。", safePath))
 		case strings.Contains(lower, "too large") || strings.Contains(lower, "snapshot"):
 			p.diffUndoErr.Set(fmt.Sprintf("无法撤销 %s：原始文件快照超出大小上限。", safePath))
 		case strings.Contains(lower, "denied") || strings.Contains(lower, "拒绝") || strings.Contains(lower, "cancel"):

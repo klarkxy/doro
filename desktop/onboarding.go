@@ -440,18 +440,39 @@ func (a *workspace) loadExistingOnboardingConfig(cfgPath string) {
 		}
 		return ""
 	}
+	effCfg, effOK := a.resolveEffectiveSavedUserConfig(cfgPath)
 	proto, _, supported := resolveRawMapProtocol(rawMap)
+	baseURL := readStr("base_url")
+	modelID := readStr("model")
+	effStr := readStr("effort")
+	if effOK {
+		if effProto := strings.ToLower(strings.TrimSpace(effCfg.Protocol)); slices.Contains(onboardingProtocols, effProto) {
+			proto = effProto
+			supported = true
+		}
+		if baseURL == "" && strings.TrimSpace(effCfg.BaseURL) != "" {
+			baseURL = strings.TrimSpace(effCfg.BaseURL)
+		}
+		if modelID == "" && strings.TrimSpace(effCfg.Model) != "" {
+			modelID = strings.TrimSpace(effCfg.Model)
+		}
+		if effStr == "" && strings.TrimSpace(string(effCfg.Effort)) != "" {
+			effStr = strings.TrimSpace(string(effCfg.Effort))
+		}
+	}
 	if !supported {
 		proto = onboardingProtoOpenAI
 	}
 	ob.protocol.Set(proto)
-	ob.baseURL.Set(readStr("base_url"))
-	ob.modelID.Set(readStr("model"))
-	// Only advertise saved-key reuse when the existing key's protocol is supported
-	// so legacy/unrecognized providers never silently forward old keys to OpenAI.
-	ob.existingHasKey.Set(readStr("api_key") != "" && supported)
+	ob.baseURL.Set(baseURL)
+	ob.modelID.Set(modelID)
+	// Only advertise saved-key reuse when the saved key's effective protocol and
+	// endpoint origin can be resolved unambiguously through the shared user-config
+	// loader (never silently forwarding a layered gateway key to an official host).
+	_, originChanged, hasSaved := a.readExistingAPIKeyForTarget(cfgPath, proto, baseURL)
+	ob.existingHasKey.Set(hasSaved && !originChanged)
 
-	eff := llm.NormalizeEffort(readStr("effort"))
+	eff := llm.NormalizeEffort(effStr)
 	if eff == "" {
 		eff = llm.EffortDefault
 	}
@@ -466,6 +487,44 @@ func (a *workspace) loadExistingOnboardingConfig(cfgPath string) {
 		_ = json.Unmarshal(rawModels, &models)
 	}
 	ob.fetchedModels.Set(normalizeModelIDList(models))
+}
+
+// resolveEffectiveSavedUserConfig runs the shared CLI user-config resolution
+// (including lower-priority default user configs merged with ~/.doro/config.json)
+// with all model/credential env overrides stripped, so the wizard knows the
+// true protocol and base_url that a persisted api_key belongs to.
+func (a *workspace) resolveEffectiveSavedUserConfig(cfgPath string) (cli.ModelConfig, bool) {
+	cleanPath := strings.TrimSpace(cfgPath)
+	if cleanPath == "" {
+		return cli.ModelConfig{}, false
+	}
+	baseGetenv := os.Getenv
+	customEnv := false
+	if a.configGetenv != nil {
+		baseGetenv = a.configGetenv
+		customEnv = true
+	}
+	pathOnlyGetenv := func(k string) string {
+		switch k {
+		case "HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "SystemRoot", "WINDIR":
+			return baseGetenv(k)
+		default:
+			return ""
+		}
+	}
+	opts := cli.ModelConfigOptions{
+		Getenv:               pathOnlyGetenv,
+		SkipEffortValidation: true,
+	}
+	defaultUserPath := cli.UserDoroConfigPath(baseGetenv, customEnv)
+	if defaultUserPath == "" || !sameConfigPath(cleanPath, defaultUserPath) {
+		opts.ConfigPath = cleanPath
+	}
+	eff, err := cli.ResolveModelConfigWithOptions(opts)
+	if err != nil && !errors.Is(err, cli.ErrModelConfigMissing) {
+		return cli.ModelConfig{}, false
+	}
+	return eff, true
 }
 
 func normalizeModelIDList(in []string) []string {
@@ -526,11 +585,29 @@ func (a *workspace) readExistingAPIKeyForTarget(cfgPath, targetProto, targetBase
 	if savedKey == "" {
 		return "", false, false
 	}
-	savedProto, _, savedSupported := resolveRawMapProtocol(rawMap)
-	if !savedSupported {
+	// Resolve the saved key's true effective protocol and base_url via the shared
+	// layered user-config merger so a gateway base_url inherited from a lower-priority
+	// user config is never misread as the official provider endpoint.
+	effCfg, effOK := a.resolveEffectiveSavedUserConfig(cfgPath)
+	if !effOK {
 		return "", true, true
 	}
-	savedOrigin, savedAuth, ok1 := canonicalEndpointOrigin(savedProto, readStr("base_url"))
+	if strings.TrimSpace(effCfg.APIKey) != savedKey {
+		return "", true, true
+	}
+	savedProto := strings.ToLower(strings.TrimSpace(effCfg.Protocol))
+	if !slices.Contains(onboardingProtocols, savedProto) {
+		return "", true, true
+	}
+	savedBase := strings.TrimSpace(effCfg.BaseURL)
+	if savedBase == "" {
+		if ep := strings.ToLower(strings.TrimSpace(effCfg.ExplicitProvider)); ep != "" && !slices.Contains(onboardingProtocols, ep) {
+			// Non-official provider preset without an explicit base_url: cannot
+			// treat as official OpenAI/Anthropic; require explicit re-entry.
+			return "", true, true
+		}
+	}
+	savedOrigin, savedAuth, ok1 := canonicalEndpointOrigin(savedProto, savedBase)
 	targetOrigin, targetAuth, ok2 := canonicalEndpointOrigin(targetProto, targetBaseURL)
 	if !ok1 || !ok2 || savedOrigin != targetOrigin || savedAuth != targetAuth {
 		return "", true, true

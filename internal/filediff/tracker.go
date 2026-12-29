@@ -599,12 +599,35 @@ func (t *Tracker) RedactedTextsByID(id string, maxBytes int) (oldText, newText s
 	return oldStr, newStr, true
 }
 
+// HasID reports whether any currently tracked file has the given stable diff ID.
+func (t *Tracker) HasID(id string) bool {
+	if t == nil || strings.TrimSpace(id) == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, tf := range t.files {
+		if tf.id == id {
+			return true
+		}
+	}
+	return false
+}
+
 // Undo reverts a single file verifiably modified during the current task.
 // Before modifying disk, Undo re-validates the live path with os.Lstat and
 // PathGuard (refusing swapped symlinks/junctions or out-of-bounds targets) and
 // re-hashes the live file, refusing with ErrUndoConflict if the user or an
 // external command modified it afterward.
 func (t *Tracker) Undo(ctx context.Context, absPath string) (UndoResult, error) {
+	return t.UndoExpected(ctx, absPath, "")
+}
+
+// UndoExpected reverts a single tracked file like Undo, and when expectedID is
+// non-empty atomically verifies under the tracker lock that absPath still refers
+// to the tracked record with that exact ID (preventing symlink-swap redirection
+// to a different tracked file).
+func (t *Tracker) UndoExpected(ctx context.Context, absPath, expectedID string) (UndoResult, error) {
 	if t == nil || absPath == "" {
 		return UndoResult{}, ErrUndoNotTracked
 	}
@@ -622,7 +645,17 @@ func (t *Tracker) Undo(ctx context.Context, absPath string) (UndoResult, error) 
 
 	tf, ok := t.files[key]
 	if !ok {
+		if expectedID != "" {
+			for _, other := range t.files {
+				if other.id == expectedID {
+					return UndoResult{}, fmt.Errorf("%w: %s redirected away from tracked record", ErrUndoConflict, other.displayPath)
+				}
+			}
+		}
 		return UndoResult{}, fmt.Errorf("%w: %s", ErrUndoNotTracked, filepath.ToSlash(absPath))
+	}
+	if expectedID != "" && tf.id != expectedID {
+		return UndoResult{}, fmt.Errorf("%w: path resolved to a different tracked file (%s)", ErrUndoConflict, tf.displayPath)
 	}
 	if tf.snapshotTooLarge {
 		return UndoResult{}, fmt.Errorf("%w: %s", ErrUndoSnapshotTooLarge, tf.displayPath)

@@ -1198,7 +1198,16 @@ func (a *App) runMCP(args []string) int {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
 		}
-		scope, _, _, err := a.resolveMCPArchiveScope(resolvedCommon, pool)
+		var mount *mcpserver.ModuleMount
+		if strings.TrimSpace(resolvedCommon.ModulesDir) != "" {
+			mount, err = mcpserver.NewModuleMount(resolvedCommon.ModulesDir)
+			if err != nil {
+				fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+				return 2
+			}
+			defer mount.Close()
+		}
+		scope, _, _, err := a.resolveMCPArchiveScopeWithMount(resolvedCommon, pool, mount)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 			return 2
@@ -1220,26 +1229,34 @@ func (a *App) runMCP(args []string) int {
 		return 2
 	}
 
-	scope, archiveDir, common, err := a.resolveMCPArchiveScope(common, pool)
+	mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
 		return 2
 	}
-	workDirs := common.EffectiveWorkDirs(a.workDir())
 
-	buildRes, err := a.buildModules(ctx, common)
+	protectedCommon := cloneCommonGuardrails(common)
+	archiveDir := a.protectMCPPaths(&protectedCommon, pool)
+	workDirs := protectedCommon.EffectiveWorkDirs(a.workDir())
+
+	buildRes, mount, err := a.buildModulesAndMount(ctx, protectedCommon, nil)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
 		return 1
 	}
 	defer buildRes.Close()
 
+	scope, _, common, err := a.resolveMCPArchiveScopeWithMount(protectedCommon, pool, mount)
+	if err != nil {
+		fmt.Fprintf(a.stderr(), "mcp: %v\n", err)
+		return 2
+	}
+
 	var modulesReg mode.ModuleRegistry
 	if buildRes.Registry != nil {
 		modulesReg = buildRes.Registry
 	}
 
-	mcpSpecs, _ := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
 	mcpNames := make([]string, 0, len(mcpSpecs))
 	for _, spec := range mcpSpecs {
 		mcpNames = append(mcpNames, spec.Name)

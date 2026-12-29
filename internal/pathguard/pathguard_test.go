@@ -3,6 +3,7 @@ package pathguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -631,6 +632,92 @@ func TestPathGuardNestedWorkdirOrderIndependence(t *testing.T) {
 		}
 		if err := gDeny.CheckOperation(PathOpRead, privateFile, privateFile, "secret.txt"); !errors.Is(err, ErrPathGuardDenied) {
 			t.Fatalf("outer-only allowlist %v weakened nested protection: got %v", dirs, err)
+		}
+	}
+}
+
+func TestPathGuard_ManyNestedSubWorkDirsLinearMemoryAndFastCheck(t *testing.T) {
+	parent := t.TempDir()
+	const subCount = 250
+	dirs := make([]string, 0, subCount+1)
+	dirs = append(dirs, parent)
+	for i := range subCount {
+		sub := filepath.Join(parent, fmt.Sprintf("sub-%03d", i))
+		if err := os.MkdirAll(filepath.Join(sub, "vault"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, sub)
+	}
+	g, err := NewPathGuard(dirs, true, PathGuardConfig{
+		ProtectedPaths: []string{"vault/**"},
+	})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	if len(g.normRoots) != subCount+1 {
+		t.Fatalf("len(normRoots) = %d, want %d", len(g.normRoots), subCount+1)
+	}
+	if len(g.nestedRoots) != subCount {
+		t.Fatalf("len(nestedRoots) = %d, want %d", len(g.nestedRoots), subCount)
+	}
+	target := filepath.Join(dirs[subCount], "vault", "secret.txt")
+	if err := g.CheckOperation(PathOpRead, target, target, "secret.txt"); !errors.Is(err, ErrPathGuardDenied) {
+		t.Fatalf("expected nested vault file to be denied, got %v", err)
+	}
+	pub := filepath.Join(dirs[subCount], "public.txt")
+	if err := g.CheckOperation(PathOpRead, pub, pub, "public.txt"); err != nil {
+		t.Fatalf("expected public file to be allowed, got %v", err)
+	}
+}
+
+func TestResolveImplicitGuardDirsMatchesNewPathGuard(t *testing.T) {
+	ws := t.TempDir()
+	customHome := t.TempDir()
+	customCfg := t.TempDir()
+	cfg := PathGuardConfig{
+		HomeDir:       customHome,
+		UserConfigDir: customCfg,
+	}
+	gotHome, gotCfg := ResolveImplicitGuardDirs(cfg)
+	g, err := NewPathGuard([]string{ws}, true, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHome != g.HomeDir() || gotCfg != g.UserConfigDir() {
+		t.Fatalf("ResolveImplicitGuardDirs = (%q, %q), PathGuard = (%q, %q)", gotHome, gotCfg, g.HomeDir(), g.UserConfigDir())
+	}
+	if gotHome == "" || gotCfg == "" {
+		t.Fatalf("expected non-empty resolved implicit dirs: home=%q cfg=%q", gotHome, gotCfg)
+	}
+}
+
+func TestPathGuard_ResolveNativePathPreservesUnixBackslash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is the native path separator on Windows")
+	}
+	base := t.TempDir()
+	backslashDir := filepath.Join(base, `proj\demo`)
+	nestedDir := filepath.Join(base, "proj", "demo")
+	for _, d := range []string{backslashDir, nestedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realBackslash, err := filepath.EvalSymlinks(backslashDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, confined := range []bool{false, true} {
+		g, err := NewPathGuard([]string{backslashDir}, confined, PathGuardConfig{})
+		if err != nil {
+			t.Fatalf("NewPathGuard(confined=%t): %v", confined, err)
+		}
+		abs, _, _, err := g.ResolveNativePath(realBackslash, true)
+		if err != nil {
+			t.Fatalf("ResolveNativePath(confined=%t): %v", confined, err)
+		}
+		if abs != realBackslash {
+			t.Fatalf("ResolveNativePath(confined=%t) = %q, want literal %q", confined, abs, realBackslash)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -15,9 +16,9 @@ func ArchiveScopeDir(root, namespace string) string {
 	return filepath.Join(root, scopeDirName(namespace))
 }
 
-// CountScopeArchives counts non-expired, schema-valid archives in namespace
-// strictly read-only without creating directories or deleting expired files.
-// Returns (count, dirExists, err).
+// CountScopeArchives counts non-expired, schema-valid regular archive files in
+// namespace strictly read-only without creating directories or deleting expired
+// files. Returns (count, dirExists, err).
 func CountScopeArchives(root, namespace string, retention time.Duration, now time.Time) (int, bool, error) {
 	ns := strings.TrimSpace(namespace)
 	scopePath := ArchiveScopeDir(root, ns)
@@ -33,29 +34,19 @@ func CountScopeArchives(root, namespace string, retention time.Duration, now tim
 	}
 	count := 0
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if entry.IsDir() || !isArchiveFileName(entry.Name()) {
 			continue
 		}
 		fullPath := filepath.Join(scopePath, entry.Name())
-		info, err := os.Lstat(fullPath)
+		raw, _, err := readRegularArchiveFile(context.Background(), fullPath, nil)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return 0, true, err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		raw, err := os.ReadFile(fullPath)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, errNonRegularArchive) {
 				continue
 			}
 			return 0, true, err
 		}
 		var env diskArchiveEnvelope
-		if json.Unmarshal(raw, &env) != nil || env.Version != ArchiveSchemaVersion {
+		if json.Unmarshal(raw, &env) != nil || env.Version != ArchiveSchemaVersion || !archiveBoundaryMatches(ns, env.BoundaryVersion) {
 			continue
 		}
 		key := env.Session.Key.Normalize()

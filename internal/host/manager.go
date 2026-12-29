@@ -431,6 +431,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 		sessionID        string
 		startTime        time.Time
 		effectivePrev    = prevArchive
+		pendingNotice    string
 		preExecErr       error
 	)
 
@@ -473,6 +474,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			s.twoBeatPending = true
 			s.twoBeatTurn = s.turnCount
 			s.twoBeatPrevArchive = prevArchive
+			pendingNotice = s.pendingNotice
+			s.pendingNotice = ""
 			s.postTurn = postTurnNone
 			s.endBusyLocked()
 			busyReleased = true
@@ -500,6 +503,8 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 			}
 			req.MinTurnSeq = max(req.MinTurnSeq, int64(s.turnCount)+1)
 		}
+		pendingNotice = s.pendingNotice
+		s.pendingNotice = ""
 		startTime = m.now()
 		s.lastActiveAt = startTime
 		s.lastActiveSeq = m.nextSeqLocked()
@@ -511,7 +516,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	}
 
 	if interceptTwoBeat {
-		notice := appendNotice(formatWakeNotice(key, prevArchive, twoBeatSnap.VMGeneration, false), restoreNotice)
+		notice := appendNotice(appendNotice(formatWakeNotice(key, prevArchive, twoBeatSnap.VMGeneration, false), restoreNotice), pendingNotice)
 		return SubmitResult{
 			SessionID:       twoBeatSnap.SessionID,
 			Key:             twoBeatSnap.Key,
@@ -701,6 +706,7 @@ func (m *Manager) Submit(ctx context.Context, key SessionKey, req mode.Request, 
 	if woke {
 		notice = appendNotice(formatWakeNotice(key, effectivePrev, vmGen, true), restoreNotice)
 	}
+	notice = appendNotice(notice, pendingNotice)
 
 	return SubmitResult{
 		SessionID:       sessionID,
@@ -2040,6 +2046,53 @@ func (m *Manager) sanitizeWakeSpec(spec *VMSpec) (mutated bool, notice string, e
 	return mutated, strings.Join(notices, " "), nil
 }
 
+func (m *Manager) makeExternalCWDValidator() (validate func(string) (string, bool), result func() (called bool, notice string, err error)) {
+	if m.restorePolicy == nil || m.restorePolicy.PathGuard == nil {
+		return nil, func() (bool, string, error) { return false, "", nil }
+	}
+	pg := m.restorePolicy.PathGuard
+	fallbackRaw := m.restorePolicy.FallbackCWD
+	if strings.TrimSpace(fallbackRaw) == "" {
+		fallbackRaw = pg.PrimaryRoot()
+	}
+	if strings.TrimSpace(fallbackRaw) == "" {
+		fallbackRaw = m.defaultCWD
+	}
+
+	var (
+		mu     sync.Mutex
+		called bool
+		notice string
+		retErr error
+	)
+	validate = func(extDir string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		called = true
+		if resolved, reason, ok := validateRestoredDirectory(pg, extDir); ok {
+			notice = ""
+			retErr = nil
+			return resolved, true
+		} else {
+			fb, fbReason, fbOK := validateRestoredDirectory(pg, fallbackRaw)
+			if !fbOK {
+				notice = ""
+				retErr = fmt.Errorf("host: fallback working directory is no longer valid (%s)", fbReason)
+				return "", false
+			}
+			notice = fmt.Sprintf("Archived working directory is no longer valid (%s); fell back to the current primary workspace.", reason)
+			retErr = nil
+			return fb, true
+		}
+	}
+	result = func() (bool, string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return called, notice, retErr
+	}
+	return validate, result
+}
+
 func (m *Manager) attachFreshVM(
 	ctx context.Context,
 	s *logicalSession,
@@ -2079,6 +2132,7 @@ func (m *Manager) attachFreshVM(
 	var (
 		specMutated   bool
 		restoreNotice string
+		extResult     = func() (bool, string, error) { return false, "", nil }
 	)
 	if isWoke && m.restorePolicy != nil {
 		var sanitizeErr error
@@ -2086,12 +2140,20 @@ func (m *Manager) attachFreshVM(
 		if sanitizeErr != nil {
 			return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, sanitizeErr)
 		}
+		var extValidate func(string) (string, bool)
+		extValidate, extResult = m.makeExternalCWDValidator()
+		spec.validateExternalCWD = extValidate
 	}
 
 	var createErr error
 	createdVM, createErr = m.createManagedVM(ctx, spec)
 	if createErr != nil {
 		return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: create VM for session %q: %w", s.key, createErr)
+	}
+	if extCalled, extNotice, extErr := extResult(); extErr != nil {
+		return nil, SessionSnapshot{}, false, false, nil, "", fmt.Errorf("host: restore working directory for session %q: %w", s.key, extErr)
+	} else if extCalled {
+		restoreNotice = extNotice
 	}
 	now := m.now()
 
@@ -2311,18 +2373,30 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		action = "scheduled reset"
 	}
 
-	var specMutated bool
+	var (
+		specMutated bool
+		resetNotice string
+		extResult   = func() (bool, string, error) { return false, "", nil }
+	)
 	if fromArchived && m.restorePolicy != nil {
 		var sanitizeErr error
-		specMutated, _, sanitizeErr = m.sanitizeWakeSpec(&spec)
+		specMutated, resetNotice, sanitizeErr = m.sanitizeWakeSpec(&spec)
 		if sanitizeErr != nil {
 			return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s working directory for session %q: %w", action, s.key, sanitizeErr))
 		}
+		var extValidate func(string) (string, bool)
+		extValidate, extResult = m.makeExternalCWDValidator()
+		spec.validateExternalCWD = extValidate
 	}
 
 	newVM, err = m.createManagedVM(ctx, spec)
 	if err != nil {
 		return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s VM for session %q: %w", action, s.key, err))
+	}
+	if extCalled, extNotice, extErr := extResult(); extErr != nil {
+		return SessionSnapshot{}, errors.Join(oldCloseErr, fmt.Errorf("host: %s working directory for session %q: %w", action, s.key, extErr))
+	} else if extCalled {
+		resetNotice = extNotice
 	}
 
 	// Sample the injected clock before deleting a recoverable archive or
@@ -2358,11 +2432,13 @@ func (m *Manager) completeReset(ctx context.Context, s *logicalSession, oldVM *m
 		s.pendingPersist = nil
 		s.twoBeatPending = false
 		s.twoBeatPrevArchive = nil
+		s.pendingNotice = resetNotice
 		s.lastActiveAt = now
 		s.lastActiveSeq = m.nextSeqLocked()
 		s.finishOpLocked()
 		published = true
 		snap = s.snapshotLocked()
+		snap.Notice = resetNotice
 	})
 	if err != nil {
 		return SessionSnapshot{}, errors.Join(oldCloseErr, err)

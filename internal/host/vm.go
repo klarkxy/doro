@@ -41,11 +41,12 @@ type VMSpec struct {
 	VMGeneration int
 	Ephemeral    bool
 	// InitialCWD anchors workspace configuration even after cd changes CWD.
-	InitialCWD     string
-	CWD            string
-	Env            map[string]string
-	UnsetEnv       []string
-	onWindowChange func(hostcap.WindowChange)
+	InitialCWD          string
+	CWD                 string
+	Env                 map[string]string
+	UnsetEnv            []string
+	onWindowChange      func(hostcap.WindowChange)
+	validateExternalCWD func(string) (string, bool)
 }
 
 // VMFactory constructs a fresh physical VM for a logical session or ephemeral run.
@@ -56,6 +57,7 @@ type VMFactory func(ctx context.Context, spec VMSpec) (VM, error)
 // using mode.Session's native InspectBindings and RestoreBindingWithContext APIs (#76).
 type ModeVM struct {
 	session          *mode.Session
+	mu               sync.RWMutex
 	protectedGlobals map[string]struct{}
 }
 
@@ -259,8 +261,32 @@ func hasProtectedGlobal(set map[string]struct{}, name string) bool {
 	return ok
 }
 
+// AddProtectedGlobals merges additional global names (such as host shortcuts
+// installed by explicit BootstrapScripts) into m's restore-protection set.
+func (m *ModeVM) AddProtectedGlobals(names ...string) {
+	if m == nil || len(names) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, raw := range names {
+		if name := strings.TrimSpace(raw); name != "" {
+			if m.protectedGlobals == nil {
+				m.protectedGlobals = make(map[string]struct{}, len(names))
+			}
+			m.protectedGlobals[name] = struct{}{}
+		}
+	}
+}
+
 func (m *ModeVM) isProtectedGlobal(name string) bool {
-	return m != nil && hasProtectedGlobal(m.protectedGlobals, name)
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	ok := hasProtectedGlobal(m.protectedGlobals, name)
+	m.mu.RUnlock()
+	return ok
 }
 
 var reservedRuntimeBindings = map[string]struct{}{
@@ -321,24 +347,8 @@ func ProtectedGlobalsForRegistry(reg mode.ModuleRegistry) []string {
 			add("mcp")
 		}
 	}
-	if _, ok := reg.LookupNative("fs"); ok {
-		add("fs")
-		add("glob")
-	}
-	if _, ok := reg.LookupNative("workspace"); ok {
-		add("workspace")
-		add("cd")
-		add("pwd")
-	}
-	if _, ok := reg.LookupNative("exec"); ok {
-		add("exec")
-		add("$")
-	}
-	if _, err := reg.LoadSource("/node_modules/$/index.js"); err == nil {
-		add("$")
-	}
-	if _, err := reg.LoadSource("/node_modules/process/index.js"); err == nil {
-		add("process")
+	for _, g := range hostcap.ProtectedGlobalsForRegistry(reg) {
+		add(g)
 	}
 	if helper, ok := reg.(interface{ HelpGlobals() []string }); ok {
 		for _, g := range helper.HelpGlobals() {

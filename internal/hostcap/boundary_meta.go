@@ -1,8 +1,9 @@
 package hostcap
 
 import (
-	"context"
+	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
@@ -13,12 +14,14 @@ import (
 // BuildResult.Registry without duplicating HostCaps/ConfineWorkDir/Guardrails
 // still derive isolated archive boundaries accurately.
 type BoundaryMetadata struct {
-	Caps            HostCaps
-	WorkDirs        []string
-	ConfineWorkDir  bool
-	Guardrails      pathguard.PathGuardConfig
-	RunMode         bool
-	HasSourceLoader bool
+	Caps                 HostCaps
+	WorkDirs             []string
+	ConfineWorkDir       bool
+	Guardrails           pathguard.PathGuardConfig
+	RunMode              bool
+	HasSourceLoader      bool
+	ModulesDirConfigured string
+	ModulesDirReal       string
 }
 
 func cloneBoundaryMetadata(in BoundaryMetadata) BoundaryMetadata {
@@ -33,83 +36,71 @@ func cloneBoundaryMetadata(in BoundaryMetadata) BoundaryMetadata {
 			HomeDir:             in.Guardrails.HomeDir,
 			UserConfigDir:       in.Guardrails.UserConfigDir,
 		},
-		RunMode:         in.RunMode,
-		HasSourceLoader: in.HasSourceLoader,
+		RunMode:              in.RunMode,
+		HasSourceLoader:      in.HasSourceLoader,
+		ModulesDirConfigured: in.ModulesDirConfigured,
+		ModulesDirReal:       in.ModulesDirReal,
 	}
 }
 
-// boundaryRegistry transparently wraps a hostcap-built ModuleRegistry while
-// exposing its compiled BoundaryMetadata to archive-scope resolvers.
-type boundaryRegistry struct {
-	base mode.ModuleRegistry
-	meta BoundaryMetadata
+var boundaryMetaStore sync.Map // map[mode.ModuleRegistry]BoundaryMetadata
+
+func isComparableRegistry(reg mode.ModuleRegistry) bool {
+	if reg == nil {
+		return false
+	}
+	t := reflect.TypeOf(reg)
+	return t != nil && t.Comparable()
 }
 
-func wrapBoundaryRegistry(base mode.ModuleRegistry, meta BoundaryMetadata) mode.ModuleRegistry {
-	if base == nil {
+func registerBoundaryMetadata(meta BoundaryMetadata, regs ...mode.ModuleRegistry) func() error {
+	cp := cloneBoundaryMetadata(meta)
+	var keys []mode.ModuleRegistry
+	for _, r := range regs {
+		if !isComparableRegistry(r) || slices.Contains(keys, r) {
+			continue
+		}
+		boundaryMetaStore.Store(r, cp)
+		keys = append(keys, r)
+	}
+	return func() error {
+		for _, k := range keys {
+			boundaryMetaStore.Delete(k)
+		}
 		return nil
 	}
-	return &boundaryRegistry{
-		base: base,
-		meta: cloneBoundaryMetadata(meta),
+}
+
+// BoundaryMetadataForRegistry returns the compiled BoundaryMetadata associated
+// with reg (or any underlying registry reachable via UnwrapModuleSources) without
+// requiring *mode.StaticRegistry to be wrapped in an overlay type.
+func BoundaryMetadataForRegistry(reg mode.ModuleRegistry) (BoundaryMetadata, bool) {
+	cur := reg
+	for range 16 {
+		if cur == nil {
+			return BoundaryMetadata{}, false
+		}
+		if provider, ok := cur.(interface {
+			HostCapBoundary() BoundaryMetadata
+		}); ok {
+			return cloneBoundaryMetadata(provider.HostCapBoundary()), true
+		}
+		if isComparableRegistry(cur) {
+			if raw, ok := boundaryMetaStore.Load(cur); ok {
+				if meta, ok := raw.(BoundaryMetadata); ok {
+					return cloneBoundaryMetadata(meta), true
+				}
+			}
+		}
+		unwrapper, ok := cur.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
+		if !ok {
+			return BoundaryMetadata{}, false
+		}
+		next := unwrapper.UnwrapModuleSources()
+		if next == nil || next == cur {
+			return BoundaryMetadata{}, false
+		}
+		cur = next
 	}
-}
-
-// HostCapBoundary returns a defensive copy of the compiled hostcap boundary metadata.
-func (r *boundaryRegistry) HostCapBoundary() BoundaryMetadata {
-	return cloneBoundaryMetadata(r.meta)
-}
-
-func (r *boundaryRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
-	if r.base == nil {
-		return nil, false
-	}
-	return r.base.LookupNative(name)
-}
-
-func (r *boundaryRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
-	if owner != r {
-		return nil
-	}
-	return r.base
-}
-
-func (r *boundaryRegistry) UnwrapModuleSources() mode.ModuleRegistry {
-	return r.base
-}
-
-func (r *boundaryRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
-	return mode.LoadSourceWithOrigin(r.base, virtualPath)
-}
-
-func (r *boundaryRegistry) LoadSource(virtualPath string) ([]byte, error) {
-	if r.base == nil {
-		return nil, mode.ErrModuleNotFound
-	}
-	return r.base.LoadSource(virtualPath)
-}
-
-func (r *boundaryRegistry) ListNative() []string {
-	if r.base == nil {
-		return nil
-	}
-	return r.base.ListNative()
-}
-
-func (r *boundaryRegistry) ListAvailable() []mode.ModuleInfo {
-	return mode.ModuleCandidates(r.base)
-}
-
-func (r *boundaryRegistry) HostContextInitializer() func(context.Context) {
-	if init, ok := r.base.(interface{ HostContextInitializer() func(context.Context) }); ok && init != nil {
-		return init.HostContextInitializer()
-	}
-	return nil
-}
-
-func (r *boundaryRegistry) ListSourcePackages() []string {
-	if sr, ok := r.base.(interface{ ListSourcePackages() []string }); ok && sr != nil {
-		return sr.ListSourcePackages()
-	}
-	return nil
+	return BoundaryMetadata{}, false
 }

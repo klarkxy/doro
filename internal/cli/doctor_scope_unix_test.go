@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
@@ -71,7 +72,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 	if err := os.Chmod(scope, 0700); err != nil {
 		t.Fatal(err)
 	}
-	archiveFile := filepath.Join(scope, "main.json")
+	archiveFile := filepath.Join(scope, "0123456789abcdef0123456789abcdef.json")
 	if err := os.WriteFile(archiveFile, []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -80,4 +81,34 @@ func TestDoctorScopePermissions(t *testing.T) {
 	}
 	defer os.Chmod(archiveFile, 0600)
 	checkDoctorStorage(t, root, 1)
+}
+
+func TestDoctorMCP_UnixNonTraversableWorkdirSkipsStorageCount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can bypass permission bits")
+	}
+	ws := t.TempDir()
+	archDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, ".doro.json"), []byte(`{"guardrails":{"protected_paths":["vault/**"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ws, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(ws, 0o700)
+	if st, err := os.Stat(ws); err != nil {
+		t.Fatal(err)
+	} else if st.Mode().Perm() != 0o600 {
+		t.Skip("filesystem does not preserve Unix permission bits")
+	}
+
+	app, out, stderr := doctorFixture(t)
+	if code := app.Run([]string{"doctor", "--workdir", ws, "--archive-dir", archDir, "--cap", "fs:read"}); code != 1 {
+		t.Fatalf("expected exit 1 for non-traversable workdir, got %d (out=%s stderr=%s)", code, out.String(), stderr.String())
+	}
+	report := out.String()
+	requireDoctorOutput(t, report, "FAIL  mcp workdir", "SKIP  storage")
+	if strings.Contains(report, "PASS  storage") {
+		t.Fatalf("doctor emitted bogus PASS storage when workdir lost execute bit:\n%s", report)
+	}
 }

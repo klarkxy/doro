@@ -8,6 +8,7 @@ import (
 	"hash"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -30,24 +31,38 @@ type GuardrailBoundary struct {
 	ProtectedPaths      []string `json:"protected_paths,omitempty"`
 	ProtectedWritePaths []string `json:"protected_write_paths,omitempty"`
 	AllowedPaths        []string `json:"allowed_paths,omitempty"`
+
+	// EffectiveHomeDir and EffectiveUserConfigDir record the canonical implicit
+	// base directories compiled by PathGuard (for built-in protections such as
+	// ~/.ssh, <UserConfigDir>/doro/config.json, and "~/" rule expansion). They
+	// are omitted from JSON so host paths are never serialized, and hashed into
+	// the ArchiveBoundary digest.
+	EffectiveHomeDir       string `json:"-"`
+	EffectiveUserConfigDir string `json:"-"`
 }
 
 // GuardrailBoundaryFromConfig converts a pathguard.PathGuardConfig into a
-// normalized GuardrailBoundary.
+// normalized GuardrailBoundary, resolving the effective implicit HomeDir and
+// UserConfigDir identically to pathguard.NewPathGuard.
 func GuardrailBoundaryFromConfig(cfg pathguard.PathGuardConfig) GuardrailBoundary {
+	homeDir, userCfgDir := pathguard.ResolveImplicitGuardDirs(cfg)
 	return GuardrailBoundary{
-		ProtectedPaths:      cfg.ProtectedPaths,
-		ProtectedWritePaths: cfg.ProtectedWritePaths,
-		AllowedPaths:        cfg.AllowedPaths,
+		ProtectedPaths:         cfg.ProtectedPaths,
+		ProtectedWritePaths:    cfg.ProtectedWritePaths,
+		AllowedPaths:           cfg.AllowedPaths,
+		EffectiveHomeDir:       homeDir,
+		EffectiveUserConfigDir: userCfgDir,
 	}.Normalize()
 }
 
 // Normalize returns a deduplicated, sorted canonical copy of g.
 func (g GuardrailBoundary) Normalize() GuardrailBoundary {
 	return GuardrailBoundary{
-		ProtectedPaths:      normalizeGuardrailList(g.ProtectedPaths),
-		ProtectedWritePaths: normalizeGuardrailList(g.ProtectedWritePaths),
-		AllowedPaths:        normalizeGuardrailList(g.AllowedPaths),
+		ProtectedPaths:         normalizeGuardrailList(g.ProtectedPaths),
+		ProtectedWritePaths:    normalizeGuardrailList(g.ProtectedWritePaths),
+		AllowedPaths:           normalizeGuardrailList(g.AllowedPaths),
+		EffectiveHomeDir:       normalizeImplicitGuardDir(g.EffectiveHomeDir),
+		EffectiveUserConfigDir: normalizeImplicitGuardDir(g.EffectiveUserConfigDir),
 	}
 }
 
@@ -105,9 +120,10 @@ func normalizeURLHost(host string) string {
 // NewStdioMCPServerIdentity builds an opaque MCPServerIdentity for a stdio
 // downstream MCP server from its command identity and ordered argument slice,
 // without retaining raw arguments or embedded flags in plaintext.
-// For absolute command paths, both the cleaned configured path (argv[0]) and
-// resolved real target path are hashed so multi-call binaries dispatching on
-// argv[0] receive distinct archive scopes.
+// Both the invocation identity (preserving argv[0] for multi-call binaries and
+// anchoring relative paths to the process working directory) and the resolved
+// executable target (following symlinks before ".." and PATH lookup for bare
+// commands) are hashed to match mcpbridge's exec.Command launch semantics.
 func NewStdioMCPServerIdentity(name, command string, args []string) MCPServerIdentity {
 	trimmedName := strings.TrimSpace(name)
 	cmd := command
@@ -116,14 +132,9 @@ func NewStdioMCPServerIdentity(name, command string, args []string) MCPServerIde
 	} else if strings.TrimSpace(cmd) == "" {
 		cmd = ""
 	}
-	configuredCmd := cmd
-	resolvedCmd := ""
-	if filepath.IsAbs(cmd) {
-		configuredCmd = canonicalConfiguredPath(cmd)
-		resolvedCmd = canonicalBoundaryPath(cmd)
-	}
+	configuredCmd, resolvedCmd := resolveStdioCommandIdentity(cmd)
 	h := sha256.New()
-	writeLenPrefixed(h, "mcp-target:v2")
+	writeLenPrefixed(h, "mcp-target:v3")
 	writeLenPrefixed(h, "stdio")
 	writeLenPrefixed(h, configuredCmd)
 	writeLenPrefixed(h, resolvedCmd)
@@ -136,6 +147,128 @@ func NewStdioMCPServerIdentity(name, command string, args []string) MCPServerIde
 		Transport:    "stdio",
 		TargetDigest: hex.EncodeToString(h.Sum(nil)),
 	}
+}
+
+func resolveStdioCommandIdentity(cmd string) (configured, resolved string) {
+	if cmd == "" {
+		return "", ""
+	}
+	hasPathSep := filepath.IsAbs(cmd) || strings.ContainsRune(cmd, '/') || (runtime.GOOS == "windows" && strings.ContainsRune(cmd, '\\'))
+	if !hasPathSep {
+		configured = cmd
+		if lp, err := exec.LookPath(cmd); err == nil && lp != "" {
+			resolved = resolveExecTargetPath(lp)
+		}
+		return configured, resolved
+	}
+
+	anchored := cmd
+	if !filepath.IsAbs(anchored) {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			anchored = joinWithoutClean(wd, anchored)
+		}
+	}
+	if hasParentDotDotSegment(anchored) {
+		configured = filepath.ToSlash(anchored)
+		if runtime.GOOS == "windows" {
+			configured = asciiLower(configured)
+		}
+	} else {
+		configured = canonicalConfiguredPath(anchored)
+	}
+	resolved = resolveExecTargetPath(anchored)
+	return configured, resolved
+}
+
+func joinWithoutClean(base, rel string) string {
+	if base == "" {
+		return rel
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(base, sep) || strings.HasSuffix(base, "/") {
+		return base + rel
+	}
+	return base + sep + rel
+}
+
+func hasParentDotDotSegment(p string) bool {
+	s := filepath.ToSlash(p)
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveExecTargetPath resolves symlinks in p component-by-component BEFORE
+// applying ".." (matching OS kernel execve semantics rather than filepath.Clean).
+func resolveExecTargetPath(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	anchored := p
+	if !filepath.IsAbs(anchored) {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			anchored = joinWithoutClean(wd, anchored)
+		}
+	}
+	if eval, err := filepath.EvalSymlinks(anchored); err == nil {
+		if abs, absErr := filepath.Abs(eval); absErr == nil {
+			eval = abs
+		}
+		s := filepath.ToSlash(filepath.Clean(eval))
+		if runtime.GOOS == "windows" {
+			s = asciiLower(s)
+		}
+		return s
+	}
+	// Target may not exist on disk yet while an ancestor symlink does: walk
+	// existing components left-to-right so symlink + ".." resolves accurately.
+	vol := filepath.VolumeName(anchored)
+	rest := anchored[len(vol):]
+	cur := vol
+	if strings.HasPrefix(rest, string(filepath.Separator)) || strings.HasPrefix(rest, "/") {
+		cur += string(filepath.Separator)
+		if runtime.GOOS == "windows" {
+			rest = strings.TrimLeft(rest, `/\`)
+		} else {
+			rest = strings.TrimLeft(rest, "/")
+		}
+	}
+	var segs []string
+	if runtime.GOOS == "windows" {
+		segs = strings.Split(strings.ReplaceAll(rest, `\`, `/`), "/")
+	} else {
+		segs = strings.Split(rest, "/")
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if cur != "" {
+				cur = filepath.Dir(cur)
+			}
+			continue
+		}
+		var next string
+		if cur == "" {
+			next = seg
+		} else {
+			next = filepath.Join(cur, seg)
+		}
+		if eval, err := filepath.EvalSymlinks(next); err == nil {
+			cur = eval
+		} else {
+			cur = next
+		}
+	}
+	s := filepath.ToSlash(cur)
+	if runtime.GOOS == "windows" {
+		s = asciiLower(s)
+	}
+	return s
 }
 
 // ArchiveBoundary describes the canonical capability and resource boundary
@@ -235,16 +368,23 @@ func (b ArchiveBoundary) Normalize() ArchiveBoundary {
 		}
 	}
 
-	rawModConfigured := b.ModulesDirConfigured
-	if strings.TrimSpace(rawModConfigured) == "" {
-		rawModConfigured = b.ModulesDir
+	var modulesDirConfigured, modulesDirReal string
+	if strings.TrimSpace(b.ModulesDirConfigured) == "" {
+		// Match mcpserver.NewModuleMount's strings.TrimSpace on raw user flags
+		// while preserving any trailing spaces in symlink target paths.
+		rawMod := strings.TrimSpace(b.ModulesDir)
+		modulesDirConfigured = canonicalConfiguredPath(rawMod)
+		modulesDirReal = canonicalBoundaryPath(rawMod)
+	} else {
+		// Pre-normalized or pinned ModuleMount (ConfiguredRoot + RealRoot):
+		// preserve exact real-path trailing spaces so Normalize is idempotent.
+		modulesDirConfigured = canonicalConfiguredPath(b.ModulesDirConfigured)
+		if strings.TrimSpace(b.ModulesDir) == "" {
+			modulesDirReal = canonicalBoundaryPath(b.ModulesDirConfigured)
+		} else {
+			modulesDirReal = canonicalBoundaryPath(b.ModulesDir)
+		}
 	}
-	rawModReal := b.ModulesDir
-	if strings.TrimSpace(rawModReal) == "" {
-		rawModReal = rawModConfigured
-	}
-	modulesDirConfigured := canonicalConfiguredPath(rawModConfigured)
-	modulesDirReal := canonicalBoundaryPath(rawModReal)
 
 	var customModules []string
 	if len(b.CustomModules) > 0 {
@@ -267,13 +407,26 @@ func (b ArchiveBoundary) Normalize() ArchiveBoundary {
 		}
 	}
 
+	normCaps := b.HostCaps.Normalize()
+	normGuardrails := b.Guardrails.Normalize()
+	if (normGuardrails.EffectiveHomeDir == "" || normGuardrails.EffectiveUserConfigDir == "") &&
+		(normCaps.HasFS() || normCaps.HasWorkspace() || b.ConfineWorkDir || len(workDirs) > 0 || !normGuardrails.IsEmpty()) {
+		defHome, defUserCfg := pathguard.ResolveImplicitGuardDirs(pathguard.PathGuardConfig{})
+		if normGuardrails.EffectiveHomeDir == "" {
+			normGuardrails.EffectiveHomeDir = normalizeImplicitGuardDir(defHome)
+		}
+		if normGuardrails.EffectiveUserConfigDir == "" {
+			normGuardrails.EffectiveUserConfigDir = normalizeImplicitGuardDir(defUserCfg)
+		}
+	}
+
 	return ArchiveBoundary{
 		Version:              version,
 		WorkDirs:             workDirs,
 		PrimaryWorkDir:       primary,
-		HostCaps:             b.HostCaps.Normalize(),
+		HostCaps:             normCaps,
 		ConfineWorkDir:       b.ConfineWorkDir,
-		Guardrails:           b.Guardrails.Normalize(),
+		Guardrails:           normGuardrails,
 		ModulesDir:           modulesDirReal,
 		ModulesDirConfigured: modulesDirConfigured,
 		MCPServers:           servers,
@@ -300,6 +453,8 @@ func (b ArchiveBoundary) canonicalDigestNormalized() [sha256.Size]byte {
 	writeLenPrefixedSlice(h, b.Guardrails.ProtectedPaths)
 	writeLenPrefixedSlice(h, b.Guardrails.ProtectedWritePaths)
 	writeLenPrefixedSlice(h, b.Guardrails.AllowedPaths)
+	writeLenPrefixed(h, b.Guardrails.EffectiveHomeDir)
+	writeLenPrefixed(h, b.Guardrails.EffectiveUserConfigDir)
 	writeLenPrefixed(h, b.ModulesDir)
 	writeLenPrefixed(h, b.ModulesDirConfigured)
 	writeLenPrefixed(h, strconv.Itoa(len(b.MCPServers)))
@@ -457,7 +612,7 @@ func validateRestoredDirectory(pg *pathguard.PathGuard, candidate string) (resol
 		return "", "empty directory", false
 	}
 	raw := candidate
-	absPath, displayPath, hops, err := pg.ResolvePathFrom(pg.PrimaryRoot(), raw, true)
+	absPath, displayPath, hops, err := pg.ResolveNativePath(raw, true)
 	if err != nil {
 		if errors.Is(err, pathguard.ErrPathGuardDenied) {
 			return "", "blocked by workspace confinement or path guardrail", false
@@ -524,6 +679,34 @@ func canonicalConfiguredPath(raw string) string {
 	return s
 }
 
+func normalizeImplicitGuardDir(raw string) string {
+	s := pathguard.CanonicalizeOptionalDir(raw)
+	if runtime.GOOS == "windows" {
+		s = asciiLower(s)
+	}
+	return s
+}
+
+func asciiLower(s string) string {
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	b := []byte(s)
+	for i := range b {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 func normalizeGuardrailList(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -537,7 +720,10 @@ func normalizeGuardrailList(in []string) []string {
 		}
 		v = strings.ReplaceAll(v, `\`, `/`)
 		if runtime.GOOS == "windows" && pathguard.IsWindowsDriveAbsolute(v) {
-			v = strings.ToLower(v)
+			// Use ASCII-only lowercasing so Unicode characters whose strings.ToLower
+			// length differs from strings.EqualFold prefix checks (e.g. U+0130 'İ' vs 'i')
+			// remain distinct in ArchiveBoundary fingerprints.
+			v = asciiLower(v)
 		}
 		if _, dup := seen[v]; dup {
 			continue

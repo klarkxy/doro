@@ -297,15 +297,30 @@ func TestCLI_DoctorSkipsStorageOnInvalidMCPServers(t *testing.T) {
 func TestCLI_ShowConfigReusesSingleResolvedWorkspaceConfig(t *testing.T) {
 	ws := t.TempDir()
 	archDir := t.TempDir()
+	baseEnv := mapEnv(map[string]string{"HOME": ws, "USERPROFILE": ws})
+
+	// Capture ArchiveScope for the EXACT same workspace BEFORE adding .doro.json protected_paths
+	// so the comparison proves workspace protected_paths itself alters BoundaryID.
+	appBefore, outBefore, stderrBefore := newTestApp(ws, baseEnv)
+	if code := appBefore.Run([]string{"mcp", "--workdir", ws, "--archive-dir", archDir, "--cap", "fs:read", "--show-config"}); code != 0 {
+		t.Fatalf("mcp --show-config before .doro.json failed: code=%d stderr=%q", code, stderrBefore.String())
+	}
+	var effBefore EffectiveConfig
+	if err := json.Unmarshal(outBefore.Bytes(), &effBefore); err != nil {
+		t.Fatalf("decode effBefore: %v", err)
+	}
+	if effBefore.ArchiveScope == nil {
+		t.Fatalf("missing archive_scope before .doro.json")
+	}
+
 	// Workspace .doro.json contributes protected_paths that must appear in both
 	// EffectiveConfig and ArchiveScope from a single workspace config resolution.
-	if err := os.WriteFile(filepath.Join(ws, ".doro.json"), []byte(`{"protected_paths":["vault/**"]}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, ".doro.json"), []byte(`{"guardrails":{"protected_paths":["vault/**"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	// Count workspace-config lookups during a single ResolveWorkspaceConfig call
 	// vs full `mcp --show-config` to prove applyWorkspaceConfig runs exactly once.
-	baseEnv := mapEnv(map[string]string{"HOME": ws, "USERPROFILE": ws})
 	singleCalls := 0
 	if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
 		WorkDir:         ws,
@@ -345,18 +360,10 @@ func TestCLI_ShowConfigReusesSingleResolvedWorkspaceConfig(t *testing.T) {
 		t.Fatalf("missing archive_scope")
 	}
 
-	// Verify ArchiveScope reflects the workspace protected_paths (distinct from a workspace without .doro.json).
-	wsClean := t.TempDir()
-	app2, out2, stderr2 := newTestApp(wsClean, mapEnv(map[string]string{"HOME": wsClean, "USERPROFILE": wsClean}))
-	if code := app2.Run([]string{"mcp", "--workdir", wsClean, "--archive-dir", archDir, "--cap", "fs:read", "--show-config"}); code != 0 {
-		t.Fatalf("mcp --show-config clean failed: code=%d stderr=%q", code, stderr2.String())
-	}
-	var eff2 EffectiveConfig
-	if err := json.Unmarshal(out2.Bytes(), &eff2); err != nil {
-		t.Fatalf("decode eff2: %v", err)
-	}
-	if eff.ArchiveScope.BoundaryID == eff2.ArchiveScope.BoundaryID {
-		t.Fatalf("workspace protected_paths did not affect --show-config archive_scope")
+	// Compare the exact same workspace before vs after writing .doro.json protected_paths.
+	if eff.ArchiveScope.BoundaryID == effBefore.ArchiveScope.BoundaryID ||
+		eff.ArchiveScope.PhysicalNamespace == effBefore.ArchiveScope.PhysicalNamespace {
+		t.Fatalf("workspace protected_paths did not affect --show-config archive_scope on same workspace: before=%+v after=%+v", effBefore.ArchiveScope, eff.ArchiveScope)
 	}
 
 	// Also verify effectiveConfigWithResolvedFlags resolves workspace config once and matches resolveMCPArchiveScope.
@@ -376,5 +383,52 @@ func TestCLI_ShowConfigReusesSingleResolvedWorkspaceConfig(t *testing.T) {
 	}
 	if scope.PhysicalNamespace != eff.ArchiveScope.PhysicalNamespace || scope.BoundaryID != eff.ArchiveScope.BoundaryID {
 		t.Fatalf("single-pass resolved scope mismatch: %+v vs %+v", scope, eff.ArchiveScope)
+	}
+}
+
+func TestCLI_DoctorInaccessibleWorkdirSkipsStorageCount(t *testing.T) {
+	ws := t.TempDir()
+	archDir := t.TempDir()
+	badWS := filepath.Join(ws, "missing-subdir")
+	app, out, stderr := doctorFixture(t)
+	if code := app.Run([]string{"doctor", "--workdir", badWS, "--archive-dir", archDir, "--cap", "fs:read"}); code != 1 {
+		t.Fatalf("expected exit 1 for inaccessible workdir, got %d (out=%s stderr=%s)", code, out.String(), stderr.String())
+	}
+	report := out.String()
+	if !strings.Contains(report, "FAIL  mcp workdir") || !strings.Contains(report, "SKIP  storage") {
+		t.Fatalf("expected FAIL mcp workdir and SKIP storage, got:\n%s", report)
+	}
+	if strings.Contains(report, "PASS  storage") {
+		t.Fatalf("doctor emitted bogus PASS storage when workdir was inaccessible:\n%s", report)
+	}
+}
+
+func TestCLI_ShowConfigModulesDirWhitespaceMatchesPinnedMount(t *testing.T) {
+	ws := t.TempDir()
+	mods := t.TempDir()
+	archDir := t.TempDir()
+	env := mapEnv(map[string]string{"HOME": ws, "USERPROFILE": ws})
+
+	runShow := func(modFlag string) EffectiveConfig {
+		t.Helper()
+		app, out, stderr := newTestApp(ws, env)
+		if code := app.Run([]string{"mcp", "--workdir", ws, "--archive-dir", archDir, "--modules-dir", modFlag, "--show-config"}); code != 0 {
+			t.Fatalf("mcp --show-config --modules-dir %q failed: code=%d stderr=%q", modFlag, code, stderr.String())
+		}
+		var eff EffectiveConfig
+		if err := json.Unmarshal(out.Bytes(), &eff); err != nil {
+			t.Fatalf("decode EffectiveConfig: %v", err)
+		}
+		if eff.ArchiveScope == nil {
+			t.Fatalf("missing archive_scope")
+		}
+		return eff
+	}
+
+	effClean := runShow(mods)
+	effPadded := runShow("  " + mods + "  ")
+	if effClean.ArchiveScope.PhysicalNamespace != effPadded.ArchiveScope.PhysicalNamespace ||
+		effClean.ArchiveScope.BoundaryID != effPadded.ArchiveScope.BoundaryID {
+		t.Fatalf("whitespace-padded --modules-dir diverged from trimmed mount: clean=%+v padded=%+v", effClean.ArchiveScope, effPadded.ArchiveScope)
 	}
 }

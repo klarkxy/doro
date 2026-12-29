@@ -2,6 +2,8 @@ package host_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -989,8 +991,399 @@ func TestManagerReset_FromArchivedSanitizesCWDAndDiscardsEnv(t *testing.T) {
 	if resetSnap.CWD != ws || len(resetSnap.Env) != 0 || len(resetSnap.UnsetEnv) != 0 {
 		t.Fatalf("Reset snapshot did not commit sanitized CWD/Env: %+v", resetSnap)
 	}
+	if !strings.Contains(resetSnap.Notice, "fell back to the current primary workspace") {
+		t.Fatalf("Reset snapshot missing directory fallback notice: %+v", resetSnap)
+	}
 	gotSnap, ok := mgr.Get(key)
 	if !ok || gotSnap.CWD != ws || len(gotSnap.Env) != 0 || len(gotSnap.UnsetEnv) != 0 {
 		t.Fatalf("mgr.Get after Reset did not commit sanitized CWD/Env: %+v", gotSnap)
+	}
+
+	// F10: Next Submit must also receive the one-shot fallback notice, and subsequent turns must not repeat it.
+	turn1, err := mgr.Submit(ctx, key, mode.Request{Code: "1 + 1"}, host.SubmitOptions{})
+	if err != nil {
+		t.Fatalf("Submit after archived Reset failed: %v", err)
+	}
+	if !strings.Contains(turn1.Notice, "fell back to the current primary workspace") {
+		t.Fatalf("first Submit after archived Reset missing fallback notice: %+v", turn1)
+	}
+	turn2, err := mgr.Submit(ctx, key, mode.Request{Code: "2 + 2"}, host.SubmitOptions{})
+	if err != nil {
+		t.Fatalf("second Submit after archived Reset failed: %v", err)
+	}
+	if turn2.Notice != "" {
+		t.Fatalf("expected one-shot reset fallback notice to clear on second turn, got %q", turn2.Notice)
+	}
+}
+
+func TestArchiveBoundary_ImplicitUserConfigAndHomeDirIsolateScope(t *testing.T) {
+	ws := t.TempDir()
+	cfgA := t.TempDir()
+	cfgB := t.TempDir()
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+
+	// Explicit UserConfigDir / HomeDir overrides produce distinct scopes while omitting raw paths from JSON.
+	bCfgA := host.ArchiveBoundary{
+		WorkDirs:   []string{ws},
+		HostCaps:   hostcap.ReadOnly(),
+		Guardrails: host.GuardrailBoundaryFromConfig(pathguard.PathGuardConfig{HomeDir: homeA, UserConfigDir: cfgA}),
+	}
+	bCfgB := host.ArchiveBoundary{
+		WorkDirs:   []string{ws},
+		HostCaps:   hostcap.ReadOnly(),
+		Guardrails: host.GuardrailBoundaryFromConfig(pathguard.PathGuardConfig{HomeDir: homeA, UserConfigDir: cfgB}),
+	}
+	bHomeB := host.ArchiveBoundary{
+		WorkDirs:   []string{ws},
+		HostCaps:   hostcap.ReadOnly(),
+		Guardrails: host.GuardrailBoundaryFromConfig(pathguard.PathGuardConfig{HomeDir: homeB, UserConfigDir: cfgA}),
+	}
+
+	sA := host.DeriveArchiveScope("", bCfgA)
+	sB := host.DeriveArchiveScope("", bCfgB)
+	sHomeB := host.DeriveArchiveScope("", bHomeB)
+	if sA.PhysicalNamespace == sB.PhysicalNamespace || sA.BoundaryID == sB.BoundaryID {
+		t.Fatalf("UserConfigDir change did not isolate scope: sA=%+v sB=%+v", sA, sB)
+	}
+	if sA.PhysicalNamespace == sHomeB.PhysicalNamespace || sA.BoundaryID == sHomeB.BoundaryID {
+		t.Fatalf("HomeDir change did not isolate scope: sA=%+v sHomeB=%+v", sA, sHomeB)
+	}
+
+	rawJSON, err := json.Marshal(sA.Boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), filepath.ToSlash(cfgA)) || strings.Contains(string(rawJSON), filepath.ToSlash(homeA)) {
+		t.Fatalf("ArchiveBoundary JSON leaked implicit home/config dir: %s", string(rawJSON))
+	}
+
+	// Environment-driven user config dir change (XDG_CONFIG_HOME on Linux, APPDATA on Windows).
+	envKey := "XDG_CONFIG_HOME"
+	if runtime.GOOS == "windows" {
+		envKey = "APPDATA"
+	}
+	if runtime.GOOS != "darwin" {
+		t.Setenv(envKey, cfgA)
+		sEnvA := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, HostCaps: hostcap.ReadOnly()})
+		t.Setenv(envKey, cfgB)
+		sEnvB := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, HostCaps: hostcap.ReadOnly()})
+		if sEnvA.PhysicalNamespace == sEnvB.PhysicalNamespace || sEnvA.BoundaryID == sEnvB.BoundaryID {
+			t.Fatalf("%s change did not isolate ArchiveScope: A=%+v B=%+v", envKey, sEnvA, sEnvB)
+		}
+	}
+}
+
+func TestStdioMCPServerIdentity_RelativeCommandAnchoredToCWDAndPathLookup(t *testing.T) {
+	dirAdmin := t.TempDir()
+	dirReview := t.TempDir()
+	binName := "server"
+	if runtime.GOOS == "windows" {
+		binName = "server.exe"
+	}
+	for _, d := range []string{dirAdmin, dirReview} {
+		if err := os.WriteFile(filepath.Join(d, binName), []byte("stub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Chdir(dirAdmin)
+	idAdmin := host.NewStdioMCPServerIdentity("svc", "./"+binName, []string{"--mode"})
+	t.Chdir(dirReview)
+	idReview := host.NewStdioMCPServerIdentity("svc", "./"+binName, []string{"--mode"})
+	if idAdmin.TargetDigest == idReview.TargetDigest {
+		t.Fatalf("relative stdio command from different CWDs collided: admin=%+v review=%+v", idAdmin, idReview)
+	}
+
+	// Bare command resolved via PATH must also isolate when PATH switches target executable.
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", dirAdmin+string(os.PathListSeparator)+origPath)
+	idPathA := host.NewStdioMCPServerIdentity("svc", binName, nil)
+	t.Setenv("PATH", dirReview+string(os.PathListSeparator)+origPath)
+	idPathB := host.NewStdioMCPServerIdentity("svc", binName, nil)
+	if idPathA.TargetDigest == idPathB.TargetDigest {
+		t.Fatalf("PATH-resolved bare stdio command collided across different PATH bins: A=%+v B=%+v", idPathA, idPathB)
+	}
+}
+
+func TestFileArchiveStore_LegacyExplicitScopeNamespaceIsolatedAndPruned(t *testing.T) {
+	ctx := context.Background()
+	archiveDir := t.TempDir()
+	ws := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	scope := host.DeriveArchiveScope("", host.ArchiveBoundary{
+		WorkDirs: []string{ws},
+		HostCaps: hostcap.ReadOnly(),
+	})
+
+	// Simulate an older binary writing an explicit --namespace <scope.PhysicalNamespace>
+	// into the legacy ns_<24hex> directory without boundary_version.
+	legacyDirSum := sha256.Sum256([]byte("ns:" + scope.PhysicalNamespace))
+	legacyDir := filepath.Join(archiveDir, "ns_"+hex.EncodeToString(legacyDirSum[:])[:24])
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	nameSum := sha256.Sum256([]byte("name:main"))
+	archiveFileName := hex.EncodeToString(nameSum[:])[:32] + ".json"
+	legacyPayload := `{"version":1,"archived_at":"2026-06-01T12:00:00Z","session":{"session_id":"sess_legacy_wide","key":{"namespace":"` + scope.PhysicalNamespace + `","name":"main"},"vm_generation":1,"cwd":` + mustJSONString(t, ws) + `,"archive":{"archived_at":"2026-06-01T12:00:00Z","reason":"manual","vm_generation":1}}}`
+	legacyFile := filepath.Join(legacyDir, archiveFileName)
+	if err := os.WriteFile(legacyFile, []byte(legacyPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also test defense-in-depth: a legacy payload missing boundary_version copied directly into the new sb_ dir.
+	newScopeDir := host.ArchiveScopeDir(archiveDir, scope.PhysicalNamespace)
+	if newScopeDir == legacyDir {
+		t.Fatalf("versioned scope dir collided with legacy ns_ dir: %q", newScopeDir)
+	}
+	if err := os.MkdirAll(newScopeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	copiedFile := filepath.Join(newScopeDir, archiveFileName)
+	if err := os.WriteFile(copiedFile, []byte(legacyPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	curTime := now
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+		Dir:       archiveDir,
+		Retention: 24 * time.Hour,
+		Clock:     func() time.Time { return curTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "main"}
+	if loaded, err := store.Load(ctx, key); err != nil || loaded != nil {
+		t.Fatalf("Load unexpectedly accepted legacy unbounded archive: loaded=%+v err=%v", loaded, err)
+	}
+	if list, err := store.List(ctx, scope.PhysicalNamespace); err != nil || len(list) != 0 {
+		t.Fatalf("List unexpectedly returned legacy archive: list=%+v err=%v", list, err)
+	}
+	if _, found, err := store.LookupSessionID(ctx, scope.PhysicalNamespace, "sess_legacy_wide"); err != nil || found {
+		t.Fatalf("LookupSessionID unexpectedly matched legacy archive: found=%t err=%v", found, err)
+	}
+	if count, _, err := host.CountScopeArchives(archiveDir, scope.PhysicalNamespace, 24*time.Hour, now); err != nil || count != 0 {
+		t.Fatalf("CountScopeArchives unexpectedly counted legacy archive: count=%d err=%v", count, err)
+	}
+
+	// Expired legacy ns_ archives must still be cleaned up by PruneExpired.
+	curTime = now.Add(48 * time.Hour)
+	pruned, err := store.PruneExpired(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpired: %v", err)
+	}
+	if pruned < 2 {
+		t.Fatalf("expected PruneExpired to clean up both expired legacy archives, pruned=%d", pruned)
+	}
+	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+		t.Fatalf("legacy ns_ archive was not pruned: stat err=%v", err)
+	}
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestGuardrailBoundary_WindowsUnicodeCaseNotCollapsed(t *testing.T) {
+	ws := t.TempDir()
+	gDotted := host.GuardrailBoundary{ProtectedPaths: []string{"C:/ws/İ/"}}.Normalize()
+	gASCII := host.GuardrailBoundary{ProtectedPaths: []string{"C:/ws/i/"}}.Normalize()
+	if reflect.DeepEqual(gDotted, gASCII) {
+		t.Fatalf("Unicode U+0130 'İ' collapsed into ASCII 'i': dotted=%+v ascii=%+v", gDotted, gASCII)
+	}
+	s1 := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, Guardrails: gDotted})
+	s2 := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}, Guardrails: gASCII})
+	if s1.PhysicalNamespace == s2.PhysicalNamespace || s1.BoundaryID == s2.BoundaryID {
+		t.Fatalf("distinct Unicode directory rules collided: s1=%+v s2=%+v", s1, s2)
+	}
+	if runtime.GOOS == "windows" {
+		gUpper := host.GuardrailBoundary{ProtectedPaths: []string{"C:/WS/Secret/"}}.Normalize()
+		gLower := host.GuardrailBoundary{ProtectedPaths: []string{"c:/ws/secret/"}}.Normalize()
+		if !reflect.DeepEqual(gUpper, gLower) {
+			t.Fatalf("ASCII Windows drive paths did not normalize identically: upper=%+v lower=%+v", gUpper, gLower)
+		}
+	}
+}
+
+func TestFileArchiveStore_RejectsSymlinkArchiveConsistently(t *testing.T) {
+	ctx := context.Background()
+	archiveDir := t.TempDir()
+	ws := t.TempDir()
+	now := time.Now().UTC()
+
+	scope := host.DeriveArchiveScope("", host.ArchiveBoundary{WorkDirs: []string{ws}})
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+		Dir:   archiveDir,
+		Clock: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "main"}
+	if _, err := store.Save(ctx, host.PersistedSession{
+		SessionID: "sess_symlink_test",
+		Key:       key,
+		CWD:       ws,
+		Archive:   host.ArchiveRecord{ArchivedAt: now, Reason: host.ArchiveReasonManual, VMGeneration: 1},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	scopeDir := host.ArchiveScopeDir(archiveDir, scope.PhysicalNamespace)
+	entries, err := os.ReadDir(scopeDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 archive file in %q, got %v err=%v", scopeDir, entries, err)
+	}
+	origPath := filepath.Join(scopeDir, entries[0].Name())
+	backupPath := filepath.Join(scopeDir, "main.backup")
+	if err := os.Rename(origPath, backupPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(backupPath, origPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("file symlink creation requires privilege on Windows: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	count, _, err := host.CountScopeArchives(archiveDir, scope.PhysicalNamespace, 0, now)
+	if err != nil || count != 0 {
+		t.Fatalf("CountScopeArchives = (%d, %v), want (0, nil)", count, err)
+	}
+	if loaded, err := store.Load(ctx, key); err != nil || loaded != nil {
+		t.Fatalf("Load followed symlink archive: loaded=%+v err=%v", loaded, err)
+	}
+	if list, err := store.List(ctx, scope.PhysicalNamespace); err != nil || len(list) != 0 {
+		t.Fatalf("List followed symlink archive: list=%+v err=%v", list, err)
+	}
+	if _, found, err := store.LookupSessionID(ctx, scope.PhysicalNamespace, "sess_symlink_test"); err != nil || found {
+		t.Fatalf("LookupSessionID followed symlink archive: found=%t err=%v", found, err)
+	}
+	// Verify Load did not delete the symlink or target file.
+	if _, err := os.Lstat(origPath); err != nil {
+		t.Fatalf("symlink was unexpectedly removed: %v", err)
+	}
+	if _, err := os.Stat(backupPath); err != nil {
+		t.Fatalf("backup target was unexpectedly removed: %v", err)
+	}
+}
+
+func TestManagerWake_ExternalWindowStateReconcilesDeletedCWD(t *testing.T) {
+	ctx := context.Background()
+	ws := host.ResolveWorkspaceDir(t.TempDir())
+	sub := filepath.Join(ws, "sub")
+	other := filepath.Join(ws, "other")
+	for _, d := range []string{sub, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ws, "root.txt"), []byte("root-ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	extWS, err := hostcap.NewWindowState(hostcap.ApplyOptions{
+		WorkDirs:       []string{ws},
+		ConfineWorkDir: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := hostcap.Build(ctx, hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDirs:       []string{ws},
+		ConfineWorkDir: true,
+		WindowState:    extWS,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	pg, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := host.DeriveArchiveScope("", host.ArchiveBoundary{
+		WorkDirs:       []string{ws},
+		HostCaps:       hostcap.ReadOnly(),
+		ConfineWorkDir: true,
+	})
+	mgr, err := host.NewManager(host.Config{
+		DisableReaper: true,
+		DefaultCWD:    ws,
+		ModeOptions:   res.ApplyModeOptions(mode.Options{}),
+		RestorePolicy: &host.RestorePolicy{
+			ExpectedNamespace: scope.PhysicalNamespace,
+			PathGuard:         pg,
+			FallbackCWD:       ws,
+			DiscardEnv:        true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	key := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "ext-win"}
+	if _, err := mgr.Submit(ctx, key, mode.Request{Code: `require("workspace").cd("sub")`}, host.SubmitOptions{}); err != nil {
+		t.Fatalf("cd sub: %v", err)
+	}
+	if got := extWS.CWD(); got != sub {
+		t.Fatalf("extWS.CWD() = %q, want %q", got, sub)
+	}
+	if _, err := mgr.Archive(ctx, key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wake with deleted external CWD -> must reconcile extWS, logicalSession, pwd(), and fs.read!
+	beat1, err := mgr.Submit(ctx, key, mode.Request{Code: `1`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil {
+		t.Fatalf("Beat 1 wake failed: %v", err)
+	}
+	if !strings.Contains(beat1.Notice, "fell back to the current primary workspace") {
+		t.Fatalf("expected fallback notice on Beat 1, got %q", beat1.Notice)
+	}
+	if got := extWS.CWD(); got != ws {
+		t.Fatalf("external WindowState CWD was not reconciled to %q, still %q", ws, got)
+	}
+	if snap, ok := mgr.Get(key); !ok || snap.CWD != ws {
+		t.Fatalf("HostManager().Get(key).CWD = %q (ok=%t), want %q", snap.CWD, ok, ws)
+	}
+	beat2, err := mgr.Submit(ctx, key, mode.Request{Code: `const p = require("workspace").pwd(); const r = await require("fs").read("root.txt"); p + "|" + r.content`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	if err != nil || beat2.Result.Status != mode.StatusCompleted {
+		t.Fatalf("Beat 2 relative read after fallback failed: res=%+v err=%v", beat2, err)
+	}
+	wantOut := filepath.ToSlash(ws) + "|root-ok"
+	if beat2.Result.Value != wantOut {
+		t.Fatalf("Beat 2 output = %#v, want %q", beat2.Result.Value, wantOut)
+	}
+
+	// Subcase B: Host updates extWS to valid `other` while archived -> preserved without false fallback notice.
+	if _, err := mgr.Archive(ctx, key, host.ArchiveReasonManual); err != nil {
+		t.Fatalf("Archive 2: %v", err)
+	}
+	if _, err := extWS.CD(ctx, other); err != nil {
+		t.Fatalf("extWS.CD(other): %v", err)
+	}
+	wakeOther, err := mgr.Submit(ctx, key, mode.Request{Code: `require("workspace").pwd()`}, host.SubmitOptions{WakePolicy: host.WakeDirect})
+	if err != nil || wakeOther.Result.Status != mode.StatusCompleted {
+		t.Fatalf("wake with valid host-side update failed: res=%+v err=%v", wakeOther, err)
+	}
+	if strings.Contains(wakeOther.Notice, "fell back") {
+		t.Fatalf("unexpected fallback notice when external WindowState had valid CWD: %q", wakeOther.Notice)
+	}
+	if snap, ok := mgr.Get(key); !ok || snap.CWD != other {
+		t.Fatalf("expected valid host-side CWD %q, got %q", other, snap.CWD)
 	}
 }

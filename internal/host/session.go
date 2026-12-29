@@ -81,6 +81,9 @@ type logicalSession struct {
 	twoBeatTurn        int
 	twoBeatPrevArchive *ArchiveRecord
 
+	// One-shot restore/reset directory fallback notice queued for the next Submit.
+	pendingNotice string
+
 	busy           bool
 	busyDone       chan struct{}
 	submitCancel   context.CancelCauseFunc

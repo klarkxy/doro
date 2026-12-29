@@ -35,7 +35,9 @@ func openBoundaryClient(t *testing.T, cfg Config) windowClient {
 		}
 		t.Cleanup(func() { _ = res.Close() })
 		cfg.Modules = res.Registry
-		cfg.BootstrapScripts = res.BootstrapScripts
+		if len(cfg.BootstrapScripts) == 0 {
+			cfg.BootstrapScripts = res.BootstrapScripts
+		}
 		cfg.MisuseHints = res.MisuseHints
 		cfg.UnavailableCapabilities = res.UnavailableCapabilities
 	}
@@ -758,11 +760,11 @@ type panickingProtectedGlobalsRegistry struct {
 	*mode.StaticRegistry
 }
 
-func (r panickingProtectedGlobalsRegistry) LoadSource(virtualPath string) ([]byte, error) {
-	if virtualPath == "/node_modules/$/index.js" {
+func (r panickingProtectedGlobalsRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if name == "fs" {
 		panic("boom in ProtectedGlobalsForRegistry")
 	}
-	return r.StaticRegistry.LoadSource(virtualPath)
+	return r.StaticRegistry.LookupNative(name)
 }
 
 func TestNewMCPSessionVM_PanicInProtectedGlobalsClosesVMAndRunsCleanup(t *testing.T) {
@@ -788,5 +790,423 @@ func TestNewMCPSessionVM_PanicInProtectedGlobalsClosesVMAndRunsCleanup(t *testin
 	}
 	if !cleanupCalled {
 		t.Fatalf("expected vm.Close() / Cleanup to run when ProtectedGlobalsForRegistry panics after mode.New")
+	}
+}
+
+func TestMCPArchiveBoundary_ModulesDirWhitespaceAndExplicitMismatchRejected(t *testing.T) {
+	ws := t.TempDir()
+	modsA := t.TempDir()
+	modsB := t.TempDir()
+	archDir := t.TempDir()
+
+	// Whitespace-padded ModulesDir must derive the exact same scope as trimmed path (matching NewModuleMount).
+	cClean := openBoundaryClient(t, Config{
+		WorkDirs:   []string{ws},
+		ModulesDir: modsA,
+		ArchiveDir: archDir,
+	})
+	nsClean := cClean.srv.Namespace()
+	cClean.close()
+
+	cPadded := openBoundaryClient(t, Config{
+		WorkDirs:   []string{ws},
+		ModulesDir: " " + modsA + " ",
+		ArchiveDir: archDir,
+	})
+	nsPadded := cPadded.srv.Namespace()
+	cPadded.close()
+	if nsClean != nsPadded {
+		t.Fatalf("whitespace-padded ModulesDir diverged from trimmed ModulesDir: clean=%q padded=%q", nsClean, nsPadded)
+	}
+
+	// Pre-assembled ArchiveBoundary pointing to modsA must be rejected when runtime mounts modsB.
+	staleBoundary := host.ArchiveBoundary{
+		WorkDirs:   []string{ws},
+		ModulesDir: modsA,
+	}
+	if _, err := New(Config{
+		TrustMode:       true,
+		WorkDirs:        []string{ws},
+		ModulesDir:      modsB,
+		ArchiveBoundary: &staleBoundary,
+	}); err == nil {
+		t.Fatalf("expected mcpserver.New to reject ArchiveBoundary with mismatched ModulesDir")
+	}
+}
+
+func TestMCPArchiveBoundary_ReadOnlyLocalProcessPackageDoesNotBlockRestore(t *testing.T) {
+	ws := t.TempDir()
+	mods := t.TempDir()
+	archDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(mods, "process"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mods, "process", "index.js"), []byte(`module.exports = { local: true };`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	newServer := func(t *testing.T) windowClient {
+		t.Helper()
+		mount, err := NewModuleMount(mods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loader, err := mount.Loader([]string{ws}, pathguard.PathGuardConfig{})
+		if err != nil {
+			mount.Close()
+			t.Fatal(err)
+		}
+		res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+			WorkDirs:       []string{ws},
+			ConfineWorkDir: true,
+		}, loader)
+		if err != nil {
+			mount.Close()
+			t.Fatal(err)
+		}
+		res.PrependCleanup(mount.Close)
+		t.Cleanup(func() { _ = res.Close() })
+		return openBoundaryClient(t, Config{
+			WorkDirs:        []string{ws},
+			HostCaps:        hostcap.ReadOnly(),
+			ConfineWorkDir:  true,
+			Modules:         res.Registry,
+			ModulesDir:      mods,
+			HasLocalModules: true,
+			ArchiveDir:      archDir,
+		})
+	}
+
+	c1 := newServer(t)
+	out := c1.run(t, "proc-var", `const process = 42; process`)
+	if out.Status != "completed" || out.Result != float64(42) {
+		t.Fatalf("seed const process = 42 failed: %+v", out)
+	}
+	c1.close()
+
+	c2 := newServer(t)
+	defer c2.close()
+	wake := c2.run(t, "proc-var", `1`)
+	if wake.Status != "session_archived" {
+		t.Fatalf("expected archive wake, got %+v", wake)
+	}
+	restored := c2.run(t, "proc-var", `const rep = await session.restore("process"); ({ restored: rep.restored || [], skipped: rep.skipped || [], val: process })`)
+	if restored.Status != "completed" {
+		t.Fatalf("restore process failed: %+v", restored)
+	}
+	m, _ := restored.Result.(map[string]any)
+	if m["val"] != float64(42) {
+		t.Fatalf("local mods/process/index.js falsely blocked session.restore('process'): %+v", restored.Result)
+	}
+}
+
+func TestMCPArchiveBoundary_EmbeddedConfinedDefaultCWDIsolatedAcrossStartDirs(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	archDir := t.TempDir()
+
+	buildInDir := func(t *testing.T, dir string) windowClient {
+		t.Helper()
+		t.Chdir(dir)
+		res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+			ConfineWorkDir: true,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = res.Close() })
+		return openBoundaryClient(t, Config{
+			Modules:    res.Registry,
+			ArchiveDir: archDir,
+		})
+	}
+
+	cA := buildInDir(t, dirA)
+	seed := cA.run(t, "main", `const fromA = "secret-A"; fromA`)
+	if seed.Status != "completed" {
+		t.Fatalf("seed in dirA failed: %+v", seed)
+	}
+	nsA := cA.srv.Namespace()
+	cA.close()
+
+	cB := buildInDir(t, dirB)
+	defer cB.close()
+	if cB.srv.Namespace() == nsA {
+		t.Fatalf("embedded confined servers omitting WorkDirs collided across start dirs A and B: %q", nsA)
+	}
+	probe := cB.run(t, "main", `typeof fromA + "|" + (await session.history()).length`)
+	if probe.Status != "completed" || probe.Result != "undefined|0" {
+		t.Fatalf("dirB unexpectedly loaded dirA archive: %+v", probe)
+	}
+}
+
+func TestMCPArchiveBoundary_EmbeddedHomeDirOverrideIsolatesTildeProtectedPaths(t *testing.T) {
+	ws := t.TempDir()
+	aliceHome := filepath.Join(ws, "alice")
+	bobHome := filepath.Join(ws, "bob")
+	archDir := t.TempDir()
+	for _, d := range []string{filepath.Join(aliceHome, "vault"), filepath.Join(bobHome, "vault")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	buildWithHome := func(t *testing.T, home string) windowClient {
+		t.Helper()
+		res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+			WorkDirs:       []string{ws},
+			ConfineWorkDir: true,
+			PathGuard: pathguard.PathGuardConfig{
+				ProtectedPaths: []string{"~/vault/**"},
+				HomeDir:        home,
+			},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = res.Close() })
+		return openBoundaryClient(t, Config{
+			Modules:    res.Registry,
+			ArchiveDir: archDir,
+		})
+	}
+
+	cAlice := buildWithHome(t, aliceHome)
+	seed := cAlice.run(t, "vault-sess", `const secret = "bob-vault-data"; secret`)
+	if seed.Status != "completed" {
+		t.Fatalf("seed failed: %+v", seed)
+	}
+	nsAlice := cAlice.srv.Namespace()
+	cAlice.close()
+
+	cBob := buildWithHome(t, bobHome)
+	defer cBob.close()
+	if cBob.srv.Namespace() == nsAlice {
+		t.Fatalf("HomeDir override change with ~/vault/** did not isolate archive scope: %q", nsAlice)
+	}
+	probe := cBob.run(t, "vault-sess", `typeof secret + "|" + (await session.history()).length`)
+	if probe.Status != "completed" || probe.Result != "undefined|0" {
+		t.Fatalf("bob server unexpectedly loaded alice archive: %+v", probe)
+	}
+}
+
+func TestMCPArchiveBoundary_InferredMultiWorkDirsPreservesPrimaryOrder(t *testing.T) {
+	base := t.TempDir()
+	zProject := filepath.Join(base, "z-project")
+	aReference := filepath.Join(base, "a-reference")
+	for _, d := range []string{zProject, aReference} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantPrimary := filepath.ToSlash(host.ResolveWorkspaceDir(zProject))
+
+	// Case 1: Inferred from hostcap.Build Registry metadata (Config.WorkDirs omitted).
+	res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDirs:       []string{zProject, aReference},
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	cMeta := openBoundaryClient(t, Config{
+		Modules: res.Registry,
+	})
+	defer cMeta.close()
+	outMeta := cMeta.run(t, "primary-meta", `require("workspace").pwd()`)
+	if outMeta.Status != "completed" || outMeta.Result != wantPrimary {
+		t.Fatalf("inferred multi-workdir pwd() = %#v (status=%s), want primary %q", outMeta.Result, outMeta.Status, wantPrimary)
+	}
+
+	// Case 2: Pre-assembled ArchiveBoundary with PrimaryWorkDir > secondary lexicographically.
+	b := host.ArchiveBoundary{
+		WorkDirs:       []string{zProject, aReference},
+		HostCaps:       hostcap.ReadOnly(),
+		ConfineWorkDir: true,
+	}.Normalize()
+	res2, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDirs:       []string{zProject, aReference},
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Close()
+
+	cExplicit := openBoundaryClient(t, Config{
+		Modules:         res2.Registry,
+		ArchiveBoundary: &b,
+	})
+	defer cExplicit.close()
+	outExplicit := cExplicit.run(t, "primary-explicit", `require("workspace").pwd()`)
+	if outExplicit.Status != "completed" || outExplicit.Result != wantPrimary {
+		t.Fatalf("explicit-boundary multi-workdir pwd() = %#v (status=%s), want primary %q", outExplicit.Result, outExplicit.Status, wantPrimary)
+	}
+}
+
+func TestMCPArchiveBoundary_ExplicitBootstrapScriptGlobalsProtectedFromRestore(t *testing.T) {
+	ws := t.TempDir()
+	archDir := t.TempDir()
+
+	// Seed an archive containing a restorable `readDoc` numeric binding inside the same scope.
+	bootstrap := []string{`globalThis.readDoc = () => "host-shortcut"`}
+	c1 := openBoundaryClient(t, Config{
+		WorkDirs:         []string{ws},
+		HostCaps:         hostcap.ReadOnly(),
+		BootstrapScripts: bootstrap,
+		ArchiveDir:       archDir,
+	})
+	ns := c1.srv.Namespace()
+	c1.close()
+
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: archDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Save(t.Context(), host.PersistedSession{
+		SessionID:    "sess_boot_protect",
+		Key:          host.SessionKey{Namespace: ns, Name: "boot-protect"},
+		VMGeneration: 1,
+		CWD:          ws,
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   time.Now(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 1,
+			Bindings: []host.BindingSummary{
+				{Name: "readDoc", Type: "number", Restorable: true},
+				{Name: "userVal", Type: "number", Restorable: true},
+			},
+			Snapshots: map[string]json.RawMessage{
+				"readDoc": json.RawMessage(`999`),
+				"userVal": json.RawMessage(`7`),
+			},
+		},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	c2 := openBoundaryClient(t, Config{
+		WorkDirs:         []string{ws},
+		HostCaps:         hostcap.ReadOnly(),
+		BootstrapScripts: bootstrap,
+		ArchiveDir:       archDir,
+	})
+	defer c2.close()
+
+	wake := c2.run(t, "boot-protect", `1`)
+	if wake.Status != "session_archived" {
+		t.Fatalf("expected archive wake, got %+v", wake)
+	}
+	out := c2.run(t, "boot-protect", `const rep = await session.restore(); ({ restored: rep.restored || [], skipped: (rep.skipped || []).map(s => s.name), fn: readDoc(), userVal })`)
+	if out.Status != "completed" {
+		t.Fatalf("restore failed: %+v", out)
+	}
+	m, _ := out.Result.(map[string]any)
+	skipped, _ := m["skipped"].([]any)
+	foundSkipped := false
+	for _, s := range skipped {
+		if s == "readDoc" {
+			foundSkipped = true
+		}
+	}
+	if !foundSkipped || m["fn"] != "host-shortcut" || m["userVal"] != float64(7) {
+		t.Fatalf("explicit BootstrapScripts global readDoc was overwritten or not skipped: %+v", out.Result)
+	}
+}
+
+func TestMCPArchiveBoundary_ModuleFactoryRequiresExplicitBoundaryAndValidatesRuntime(t *testing.T) {
+	ws := t.TempDir()
+	archDir := t.TempDir()
+
+	roRes, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDirs:       []string{ws},
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roRes.Close()
+
+	codingRes, err := hostcap.Build(t.Context(), hostcap.HostCaps{FS: hostcap.FSReadWrite, Exec: true, Env: true}, hostcap.ApplyOptions{
+		WorkDirs:  []string{ws},
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer codingRes.Close()
+
+	// 1. ModuleFactory with persistent archiving and no ArchiveBoundary must fail fast.
+	if _, err := New(Config{
+		TrustMode:  true,
+		WorkDirs:   []string{ws},
+		ArchiveDir: archDir,
+		ModuleFactory: func(context.Context, host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			return roRes.Registry, nil, nil
+		},
+	}); err == nil {
+		t.Fatalf("expected New to reject persistent ModuleFactory without explicit ArchiveBoundary")
+	}
+
+	// 2. Two in-memory-only ModuleFactory servers without ArchiveBoundary must get distinct ephemeral scopes.
+	sMem1, err := New(Config{
+		TrustMode: true,
+		WorkDirs:  []string{ws},
+		ModuleFactory: func(context.Context, host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			return roRes.Registry, nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("in-memory ModuleFactory 1 failed: %v", err)
+	}
+	defer sMem1.Close()
+	sMem2, err := New(Config{
+		TrustMode: true,
+		WorkDirs:  []string{ws},
+		ModuleFactory: func(context.Context, host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			return codingRes.Registry, nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("in-memory ModuleFactory 2 failed: %v", err)
+	}
+	defer sMem2.Close()
+	if sMem1.Namespace() == sMem2.Namespace() {
+		t.Fatalf("distinct in-memory ModuleFactory servers collided on namespace %q", sMem1.Namespace())
+	}
+
+	// 3. Explicit ArchiveBoundary contradicting mounted Modules must be rejected by New.
+	roBoundary := host.ArchiveBoundary{
+		WorkDirs:       []string{ws},
+		HostCaps:       hostcap.ReadOnly(),
+		ConfineWorkDir: true,
+	}
+	if _, err := New(Config{
+		TrustMode:       true,
+		WorkDirs:        []string{ws},
+		Modules:         codingRes.Registry,
+		ArchiveBoundary: &roBoundary,
+	}); err == nil {
+		t.Fatalf("expected New to reject ArchiveBoundary(ReadOnly) paired with Coding registry")
+	}
+
+	// 4. ModuleFactory paired with explicit ArchiveBoundary(ReadOnly) must reject a Coding registry at VM creation.
+	cMismatch := openBoundaryClient(t, Config{
+		WorkDirs:        []string{ws},
+		ArchiveDir:      archDir,
+		ArchiveBoundary: &roBoundary,
+		ModuleFactory: func(context.Context, host.VMSpec) (mode.ModuleRegistry, func() error, error) {
+			return codingRes.Registry, nil, nil
+		},
+	})
+	defer cMismatch.close()
+	res, err := cMismatch.cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      RunCodeToolName,
+		Arguments: map[string]any{"code": "1 + 1", "session": "bad-factory"},
+	})
+	if err == nil && !res.IsError {
+		t.Fatalf("expected ModuleFactory returning Coding registry under ReadOnly ArchiveBoundary to be rejected, got %+v", res)
 	}
 }

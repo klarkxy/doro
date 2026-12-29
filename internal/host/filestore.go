@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -243,9 +244,10 @@ func DefaultFileArchiveStoreConfig() FileArchiveStoreConfig {
 }
 
 type diskArchiveEnvelope struct {
-	Version    int              `json:"version"`
-	ArchivedAt time.Time        `json:"archived_at,omitempty"`
-	Session    PersistedSession `json:"session"`
+	Version         int              `json:"version"`
+	BoundaryVersion int              `json:"boundary_version,omitempty"`
+	ArchivedAt      time.Time        `json:"archived_at,omitempty"`
+	Session         PersistedSession `json:"session"`
 }
 
 // FileArchiveStore persists archived logical sessions as atomic JSON files scoped by
@@ -380,9 +382,10 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 	}
 
 	env := diskArchiveEnvelope{
-		Version:    ArchiveSchemaVersion,
-		ArchivedAt: rec.ArchivedAt,
-		Session:    snap,
+		Version:         ArchiveSchemaVersion,
+		BoundaryVersion: scopeVersionFromNamespace(key.Namespace),
+		ArchivedAt:      rec.ArchivedAt,
+		Session:         snap,
 	}
 	// Encoder keeps the trailing newline without indenting the entire
 	// history and every value snapshot on each save.
@@ -458,7 +461,7 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 	_, filePath := s.pathsForKey(key)
 	raw, info, err := s.readArchiveFile(ctx, filePath, nil)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errNonRegularArchive) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("host: read archive %q: %w", key, err)
@@ -469,6 +472,9 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 		// Remove corrupt or incompatible archive files so a damaged file never permanently
 		// bricks wake-up or CloseSession for this session key.
 		_, _ = s.removeIfUnchanged(filePath, info, true)
+		return nil, nil
+	}
+	if !archiveBoundaryMatches(key.Namespace, env.BoundaryVersion) {
 		return nil, nil
 	}
 	if env.Session.Key.Normalize() != key {
@@ -653,7 +659,11 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 			_, _ = s.removeIfUnchanged(fullPath, info, false)
 			continue
 		}
-		if wantNamespace != nil && env.Session.Key.Normalize().Namespace != *wantNamespace {
+		normKey := env.Session.Key.Normalize()
+		if wantNamespace != nil && normKey.Namespace != *wantNamespace {
+			continue
+		}
+		if !archiveBoundaryMatches(normKey.Namespace, env.BoundaryVersion) {
 			continue
 		}
 		out = append(out, env.Session)
@@ -735,6 +745,13 @@ func (s *FileArchiveStore) readArchiveHeader(path string) (os.FileInfo, int, tim
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 	}
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, 0, time.Time{}, errNonRegularArchive
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, time.Time{}, err
@@ -744,6 +761,9 @@ func (s *FileArchiveStore) readArchiveHeader(path string) (os.FileInfo, int, tim
 	info, err := f.Stat()
 	if err != nil {
 		return nil, 0, time.Time{}, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
+		return nil, 0, time.Time{}, errNonRegularArchive
 	}
 
 	dec := json.NewDecoder(f)
@@ -947,16 +967,64 @@ func (s *FileArchiveStore) pathsForKey(key SessionKey) (scopePath, filePath stri
 	return scopePath, filePath
 }
 
+func scopeVersionFromNamespace(namespace string) int {
+	ns := strings.TrimSpace(namespace)
+	rest, ok := strings.CutPrefix(ns, "scope_v")
+	if !ok {
+		return 0
+	}
+	verStr, hexPart, ok := strings.Cut(rest, "_")
+	if !ok || len(verStr) == 0 || len(hexPart) != 24 {
+		return 0
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return 0
+		}
+	}
+	ver, err := strconv.Atoi(verStr)
+	if err != nil || ver <= 0 {
+		return 0
+	}
+	return ver
+}
+
+func archiveBoundaryMatches(namespace string, boundaryVersion int) bool {
+	want := scopeVersionFromNamespace(namespace)
+	if want == 0 {
+		return true
+	}
+	return boundaryVersion == want
+}
+
 func scopeDirName(namespace string) string {
+	if scopeVersionFromNamespace(namespace) > 0 {
+		sum := sha256.Sum256([]byte("sb:" + namespace))
+		return "sb_" + hex.EncodeToString(sum[:])[:24]
+	}
 	sum := sha256.Sum256([]byte("ns:" + namespace))
 	return "ns_" + hex.EncodeToString(sum[:])[:24]
 }
 
 func isArchiveScopeDir(name string) bool {
-	if len(name) != 27 || !strings.HasPrefix(name, "ns_") {
+	if len(name) != 27 || (!strings.HasPrefix(name, "ns_") && !strings.HasPrefix(name, "sb_")) {
 		return false
 	}
 	for _, c := range name[3:] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isArchiveFileName(name string) bool {
+	if len(name) != 37 || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	for i := 0; i < 32; i++ {
+		c := name[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}

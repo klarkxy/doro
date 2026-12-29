@@ -195,10 +195,19 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	} else {
 		common.finalizeHostCaps(ModeMCP)
 		dirs := common.EffectiveWorkDirs(a.workDir())
-		r.workdirs("mcp workdir", dirs)
-		scope, archiveDir, protectedCommon, scopeErr := a.resolveMCPArchiveScope(common, pool)
+		workdirsOK := r.workdirs("mcp workdir", dirs)
+		var mount *mcpserver.ModuleMount
+		if mcpConfigOK && strings.TrimSpace(common.ModulesDir) != "" {
+			if m, mErr := mcpserver.NewModuleMount(common.ModulesDir); mErr == nil {
+				mount = m
+				defer mount.Close()
+			}
+		}
+		scope, archiveDir, protectedCommon, scopeErr := a.resolveMCPArchiveScopeWithMount(common, pool, mount)
 		if !mcpConfigOK || scopeErr != nil {
 			r.skip("storage", "Fix MCP configuration to resolve the session archive scope.")
+		} else if !workdirsOK {
+			r.skip("storage", "Fix inaccessible workspace directories to resolve the session archive scope.")
 		} else {
 			r.storage(pool, archiveDir, scope)
 		}
@@ -244,19 +253,20 @@ const (
 	doctorCreateFile
 )
 
-func (r *doctorReport) workdirs(check string, dirs []string) {
+func (r *doctorReport) workdirs(check string, dirs []string) bool {
 	for i, dir := range dirs {
 		dir = host.ResolveWorkspaceDir(dir)
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() || !doctorDirectoryAccess(dir, doctorListWorkspace) {
 			r.fail(check, fmt.Sprintf("Check directory #%d exists and permits listing and traversal.", i+1))
-			return
+			return false
 		}
 	}
 	if len(dirs) == 0 {
 		r.fail(check, "Set --workdir to an accessible directory.")
-		return
+		return false
 	}
 	r.pass(check, fmt.Sprintf("%d accessible.", len(dirs)))
+	return true
 }
 
 func formatDoctorArchiveScope(scope host.ArchiveScope) string {

@@ -12,7 +12,13 @@ import (
 // BindWindow scopes a shared hostcap registry to this VM generation. Both
 // foreground HostFuncs and timers see the same state, even across submissions.
 func (spec VMSpec) BindWindow(opts *mode.Options) {
-	bind := hostcap.BindWindow(spec.CWD, spec.Env, spec.UnsetEnv, spec.onWindowChange)
+	bind := hostcap.BindWindowWithOptions(hostcap.BindWindowOptions{
+		CWD:                 spec.CWD,
+		Env:                 spec.Env,
+		Unset:               spec.UnsetEnv,
+		Changed:             spec.onWindowChange,
+		ValidateExternalCWD: spec.validateExternalCWD,
+	})
 	if reg, ok := opts.Modules.(interface{ HostContextInitializer() func(context.Context) }); ok && reg != nil {
 		if typedNil, isStatic := reg.(*mode.StaticRegistry); !isStatic || typedNil != nil {
 			if init := reg.HostContextInitializer(); init != nil {

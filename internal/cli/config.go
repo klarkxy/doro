@@ -659,14 +659,26 @@ func mcpServerIdentitiesFromSpecs(specs []mcpbridge.MCPServerSpec) []host.MCPSer
 	return out
 }
 
+func cloneCommonGuardrails(common CommonFlags) CommonFlags {
+	cp := common
+	cp.Guardrails.ProtectedPaths = slices.Clone(common.Guardrails.ProtectedPaths)
+	cp.Guardrails.ProtectedWritePaths = slices.Clone(common.Guardrails.ProtectedWritePaths)
+	cp.Guardrails.AllowedPaths = slices.Clone(common.Guardrails.AllowedPaths)
+	return cp
+}
+
 // resolveMCPArchiveScope applies internal MCP path protections and derives the
 // canonical logical + physical archive scope shared by `doro mcp`, `doro mcp --show-config`,
 // and `doro doctor`.
 func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (host.ArchiveScope, string, CommonFlags, error) {
-	protected := common
-	protected.Guardrails.ProtectedPaths = slices.Clone(common.Guardrails.ProtectedPaths)
-	protected.Guardrails.ProtectedWritePaths = slices.Clone(common.Guardrails.ProtectedWritePaths)
-	protected.Guardrails.AllowedPaths = slices.Clone(common.Guardrails.AllowedPaths)
+	return a.resolveMCPArchiveScopeWithMount(common, pool, nil)
+}
+
+// resolveMCPArchiveScopeWithMount derives the canonical archive scope using an
+// already pinned ModuleMount when available so runtime mount identity and
+// ArchiveBoundary can never diverge due to symlink swaps or whitespace trimming.
+func (a *App) resolveMCPArchiveScopeWithMount(common CommonFlags, pool MCPPoolFlags, mount *mcpserver.ModuleMount) (host.ArchiveScope, string, CommonFlags, error) {
+	protected := cloneCommonGuardrails(common)
 
 	archiveDir := a.protectMCPPaths(&protected, pool)
 	workDirs := protected.EffectiveWorkDirs(a.workDir())
@@ -682,16 +694,23 @@ func (a *App) resolveMCPArchiveScope(common CommonFlags, pool MCPPoolFlags) (hos
 			customModules = append(customModules, "native:"+name)
 		}
 	}
+	modReal := protected.ModulesDir
+	modConfigured := ""
+	if mount != nil {
+		modReal = mount.RealRoot()
+		modConfigured = mount.ConfiguredRoot()
+	}
 	boundary := host.ArchiveBoundary{
-		Version:        host.ArchiveBoundaryVersion,
-		WorkDirs:       workDirs,
-		PrimaryWorkDir: primaryWD,
-		HostCaps:       protected.HostCaps.Normalize(),
-		ConfineWorkDir: protected.ConfineWorkDir,
-		Guardrails:     host.GuardrailBoundaryFromConfig(protected.Guardrails),
-		ModulesDir:     protected.ModulesDir,
-		MCPServers:     mcpServerIdentitiesFromSpecs(mcpSpecs),
-		CustomModules:  customModules,
+		Version:              host.ArchiveBoundaryVersion,
+		WorkDirs:             workDirs,
+		PrimaryWorkDir:       primaryWD,
+		HostCaps:             protected.HostCaps.Normalize(),
+		ConfineWorkDir:       protected.ConfineWorkDir,
+		Guardrails:           host.GuardrailBoundaryFromConfig(protected.Guardrails),
+		ModulesDir:           modReal,
+		ModulesDirConfigured: modConfigured,
+		MCPServers:           mcpServerIdentitiesFromSpecs(mcpSpecs),
+		CustomModules:        customModules,
 	}
 	scope := host.DeriveArchiveScope(pool.Namespace, boundary)
 	return scope, archiveDir, protected, nil

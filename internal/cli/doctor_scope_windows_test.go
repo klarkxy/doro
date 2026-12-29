@@ -43,7 +43,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 	if err := os.MkdirAll(lockedScope, 0700); err != nil {
 		t.Fatal(err)
 	}
-	archiveFile := lockedScope + `\main.json`
+	archiveFile := lockedScope + `\0123456789abcdef0123456789abcdef.json`
 	if err := os.WriteFile(archiveFile, []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}

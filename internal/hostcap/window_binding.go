@@ -25,18 +25,49 @@ type WindowChange struct {
 // first use so a shared registry retains its original guard, scrubber, argv,
 // callbacks and custom InitialEnv without rebuilding the preset or MCP bridge.
 type windowBinding struct {
-	mu      sync.Mutex
-	state   *WindowState
-	cwd     string
-	env     map[string]string
-	unset   []string
-	changed func(WindowChange)
+	mu                  sync.Mutex
+	state               *WindowState
+	cwd                 string
+	env                 map[string]string
+	unset               []string
+	changed             func(WindowChange)
+	validateExternalCWD func(string) (resolved string, ok bool)
+}
+
+// BindWindowOptions configures a per-VM window binding.
+type BindWindowOptions struct {
+	CWD     string
+	Env     map[string]string
+	Unset   []string
+	Changed func(WindowChange)
+	// ValidateExternalCWD optionally validates/reconciles the active CWD of an
+	// externally managed WindowState during VM binding (e.g. archive wake/reset).
+	// When ok is true and resolved != "", the external WindowState's CWD is
+	// updated to resolved before publishing WindowChange.
+	ValidateExternalCWD func(string) (resolved string, ok bool)
 }
 
 // BindWindow returns a context decorator for one physical VM. Reuse the
 // decorator across turns and background work, never across VMs.
 func BindWindow(cwd string, env map[string]string, unset []string, changed func(WindowChange)) func(context.Context) context.Context {
-	b := &windowBinding{cwd: cwd, env: maps.Clone(env), unset: slices.Clone(unset), changed: changed}
+	return BindWindowWithOptions(BindWindowOptions{
+		CWD:     cwd,
+		Env:     env,
+		Unset:   unset,
+		Changed: changed,
+	})
+}
+
+// BindWindowWithOptions returns a context decorator for one physical VM with
+// optional external WindowState CWD reconciliation.
+func BindWindowWithOptions(opts BindWindowOptions) func(context.Context) context.Context {
+	b := &windowBinding{
+		cwd:                 opts.CWD,
+		env:                 maps.Clone(opts.Env),
+		unset:               slices.Clone(opts.Unset),
+		changed:             opts.Changed,
+		validateExternalCWD: opts.ValidateExternalCWD,
+	}
 	return func(ctx context.Context) context.Context {
 		// Embedders may already supply a dedicated state for this call.
 		if WindowStateFromContext(ctx) != nil {
@@ -84,8 +115,10 @@ func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 
 	// A caller-owned state is authoritative across generations. Reapplying
 	// an old logical snapshot would overwrite later host-side mutations.
+	var validateExt func(string) (string, bool)
 	if external {
 		b.state = base
+		validateExt = b.validateExternalCWD
 	} else {
 		b.state = b.fromTemplate(base)
 	}
@@ -93,6 +126,14 @@ func (b *windowBinding) resolve(base *WindowState, external bool) *WindowState {
 	initial := state.CWD()
 	b.env, b.unset = nil, nil
 	b.mu.Unlock()
+	if external && validateExt != nil {
+		if resolved, ok := validateExt(initial); ok && resolved != "" {
+			if resolved != initial {
+				state.setCWD(resolved)
+			}
+			initial = resolved
+		}
+	}
 	if b.changed != nil && initial != "" {
 		change := WindowChange{InitialCWD: initial, CaseInsensitive: state.caseFold}
 		if external {

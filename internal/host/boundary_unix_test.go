@@ -142,3 +142,96 @@ func TestCountScopeArchives_UnixUnreadableFilePropagatesError(t *testing.T) {
 		t.Fatalf("CountScopeArchives silently ignored unreadable archive file")
 	}
 }
+
+func TestStdioMCPServerIdentity_UnixSymlinkParentDotDotIsolated(t *testing.T) {
+	root := t.TempDir()
+	srvDir := filepath.Join(root, "srv")
+	optSub := filepath.Join(root, "opt", "sub")
+	for _, d := range []string{srvDir, optSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	optTool := filepath.Join(root, "opt", "tool")
+	srvTool := filepath.Join(srvDir, "tool")
+	for _, f := range []string{optTool, srvTool} {
+		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkPath := filepath.Join(srvDir, "link")
+	if err := os.Symlink(optSub, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	viaLinkDotDot := linkPath + "/../tool"
+	idViaLink := host.NewStdioMCPServerIdentity("svc", viaLinkDotDot, nil)
+	idDirectSrv := host.NewStdioMCPServerIdentity("svc", srvTool, nil)
+	if idViaLink.TargetDigest == idDirectSrv.TargetDigest {
+		t.Fatalf("symlink+.. stdio command (%q -> %q) collided with direct %q: %+v vs %+v",
+			viaLinkDotDot, optTool, srvTool, idViaLink, idDirectSrv)
+	}
+}
+
+func TestRestorePolicy_UnixBackslashDirectoryNotRewritten(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	backslashDir := filepath.Join(root, `proj\demo`)
+	nestedDir := filepath.Join(root, "proj", "demo")
+	for _, d := range []string{backslashDir, nestedDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wsBackslash := host.ResolveWorkspaceDir(backslashDir)
+
+	for _, confined := range []bool{false, true} {
+		pg, err := pathguard.NewPathGuard([]string{wsBackslash}, confined, pathguard.PathGuardConfig{})
+		if err != nil {
+			t.Fatalf("NewPathGuard(confined=%t): %v", confined, err)
+		}
+		scope := host.DeriveArchiveScope("", host.ArchiveBoundary{
+			WorkDirs:       []string{wsBackslash},
+			HostCaps:       hostcap.ReadOnly(),
+			ConfineWorkDir: confined,
+		})
+		key := host.SessionKey{Namespace: scope.PhysicalNamespace, Name: "backslash-cwd"}
+		var gotSpec host.VMSpec
+		mgr, err := host.NewManager(host.Config{
+			DisableReaper: true,
+			DefaultCWD:    wsBackslash,
+			ArchiveStore: &crossScopeStore{returned: &host.PersistedSession{
+				SessionID:    "sess_backslash",
+				Key:          key,
+				VMGeneration: 1,
+				InitialCWD:   wsBackslash,
+				CWD:          wsBackslash,
+				Archive:      host.ArchiveRecord{ArchivedAt: time.Now(), Reason: host.ArchiveReasonManual, VMGeneration: 1},
+			}},
+			VMFactory: func(ctx context.Context, spec host.VMSpec) (host.VM, error) {
+				gotSpec = spec
+				return host.ModeVMFactory(mode.Options{})(ctx, spec)
+			},
+			RestorePolicy: &host.RestorePolicy{
+				ExpectedNamespace: scope.PhysicalNamespace,
+				PathGuard:         pg,
+				FallbackCWD:       wsBackslash,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager(confined=%t): %v", confined, err)
+		}
+
+		res, err := mgr.Submit(ctx, key, mode.Request{Code: "1"}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+		mgr.Close()
+		if err != nil {
+			t.Fatalf("Submit wake(confined=%t) failed: %v", confined, err)
+		}
+		if gotSpec.CWD != wsBackslash {
+			t.Fatalf("confined=%t restored CWD = %q, want literal backslash dir %q", confined, gotSpec.CWD, wsBackslash)
+		}
+		if res.Notice != "" && filepath.Base(gotSpec.CWD) != `proj\demo` {
+			t.Fatalf("confined=%t unexpected fallback notice: %q", confined, res.Notice)
+		}
+	}
+}

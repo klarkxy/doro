@@ -501,6 +501,88 @@ func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
 	if got := BootstrapScriptsForRegistry(nilStatic); len(got) != 0 {
 		t.Fatalf("BootstrapScriptsForRegistry(typed-nil) = %v, want empty", got)
 	}
+
+	// ProtectedGlobalsForRegistry must likewise never touch external SourceLoaders.
+	loaderCalls = 0
+	protected := ProtectedGlobalsForRegistry(res.Registry)
+	if loaderCalls != 0 {
+		t.Fatalf("ProtectedGlobalsForRegistry invoked external SourceLoader %d times, want 0", loaderCalls)
+	}
+	if slices.Contains(protected, "process") || slices.Contains(protected, "$") {
+		t.Fatalf("ReadOnly ProtectedGlobalsForRegistry unexpectedly protected process or $: %v", protected)
+	}
+}
+
+func TestBuildResult_PreservesDirectStaticRegistryForLateModulesAndSubpathHelp(t *testing.T) {
+	ws := t.TempDir()
+	res, err := Build(t.Context(), ReadOnly(), ApplyOptions{
+		WorkDirs:       []string{ws},
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build ReadOnly: %v", err)
+	}
+	defer res.Close()
+
+	// Without process overlay, res.Registry must remain the direct *mode.StaticRegistry
+	// so post-startup native registrations remain discoverable in help.search / require.available.
+	if _, ok := res.Registry.(*mode.StaticRegistry); !ok {
+		t.Fatalf("ReadOnly BuildResult.Registry = %T, want direct *mode.StaticRegistry", res.Registry)
+	}
+	if res.Registry != res.Static {
+		t.Fatalf("ReadOnly BuildResult.Registry != BuildResult.Static")
+	}
+	meta, ok := BoundaryMetadataForRegistry(res.Registry)
+	if !ok || meta.Caps != ReadOnly() || !meta.ConfineWorkDir {
+		t.Fatalf("BoundaryMetadataForRegistry = (%+v, %t), want ReadOnly+ConfineWorkDir", meta, ok)
+	}
+
+	sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+
+	if err := res.Static.RegisterNativeWithDescription("late", "late registered module", map[string]any{"ping": "pong"}); err != nil {
+		t.Fatalf("RegisterNativeWithDescription: %v", err)
+	}
+	checkJS(t, sess, `help.search("module:late:late").total`, int64(1))
+	checkJS(t, sess, `require.available().includes("late")`, true)
+
+	// Closing BuildResult cleans up side-channel BoundaryMetadata entry.
+	if err := res.Close(); err != nil {
+		t.Fatalf("res.Close: %v", err)
+	}
+	if _, stillPresent := BoundaryMetadataForRegistry(res.Registry); stillPresent {
+		t.Fatalf("BoundaryMetadataForRegistry still returned metadata after BuildResult.Close()")
+	}
+}
+
+func TestBuildResult_BoundaryMetadataCapturesDefaultCWDWhenWorkDirsOmitted(t *testing.T) {
+	dirA := t.TempDir()
+	t.Chdir(dirA)
+	res, err := Build(t.Context(), ReadOnly(), ApplyOptions{
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build ReadOnly without WorkDirs: %v", err)
+	}
+	defer res.Close()
+
+	meta, ok := BoundaryMetadataForRegistry(res.Registry)
+	if !ok {
+		t.Fatalf("expected BoundaryMetadataForRegistry to succeed")
+	}
+	if len(meta.WorkDirs) != 1 {
+		t.Fatalf("expected 1 resolved default WorkDir in BoundaryMetadata, got %v", meta.WorkDirs)
+	}
+	realA, err := filepath.EvalSymlinks(dirA)
+	if err != nil {
+		realA = dirA
+	}
+	if filepath.Clean(meta.WorkDirs[0]) != filepath.Clean(realA) {
+		t.Fatalf("BoundaryMetadata.WorkDirs[0] = %q, want %q", meta.WorkDirs[0], realA)
+	}
 }
 
 type ptrSourceOverlay struct {

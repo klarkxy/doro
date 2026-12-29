@@ -27,8 +27,9 @@ const (
 // UnavailableCapability describes a capability or module that is intentionally
 // not mounted in this window along with an explanation shown by help() and require().
 type UnavailableCapability struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
+	Name        string `json:"name"`
+	Reason      string `json:"reason"`
+	OwnerModule string `json:"owner_module,omitempty"`
 }
 
 // MisuseHint maps a commonly guessed module or member name to an actionable correction

@@ -498,20 +498,41 @@ func New(cfg Config) (server *Server, err error) {
 	var toolDesc, serverInstructions, summary string
 	if cfg.ModuleFactory != nil {
 		// The factory replaces the startup registry. It may vary by session.
-		toolDesc, serverInstructions = describeMCPCapabilities(nil, false, nil)
+		toolDesc, serverInstructions = describeMCPCapabilities(nil, nil, false, nil, hostcap.HostCaps{}, false)
 		summary = "Capabilities vary by window. Use help.search(query)."
 	} else {
 		var native, packages []string
 		summary, native, packages = catalog.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
 		var local []string
+		localSet := make(map[string]bool)
 		if sr, ok := reg.(interface{ ListSourcePackages() []string }); hasLocalModules && ok {
 			for _, name := range sr.ListSourcePackages() {
 				if _, visible := slices.BinarySearch(packages, name); visible {
 					local = append(local, name)
+					localSet[name] = true
 				}
 			}
 		}
-		toolDesc, serverInstructions = describeMCPCapabilities(native, hasLocalModules, local)
+		var builtinPackages []string
+		for _, pkg := range packages {
+			if !localSet[pkg] {
+				builtinPackages = append(builtinPackages, pkg)
+			}
+		}
+		builtinCaps, hasBuiltinCaps := hostcap.BuiltinHostCapsForRegistry(reg)
+		if hasBuiltinCaps && !cfg.HostCaps.IsEmpty() {
+			reqCaps := cfg.HostCaps.Normalize()
+			if !reqCaps.Exec {
+				builtinCaps.Exec = false
+			}
+			if reqCaps.FS < builtinCaps.FS {
+				builtinCaps.FS = reqCaps.FS
+			}
+			if !reqCaps.Env {
+				builtinCaps.Env = false
+			}
+		}
+		toolDesc, serverInstructions = describeMCPCapabilities(native, builtinPackages, hasLocalModules, local, builtinCaps, hasBuiltinCaps)
 	}
 	toolDesc, serverInstructions = redactMCPDescriptions(toolDesc, serverInstructions, summary, cfg.MaxSummaryBytes, redact)
 
@@ -556,10 +577,13 @@ func redactMCPDescriptions(description, instructions, summary string, budget int
 	return desc, inst
 }
 
-func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules []string) (toolDesc, serverInstructions string) {
+func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir bool, virtualModules []string, builtinCaps hostcap.HostCaps, hasBuiltinCaps bool) (toolDesc, serverInstructions string) {
 	var mountParts []string
 	if len(native) > 0 {
 		mountParts = append(mountParts, fmt.Sprintf("mounted modules (%s)", strings.Join(native, ", ")))
+	}
+	if len(builtinPackages) > 0 {
+		mountParts = append(mountParts, fmt.Sprintf("mounted packages (%s)", strings.Join(builtinPackages, ", ")))
 	}
 	// Only mounted mcp/<name> modules represent configured services.
 	var verifiedMCP []string
@@ -586,6 +610,20 @@ func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules
 		}
 	}
 
+	normCaps := builtinCaps.Normalize()
+	boundaryNote := ""
+	if hasBuiltinCaps && normCaps.Exec && slices.Contains(native, "exec") {
+		hasBuiltinFS := normCaps.HasFS() && slices.Contains(native, "fs")
+		switch {
+		case hasBuiltinFS && normCaps.FS == hostcap.FSRead:
+			boundaryNote = " Execution boundary: PathGuard restricts fs inspection APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
+		case hasBuiltinFS:
+			boundaryNote = " Execution boundary: PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
+		default:
+			boundaryNote = " Execution boundary: PathGuard restricts exec cwd checks, while launched exec subprocesses have no OS sandbox and may read or modify host files."
+		}
+	}
+
 	sessionGuide := `Omit session for a one-shot run, pass a session name or session_id to keep state across calls, or pass session: "new" to allocate a unique collision-free session name (recommended for parallel subagents). ` +
 		`Named sessions expose session.archive(), session.restore(), session.reset(), session.close(), session.history(), and session.status(); ` +
 		`doro mcp does not spawn subagents (orchestration stays with the host harness).`
@@ -596,17 +634,19 @@ func describeMCPCapabilities(native []string, hasModulesDir bool, virtualModules
 			mounted = "registered modules (see help.search(query))"
 		}
 		toolDesc = fmt.Sprintf(
-			"Execute JavaScript in a powerful, open-ended doro window with require() access to %s. "+
+			"Execute JavaScript in a powerful, open-ended doro window with require() access to %s.%s "+
 				"%s Call help() or require.available() inside the window to inspect available capabilities. "+
 				"Reach for this whenever writing code is cleaner, faster, or more expressive than chaining individual tools—such as multi-step analysis, batch inspection, data processing, scripting, or open-ended exploration.",
 			mounted,
+			boundaryNote,
 			sessionGuide,
 		)
 		serverInstructions = fmt.Sprintf(
-			"doro provides a powerful, open-ended JavaScript window via run_code with require() access to %s. "+
+			"doro provides a powerful, open-ended JavaScript window via run_code with require() access to %s.%s "+
 				"Feel free to reach for it whenever solving a task in code is cleaner or faster than chaining separate tools; use a named session (or session: \"new\" for parallel workers) to keep state across turns, and inspect capabilities with help() or require.available(). "+
 				"Subagent orchestration is intentionally disabled in doro mcp.",
 			mounted,
+			boundaryNote,
 		)
 		return toolDesc, serverInstructions
 	}

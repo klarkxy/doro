@@ -1653,8 +1653,8 @@ func TestManager_PanicSafetyLeavesNoDeadlockOrLeakedSlots(t *testing.T) {
 	}
 }
 
-// Verifies PresetVMFactory materializes VMSpec.CWD and VMSpec.Env across creation, archive wake, and Reset (P1 #7).
-func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
+// Verifies HostCapsVMFactory materializes VMSpec.CWD and VMSpec.Env across creation, archive wake, and Reset (P1 #7).
+func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	if err := writeTestFile(dirA, "marker.txt", "from-dir-A"); err != nil {

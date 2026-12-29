@@ -302,3 +302,97 @@ func TestCatalogMissingIDKeepsUnavailableReason(t *testing.T) {
 		t.Error("lost explicit unavailable reason")
 	}
 }
+
+func TestMountedModuleNotShadowedByUnavailableCapabilities(t *testing.T) {
+	// 1. External local/native `process` module must never be shadowed by unavailableCaps ["process", "process.env"].
+	t.Run("external_process_package_overrides_unavailable", func(t *testing.T) {
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterPackage("process", map[string]string{
+			"index.js": `exports.customPing = () => "ok";`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mode.New(mode.Options{
+			Modules: reg,
+			UnavailableCapabilities: []mode.UnavailableCapability{
+				{Name: "process", Reason: "enable with --cap env or --cap exec"},
+				{Name: "process.env", Reason: "enable with --cap env or --cap exec", OwnerModule: "process"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		top := catalogEval(t, s, `help()`).(string)
+		if strings.Contains(top, "Unavailable capabilities:") || strings.Contains(top, "process: unavailable") {
+			t.Fatalf("help() marked mounted package process unavailable:\n%s", top)
+		}
+		procHelp := catalogEval(t, s, `help("process")`).(string)
+		if strings.Contains(procHelp, "unavailable") || !strings.Contains(procHelp, `module "process"`) {
+			t.Fatalf("help(\"process\") shadowed by unavailableCaps:\n%s", procHelp)
+		}
+	})
+
+	// 2. Independent dotted module names (e.g. "lib" vs "lib.v2") must NOT shadow each other
+	// when OwnerModule is unset.
+	t.Run("independent_dotted_module_not_hidden_by_prefix", func(t *testing.T) {
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterNative("lib", map[string]any{"v": 1}); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mode.New(mode.Options{
+			Modules: reg,
+			UnavailableCapabilities: []mode.UnavailableCapability{
+				{Name: "lib", Reason: "omitted built-in lib"},
+				{Name: "lib.v2", Reason: "enable with --cap v2"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		top := catalogEval(t, s, `help()`).(string)
+		if strings.Contains(top, "lib: unavailable") {
+			t.Fatalf("help() should hide exact mounted module lib:\n%s", top)
+		}
+		if !strings.Contains(top, "lib.v2: unavailable") {
+			t.Fatalf("help() wrongly hid independent dotted module lib.v2:\n%s", top)
+		}
+		v2Help := catalogEval(t, s, `help("lib.v2")`).(string)
+		if !strings.Contains(v2Help, "enable with --cap v2") {
+			t.Fatalf("help(\"lib.v2\") wrongly shadowed by lib:\n%s", v2Help)
+		}
+	})
+
+	// 3. Built-in `process` mounted in run mode without env: "process" is NOT OwnerModule,
+	// so member-level "process.env" unavailable hint MUST be preserved.
+	t.Run("member_hint_preserved_when_parent_not_unavailable", func(t *testing.T) {
+		reg := mode.NewStaticRegistry(nil)
+		if err := reg.RegisterPackage("process", map[string]string{
+			"index.js": `exports.argv = [];`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s, err := mode.New(mode.Options{
+			Modules: reg,
+			UnavailableCapabilities: []mode.UnavailableCapability{
+				{Name: "process.env", Reason: "enable with --cap env or --cap exec"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		top := catalogEval(t, s, `help()`).(string)
+		if !strings.Contains(top, "Unavailable capabilities:") || !strings.Contains(top, "process.env: unavailable") {
+			t.Fatalf("help() dropped member-level process.env unavailable hint:\n%s", top)
+		}
+		envHelp := catalogEval(t, s, `help("process.env")`).(string)
+		if !strings.Contains(envHelp, "--cap env") {
+			t.Fatalf("help(\"process.env\") lost unavailable hint:\n%s", envHelp)
+		}
+	})
+}

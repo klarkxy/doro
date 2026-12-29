@@ -288,7 +288,7 @@ type Runtime struct {
 	bootstrapGlobals  map[string]*moejs.Object
 	inspectionGlobals map[string]inspectionGlobal
 
-	unavailableCaps     map[string]string
+	unavailableCaps     map[string]UnavailableCapability
 	unavailableCapsList []UnavailableCapability
 	misuseHints         []MisuseHint
 
@@ -621,10 +621,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if grace <= 0 {
 		grace = DefaultInterruptGrace
 	}
-	var unavailMap map[string]string
+	var unavailMap map[string]UnavailableCapability
 	var unavailList []UnavailableCapability
 	if len(opts.UnavailableCapabilities) > 0 {
-		unavailMap = make(map[string]string, len(opts.UnavailableCapabilities))
+		unavailMap = make(map[string]UnavailableCapability, len(opts.UnavailableCapabilities))
 		unavailList = make([]UnavailableCapability, 0, len(opts.UnavailableCapabilities))
 		for _, uc := range opts.UnavailableCapabilities {
 			name := strings.TrimSpace(uc.Name)
@@ -635,10 +635,22 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if reason == "" {
 				reason = "not mounted in this window"
 			}
-			if _, exists := unavailMap[name]; !exists {
-				unavailList = append(unavailList, UnavailableCapability{Name: name, Reason: reason})
+			norm := UnavailableCapability{
+				Name:        name,
+				Reason:      reason,
+				OwnerModule: strings.TrimSpace(uc.OwnerModule),
 			}
-			unavailMap[name] = reason
+			if _, exists := unavailMap[name]; !exists {
+				unavailList = append(unavailList, norm)
+			} else {
+				for i := range unavailList {
+					if unavailList[i].Name == name {
+						unavailList[i] = norm
+						break
+					}
+				}
+			}
+			unavailMap[name] = norm
 		}
 	}
 	var hints []MisuseHint

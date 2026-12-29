@@ -447,6 +447,98 @@ func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
 	}
 }
 
+type ptrSourceOverlay struct {
+	base mode.ModuleRegistry
+}
+
+func (o *ptrSourceOverlay) LookupNative(name string) (*mode.NativeModule, bool) {
+	return o.base.LookupNative(name)
+}
+func (o *ptrSourceOverlay) LoadSource(vp string) ([]byte, error) { return o.base.LoadSource(vp) }
+func (o *ptrSourceOverlay) ListNative() []string                 { return o.base.ListNative() }
+func (o *ptrSourceOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o.base
+}
+
+type nonComparableOverlay struct {
+	base mode.ModuleRegistry
+	tags []string // makes struct non-comparable
+}
+
+func (o nonComparableOverlay) LookupNative(name string) (*mode.NativeModule, bool) {
+	return o.base.LookupNative(name)
+}
+func (o nonComparableOverlay) LoadSource(vp string) ([]byte, error) { return o.base.LoadSource(vp) }
+func (o nonComparableOverlay) ListNative() []string                 { return o.base.ListNative() }
+func (o nonComparableOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o.base
+}
+
+type loadSourceOverrideEmbed struct {
+	*mode.StaticRegistry
+}
+
+func (w *loadSourceOverrideEmbed) LoadSource(vp string) ([]byte, error) {
+	if vp == "/node_modules/$/package.json" {
+		return []byte(`{"exports":{".":"./custom.js"}}`), nil
+	}
+	if vp == "/node_modules/$/custom.js" {
+		return []byte(`throw new Error("external custom $ must never execute eagerly")`), nil
+	}
+	if vp == "/node_modules/$/index.js" {
+		return nil, mode.ErrModuleNotFound
+	}
+	return w.StaticRegistry.LoadSource(vp)
+}
+
+func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
+	res, err := Build(t.Context(), FullLocal(), ApplyOptions{
+		WorkDir:   t.TempDir(),
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Build FullLocal: %v", err)
+	}
+	defer res.Close()
+
+	// 1. Deep (20-layer) pointer delegation chain must still discover $ and process.
+	var deep mode.ModuleRegistry = res.Registry
+	for range 20 {
+		deep = &ptrSourceOverlay{base: deep}
+	}
+	if got := BootstrapScriptsForRegistry(deep); !slices.Equal(got, res.BootstrapScripts) {
+		t.Fatalf("20-layer delegation BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
+	}
+
+	// 2. Adjacent non-comparable struct wrappers must NOT panic on interface comparison.
+	nonComp := nonComparableOverlay{
+		base: nonComparableOverlay{base: res.Registry, tags: []string{"inner"}},
+		tags: []string{"outer"},
+	}
+	if got := BootstrapScriptsForRegistry(nonComp); !slices.Equal(got, res.BootstrapScripts) {
+		t.Fatalf("non-comparable overlay BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
+	}
+
+	// 3. Custom wrapper embedding *mode.StaticRegistry and overriding LoadSource
+	//    must NOT inherit HasRegisteredSource trust to eagerly bootstrap $ or process.
+	overridden := &loadSourceOverrideEmbed{StaticRegistry: res.Static}
+	gotOverride := strings.Join(BootstrapScriptsForRegistry(overridden), "\n")
+	if strings.Contains(gotOverride, `require("$")`) || strings.Contains(gotOverride, `require("process")`) {
+		t.Fatalf("LoadSource-overriding embedded wrapper unexpectedly bootstrapped $ or process: %s", gotOverride)
+	}
+	if !strings.Contains(gotOverride, `require("exec")`) || !strings.Contains(gotOverride, `require("fs")`) {
+		t.Fatalf("LoadSource-overriding embedded wrapper should still bootstrap native exec/fs: %s", gotOverride)
+	}
+
+	// 4. Cyclic pointer overlay must terminate safely without infinite loop.
+	cycA := &ptrSourceOverlay{}
+	cycB := &ptrSourceOverlay{base: cycA}
+	cycA.base = cycB
+	if mode.HasInMemoryPackage(cycA, "$") {
+		t.Fatalf("cyclic overlay unexpectedly returned true")
+	}
+}
+
 func checkJS(t *testing.T, sess *mode.Session, code string, want any) {
 	t.Helper()
 	res, err := sess.Submit(t.Context(), mode.Request{Code: code})

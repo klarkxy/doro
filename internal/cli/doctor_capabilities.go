@@ -76,6 +76,9 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 		names[name] = true
 	}
 	for _, name := range extraNames {
+		if names[name] {
+			return c, "Extra native module conflicts with a reserved or built-in module name."
+		}
 		names[name] = true
 	}
 	if len(servers) > 0 {

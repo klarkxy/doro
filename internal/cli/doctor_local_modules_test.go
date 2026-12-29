@@ -197,4 +197,31 @@ func TestDoctorReservedInternalAndExtraNativeModules(t *testing.T) {
 		}
 		requireDoctorOutput(t, report2, "FAIL  capabilities")
 	})
+
+	t.Run("extra_native_module_conflicts_with_session_and_builtin_entries", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			preset string
+			mod    string
+		}{
+			{"session", "readonly", "session"},
+			{"builtin_native_fs", "readonly", "fs"},
+			{"builtin_pkg_process_index_js", "coding", "process/index.js"},
+			{"builtin_pkg_dollar", "coding", "$"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app, out, stderr := doctorFixture(t)
+				app.ExtraNativeModules = []mode.NativeModule{{Name: tc.mod}}
+				exit := app.Run([]string{"doctor", "--preset", tc.preset, "--no-archive"})
+				report := out.String()
+				if exit != 1 || stderr.Len() != 0 {
+					t.Fatalf("extra=%q preset=%q: expected exit 1, got exit=%d out=%s stderr=%s", tc.mod, tc.preset, exit, report, stderr.String())
+				}
+				if strings.Contains(report, tc.mod) {
+					t.Fatalf("extra=%q: leaked module name in report: %s", tc.mod, report)
+				}
+				requireDoctorOutput(t, report, "FAIL  capabilities  Extra native module conflicts with a reserved or built-in module name.")
+			})
+		}
+	})
 }

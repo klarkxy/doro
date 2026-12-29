@@ -177,6 +177,13 @@ func LoadSourceWithOrigin(reg ModuleRegistry, virtualPath string) ([]byte, strin
 	return modules.LoadSourceWithOrigin(reg, virtualPath)
 }
 
+// HasInMemoryPackage reports whether bare require(pkgName) on reg resolves to
+// an in-memory package registered on an underlying *StaticRegistry reached only
+// via explicit UnwrapModuleSources() delegation, never touching external loaders.
+func HasInMemoryPackage(reg ModuleRegistry, pkgName string) bool {
+	return modules.HasInMemoryPackage(reg, pkgName)
+}
+
 // ResolveVirtualPath resolves a CommonJS path inside pure POSIX virtual space rooted at "/".
 func ResolveVirtualPath(base, target string) string {
 	return modules.ResolveVirtualPath(base, target)

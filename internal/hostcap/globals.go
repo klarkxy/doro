@@ -24,8 +24,9 @@ func GlobalsBootstrapJS(caps HostCaps, runMode bool) string {
 }
 
 // BootstrapScriptsForRegistry inspects actually mounted built-in neutral modules
-// on reg (strictly in-memory registrations, never invoking external SourceLoaders)
-// and returns the matching convenience global shortcut bootstrap script(s).
+// on reg (strictly in-memory registrations reached via explicit source delegation,
+// never invoking external SourceLoaders) and returns the matching convenience
+// global shortcut bootstrap script(s).
 func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 	if reg == nil {
 		return nil
@@ -33,34 +34,15 @@ func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 	_, hasFS := reg.LookupNative("fs")
 	_, hasWorkspace := reg.LookupNative("workspace")
 	_, hasExec := reg.LookupNative("exec")
-	hasDollar := hasExec && hasInMemorySource(reg, "/node_modules/$/index.js")
+	hasDollar := hasExec && mode.HasInMemoryPackage(reg, "$")
 	procMod, hasInternalProc := reg.LookupNative(internalProcessModuleName)
-	hasProcess := hasInternalProc && hasInMemorySource(reg, "/node_modules/process/index.js")
+	hasProcess := hasInternalProc && mode.HasInMemoryPackage(reg, "process")
 	hasLiveConsole := hasInternalProc && procMod != nil && procMod.Exports["emitLog"] != nil
 	script := generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess, hasLiveConsole)
 	if script == "" {
 		return nil
 	}
 	return []string{script}
-}
-
-func hasInMemorySource(reg mode.ModuleRegistry, virtualPath string) bool {
-	const maxUnwrap = 16
-	for i := 0; i < maxUnwrap && reg != nil; i++ {
-		if checker, ok := reg.(interface{ HasRegisteredSource(string) bool }); ok {
-			return checker.HasRegisteredSource(virtualPath)
-		}
-		unwrapper, ok := reg.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
-		if !ok {
-			return false
-		}
-		next := unwrapper.UnwrapModuleSources()
-		if next == reg {
-			return false
-		}
-		reg = next
-	}
-	return false
 }
 
 // BootstrapSession silently executes each bootstrap script on sess without

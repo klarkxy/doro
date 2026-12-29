@@ -321,11 +321,42 @@ func (s *WindowState) envDelete(ctx context.Context, key string) {
 	}
 }
 
+func isHiddenEnvEntry(key, val string, scrubber *secrets.SecretScrubber) bool {
+	if secrets.IsSecretEnvVar(key) {
+		return true
+	}
+	if scrubber != nil && !secrets.IsProtectedInternalEnvVar(key) && scrubber.MatchesValue(val) {
+		return true
+	}
+	return false
+}
+
+func (s *WindowState) envGetFiltered(key string, scrubber *secrets.SecretScrubber) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	ck := canonicalEnvKey(key, s.caseFold)
+	s.mu.RLock()
+	entry, ok := s.env[ck]
+	s.mu.RUnlock()
+	if !ok || isHiddenEnvEntry(entry.name, entry.value, scrubber) {
+		return "", false
+	}
+	return entry.value, true
+}
+
 // EnvKeys returns all environment variable names currently in the window's env map (sorted).
 func (s *WindowState) EnvKeys() []string {
+	return s.envKeysFiltered(nil)
+}
+
+func (s *WindowState) envKeysFiltered(scrubber *secrets.SecretScrubber) []string {
 	s.mu.RLock()
 	out := make([]string, 0, len(s.env))
 	for _, entry := range s.env {
+		if isHiddenEnvEntry(entry.name, entry.value, scrubber) {
+			continue
+		}
 		out = append(out, entry.name)
 	}
 	s.mu.RUnlock()
@@ -400,7 +431,7 @@ func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 			if !ok {
 				return nil, nil
 			}
-			v, exists := w.activeState(ctx).EnvGet(k)
+			v, exists := w.activeState(ctx).envGetFiltered(k, w.activeSecrets(ctx))
 			if !exists {
 				return nil, nil
 			}
@@ -430,7 +461,7 @@ func (w *workspace) processHostExports(allowEnv, runMode bool) map[string]any {
 			return true, nil
 		})
 		exports["envKeys"] = mode.NewSyncFunc("process.envKeys", func(ctx context.Context, _ []any) (any, error) {
-			keys := w.activeState(ctx).EnvKeys()
+			keys := w.activeState(ctx).envKeysFiltered(w.activeSecrets(ctx))
 			out := make([]any, len(keys))
 			for i, k := range keys {
 				out[i] = k

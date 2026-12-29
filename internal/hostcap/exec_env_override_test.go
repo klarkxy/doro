@@ -572,13 +572,13 @@ func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.
 	}
 	defer buildRes.Close()
 
-	baseEnv := append(filteredHostEnv("LEAKED_CFG", "ALIAS_CFG", "DORO_API_KEY"), parityHelperEnv+"=1")
+	baseEnv := append(filteredHostEnv("LEAKED_CFG", "ALIAS_CFG", "SAFE_VAR", "WIN_A_TAG", "DORO_API_KEY"), parityHelperEnv+"=1")
 	// Window A has its own window-private secret and does NOT know about configSecret;
 	// it even starts with LEAKED_CFG carrying configSecret in its InitialEnv.
 	stA, err := NewWindowState(ApplyOptions{
 		WorkDir:      wsDir,
 		SecretValues: []string{winASecret},
-		InitialEnv:   append(slices.Clone(baseEnv), "LEAKED_CFG="+configSecret),
+		InitialEnv:   append(slices.Clone(baseEnv), "LEAKED_CFG="+configSecret, "SAFE_VAR=visible-a"),
 	})
 	if err != nil {
 		t.Fatalf("NewWindowState A: %v", err)
@@ -586,7 +586,7 @@ func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.
 	// Window B shares the same registry and has NO window-private secret.
 	stB, err := NewWindowState(ApplyOptions{
 		WorkDir:    wsDir,
-		InitialEnv: slices.Clone(baseEnv),
+		InitialEnv: append(slices.Clone(baseEnv), "WIN_A_TAG="+winASecret, "SAFE_VAR=visible-b"),
 	})
 	if err != nil {
 		t.Fatalf("NewWindowState B: %v", err)
@@ -632,12 +632,28 @@ func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.
 		try {
 			await exec.run("missing-" + inputs.cfg, [], { env: { PATH: null } });
 		} catch (e) { notFoundErr = String(e.message || e); }
-		({ overrideErr, procEnvErr, childEnv, outEcho: outEcho.stdout, errEcho: errEcho.stderr, fileContent, notFoundErr })
+		({
+			overrideErr,
+			procEnvErr,
+			leakedHidden: process.env.LEAKED_CFG === undefined &&
+				!("LEAKED_CFG" in process.env) &&
+				!Object.keys(process.env).includes("LEAKED_CFG") &&
+				Object.getOwnPropertyDescriptor(process.env, "LEAKED_CFG") === undefined,
+			safeVar: process.env.SAFE_VAR,
+			childEnv,
+			outEcho: outEcho.stdout,
+			errEcho: errEcho.stderr,
+			fileContent,
+			notFoundErr,
+		})
 	`)
 	if err != nil || resA.Status != mode.StatusCompleted {
 		t.Fatalf("window A failed: status=%s err=%v resErr=%+v", resA.Status, err, resA.Error)
 	}
 	mA := resA.Value.(map[string]any)
+	if mA["leakedHidden"] != true || mA["safeVar"] != "visible-a" {
+		t.Fatalf("Window A process.env did not hide LEAKED_CFG or broke SAFE_VAR: %#v", mA)
+	}
 	if !strings.Contains(mA["overrideErr"].(string), "registered secret") {
 		t.Fatalf("Window A allowed configSecret via exec.run env override: %q", mA["overrideErr"])
 	}
@@ -667,17 +683,25 @@ func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.
 	// while winASecret must NOT have leaked into shared w.secrets.
 	resB, err := runInWindow(stB, `
 		const outEcho = await exec.run(inputs.exe, ["echo-args", inputs.cfg, inputs.winA]);
-		outEcho.stdout
+		({
+			out: outEcho.stdout,
+			winATag: process.env.WIN_A_TAG,
+			safeVar: process.env.SAFE_VAR,
+		})
 	`)
 	if err != nil || resB.Status != mode.StatusCompleted {
 		t.Fatalf("window B failed: status=%s err=%v resErr=%+v", resB.Status, err, resB.Error)
 	}
-	outB := resB.Value.(string)
+	mB := resB.Value.(map[string]any)
+	outB := mB["out"].(string)
 	if strings.Contains(outB, configSecret) {
 		t.Fatalf("Window B leaked configSecret: %q", outB)
 	}
 	if !strings.Contains(outB, winASecret) {
 		t.Fatalf("Window A's private secret mutated shared registry scrubber (redacted in Window B): %q", outB)
+	}
+	if mB["winATag"] != winASecret || mB["safeVar"] != "visible-b" {
+		t.Fatalf("Window B process.env unexpectedly hid WIN_A_TAG or broke SAFE_VAR: %#v", mB)
 	}
 }
 

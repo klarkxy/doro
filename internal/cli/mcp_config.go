@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -22,29 +23,34 @@ import (
 	"github.com/klarkxy/doro/internal/pathguard"
 )
 
+// ErrWorkspaceApprovalNotAllowed indicates a workspace .doro.json attempted to configure approval policy.
+var ErrWorkspaceApprovalNotAllowed = errors.New("workspace .doro.json must not configure approval")
+
 // MCPConfigFile is the minimal JSON configuration schema accepted by `doro mcp --config <path>`.
 // Unknown fields are strictly rejected during decoding.
 type MCPConfigFile struct {
-	HostCaps        json.RawMessage    `json:"host_caps,omitempty"`
-	LegacyPresets   json.RawMessage    `json:"presets,omitempty"`
-	WorkDir         string             `json:"workdir,omitempty"`
-	WorkDirs        []string           `json:"workdirs,omitempty"`
-	ConfineWorkDir  *bool              `json:"confine_workdir,omitempty"`
-	Guardrails      *MCPGuardrailsJSON `json:"guardrails,omitempty"`
-	ModulesDir      string             `json:"modules_dir,omitempty"`
-	MCPServers      []string           `json:"mcp_servers,omitempty"`
-	CLI             []CLIDeclaration   `json:"cli,omitempty"`
-	MCPHints        []MCPHint          `json:"mcp_hints,omitempty"`
-	TrustMode       *bool              `json:"trust_mode,omitempty"`
-	Timeout         *string            `json:"timeout,omitempty"`
-	MaxResultBytes  *int               `json:"max_result_bytes,omitempty"`
-	MaxLogBytes     *int               `json:"max_log_bytes,omitempty"`
-	MaxSummaryBytes json.RawMessage    `json:"max_summary_bytes,omitempty"`
-	MaxHotVMs       *int               `json:"max_hot_vms,omitempty"`
-	MaxSessions     *int               `json:"max_sessions,omitempty"`
-	IdleTTL         *string            `json:"idle_ttl,omitempty"`
-	Archive         *MCPArchiveJSON    `json:"archive,omitempty"`
-	Namespace       string             `json:"namespace,omitempty"`
+	HostCaps           json.RawMessage    `json:"host_caps,omitempty"`
+	LegacyPresets      json.RawMessage    `json:"presets,omitempty"`
+	WorkDir            string             `json:"workdir,omitempty"`
+	WorkDirs           []string           `json:"workdirs,omitempty"`
+	ConfineWorkDir     *bool              `json:"confine_workdir,omitempty"`
+	Guardrails         *MCPGuardrailsJSON `json:"guardrails,omitempty"`
+	ModulesDir         string             `json:"modules_dir,omitempty"`
+	MCPServers         []string           `json:"mcp_servers,omitempty"`
+	CLI                []CLIDeclaration   `json:"cli,omitempty"`
+	MCPHints           []MCPHint          `json:"mcp_hints,omitempty"`
+	TrustMode          *bool              `json:"trust_mode,omitempty"`
+	Approval           json.RawMessage    `json:"approval,omitempty"`
+	ExtraSecretEnvVars []string           `json:"extra_secret_env_vars,omitempty"`
+	Timeout            *string            `json:"timeout,omitempty"`
+	MaxResultBytes     *int               `json:"max_result_bytes,omitempty"`
+	MaxLogBytes        *int               `json:"max_log_bytes,omitempty"`
+	MaxSummaryBytes    json.RawMessage    `json:"max_summary_bytes,omitempty"`
+	MaxHotVMs          *int               `json:"max_hot_vms,omitempty"`
+	MaxSessions        *int               `json:"max_sessions,omitempty"`
+	IdleTTL            *string            `json:"idle_ttl,omitempty"`
+	Archive            *MCPArchiveJSON    `json:"archive,omitempty"`
+	Namespace          string             `json:"namespace,omitempty"`
 }
 
 // MCPGuardrailsJSON configures path guardrail rules inside an MCP config file.
@@ -90,27 +96,30 @@ func DefaultMCPPoolFlags() MCPPoolFlags {
 
 // ResolvedMCPConfig is the validated, parsed result of LoadMCPConfigFile.
 type ResolvedMCPConfig struct {
-	Path             string
-	HostCaps         hostcap.HostCaps
-	HostCapsSet      bool
-	WorkDirs         []string
-	ConfineWorkDir   *bool
-	Guardrails       pathguard.PathGuardConfig
-	ModulesDir       string
-	MCPServers       []string
-	CLI              []CLIDeclaration
-	MCPHints         []MCPHint
-	TrustMode        *bool
-	Timeout          *time.Duration
-	MaxResultBytes   *int
-	MaxLogBytes      *int
-	MaxSummaryBytes  *int
-	MaxHotVMs        *int
-	IdleTTL          *time.Duration
-	ArchiveDir       string
-	ArchiveDisabled  *bool
-	ArchiveRetention *time.Duration
-	Namespace        string
+	Path               string
+	HostCaps           hostcap.HostCaps
+	HostCapsSet        bool
+	WorkDirs           []string
+	ConfineWorkDir     *bool
+	Guardrails         pathguard.PathGuardConfig
+	ModulesDir         string
+	MCPServers         []string
+	CLI                []CLIDeclaration
+	MCPHints           []MCPHint
+	TrustMode          *bool
+	Approval           approval.Mode
+	ApprovalSet        bool
+	ExtraSecretEnvVars []string
+	Timeout            *time.Duration
+	MaxResultBytes     *int
+	MaxLogBytes        *int
+	MaxSummaryBytes    *int
+	MaxHotVMs          *int
+	IdleTTL            *time.Duration
+	ArchiveDir         string
+	ArchiveDisabled    *bool
+	ArchiveRetention   *time.Duration
+	Namespace          string
 }
 
 // LoadMCPConfigFile reads, strictly decodes (DisallowUnknownFields), and validates a
@@ -150,6 +159,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	if err != nil {
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: read file: %w", cleanPath, err)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 
 	var file MCPConfigFile
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -208,18 +218,24 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		if file.TrustMode != nil || hasJSONKey(topKeys, "trust_mode") {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceTrustEscalationNotAllowed)
 		}
+		if len(file.Approval) > 0 || hasJSONKey(topKeys, "approval") {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceApprovalNotAllowed)
+		}
+		if len(file.ExtraSecretEnvVars) > 0 || hasJSONKey(topKeys, "extra_secret_env_vars") {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceSecretEnvNotAllowed)
+		}
 		if len(file.MCPServers) > 0 || strings.TrimSpace(file.ModulesDir) != "" ||
 			hasJSONKey(topKeys, "mcp_servers") || hasJSONKey(topKeys, "modules_dir") {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceExternalServiceNotAllowed)
 		}
 		if len(file.MCPHints) > 0 || hasJSONKey(topKeys, "mcp_hints") {
-			return ResolvedMCPConfig{}, errors.New("mcp_hints require explicit host configuration outside workspace .doro.json")
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"mcp_hints\": mcp_hints require explicit host configuration outside workspace .doro.json", cleanPath)
 		}
 		if len(file.CLI) > 0 || hasJSONKey(topKeys, "cli") {
-			return ResolvedMCPConfig{}, fmt.Errorf("CLI discovery requires explicit host configuration outside workspace .doro.json")
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"cli\": CLI discovery requires explicit host configuration outside workspace .doro.json", cleanPath)
 		}
 	}
-	if isWSConfig {
+	if isWSConfig || isDoroJSON {
 		if (file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0) || hasGuardrailsAllowedPathsKey(topKeys) {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
 		}
@@ -278,6 +294,33 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	res.ConfineWorkDir = file.ConfineWorkDir
 	res.TrustMode = file.TrustMode
 
+	// approval (omitted = default yolo; null / empty / unknown = error without echoing secrets)
+	if len(file.Approval) > 0 || hasJSONKey(topKeys, "approval") {
+		trimmed := bytes.TrimSpace(file.Approval)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"approval\" must be a string (valid: yolo, mutating, all, readonly)", cleanPath)
+		}
+		var rawApproval string
+		if err := json.Unmarshal(trimmed, &rawApproval); err != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"approval\" must be a string (valid: yolo, mutating, all, readonly)", cleanPath)
+		}
+		parsedApproval, err := approval.ParseMode(rawApproval)
+		if err != nil {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"approval\": %w (valid: yolo, mutating, all, readonly)", cleanPath, approval.ErrInvalidMode)
+		}
+		res.Approval = parsedApproval
+		res.ApprovalSet = true
+	}
+
+	// extra_secret_env_vars
+	for i, rawVar := range file.ExtraSecretEnvVars {
+		name := strings.TrimSpace(rawVar)
+		if name == "" || strings.ContainsRune(name, '=') || strings.ContainsRune(name, '\x00') {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q must be a valid environment variable name", cleanPath, fmt.Sprintf("extra_secret_env_vars[%d]", i))
+		}
+		res.ExtraSecretEnvVars = appendUniqueStrings(res.ExtraSecretEnvVars, name)
+	}
+
 	if file.Guardrails != nil {
 		res.Guardrails = pathguard.PathGuardConfig{
 			ProtectedPaths:      cleanStringList(file.Guardrails.ProtectedPaths),
@@ -290,15 +333,24 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		res.ModulesDir = resolveConfigPath(md, cfgDir)
 	}
 
-	// mcp_servers (redact any embedded credentials in validation errors!)
+	// mcp_servers (validate syntax, reject duplicates with field index, and redact embedded credentials!)
+	seenMCPNames := make(map[string]int, len(file.MCPServers))
 	for i, spec := range file.MCPServers {
 		trimmed := strings.TrimSpace(spec)
 		if trimmed == "" {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q must not be empty", cleanPath, fmt.Sprintf("mcp_servers[%d]", i))
 		}
-		if _, err := mcpbridge.ParseMCPServerSpec(trimmed); err != nil {
+		parsedSpec, err := mcpbridge.ParseMCPServerSpec(trimmed)
+		if err != nil {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q: %s", cleanPath, fmt.Sprintf("mcp_servers[%d]", i), redactSecretErrorText(err.Error()))
 		}
+		if prevIdx, dup := seenMCPNames[parsedSpec.Name]; dup {
+			return ResolvedMCPConfig{}, fmt.Errorf(
+				"mcp config %q: field %q: duplicate MCP server name %q (already declared at \"mcp_servers[%d]\")",
+				cleanPath, fmt.Sprintf("mcp_servers[%d]", i), redactSecretErrorText(parsedSpec.Name), prevIdx,
+			)
+		}
+		seenMCPNames[parsedSpec.Name] = i
 		res.MCPServers = append(res.MCPServers, trimmed)
 	}
 
@@ -529,11 +581,14 @@ var (
 	secretSchemeRe  = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
 	secretFlagRe    = regexp.MustCompile(`(?i)(--?[a-z0-9_-]*(?:api[-_]?key|apikey|token|secret|password|passwd|auth[-_]?token|access[-_]?token)(?:=|\s+))(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
 	secretKeyValRe  = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:api[-_]?key|apikey|secret|token|password|passwd|credential)[a-z0-9_-]*\s*[:=]\s*)(?:\\?"[^"\\]+\\?"|\\?'[^'\\]+\\?'|[^\s,"'}\]]+)`)
-	urlInErrRe      = regexp.MustCompile(`(?i)https?://[^\s"'\\]+`)
+	secretTokenRe   = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|npm_[A-Za-z0-9]{10,})\b`)
+	secretPEMRe     = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	urlInErrRe      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'\\]+`)
 )
 
-// redactSecretErrorText strips embedded URL userinfo/query tokens, Authorization/API headers,
-// bearer/basic tokens, secret CLI flags, and key=secret pairs before returning configuration
+// redactSecretErrorText strips embedded URL/DSN userinfo and query tokens,
+// Authorization/API headers, bearer/basic tokens, secret CLI flags, key=secret
+// pairs, known API token prefixes, and PEM blocks before returning configuration
 // errors to stderr.
 func redactSecretErrorText(msg string) string {
 	redacted := urlInErrRe.ReplaceAllStringFunc(msg, func(raw string) string {
@@ -555,12 +610,14 @@ func redactSecretErrorText(msg string) string {
 		}
 		return u.String()
 	})
+	redacted = secretPEMRe.ReplaceAllString(redacted, "[REDACTED_PRIVATE_KEY]")
 	redacted = secretQueryRe.ReplaceAllString(redacted, "${1}***")
 	redacted = secretAuthHdrRe.ReplaceAllString(redacted, "${1}***")
 	redacted = secretAPIHdrRe.ReplaceAllString(redacted, "${1}***")
 	redacted = secretSchemeRe.ReplaceAllString(redacted, "${1}***")
 	redacted = secretFlagRe.ReplaceAllString(redacted, "${1}***")
 	redacted = secretKeyValRe.ReplaceAllString(redacted, "${1}***")
+	redacted = secretTokenRe.ReplaceAllString(redacted, "***")
 	return redacted
 }
 
@@ -628,6 +685,13 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 	}
 	if !visited["trust-mode"] && cfg.TrustMode != nil {
 		common.TrustMode = *cfg.TrustMode
+	}
+	if !visited["approval"] && cfg.ApprovalSet {
+		common.ApprovalMode = cfg.Approval
+		common.ApprovalModeSet = true
+	}
+	if len(cfg.ExtraSecretEnvVars) > 0 {
+		common.ExtraSecretEnvVars = appendUniqueStrings(common.ExtraSecretEnvVars, cfg.ExtraSecretEnvVars...)
 	}
 	if !visited["timeout"] && cfg.Timeout != nil {
 		common.Timeout = *cfg.Timeout

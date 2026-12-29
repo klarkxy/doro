@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/cli"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/mode"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/klarkxy/doro/internal/hostcap"
-	"github.com/klarkxy/doro/mode"
 )
 
 func TestIntegrationsPluginBundleConsistency(t *testing.T) {
@@ -226,11 +227,85 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	if !ok || !reflect.DeepEqual(capsRaw, []any{"fs", "exec"}) {
 		t.Fatalf("%s host_caps = %#v, want [\"fs\", \"exec\"]", exampleCfgPath, exampleCfg["host_caps"])
 	}
+	resolvedDev, err := cli.LoadMCPConfigFile(exampleCfgPath)
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFile(%s): %v", exampleCfgPath, err)
+	}
+	if !resolvedDev.HostCapsSet || !resolvedDev.HostCaps.Equal(hostcap.FullLocal()) {
+		t.Fatalf("%s resolved host_caps = %s, want fs,exec,env", exampleCfgPath, resolvedDev.HostCaps)
+	}
+
+	readonlyCfgPath := filepath.Join("integrations", "doro.mcp.readonly.example.json")
+	resolvedRO, err := cli.LoadMCPConfigFile(readonlyCfgPath)
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFile(%s): %v", readonlyCfgPath, err)
+	}
+	if !resolvedRO.HostCapsSet || !resolvedRO.HostCaps.Equal(hostcap.ReadOnly()) {
+		t.Fatalf("%s resolved host_caps = %s, want fs:read", readonlyCfgPath, resolvedRO.HostCaps)
+	}
+	if resolvedRO.ConfineWorkDir == nil || !*resolvedRO.ConfineWorkDir {
+		t.Fatalf("%s should default confine_workdir=true", readonlyCfgPath)
+	}
+	if !resolvedRO.ApprovalSet || resolvedRO.Approval != approval.ModeReadOnly {
+		t.Fatalf("%s approval = %q (set=%t), want readonly", readonlyCfgPath, resolvedRO.Approval, resolvedRO.ApprovalSet)
+	}
 
 	skillText := string(srcSkill)
 	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`} {
 		if strings.Contains(skillText, forbidden) {
 			t.Fatalf("%s contains removed contract token %q", srcSkillPath, forbidden)
+		}
+	}
+	for _, required := range []string{
+		"--cap fs:read",
+		"--cap fs,exec",
+		"fs.diff(",
+		"exec.start(",
+		"exec.waitReady(",
+		"exec.logs(",
+		"exec.stop(",
+		"`receipts`",
+		"`diff_summary`",
+		"`reconcile`",
+		"approval_required",
+	} {
+		if !strings.Contains(skillText, required) {
+			t.Fatalf("%s missing required Wave 2B/3 guidance token %q", srcSkillPath, required)
+		}
+	}
+
+	// Verify HOSTS.md, MIGRATION.md, and plugin README document read-only vs dev
+	// profiles and clean Codex/Antigravity disable + rollback without duplicates.
+	hostsRaw, err := os.ReadFile(filepath.Join("integrations", "HOSTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostsText := string(hostsRaw)
+	for _, tok := range []string{"--cap fs:read", "--cap fs,exec", "agy plugin disable", "enabled = false", "Rollback", "doro doctor"} {
+		if !strings.Contains(hostsText, tok) {
+			t.Errorf("integrations/HOSTS.md missing %q", tok)
+		}
+	}
+
+	migrationRaw, err := os.ReadFile(filepath.Join("integrations", "MIGRATION.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrationText := string(migrationRaw)
+	for _, tok := range []string{"doro.mcp.readonly.example.json", "doro.mcp.example.json", "agy plugin disable", "codex mcp list", "fs.diff(", "reconcile"} {
+		if !strings.Contains(migrationText, tok) {
+			t.Errorf("integrations/MIGRATION.md missing %q", tok)
+		}
+	}
+
+	pluginReadmeRaw, err := os.ReadFile(filepath.Join("integrations", "doro-plugin", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginReadmeText := string(pluginReadmeRaw)
+	for _, tok := range []string{"--cap fs:read", "--cap fs,exec", "fs.diff(", "exec.start", "receipts", "agy plugin disable", "Rollback"} {
+		if !strings.Contains(pluginReadmeText, tok) {
+			t.Errorf("integrations/doro-plugin/README.md missing %q", tok)
 		}
 	}
 

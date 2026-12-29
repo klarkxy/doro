@@ -5,25 +5,31 @@ Portable plugin bundle following the [Agent Plugins 1.1.0](https://agent-plugins
 ## Contents
 
 - `plugin.json` — standard Agent Plugins 1.1.0 manifest (`https://agent-plugins.org/schemas/1.1.0/plugin.schema.json`)
-- `mcp.json` — standard Agent Plugins 1.1.0 MCP server definition (`https://agent-plugins.org/schemas/1.1.0/mcp.schema.json`) launching `doro mcp --cap fs,exec`
-- `skills/doro-mode/SKILL.md` — progressive-disclosure guide covering capability discovery (`help()`, `dir()`, `require.available()`), evaluation rules/pitfalls, `--cap fs,exec` / `--cap fs:read` idioms, and session/archive lifecycle
+- `mcp.json` — standard Agent Plugins 1.1.0 MCP server definition (`https://agent-plugins.org/schemas/1.1.0/mcp.schema.json`) launching `doro mcp --cap fs,exec` (dev profile)
+- `skills/doro-mode/SKILL.md` — progressive-disclosure guide covering capability discovery (`help()`, `dir()`, `require.available()`), evaluation rules/pitfalls, read-only (`--cap fs:read`) vs dev (`--cap fs,exec`) idioms, `fs.diff()`, `exec.start`/`waitReady`/`logs`/`stop`, structured `receipts` / `diff_summary`, and session/archive reconciliation
 - `mcp_config.json` & `rules/AGENTS.md` — Antigravity compatibility configuration and a concise routing rule. The validator reports that `mcp_config.json` is the fallback when the Agent Plugins spec flag is off. It requests `tools.run_code.eager: true`. Actual loading needs a live client check.
 
-## Install
+## Capability Profiles (Read-Only vs Dev)
 
-1. Ensure the `doro` binary is on your `PATH` (or set `"command"` to its absolute path in `mcp.json` / `mcp_config.json`).
-2. Install this directory into your Agent Plugins 1.1-compatible client, or copy it to Antigravity's plugins folder:
+- **Dev profile (default in `mcp.json` / `mcp_config.json`)**: `doro mcp --cap fs,exec --max-hot-vms 64 --idle-ttl 30m`
+  - Mounts full `fs` (`read`, `write`, `edit`, `remove`, `list`, `grep`, `glob`, `stat`, `diff`), `workspace`, `exec` (`exec.run` plus background process controls `exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`), `$`, and `process` (`exec` implies `env`).
+  - `run_code` attaches bounded `receipts` and compact `diff_summary` whenever actions/mutations occur (use `await fs.diff(path)` inside `run_code` for bounded unified diffs).
+- **Read-only inspection profile**: switch `"args"` in both `mcp.json` and `mcp_config.json` to `["mcp", "--cap", "fs:read", "--confine-workdir", "--approval", "readonly"]` (or pass `"--config", "/path/to/doro.mcp.readonly.example.json"`).
+  - Mounts only read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`, `diff`) and `workspace` (`cd`, `pwd`) with zero write/exec/env capabilities.
+- **Unattended approval guard**: passing `"--approval", "mutating"` or `"--approval", "all"` to `doro mcp` fails closed with structured `status: "approval_required"` (`ErrNoChannel`) and `0` side effects on any prompted action because `doro mcp` has no interactive human approval channel.
+
+## Install, Upgrade, Disable & Rollback
+
+1. Ensure the `doro` binary is on your `PATH` (or set `"command"` to its absolute path in both `mcp.json` and `mcp_config.json`). Run `doro doctor --mcp-config <path>` (or `doro doctor --cap fs,exec`) to verify offline config, approval, archive scope, and stdio handshake parity without executing external commands.
+2. **Install**: install this directory into your Agent Plugins 1.1-compatible client, or copy it to Antigravity's plugins folder:
    - **macOS / Linux (Antigravity)**: `~/.gemini/config/plugins/doro/`
    - **Windows (Antigravity)**: `%USERPROFILE%\.gemini\config\plugins\doro\`
-3. **Pin your workspace root (recommended)**: if your host launches plugin MCP servers from `$HOME` or the plugin directory instead of your workspace root, add `"--workdir", "/path/to/code"` (or `"--config", "/path/to/doro.mcp.json"`) to `args`, or set `workdirs` in `~/.doro/config.json`. This keeps relative `fs.*` paths and archived session namespaces stable across restarts.
-4. If you previously added a standalone `"doro"` server in your client's global MCP config, remove that duplicate entry so only the plugin's `mode` server runs and owns session archives cleanly.
-
-From the repository root, Antigravity CLI also accepts `agy plugin install ./integrations/doro-plugin`. Back up an existing installation first. Reinstalling replaces local files and can preserve a disabled state. Check `enabled` in `agy plugin list --json` even when the Skill, rule and `mode` appear. Use `agy mcp list` to check for a duplicate standalone registration.
-
-For upgrades, replace the bundle as a unit to avoid leaving stale skills.
-Keep a backup outside the plugin search path, merge back any local settings
-and rules, and update explicit Skill references to `doro-mode` in global
-and project `AGENTS.md` files. See `integrations/MIGRATION.md` in the repository.
+   - **Antigravity CLI**: from the repository root, run `agy plugin install ./integrations/doro-plugin`.
+3. **Avoid duplicate registrations**: keep ONE provider per workspace. If you previously added a standalone `"doro"` entry in `~/.gemini/config/mcp_config.json` (check `agy mcp list`), remove it so only the plugin's `mode` server runs and owns session archives cleanly.
+4. **Pin your workspace root (recommended)**: if your host launches plugin MCP servers from `$HOME` or the plugin directory instead of your workspace root, add `"--workdir", "/path/to/code"` (or `"--config", "/path/to/doro.mcp.json"`) to `args`, or set `workdirs` in `~/.doro/config.json`.
+5. **Upgrade**: back up the existing plugin directory **outside** all plugin/skill discovery roots first, then replace the bundle as a unit (do not overlay directories, which can leave stale skills). Reapply custom args/rules and verify `agy plugin list --json` shows `enabled: true` and a single `doro-mode` skill.
+6. **Disable**: disable via the host (`agy plugin disable doro`, then verify `enabled: false` in `agy plugin list --json`) instead of leaving partial files behind; re-enable with `agy plugin enable doro`.
+7. **Rollback**: move the updated plugin directory outside all discovery roots, restore the complete backed-up bundle at its original path, reload the host, and verify with `agy plugin list --json` and `agy mcp list`. See `integrations/MIGRATION.md` and `integrations/HOSTS.md` in the repository.
 
 ## Customize & Versioning
 

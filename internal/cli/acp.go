@@ -10,16 +10,19 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/klarkxy/doro/internal/acp"
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -27,6 +30,25 @@ import (
 const modeACP = ModeACP
 
 func (a *App) runACP(args []string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv, cleanup, code := a.buildACPServer(ctx, args)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	if srv == nil {
+		return code
+	}
+
+	if err := srv.Serve(ctx, a.stdin(), a.stdout()); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, func(), int) {
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 
@@ -65,71 +87,68 @@ func (a *App) runACP(args []string) int {
 
 	if err := parseFlagsWithLegacyPresetCheck(fs, args, a.stderr(), "acp", false); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return 0
+			return nil, nil, 0
 		}
-		return 2
+		return nil, nil, 2
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(a.stderr(), "acp: unexpected positional arguments: %v\n", fs.Args())
-		return 2
+		return nil, nil, 2
 	}
 
 	markVisitedCommonFlags(fs, &common)
 	capsFlag.ApplyTo(&common)
 	if err := common.Validate(ModeACP); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 	if maxTokens < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-tokens must be >= 0 (got %d)\n", maxTokens)
-		return 2
+		return nil, nil, 2
 	}
 	if contextWindowFlag < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --context-window must be >= 0 (got %d)\n", contextWindowFlag)
-		return 2
+		return nil, nil, 2
 	}
 	parsedEffort, err := llm.ParseReasoningEffort(effortFlag)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 	if maxSteps < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-steps must be >= 0 (got %d)\n", maxSteps)
-		return 2
+		return nil, nil, 2
 	}
 	if maxToolCalls < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-tool-calls must be >= 0 (got %d)\n", maxToolCalls)
-		return 2
+		return nil, nil, 2
 	}
 	if maxDuration < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-duration must be >= 0 (got %s)\n", maxDuration)
-		return 2
+		return nil, nil, 2
 	}
 	if maxTokensBudget < 0 {
 		fmt.Fprintf(a.stderr(), "acp: --max-tokens-budget must be >= 0 (got %d)\n", maxTokensBudget)
-		return 2
+		return nil, nil, 2
 	}
 	if err := sysPromptFlags.validateSyntax(); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if common.ShowConfig {
 		eff, err := a.EffectiveConfig(ctx, ModeACP, common)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 2
+			return nil, nil, 2
 		}
-		return a.writeEffectiveConfig(eff)
+		return nil, nil, a.writeEffectiveConfig(eff)
 	}
 
 	// 1. Recursion guard runs first so nested startups fail fast on stderr with zero stdout bytes.
 	if _, err := CheckNesting(ModeACP, common.AllowNested, a.getenv); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 
 	// 2. Resolve user-level workspace config (host_caps.acp, workdirs, confine_workdir,
@@ -140,12 +159,16 @@ func (a *App) runACP(args []string) int {
 	explicitCLIWD := common.PrimaryWorkDir("")
 	if err := a.applyWorkspaceConfigWithOptions(ModeACP, &common, "", a.LLMClient != nil); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
+	}
+	if confirmFlag && !common.ApprovalModeSet {
+		common.ApprovalMode = approval.ModeMutating
+		common.ApprovalModeSet = true
 	}
 	hostCaps := common.finalizeHostCaps(ModeACP)
 	if err := CheckTrustModeWithMCP(ModeACP, common.TrustMode, hostCaps, common.MCPServers); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 	effectiveWD := common.PrimaryWorkDir(a.workDir())
 
@@ -154,7 +177,7 @@ func (a *App) runACP(args []string) int {
 	resolvedSystemPrompt, err := sysPromptFlags.resolve()
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 
 	// 3. Resolve model configuration (or allow injected LLMClient in tests/embedders).
@@ -175,13 +198,13 @@ func (a *App) runACP(args []string) int {
 	if err != nil {
 		if a.LLMClient == nil || (!errors.Is(err, ErrModelConfigMissing) && !errors.Is(err, os.ErrNotExist)) {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 2
+			return nil, nil, 2
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			modelCfg = ModelConfig{}
 			if envErr := applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag))); envErr != nil {
 				fmt.Fprintf(a.stderr(), "acp: %v\n", envErr)
-				return 2
+				return nil, nil, 2
 			}
 			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
 				modelCfg.Protocol = v
@@ -220,14 +243,14 @@ func (a *App) runACP(args []string) int {
 	)
 	if resolvedMaxTokens < 0 {
 		fmt.Fprintf(a.stderr(), "acp: invalid max_tokens %d (must be >= 0)\n", resolvedMaxTokens)
-		return 2
+		return nil, nil, 2
 	}
 	if client == nil {
 		llmCfg := modelCfg.ToLLMConfig()
 		c, err := llm.NewClient(llmCfg)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 2
+			return nil, nil, 2
 		}
 		client = c
 		modelName = llmCfg.Model
@@ -240,7 +263,7 @@ func (a *App) runACP(args []string) int {
 		resolvedProto = resolveInjectedHistoryProtocol(client, modelCfg)
 		if resolved, err := modelCfg.ResolveForModelWithClient(modelName, client, true); err != nil {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 2
+			return nil, nil, 2
 		} else {
 			resolvedMaxTokens = resolved.MaxTokens
 			resolvedEffort = resolved.Effort
@@ -281,9 +304,8 @@ func (a *App) runACP(args []string) int {
 	buildRes, mount, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 1
+		return nil, nil, 1
 	}
-	defer buildRes.Close()
 
 	unpinnedWD := common.PrimaryWorkDir("") == ""
 	dynamicSessionWD := unpinnedWD && (!hostCaps.IsEmpty() || mount != nil)
@@ -306,30 +328,43 @@ func (a *App) runACP(args []string) int {
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := slices.Clone(buildRes.BootstrapScripts)
 
-	// Build per-session mode.Options so NewSession.Cwd always validates workspace
-	// <cwd>/.doro.json (even when host_caps is empty and mount is nil) and
-	// materializes per-session host capabilities/modules when unpinned.
-	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
-	if unpinnedWD {
-		pinnedCaps := hostCaps
-		baseOpts := modeOpts
-		baseCommon := common
-		baseSecrets := slices.Clone(secretValues)
-		sharedRegistry := buildRes.Static
-		rebuildHostModules := dynamicSessionWD
-		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
-			// The workspace config follows session/new, never a later cd().
-			wd := strings.TrimSpace(spec.InitialCWD)
+	var baseCompactor agent.Compactor = &agent.DevCompactor{
+		Thinking: agent.NewThinkingPruner(agent.ThinkingPrunerConfig{}),
+	}
+	if modelCfg.EnvContextWindowSet && modelCfg.EnvContextWindow == 0 && modelCfg.CLIContextWindow == 0 {
+		// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
+		baseCompactor = nil
+	}
+
+	// Track per-session isolated WindowState + validated workspace flags so every
+	// ACP session/new owns its own project context, PathGuard, Tracker, Vault,
+	// BGProc, and dispatch-time Approval engine (both pinned and unpinned modes).
+	var sessionHolders sync.Map // sessionID -> *acpSessionHolder
+
+	pinnedCaps := hostCaps
+	baseCommon := common
+	baseSecrets := slices.Clone(secretValues)
+	baseTaskIndex := eff.taskIndex
+	baseModules := slices.Clone(buildRes.Modules)
+
+	sessionSetupFunc := func(_ context.Context, sessionID, cwd string, actionDecider approval.Decider) (*acp.SessionSetup, error) {
+		sessCommon := baseCommon
+		sessCommon.WorkDirs = slices.Clone(baseCommon.WorkDirs)
+		sessCommon.ExtraSecretEnvVars = slices.Clone(baseCommon.ExtraSecretEnvVars)
+		sessCommon.Guardrails = clonePathGuardConfig(baseCommon.Guardrails)
+
+		wd := strings.TrimSpace(cwd)
+		if unpinnedWD {
 			if wd == "" {
 				wd = effectiveWD
 			}
-			sessCommon := baseCommon
 			sessCommon.WorkDir = wd
 			sessCommon.WorkDirs = []string{wd}
 			sessCommon.Guardrails = clonePathGuardConfig(baseGuardrails)
 
-			// Enforce workspace <wd>/.doro.json boundaries and merge its custom
-			// protected paths when session/new targets a directory with .doro.json.
+			// Enforce workspace <wd>/.doro.json boundaries on EVERY session/new
+			// (even when host_caps is empty and mount is nil) and merge custom
+			// protected paths.
 			if wd != "" {
 				wsFile := filepath.Join(wd, ".doro.json")
 				if _, statErr := os.Stat(wsFile); statErr == nil {
@@ -341,17 +376,13 @@ func (a *App) runACP(args []string) int {
 					homeDir := homeDirForEnv(a.getenv, customEnv)
 					loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
 					if loadErr != nil {
-						return mode.Options{}, nil, acpWorkspaceError(loadErr, "cannot load workspace .doro.json")
+						return nil, acpWorkspaceError(loadErr, "cannot load workspace .doro.json")
 					}
 					sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, loaded.workspace.Guardrails.ProtectedPaths...)
 					sessCommon.Guardrails.ProtectedWritePaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedWritePaths, loaded.workspace.Guardrails.ProtectedWritePaths...)
 				} else if !errors.Is(statErr, os.ErrNotExist) {
-					return mode.Options{}, nil, errors.New("cannot inspect workspace .doro.json")
+					return nil, errors.New("cannot inspect workspace .doro.json")
 				}
-			}
-
-			if !rebuildHostModules {
-				return baseOpts, nil, nil
 			}
 
 			var sessProtected []string
@@ -364,13 +395,191 @@ func (a *App) runACP(args []string) int {
 			if len(sessProtected) > 0 {
 				sessCommon.Guardrails.ProtectedPaths = appendUniqueStrings(sessCommon.Guardrails.ProtectedPaths, sessProtected...)
 			}
+		} else {
+			if wd == "" {
+				wd = sessCommon.PrimaryWorkDir(effectiveWD)
+			}
+		}
+
+		sessScrubber := a.buildSecretScrubber(baseSecrets...)
+		var sessApproval *approval.Engine
+		if sessCommon.ApprovalMode != "" && sessCommon.ApprovalMode != approval.ModeYOLO {
+			dec := a.ActionDecider
+			if dec == nil {
+				dec = actionDecider
+			}
+			sessApproval = &approval.Engine{
+				Mode:     sessCommon.ApprovalMode,
+				Decider:  dec,
+				Redactor: sessScrubber,
+			}
+		}
+
+		sessApplyOpts := normalizeACPApplyOpts(a.applyOptionsForFlags(sessCommon, baseSecrets), pinnedCaps)
+		sessApplyOpts.Approval = sessApproval
+
+		var (
+			ws    *hostcap.WindowState
+			guard *pathguard.PathGuard
+		)
+		if !pinnedCaps.IsEmpty() {
+			var wsErr error
+			ws, wsErr = hostcap.NewWindowState(sessApplyOpts)
+			if wsErr != nil {
+				return nil, acpWorkspaceError(wsErr, "cannot initialize workspace host capabilities")
+			}
+			if ws.Vault() != nil && ws.Vault().Scrubber() != nil {
+				sessScrubber = ws.Vault().Scrubber()
+				if sessApproval != nil {
+					sessApproval.Redactor = sessScrubber
+				}
+			}
+			g, gErr := pathguard.NewPathGuard(sessApplyOpts.EffectiveWorkDirs(), sessApplyOpts.ConfineWorkDir, sessApplyOpts.PathGuard)
+			if gErr == nil {
+				guard = g
+			}
+		}
+
+		// Build per-session EffectiveConfig and SystemPrompt with #409 projectctx
+		// (active root, cascading AGENTS.md, static tooling) + #57 coding workflow.
+		sessEff := a.assembleEffectiveConfig(ModeACP, sessCommon, pinnedCaps, baseModules)
+		sessEff.taskIndex = baseTaskIndex
+		sessEff.WorkDir = wd
+		sessEff.WorkDirs = sessCommon.EffectiveWorkDirs(wd)
+		sessEff.guardrails = sessCommon.Guardrails
+		sessPrompt := a.buildAgentSystemPromptWithConfig(sessEff, resolvedSystemPrompt, "")
+
+		var projCtx *projectctx.Context
+		if pinnedCaps.HasFS() && strings.TrimSpace(sessEff.WorkDir) != "" {
+			pcWorkDirs := slices.Clone(sessEff.WorkDirs)
+			if len(pcWorkDirs) == 0 {
+				pcWorkDirs = []string{sessEff.WorkDir}
+			}
+			projCtx = projectctx.Resolve(projectctx.ResolveOptions{
+				ActiveDir:      sessEff.WorkDir,
+				WorkDirs:       pcWorkDirs,
+				UserConfigDir:  sessEff.userConfigDir,
+				HomeDir:        sessEff.homeDir,
+				ConfineWorkDir: sessEff.ConfineWorkDir,
+				Guard:          guard,
+			})
+		}
+
+		holder := &acpSessionHolder{
+			sessCommon:    sessCommon,
+			sessApplyOpts: sessApplyOpts,
+			ws:            ws,
+			approval:      sessApproval,
+		}
+		sessionHolders.Store(sessionID, holder)
+
+		return &acp.SessionSetup{
+			SystemPrompt:   sessPrompt,
+			GetWindowState: holder.Get,
+			PathGuard:      guard,
+			ProjectCtx:     projCtx,
+			Approval:       sessApproval,
+			GetApproval:    holder.GetApproval,
+			Redactor:       sessScrubber,
+			Compactor:      baseCompactor,
+			CompactorSet:   true,
+			Cleanup: func() error {
+				sessionHolders.Delete(sessionID)
+				return holder.Close()
+			},
+		}, nil
+	}
+
+	// Build per-VM mode.Options whenever unpinned OR host capabilities are mounted,
+	// so BOTH dynamic and pinned modes bind each VM generation to its own WindowState
+	// and reap bgproc/Vault cleanly on session.reset(), archive, and VMGeneration > 1 wake.
+	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
+	if unpinnedWD || !pinnedCaps.IsEmpty() {
+		baseOpts := modeOpts
+		sharedRegistry := buildRes.Static
+		rebuildHostModules := dynamicSessionWD
+		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
+			var holder *acpSessionHolder
+			if raw, ok := sessionHolders.Load(spec.Key.Name); ok {
+				holder, _ = raw.(*acpSessionHolder)
+			}
+
+			var (
+				sessCommon    CommonFlags
+				sessApplyOpts hostcap.ApplyOptions
+				vmWS          *hostcap.WindowState
+				vmApproval    *approval.Engine
+			)
+			if holder != nil {
+				sessCommon = holder.sessCommon
+				sessApplyOpts = holder.sessApplyOpts
+				vmApproval = holder.GetApproval()
+				if !pinnedCaps.IsEmpty() {
+					if spec.VMGeneration > 1 {
+						// A woken VM generation needs a fresh WindowState so bgproc.Manager
+						// (closed on prior VM archive/reset) can launch processes cleanly,
+						// and a refreshed approval Engine redactor linked to the new Vault.
+						nextOpts := normalizeACPApplyOpts(sessApplyOpts, pinnedCaps)
+						nextOpts.WindowState = nil
+						nextOpts.VMGeneration = spec.VMGeneration
+						freshWS, wsErr := hostcap.NewWindowState(nextOpts)
+						if wsErr != nil {
+							return mode.Options{}, nil, acpWorkspaceError(wsErr, "cannot initialize workspace host capabilities")
+						}
+						if vmApproval != nil {
+							nextRedactor := vmApproval.Redactor
+							if freshWS.Vault() != nil && freshWS.Vault().Scrubber() != nil {
+								nextRedactor = freshWS.Vault().Scrubber()
+							}
+							vmApproval = &approval.Engine{
+								Mode:     vmApproval.Mode,
+								Decider:  vmApproval.Decider,
+								Redactor: nextRedactor,
+							}
+							freshWS.SetApprovalEngine(vmApproval)
+						}
+						holder.Swap(freshWS, vmApproval)
+						vmWS = freshWS
+					} else {
+						vmWS = holder.Get()
+					}
+					sessApplyOpts.WindowState = vmWS
+					sessApplyOpts.Approval = vmApproval
+				}
+			} else {
+				// Fallback if host.Acquire is called outside NewSession.
+				wd := strings.TrimSpace(spec.InitialCWD)
+				if wd == "" {
+					wd = effectiveWD
+				}
+				sessCommon = baseCommon
+				if unpinnedWD {
+					sessCommon.WorkDir = wd
+					sessCommon.WorkDirs = []string{wd}
+					sessCommon.Guardrails = clonePathGuardConfig(baseGuardrails)
+				}
+				sessApplyOpts = normalizeACPApplyOpts(a.applyOptionsForFlags(sessCommon, baseSecrets), pinnedCaps)
+			}
+
+			if !rebuildHostModules {
+				opts := baseOpts
+				if vmWS != nil || vmApproval != nil {
+					opts = bindACPVMContext(opts, vmWS, vmApproval)
+				}
+				var cleanup func() error
+				if vmWS != nil {
+					wsToClose := vmWS
+					cleanup = wsToClose.CloseResources
+				}
+				return opts, cleanup, nil
+			}
 
 			loader, err := mount.Loader(sessCommon.WorkDirs, sessCommon.Guardrails)
 			if err != nil {
 				return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace module rules")
 			}
 
-			perSessRes, buildErr := hostcap.Build(buildCtx, pinnedCaps, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
+			perSessRes, buildErr := hostcap.Build(buildCtx, pinnedCaps, sessApplyOpts, loader)
 			if buildErr != nil {
 				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace host capabilities")
 			}
@@ -395,18 +604,14 @@ func (a *App) runACP(args []string) int {
 				}
 			}
 			opts := perSessRes.ApplyModeOptions(baseOpts)
+			if vmWS != nil || vmApproval != nil {
+				opts = bindACPVMContext(opts, vmWS, vmApproval)
+			}
 			return opts, perSessRes.Close, nil
 		}
 	}
 
 	debugRec := a.openDebugRecorder(modeACP, common, effectiveWD)
-	defer debugRec.Close()
-
-	var compactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
-	if modelCfg.EnvContextWindowSet && modelCfg.EnvContextWindow == 0 && modelCfg.CLIContextWindow == 0 {
-		// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
-		compactor = nil
-	}
 
 	srv, err := acp.NewServer(acp.Config{
 		Version:               a.version(),
@@ -423,9 +628,12 @@ func (a *App) runACP(args []string) int {
 		ToolTimeout:           common.Timeout,
 		Capabilities:          resolvedCaps,
 		Compat:                resolvedCompat,
-		Compactor:             compactor,
+		Compactor:             baseCompactor,
 		Confirm:               confirmFlag,
+		ApprovalMode:          common.ApprovalMode,
+		ActionDecider:         a.ActionDecider,
 		PermissionDecider:     a.PermissionDecider,
+		SessionSetupFunc:      sessionSetupFunc,
 		SessionOptionsBuilder: sessionBuilder,
 		ModeOptions:           modeOpts,
 		BootstrapScripts:      bootstrapScripts,
@@ -435,16 +643,21 @@ func (a *App) runACP(args []string) int {
 		DebugRecorder:         debugRec,
 	})
 	if err != nil {
+		debugRec.Close()
+		_ = buildRes.Close()
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 1
+		return nil, nil, 1
 	}
-	defer func() { _ = srv.Close() }()
 
-	if err := srv.Serve(ctx, a.stdin(), a.stdout()); err != nil && ctx.Err() == nil {
-		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 1
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			_ = srv.Close()
+			debugRec.Close()
+			_ = buildRes.Close()
+		})
 	}
-	return 0
+	return srv, cleanup, 0
 }
 
 // Both session/new and later VM rebuilds can forward builder errors to the
@@ -453,7 +666,7 @@ func acpWorkspaceError(err error, fallback string) error {
 	for _, public := range []error{
 		ErrWorkspaceAllowlistNotAllowed, ErrWorkspaceConfinementNotAllowed,
 		ErrWorkspaceHostCapsNotAllowed, ErrWorkspaceTrustEscalationNotAllowed,
-		ErrWorkspaceExternalServiceNotAllowed,
+		ErrWorkspaceExternalServiceNotAllowed, ErrWorkspaceSecretEnvNotAllowed,
 		context.Canceled, context.DeadlineExceeded,
 	} {
 		if errors.Is(err, public) {
@@ -461,6 +674,90 @@ func acpWorkspaceError(err error, fallback string) error {
 		}
 	}
 	return errors.New(fallback)
+}
+
+func normalizeACPApplyOpts(opts hostcap.ApplyOptions, caps hostcap.HostCaps) hostcap.ApplyOptions {
+	// Least privilege: never snapshot host os.Environ() into WindowState/Vault
+	// when neither env nor exec capability is granted (matches hostcap.Build).
+	if opts.InitialEnv == nil && !caps.Env && !caps.Exec {
+		opts.InitialEnv = []string{}
+	}
+	return opts
+}
+
+func bindACPVMContext(opts mode.Options, ws *hostcap.WindowState, eng *approval.Engine) mode.Options {
+	prev := opts.WithHostContext
+	opts.WithHostContext = func(ctx context.Context) context.Context {
+		if prev != nil {
+			ctx = prev(ctx)
+		}
+		if ws != nil {
+			ctx = hostcap.WithWindowState(ctx, ws)
+		}
+		if eng != nil {
+			ctx = approval.WithEngine(ctx, eng)
+		}
+		return ctx
+	}
+	return opts
+}
+
+type acpSessionHolder struct {
+	mu            sync.Mutex
+	sessCommon    CommonFlags
+	sessApplyOpts hostcap.ApplyOptions
+	ws            *hostcap.WindowState
+	approval      *approval.Engine
+}
+
+func (h *acpSessionHolder) Get() *hostcap.WindowState {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	ws := h.ws
+	h.mu.Unlock()
+	return ws
+}
+
+func (h *acpSessionHolder) GetApproval() *approval.Engine {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	eng := h.approval
+	h.mu.Unlock()
+	return eng
+}
+
+func (h *acpSessionHolder) Swap(next *hostcap.WindowState, nextApproval *approval.Engine) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	prev := h.ws
+	h.ws = next
+	if nextApproval != nil {
+		h.approval = nextApproval
+	}
+	h.mu.Unlock()
+	if prev != nil && prev != next {
+		_ = prev.CloseResources()
+	}
+}
+
+func (h *acpSessionHolder) Close() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	ws := h.ws
+	h.ws = nil
+	h.mu.Unlock()
+	if ws != nil {
+		return ws.CloseResources()
+	}
+	return nil
 }
 
 func clonePathGuardConfig(cfg pathguard.PathGuardConfig) pathguard.PathGuardConfig {

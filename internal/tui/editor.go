@@ -62,6 +62,11 @@ type ReadlineEditor struct {
 	aiHistory *simplehistory.Container
 	colored   bool
 
+	// activeMu guards activePrompt independently of mu so concurrent scrollback
+	// output can clear and repaint an in-progress draft while ReadLine waits.
+	activeMu     sync.Mutex
+	activePrompt *promptTTY
+
 	// A retry may expire before taking mu. Keep the in-flight key with
 	// the editor so a later reader cannot inherit just the buffered tail.
 	pending *pendingKey
@@ -162,11 +167,22 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 // editLine runs with the editor lock held.
 func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lineInput) (string, error) {
 	mode, first := input.mode, input.first
-	if input.prompt != nil || mode != "" {
+	if input.prompt != nil || mode != "" || input.confirm {
 		input.readline = e
 		defer installPromptKeys(ctx, e.editor, input)()
 	}
-	if mode == aiInput {
+	if input.confirm {
+		// Confirmation prompts never expose or mutate JS/AI history, disable
+		// syntax highlighting, and bind standalone Esc to deny once cleanly.
+		origHistory := e.editor.History
+		origHighlight := e.editor.Highlight
+		e.editor.History = nil
+		e.editor.Highlight = nil
+		defer func() {
+			e.editor.History = origHistory
+			e.editor.Highlight = origHighlight
+		}()
+	} else if mode == aiInput {
 		// Keep raw questions out of executable JS history.
 		highlight := e.editor.Highlight
 		e.editor.History, e.editor.Highlight = e.aiHistory, nil
@@ -174,8 +190,33 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 			e.editor.History, e.editor.Highlight = e.history, highlight
 		}()
 	}
+
+	origDefault, origCursor := e.editor.Default, e.editor.Cursor
+	if first && input.prefill != "" && !input.confirm {
+		e.editor.Default = input.prefill
+		if input.prefillCursor >= 0 {
+			e.editor.Cursor = input.prefillCursor
+		} else {
+			e.editor.Cursor = len(readline.StringToMoji(input.prefill))
+		}
+		input.prefill = ""
+		input.prefillCursor = -1
+	}
+	defer func() {
+		e.editor.Default, e.editor.Cursor = origDefault, origCursor
+	}()
+
+	escaped := false
+	if input.confirm {
+		e.editor.BindKey(keys.Escape, readline.AnonymousCommand(func(_ context.Context, _ *readline.Buffer) readline.Result {
+			escaped = true
+			return readline.ENTER
+		}))
+		defer e.editor.BindKey(keys.Escape, nil)
+	}
+
 	toggle := false
-	if mode != "" {
+	if mode != "" && !input.confirm {
 		// Ctrl+/ is commonly delivered as Ctrl+_ (0x1f), normally Undo.
 		// Consume it without editing when any part of the input is nonempty.
 		e.editor.BindKey(keys.CtrlUnderbar, readline.AnonymousCommand(func(_ context.Context, b *readline.Buffer) readline.Result {
@@ -188,7 +229,10 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 		defer e.editor.BindKey(keys.CtrlUnderbar, nil)
 	}
 
-	line, err := readWithPrompt(ctx, e.editor, prompt)
+	line, err := readWithPromptAttached(ctx, e.editor, prompt, e.setActivePrompt)
+	if escaped && err == nil {
+		return "", errConfirmationEscaped
+	}
 	if toggle && err == nil {
 		return ".mode toggle", nil
 	}
@@ -236,12 +280,27 @@ type promptKeys struct {
 
 	started  bool
 	draining bool
+	unread   string
+}
+
+func (k *promptKeys) nextTerminalKey() (string, error) {
+	if k.unread != "" {
+		key := k.unread
+		k.unread = ""
+		return key, nil
+	}
+	allowStandaloneEsc := k.input != nil && k.input.confirm
+	key, unread, err := readTerminalKeyWithUnread(k.Tty, allowStandaloneEsc)
+	if unread != "" {
+		k.unread = unread
+	}
+	return key, err
 }
 
 func (k *promptKeys) readKey() (string, error) {
 	p := k.input.prompt
 	if p == nil {
-		return readTerminalKey(k.Tty)
+		return k.nextTerminalKey()
 	}
 	ed := k.input.readline
 	if pending := ed.pending; pending != nil {
@@ -264,7 +323,7 @@ func (k *promptKeys) readKey() (string, error) {
 	if p.interrupted.Load() {
 		return "", ErrInterrupted
 	}
-	key, err := readTerminalKey(k.Tty)
+	key, err := k.nextTerminalKey()
 	next := p.owner.promptGeneration.Load()
 	if err != nil || (next == p && k.ctx.Err() == nil) {
 		return key, err

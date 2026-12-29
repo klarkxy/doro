@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,34 +48,89 @@ func (m inputMode) prepare(text string) (string, console.InputClassification) {
 // readline registers its AI history sink during this synchronous read.
 type lineInputKey struct{}
 
+type dotCommandKind uint8
+
+const (
+	dotCmdNone dotCommandKind = iota
+	dotCmdMode
+	dotCmdDiff
+	dotCmdUndo
+)
+
+type dotCommand struct {
+	kind   dotCommandKind
+	mode   inputMode
+	target string
+}
+
+func (m inputMode) parseDotCommand(depth int, line string) dotCommand {
+	if m == "" {
+		return dotCommand{}
+	}
+	if next := m.command(line); next != "" {
+		return dotCommand{kind: dotCmdMode, mode: next}
+	}
+	if depth != 0 {
+		return dotCommand{}
+	}
+	trimmed := strings.Trim(line, " \t")
+	switch {
+	case trimmed == ".diff":
+		return dotCommand{kind: dotCmdDiff}
+	case strings.HasPrefix(trimmed, ".diff "), strings.HasPrefix(trimmed, ".diff\t"):
+		return dotCommand{kind: dotCmdDiff, target: strings.TrimSpace(trimmed[len(".diff"):])}
+	case trimmed == ".undo":
+		return dotCommand{kind: dotCmdUndo}
+	case strings.HasPrefix(trimmed, ".undo "), strings.HasPrefix(trimmed, ".undo\t"):
+		return dotCommand{kind: dotCmdUndo, target: strings.TrimSpace(trimmed[len(".undo"):])}
+	default:
+		return dotCommand{}
+	}
+}
+
 type lineInput struct {
-	prompt   *inputPrompt
-	mode     inputMode
-	first    bool
-	literal  bool // Pasted or recalled text must not become a mode command.
-	readline *ReadlineEditor
+	prompt        *inputPrompt
+	mode          inputMode
+	depth         int
+	first         bool
+	literal       bool // Pasted or recalled text must not become a mode/dot command or approval.
+	confirm       bool // Dispatch-time confirmation prompt (Esc denies once; no history).
+	prefill       string
+	prefillCursor int
+	readline      *ReadlineEditor
 }
 
 // readInput returns either one complete submission or a mode change. Mode
 // commands are recognized only on the first line and never enter history.
 func (m inputMode) readInput(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
-	input := lineInput{mode: m}
-	text, switchTo, err = input.collect(ctx, ed, primary, cont)
-	if err == nil && ctx.Err() == nil {
+	input := lineInput{mode: m, prefillCursor: -1}
+	text, cmd, err := input.collectWithDot(ctx, ed, primary, cont)
+	if err == nil && ctx.Err() == nil && cmd.kind == dotCmdNone {
 		input.remember(ed, text)
 	}
-	return
+	if cmd.kind == dotCmdMode {
+		switchTo = cmd.mode
+	}
+	return text, switchTo, err
 }
 
 func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, cont string) (text string, switchTo inputMode, err error) {
+	text, cmd, err := input.collectWithDot(ctx, ed, primary, cont)
+	if cmd.kind == dotCmdMode {
+		switchTo = cmd.mode
+	}
+	return text, switchTo, err
+}
+
+func (input *lineInput) collectWithDot(ctx context.Context, ed LineEditor, primary, cont string) (text string, cmd dotCommand, err error) {
 	m := input.mode
-	if m != "" || input.prompt != nil {
+	if m != "" || input.prompt != nil || input.confirm || input.prefill != "" {
 		ctx = context.WithValue(ctx, lineInputKey{}, input)
 	}
 	var buf strings.Builder
 	for first := true; ; first = false {
 		if err := ctx.Err(); err != nil {
-			return "", "", err
+			return "", dotCommand{}, err
 		}
 		prompt := primary
 		if !first {
@@ -87,14 +143,14 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 			if errors.Is(err, io.EOF) && !first && strings.TrimSpace(buf.String()) != "" {
 				break
 			}
-			return "", "", err
+			return "", dotCommand{}, err
 		}
 		if first {
-			if next := m.command(line); !input.literal && next != "" {
-				return "", next, nil
+			if parsed := m.parseDotCommand(input.depth, line); !input.literal && parsed.kind != dotCmdNone {
+				return "", parsed, nil
 			}
 			if strings.TrimSpace(line) == "" {
-				return "", "", nil
+				return "", dotCommand{}, nil
 			}
 		} else {
 			buf.WriteByte('\n')
@@ -106,7 +162,7 @@ func (input *lineInput) collect(ctx context.Context, ed LineEditor, primary, con
 		}
 	}
 
-	return buf.String(), "", nil
+	return buf.String(), dotCommand{}, nil
 }
 
 func (input *lineInput) remember(ed LineEditor, text string) {
@@ -195,35 +251,83 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 		theme := t.renderer.Theme()
 		primary := console.FormatPromptForRole(label, depth, true, theme)
 		cont := console.FormatContPrompt(label, depth, theme)
-		input := lineInput{mode: p.mode, prompt: p}
-		text, next, err := input.collect(ctx, t.editor, primary, cont)
+
+		var prefill string
+		prefillCursor := -1
+		if depth == 0 {
+			prefill, prefillCursor = t.takeQueuedDraft()
+		}
+		input := lineInput{
+			mode:          p.mode,
+			depth:         depth,
+			prompt:        p,
+			prefill:       prefill,
+			prefillCursor: prefillCursor,
+		}
+		text, cmd, err := input.collectWithDot(ctx, t.editor, primary, cont)
 		code, cls := p.mode.prepare(text)
 
 		t.inputMu.Lock()
 		if err := t.promptErrorLocked(ctx, p, err); err != nil {
 			t.inputMu.Unlock()
+			if depth == 0 && errors.Is(err, errPromptSuperseded) {
+				t.restoreQueuedDraftIfEmpty(prefill, prefillCursor)
+			}
 			return "", console.InputClassification{}, err
 		}
-		switch {
-		case next == "":
+		switch cmd.kind {
+		case dotCmdNone:
 			input.remember(t.editor, text)
 			t.inputMu.Unlock()
 			if p.mode == aiInput && cls.Kind == console.InputEmpty {
 				continue
 			}
 			return code, cls, nil
-		case next == aiInput && !t.cfg.HasModel:
+		case dotCmdMode:
+			next := cmd.mode
+			if next == aiInput && !t.cfg.HasModel {
+				t.inputMu.Unlock()
+				if err := t.consumer.Consume(console.WindowEvent{
+					Type:       console.EventSystemNotice,
+					FloorDepth: depth,
+					Notice:     "未配置模型，无法切换到 AI。当前仍为 JS 模式。",
+				}); err != nil {
+					return "", console.InputClassification{}, err
+				}
+			} else {
+				t.inputMode, p.mode = next, next
+				t.inputMu.Unlock()
+			}
+		case dotCmdDiff:
 			t.inputMu.Unlock()
-			if err := t.consumer.Consume(console.WindowEvent{
-				Type:       console.EventSystemNotice,
-				FloorDepth: depth,
-				Notice:     "未配置模型，无法切换到 AI。当前仍为 JS 模式。",
-			}); err != nil {
+			if err := t.renderDiffCommand(depth, cmd.target); err != nil {
 				return "", console.InputClassification{}, err
 			}
-		default:
-			t.inputMode, p.mode = next, next
+		case dotCmdUndo:
 			t.inputMu.Unlock()
+			if t.cfg.UndoHandler != nil {
+				msg, uErr := t.cfg.UndoHandler(ctx, cmd.target)
+				notice := msg
+				if uErr != nil {
+					notice = fmt.Sprintf("undo failed: %v", uErr)
+				} else if strings.TrimSpace(notice) == "" {
+					notice = "undo completed"
+				}
+				if err := t.consumer.Consume(console.WindowEvent{
+					Type:       console.EventSystemNotice,
+					FloorDepth: depth,
+					Notice:     notice,
+				}); err != nil {
+					return "", console.InputClassification{}, err
+				}
+				continue
+			}
+			undoCode := "await session.undo()"
+			if cmd.target != "" {
+				quoted, _ := json.Marshal(cmd.target)
+				undoCode = fmt.Sprintf("await session.undo(%s)", string(quoted))
+			}
+			return undoCode, console.InputClassification{Kind: console.InputCode}, nil
 		}
 	}
 }

@@ -20,11 +20,44 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
+
+// SessionSetup supplies per-session prompt, project context, isolated
+// WindowState, dispatch-time approval policy, redactor, compactor, and cleanup
+// hooks for each ACP session/new (#409-#416, #419).
+type SessionSetup struct {
+	// SystemPrompt overrides Config.System for this session when non-empty.
+	SystemPrompt string
+	// GetWindowState returns the active per-session *hostcap.WindowState for
+	// diff tracking, background-process teardown, and task-state compaction.
+	GetWindowState func() *hostcap.WindowState
+	// PathGuard optionally supplies the session's workspace PathGuard.
+	PathGuard *pathguard.PathGuard
+	// ProjectCtx optionally supplies resolved #409 project context for DevCompactor.
+	ProjectCtx *projectctx.Context
+	// Approval optionally overrides dispatch-time per-action confirmation for this session.
+	Approval *approval.Engine
+	// GetApproval optionally resolves the active generation's approval.Engine
+	// dynamically (takes precedence over Approval across VMGeneration > 1 wakes).
+	GetApproval func() *approval.Engine
+	// Redactor optionally scrubs receipts, diffs, and approval prompts.
+	Redactor *secrets.SecretScrubber
+	// Compactor optionally overrides Config.Compactor when CompactorSet is true.
+	Compactor    agent.Compactor
+	CompactorSet bool
+	// Cleanup releases session-owned resources (e.g. bgproc trees and Vault) on
+	// session/close or abrupt client disconnect.
+	Cleanup func() error
+}
 
 const (
 	// DefaultVersion is advertised in AgentInfo when Config.Version is empty.
@@ -56,12 +89,23 @@ type Config struct {
 	Compactor agent.Compactor
 
 	// Confirm enables per-tool-call ACP `session/request_permission` prompts.
-	// Default is false (v0.1 YOLO policy).
+	// Default is false (v0.1 YOLO policy). When Confirm is true and ApprovalMode
+	// is empty, dispatch-time approval also defaults to approval.ModeMutating so
+	// outer run_code approval never bypasses per-action confirmation (#411).
 	Confirm bool
+	// ApprovalMode optionally configures dispatch-time per-action confirmation
+	// (yolo | mutating | all | readonly).
+	ApprovalMode approval.Mode
+	// ActionDecider optionally overrides dispatch-time approval.Decider
+	// (defaults to ACP session/request_permission when confirmation is required).
+	ActionDecider approval.Decider
 	// PermissionDecider optionally overrides tool approval (takes precedence over Confirm).
 	PermissionDecider agent.PermissionDecider
 	// AskHandler optionally overrides `user.ask()` handling (defaults to ACP elicitation/create).
 	AskHandler AskHandler
+	// SessionSetupFunc optionally resolves per-session prompt, project context,
+	// isolated WindowState, approval policy, and cleanup for each session/new.
+	SessionSetupFunc func(ctx context.Context, sessionID, cwd string, actionDecider approval.Decider) (*SessionSetup, error)
 
 	// HostManager optionally injects an existing *host.Manager. When nil, NewServer
 	// creates and owns a *host.Manager whose VMs are closed on Server.Close().
@@ -100,11 +144,13 @@ type Config struct {
 }
 
 type acpSession struct {
-	id     string
-	key    host.SessionKey
-	cwd    string
-	runner *hostSessionRunner
-	loop   *agent.Loop
+	id          string
+	key         host.SessionKey
+	cwd         string
+	runner      *hostSessionRunner
+	loop        *agent.Loop
+	cleanupOnce sync.Once
+	cleanupFn   func() error
 
 	promptMu sync.Mutex // serializes Prompt turns per session
 
@@ -115,6 +161,17 @@ type acpSession struct {
 	turnCancel context.CancelFunc
 	turnDone   chan struct{}
 	closed     bool
+}
+
+func (sess *acpSession) runCleanup() error {
+	if sess == nil || sess.cleanupFn == nil {
+		return nil
+	}
+	var err error
+	sess.cleanupOnce.Do(func() {
+		err = sess.cleanupFn()
+	})
+	return err
 }
 
 // Server implements acpsdk.Agent over stdio using the shared Host Manager and Agent Loop.
@@ -227,6 +284,15 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 		if baseFactory != nil {
 			hostCfg.VMFactory = wrapVMFactoryWithBootstrap(baseFactory, bootstrapScripts)
+		}
+		hostCfg.SnapshotMetadataProvider = func(_ context.Context, key host.SessionKey, _ host.VM) host.ResumeMetadata {
+			s.mu.RLock()
+			sess := s.sessions[key.Name]
+			s.mu.RUnlock()
+			if sess == nil || sess.runner == nil {
+				return host.ResumeMetadata{}
+			}
+			return sess.runner.resumeMetadata()
 		}
 
 		mgr, err := host.NewManager(hostCfg)
@@ -366,6 +432,12 @@ func (s *Server) Close() error {
 			}
 		}
 
+		for _, sess := range sessions {
+			if err := sess.runCleanup(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+
 		s.mu.Lock()
 		clear(s.sessions)
 		s.mu.Unlock()
@@ -446,13 +518,97 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 	sessionID := s.host.NewUniqueName("acp")
 	key := host.SessionKey{Namespace: "acp", Name: sessionID}
 
+	var runnerRef *hostSessionRunner
+	var runnerRefMu sync.RWMutex
+	activeCallID := func() string {
+		runnerRefMu.RLock()
+		r := runnerRef
+		runnerRefMu.RUnlock()
+		if r == nil {
+			return ""
+		}
+		return r.ActiveCallID()
+	}
+
+	actionDecider := s.cfg.ActionDecider
+	if actionDecider == nil {
+		actionDecider = &acpActionDecider{
+			sessionID:    acpsdk.SessionId(sessionID),
+			getConn:      s.getConn,
+			activeCallID: activeCallID,
+		}
+	}
+
+	var setup *SessionSetup
+	if s.cfg.SessionSetupFunc != nil {
+		var setupErr error
+		setup, setupErr = s.cfg.SessionSetupFunc(ctx, sessionID, cwd, actionDecider)
+		if setupErr != nil {
+			return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{
+				"error": fmt.Sprintf("initialize session: %v", setupErr),
+			})
+		}
+	}
+	cleanupSetup := func() {
+		if setup != nil && setup.Cleanup != nil {
+			_ = setup.Cleanup()
+		}
+	}
+
 	if _, err := s.host.Acquire(ctx, key, host.AcquireOptions{CWD: cwd}); err != nil {
+		cleanupSetup()
 		return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{
 			"error": fmt.Sprintf("acquire session: %v", err),
 		})
 	}
 
-	runner := newHostSessionRunner(s.host, key, cwd, s.cfg.DebugRecorder)
+	var (
+		sessionSystem   = s.cfg.System
+		sessionApproval *approval.Engine
+		getApproval     func() *approval.Engine
+		sessionRedactor *secrets.SecretScrubber
+		sessionGuard    *pathguard.PathGuard
+		sessionProjCtx  *projectctx.Context
+		getWS           func() *hostcap.WindowState
+		cleanupFn       func() error
+	)
+	if setup != nil {
+		if setup.SystemPrompt != "" {
+			sessionSystem = setup.SystemPrompt
+		}
+		sessionApproval = setup.Approval
+		getApproval = setup.GetApproval
+		sessionRedactor = setup.Redactor
+		sessionGuard = setup.PathGuard
+		sessionProjCtx = setup.ProjectCtx
+		getWS = setup.GetWindowState
+		cleanupFn = setup.Cleanup
+	}
+	if sessionApproval == nil && getApproval == nil {
+		effMode := s.cfg.ApprovalMode
+		if effMode == "" && s.cfg.Confirm {
+			effMode = approval.ModeMutating
+		}
+		if effMode != "" && effMode != approval.ModeYOLO {
+			sessionApproval = &approval.Engine{
+				Mode:     effMode,
+				Decider:  actionDecider,
+				Redactor: sessionRedactor,
+			}
+		}
+	}
+
+	runner := newHostSessionRunnerWithOptions(s.host, key, cwd, s.cfg.DebugRecorder, hostSessionRunnerOptions{
+		getWindowState:  getWS,
+		bindWSInContext: s.cfg.SessionOptionsBuilder == nil,
+		guard:           sessionGuard,
+		approval:        sessionApproval,
+		getApproval:     getApproval,
+		redactor:        sessionRedactor,
+	})
+	runnerRefMu.Lock()
+	runnerRef = runner
+	runnerRefMu.Unlock()
 
 	decider := s.cfg.PermissionDecider
 	if decider == nil && s.cfg.Confirm {
@@ -462,23 +618,39 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		}
 	}
 
+	sessionCompactor := s.cfg.Compactor
+	if setup != nil && setup.CompactorSet {
+		sessionCompactor = setup.Compactor
+	}
+	if dc, ok := sessionCompactor.(*agent.DevCompactor); ok && dc != nil {
+		cp := *dc
+		if cp.State == nil {
+			cp.State = runner.TaskStateProvider(sessionProjCtx)
+		}
+		if cp.Redact == nil && sessionRedactor != nil {
+			cp.Redact = sessionRedactor.RedactOverlapping
+		}
+		sessionCompactor = &cp
+	}
+
 	loop, err := agent.NewLoop(agent.Config{
 		Client:            s.cfg.LLMClient,
 		Runner:            runner,
 		Model:             s.cfg.Model,
 		Protocol:          s.cfg.Protocol,
-		System:            s.cfg.System,
+		System:            sessionSystem,
 		MaxTokens:         s.cfg.MaxTokens,
 		Effort:            s.cfg.Effort,
 		Capabilities:      s.cfg.Capabilities,
 		Compat:            s.cfg.Compat,
 		ToolTimeout:       s.cfg.ToolTimeout,
 		Budget:            agent.Budget{MaxSteps: s.cfg.MaxSteps, MaxToolCalls: s.cfg.MaxToolCalls, MaxDuration: s.cfg.MaxDuration, MaxTotalTokens: s.cfg.MaxTotalTokens},
-		Compactor:         s.cfg.Compactor,
+		Compactor:         sessionCompactor,
 		PermissionDecider: decider,
 	})
 	if err != nil {
 		_ = s.host.CloseSession(context.Background(), key)
+		cleanupSetup()
 		return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{
 			"error": fmt.Sprintf("create agent loop: %v", err),
 		})
@@ -490,6 +662,7 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		cwd:       cwd,
 		runner:    runner,
 		loop:      loop,
+		cleanupFn: cleanupFn,
 		updatedAt: time.Now().UTC(),
 	}
 
@@ -498,6 +671,7 @@ func (s *Server) NewSession(ctx context.Context, params acpsdk.NewSessionRequest
 		s.mu.Unlock()
 		runner.MarkClosed()
 		_ = s.host.CloseSession(context.Background(), key)
+		_ = sess.runCleanup()
 		return acpsdk.NewSessionResponse{}, acpsdk.NewInternalError(map[string]any{"error": "server is closed"})
 	}
 	s.sessions[sessionID] = sess
@@ -574,17 +748,22 @@ func (s *Server) Prompt(ctx context.Context, params acpsdk.PromptRequest) (acpsd
 		close(turnDone)
 	}()
 
+	defer sess.runner.clearCallArtifacts()
 	emitState := &turnEmitState{}
 	conn := s.getConn()
 	emit := func(ev agent.Event) error {
 		// The SDK cancels the prompt context too. Give already collected
 		// receipts a bounded chance to reach the client and agent history.
 		if ev.Type == agent.EventToolCallResult || ev.Type == agent.EventBackgroundLogs {
+			var art *turnCallArtifacts
+			if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
+				art = sess.runner.takeCallArtifacts(ev.ToolResult.CallID)
+			}
 			receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(turnCtx), DefaultShutdownTimeout)
 			defer cancel()
-			return emitAgentEvent(receiptCtx, conn, params.SessionId, ev, emitState)
+			return emitAgentEvent(receiptCtx, conn, params.SessionId, ev, emitState, art)
 		}
-		return emitAgentEvent(turnCtx, conn, params.SessionId, ev, emitState)
+		return emitAgentEvent(turnCtx, conn, params.SessionId, ev, emitState, nil)
 	}
 
 	turnRes, err := sess.loop.RunTurn(turnCtx, agent.TurnInput{UserMessage: promptText}, emit)
@@ -660,7 +839,14 @@ func (s *Server) CloseSession(ctx context.Context, params acpsdk.CloseSessionReq
 	// removed from s.sessions so a canceled caller ctx cannot leak the VM.
 	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultShutdownTimeout)
 	defer closeCancel()
+	var closeErrs []error
 	if err := s.host.CloseSession(closeCtx, sess.key); err != nil && !errors.Is(err, host.ErrSessionNotFound) {
+		closeErrs = append(closeErrs, err)
+	}
+	if err := sess.runCleanup(); err != nil {
+		closeErrs = append(closeErrs, err)
+	}
+	if err := errors.Join(closeErrs...); err != nil {
 		return acpsdk.CloseSessionResponse{}, acpsdk.NewInternalError(map[string]any{"error": err.Error()})
 	}
 	return acpsdk.CloseSessionResponse{}, nil

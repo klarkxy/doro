@@ -55,33 +55,49 @@ type promptTTY struct {
 }
 
 func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
+	return readWithPromptAttached(ctx, ed, prompt, nil)
+}
+
+func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt string, onAttach func(*promptTTY)) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
 	// readline positions the input relative to the last prompt row.
 	start := strings.LastIndexByte(prompt, '\n') + 1
 	term := &promptTTY{Tty: ed.Tty, out: ed.Out, promptPrefix: prompt[:start], prompt: prompt[start:]}
 	term.columns = int(readline.GetStringWidth(console.StripANSI(term.prompt)))
+	if onAttach != nil {
+		onAttach(term)
+		defer onAttach(nil)
+	}
 	coloring := ed.Coloring
 	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
 	ed.OnAfterRender = func(b *readline.Buffer, available int) {
 		// The initial empty line is drawn before the first GetKey.
+		term.mu.Lock()
 		term.buffer = b
+		term.mu.Unlock()
 		ed.OnAfterRender = render
 		if render != nil {
 			render(b, available)
 		}
 	}
 	ed.AfterCommand = func(b *readline.Buffer) {
+		term.mu.Lock()
 		term.buffer = b
 		term.inCommand = nil
 		if term.oldPrefix != nil {
 			b.Out, b.Coloring = term.out, coloring
 		}
+		term.mu.Unlock()
 		if after != nil {
 			after(b)
 		}
 	}
 	defer func() {
+		term.mu.Lock()
+		term.waiting = false
+		term.buffer = nil
+		term.mu.Unlock()
 		ed.Out, ed.Coloring = term.out, coloring
 		ed.Tty, ed.PromptWriter = term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after

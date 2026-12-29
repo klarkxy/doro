@@ -5,6 +5,7 @@
     "/path/to/secondary-repo"
   ],
   "confine_workdir": false,
+  "approval": "yolo",
   "guardrails": {
     "protected_paths": ["secrets/**"],
     "protected_write_paths": ["deploy/prod/**"]

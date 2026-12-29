@@ -9,7 +9,9 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -42,32 +44,82 @@ type PermissionRecord struct {
 // console.WindowEvent sequence, allowing automated tests to assert parity between
 // TUIConsumer and PlainConsumer.
 type TranscriptSummary struct {
-	Inputs         []string
-	ToolCalls      []string
-	ToolResults    []ToolOutcomeRecord
-	Logs           []mode.LogEntry
-	BackgroundLogs []mode.LogEntry
-	Permissions    []PermissionRecord
-	Notices        []string
-	StreamedText   string
-	FinalText      string
-	StopReason     agent.StopReason
-	TurnError      string
-	SessionClosed  bool
-	UsageModel     string
-	Usage          *llm.Usage
+	Inputs          []string
+	ToolCalls       []string
+	ToolResults     []ToolOutcomeRecord
+	Logs            []mode.LogEntry
+	BackgroundLogs  []mode.LogEntry
+	Permissions     []PermissionRecord
+	ActionApprovals []console.ActionApprovalReplyEvent
+	Receipts        []receipts.TurnSummary
+	FileDiffs       []filediff.FileDiff
+	CommandFailures []CommandFailureSummary
+	Notices         []string
+	StreamedText    string
+	FinalText       string
+	StopReason      agent.StopReason
+	TurnError       string
+	SessionClosed   bool
+	UsageModel      string
+	Usage           *llm.Usage
 }
 
 type summaryTracker struct {
-	summary      TranscriptSummary
-	stepTextBuf  strings.Builder
-	callCodeByID map[string]string
+	summary                 TranscriptSummary
+	stepTextBuf             strings.Builder
+	callCodeByID            map[string]string
+	lastAnnouncedApprovalID string
+	latestDiffs             map[string]filediff.FileDiff
+	latestDiffOrder         []string
 }
 
 func newSummaryTracker() *summaryTracker {
 	return &summaryTracker{
 		callCodeByID: make(map[string]string),
+		latestDiffs:  make(map[string]filediff.FileDiff),
 	}
+}
+
+func eventReceipts(ev console.WindowEvent) *receipts.TurnSummary {
+	if ev.Receipts != nil {
+		return ev.Receipts
+	}
+	if ev.ToolResult != nil && ev.ToolResult.Receipts != nil {
+		return ev.ToolResult.Receipts
+	}
+	return nil
+}
+
+func (s *summaryTracker) recordDiffs(diffs []filediff.FileDiff) {
+	if len(diffs) == 0 {
+		return
+	}
+	s.summary.FileDiffs = append(s.summary.FileDiffs, diffs...)
+	for _, d := range diffs {
+		if _, exists := s.latestDiffs[d.Path]; !exists {
+			s.latestDiffOrder = append(s.latestDiffOrder, d.Path)
+		}
+		s.latestDiffs[d.Path] = d
+	}
+}
+
+func (s *summaryTracker) recordCommandFailure(f CommandFailureSummary) {
+	cp := f
+	cp.Lines = append([]FailureLine(nil), f.Lines...)
+	s.summary.CommandFailures = append(s.summary.CommandFailures, cp)
+}
+
+func (s *summaryTracker) latestDiffSnapshot() []filediff.FileDiff {
+	if len(s.latestDiffOrder) == 0 {
+		return nil
+	}
+	out := make([]filediff.FileDiff, 0, len(s.latestDiffOrder))
+	for _, path := range s.latestDiffOrder {
+		if d, ok := s.latestDiffs[path]; ok {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func (s *summaryTracker) record(ev console.WindowEvent) {
@@ -127,6 +179,10 @@ func (s *summaryTracker) record(ev console.WindowEvent) {
 			}
 			s.summary.ToolResults = append(s.summary.ToolResults, rec)
 		}
+		if sum := eventReceipts(ev); sum != nil && sum.Total > 0 {
+			s.summary.Receipts = append(s.summary.Receipts, *sum)
+		}
+		s.recordDiffs(ev.FileDiffs)
 
 	case console.EventBackgroundLogs:
 		if ev.BackgroundLogs != nil {
@@ -141,6 +197,16 @@ func (s *summaryTracker) record(ev console.WindowEvent) {
 				Decision:  pr.Decision,
 				Reason:    pr.Reason,
 			})
+		}
+
+	case console.EventActionApprovalRequest:
+		if ev.ActionApprovalRequest != nil && ev.ActionApprovalRequest.Action.RequestID != "" {
+			s.lastAnnouncedApprovalID = ev.ActionApprovalRequest.Action.RequestID
+		}
+
+	case console.EventActionApprovalReply:
+		if ar := ev.ActionApprovalReply; ar != nil {
+			s.summary.ActionApprovals = append(s.summary.ActionApprovals, *ar)
 		}
 
 	case console.EventUsage:
@@ -170,6 +236,10 @@ func (s *summaryTracker) record(ev console.WindowEvent) {
 				s.summary.Notices = append(s.summary.Notices, te.Notice)
 			}
 		}
+		if ev.Receipts != nil && ev.Receipts.Total > 0 {
+			s.summary.Receipts = append(s.summary.Receipts, *ev.Receipts)
+		}
+		s.recordDiffs(ev.FileDiffs)
 
 	case console.EventSystemNotice:
 		if ev.Notice != "" {
@@ -204,6 +274,10 @@ func (s *summaryTracker) snapshot() TranscriptSummary {
 	out.Logs = append([]mode.LogEntry(nil), s.summary.Logs...)
 	out.BackgroundLogs = append([]mode.LogEntry(nil), s.summary.BackgroundLogs...)
 	out.Permissions = append([]PermissionRecord(nil), s.summary.Permissions...)
+	out.ActionApprovals = append([]console.ActionApprovalReplyEvent(nil), s.summary.ActionApprovals...)
+	out.Receipts = append([]receipts.TurnSummary(nil), s.summary.Receipts...)
+	out.FileDiffs = append([]filediff.FileDiff(nil), s.summary.FileDiffs...)
+	out.CommandFailures = append([]CommandFailureSummary(nil), s.summary.CommandFailures...)
 	out.Notices = append([]string(nil), s.summary.Notices...)
 	if s.summary.Usage != nil {
 		u := *s.summary.Usage
@@ -218,14 +292,20 @@ type EventConsumer interface {
 	Summary() TranscriptSummary
 }
 
+type draftPreserver interface {
+	WithPreservedDraft(fn func(draftActive bool) error) error
+}
+
 // TUIConsumer renders WindowEvents in IPython-style scrolling format using *console.Renderer.
 type TUIConsumer struct {
-	mu          sync.Mutex
-	renderer    *console.Renderer
-	tracker     *summaryTracker
-	wroteText   bool
-	endsNewline bool
-	lastSource  string
+	mu               sync.Mutex
+	renderer         *console.Renderer
+	tracker          *summaryTracker
+	preserver        draftPreserver
+	interactiveHints bool
+	wroteText        bool
+	endsNewline      bool
+	lastSource       string
 }
 
 // NewTUIConsumer creates an IPython-style event consumer backed by r.
@@ -237,6 +317,51 @@ func NewTUIConsumer(r *console.Renderer) *TUIConsumer {
 		renderer: r,
 		tracker:  newSummaryTracker(),
 	}
+}
+
+// SetDraftPreserver attaches a ReadlineEditor/draft-preserving coordinator so
+// incoming streaming output never wipes or corrupts an in-progress draft.
+func (c *TUIConsumer) SetDraftPreserver(p any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if dp, ok := p.(draftPreserver); ok {
+		c.preserver = dp
+		return
+	}
+	if w, ok := p.(DraftPreservingWriter); ok {
+		c.preserver = draftPreserverAdapter{w}
+		return
+	}
+	c.preserver = nil
+}
+
+type draftPreserverAdapter struct {
+	w DraftPreservingWriter
+}
+
+func (a draftPreserverAdapter) WithPreservedDraft(fn func(draftActive bool) error) error {
+	return a.w.WritePreservingDraft(func() error { return fn(true) })
+}
+
+// SetInteractiveHints toggles `.diff`/`.undo` interactive hints on diff stats.
+func (c *TUIConsumer) SetInteractiveHints(enabled bool) {
+	c.mu.Lock()
+	c.interactiveHints = enabled
+	c.mu.Unlock()
+}
+
+// LastAnnouncedApprovalID returns the most recently rendered action approval RequestID.
+func (c *TUIConsumer) LastAnnouncedApprovalID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tracker.lastAnnouncedApprovalID
+}
+
+// LatestDiffs returns the latest observed FileDiff per path in observation order.
+func (c *TUIConsumer) LatestDiffs() []filediff.FileDiff {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tracker.latestDiffSnapshot()
 }
 
 // Renderer returns the underlying *console.Renderer.
@@ -266,6 +391,19 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.preserver != nil {
+		return c.preserver.WithPreservedDraft(func(draftActive bool) error {
+			err := c.consumeLocked(ev)
+			if err == nil && draftActive {
+				err = c.finishTextLine()
+			}
+			return err
+		})
+	}
+	return c.consumeLocked(ev)
+}
+
+func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 	c.tracker.record(ev)
 
 	switch ev.Type {
@@ -343,8 +481,10 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 				return err
 			}
 		}
+		var folded int
 		if tr.HasResult {
-			_, err := c.renderer.WriteResult(tr.Result, console.ResultRenderOptions{
+			var err error
+			folded, err = c.renderer.WriteResult(tr.Result, console.ResultRenderOptions{
 				FloorDepth:  ev.FloorDepth,
 				TurnIndex:   ev.TurnIndex,
 				ShowIndex:   ev.ShowIndex,
@@ -355,6 +495,12 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 			})
 			if err != nil {
 				return err
+			}
+			if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
+				c.tracker.recordCommandFailure(*failSummary)
+				if err := c.renderer.WriteLine(FormatCommandFailures(failSummary, ev.FloorDepth, c.renderer.Theme())); err != nil {
+					return err
+				}
 			}
 		}
 		if tr.Error != nil {
@@ -379,6 +525,27 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 			if err := c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, notice)); err != nil {
 				return err
 			}
+		}
+		if err := c.renderReceiptsAndDiffsLocked(ev.FloorDepth, eventReceipts(ev), ev.FileDiffs); err != nil {
+			return err
+		}
+		return nil
+
+	case console.EventActionApprovalRequest:
+		if err := c.finishTextLine(); err != nil {
+			return err
+		}
+		if ar := ev.ActionApprovalRequest; ar != nil {
+			return c.renderer.WriteLine(FormatActionApprovalRequest(ar.Action, ev.FloorDepth, c.renderer.Theme()))
+		}
+		return nil
+
+	case console.EventActionApprovalReply:
+		if err := c.finishTextLine(); err != nil {
+			return err
+		}
+		if ar := ev.ActionApprovalReply; ar != nil {
+			return c.renderer.WriteLine(FormatActionApprovalReply(*ar, ev.FloorDepth, c.renderer.Theme()))
 		}
 		return nil
 
@@ -470,7 +637,11 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 			return err
 		}
 		if ap := ev.AskPrompt; ap != nil && ap.Question != "" {
-			return c.renderer.WriteLine(c.renderer.RenderAgentComment(ev.FloorDepth, ap.Question))
+			q := ap.Question
+			if ap.Secret {
+				q += " (secret input — echo disabled)"
+			}
+			return c.renderer.WriteLine(c.renderer.RenderAgentComment(ev.FloorDepth, q))
 		}
 		return nil
 
@@ -508,7 +679,12 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 			Usage:     te.Usage,
 		})
 		if summaryLine != "" {
-			return c.renderer.WriteLine(summaryLine)
+			if err := c.renderer.WriteLine(summaryLine); err != nil {
+				return err
+			}
+		}
+		if err := c.renderReceiptsAndDiffsLocked(ev.FloorDepth, ev.Receipts, ev.FileDiffs); err != nil {
+			return err
 		}
 		return nil
 
@@ -517,6 +693,30 @@ func (c *TUIConsumer) Consume(ev console.WindowEvent) error {
 			return err
 		}
 		return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, ev.Notice))
+	}
+	return nil
+}
+
+func (c *TUIConsumer) renderReceiptsAndDiffsLocked(floorDepth int, sum *receipts.TurnSummary, diffs []filediff.FileDiff) error {
+	theme := c.renderer.Theme()
+	if sum != nil && sum.Total > 0 {
+		if badge := FormatReceiptBadge(sum, floorDepth, theme); badge != "" {
+			if err := c.renderer.WriteLine(badge); err != nil {
+				return err
+			}
+		}
+		if warn := FormatUnknownWriteWarning(sum, floorDepth, theme); warn != "" {
+			if err := c.renderer.WriteLine(warn); err != nil {
+				return err
+			}
+		}
+	}
+	if len(diffs) > 0 {
+		if stats := FormatFileDiffStats(diffs, floorDepth, theme, c.interactiveHints); stats != "" {
+			if err := c.renderer.WriteLine(stats); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -570,6 +770,20 @@ func (p *PlainConsumer) Summary() TranscriptSummary {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.tracker.snapshot()
+}
+
+// LastAnnouncedApprovalID returns the most recently rendered action approval RequestID.
+func (p *PlainConsumer) LastAnnouncedApprovalID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tracker.lastAnnouncedApprovalID
+}
+
+// LatestDiffs returns the latest observed FileDiff per path in observation order.
+func (p *PlainConsumer) LatestDiffs() []filediff.FileDiff {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tracker.latestDiffSnapshot()
 }
 
 func (p *PlainConsumer) finishTextLine() error {
@@ -673,7 +887,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			}
 		}
 		if tr.HasResult {
-			resOut, _ := p.renderer.RenderResult(tr.Result, console.ResultRenderOptions{
+			resOut, folded := p.renderer.RenderResult(tr.Result, console.ResultRenderOptions{
 				FloorDepth:  ev.FloorDepth,
 				TurnIndex:   ev.TurnIndex,
 				ShowIndex:   ev.ShowIndex,
@@ -684,6 +898,12 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			})
 			if resOut != "" {
 				if _, err := io.WriteString(p.stdout, resOut+"\n"); err != nil {
+					return err
+				}
+			}
+			if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
+				p.tracker.recordCommandFailure(*failSummary)
+				if _, err := io.WriteString(p.stderr, FormatCommandFailures(failSummary, ev.FloorDepth, console.DefaultTheme(false))+"\n"); err != nil {
 					return err
 				}
 			}
@@ -710,6 +930,29 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			if _, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), notice); err != nil {
 				return err
 			}
+		}
+		if err := p.renderReceiptsAndDiffsLocked(ev.FloorDepth, eventReceipts(ev), ev.FileDiffs); err != nil {
+			return err
+		}
+		return nil
+
+	case console.EventActionApprovalRequest:
+		if err := p.finishTextLine(); err != nil {
+			return err
+		}
+		if ar := ev.ActionApprovalRequest; ar != nil {
+			_, err := io.WriteString(p.stderr, FormatActionApprovalRequest(ar.Action, ev.FloorDepth, console.DefaultTheme(false))+"\n")
+			return err
+		}
+		return nil
+
+	case console.EventActionApprovalReply:
+		if err := p.finishTextLine(); err != nil {
+			return err
+		}
+		if ar := ev.ActionApprovalReply; ar != nil {
+			_, err := io.WriteString(p.stderr, FormatActionApprovalReply(*ar, ev.FloorDepth, console.DefaultTheme(false))+"\n")
+			return err
 		}
 		return nil
 
@@ -802,7 +1045,11 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			return err
 		}
 		if ap := ev.AskPrompt; ap != nil && ap.Question != "" {
-			_, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), ap.Question)
+			q := ap.Question
+			if ap.Secret {
+				q += " (secret input — echo disabled)"
+			}
+			_, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), q)
 			return err
 		}
 		return nil
@@ -839,9 +1086,13 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 				Usage:     te.Usage,
 			})
 			if summaryLine != "" {
-				_, err := io.WriteString(p.stderr, summaryLine+"\n")
-				return err
+				if _, err := io.WriteString(p.stderr, summaryLine+"\n"); err != nil {
+					return err
+				}
 			}
+		}
+		if err := p.renderReceiptsAndDiffsLocked(ev.FloorDepth, ev.Receipts, ev.FileDiffs); err != nil {
+			return err
 		}
 		return nil
 
@@ -854,6 +1105,30 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			return err
 		}
 		return nil
+	}
+	return nil
+}
+
+func (p *PlainConsumer) renderReceiptsAndDiffsLocked(floorDepth int, sum *receipts.TurnSummary, diffs []filediff.FileDiff) error {
+	plainTheme := console.DefaultTheme(false)
+	if sum != nil && sum.Total > 0 {
+		if badge := FormatReceiptBadge(sum, floorDepth, plainTheme); badge != "" {
+			if _, err := io.WriteString(p.stderr, badge+"\n"); err != nil {
+				return err
+			}
+		}
+		if warn := FormatUnknownWriteWarning(sum, floorDepth, plainTheme); warn != "" {
+			if _, err := io.WriteString(p.stderr, warn+"\n"); err != nil {
+				return err
+			}
+		}
+	}
+	if len(diffs) > 0 {
+		if stats := FormatFileDiffStats(diffs, floorDepth, plainTheme, false); stats != "" {
+			if _, err := io.WriteString(p.stderr, stats+"\n"); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

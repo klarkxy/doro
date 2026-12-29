@@ -47,30 +47,44 @@ func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInpu
 // tty10pe returns ESC [ 2 0 0 and the final '~' as separate keys. Other
 // adapters can deliver entire markers or a single, already grouped event.
 func readTerminalKey(tty ttyadapter.Tty) (string, error) {
+	key, _, err := readTerminalKeyWithUnread(tty, false)
+	return key, err
+}
+
+func readTerminalKeyWithUnread(tty ttyadapter.Tty, allowStandaloneEsc bool) (string, string, error) {
 	key, err := tty.GetKey()
 	if err != nil || !strings.HasPrefix(key, keys.Escape) {
-		return key, err
+		return key, "", err
+	}
+	// In confirmation mode, standalone Esc denies immediately without blocking
+	// for a second keystroke (real bracketed paste markers start with "\x1b[").
+	if allowStandaloneEsc && key == keys.Escape {
+		return key, "", nil
 	}
 	for len(key) < len(pasteStart) && strings.HasPrefix(pasteStart, key) {
 		last, err := tty.GetKey()
 		if err != nil {
-			return "", err
+			return "", "", err
+		}
+		if !strings.HasPrefix(pasteStart, key+last) {
+			// Not a bracketed paste prefix: preserve both key and the peeked key.
+			return key, last, nil
 		}
 		key += last
 	}
 	if !strings.HasPrefix(key, pasteStart) {
-		return key, nil
+		return key, "", nil
 	}
 	var block strings.Builder
 	block.WriteString(key)
 	for !strings.HasSuffix(block.String(), pasteEnd) {
 		part, err := tty.GetKey()
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		block.WriteString(part)
 	}
-	return strings.TrimSuffix(block.String(), pasteEnd), nil
+	return strings.TrimSuffix(block.String(), pasteEnd), "", nil
 }
 
 func (k *promptKeys) GetKey() (string, error) {

@@ -17,6 +17,7 @@ import (
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpserver"
 	"github.com/klarkxy/doro/mode"
@@ -175,7 +176,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 				return llm.Response{Model: "m1", Content: "OK", StopReason: llm.StopReasonEndTurn}, nil
 			},
 		)
-		if code := app.Run([]string{"-p", "check turn 1 alignment", "--preset", "coding"}); code != ExitOK {
+		if code := app.Run([]string{"-p", "check turn 1 alignment", "--cap", "fs,exec"}); code != ExitOK {
 			t.Fatalf("doro -p exit = %d, stderr = %q", code, stderr.String())
 		}
 		if !sawAligned {
@@ -191,7 +192,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 		helperApp := NewApp("v0.1.0-test", strings.NewReader(""), io.Discard, io.Discard)
 		helperApp.WorkDir = dir
 		buildRes, err := helperApp.buildModules(ctx, CommonFlags{
-			Presets:   []string{"coding"},
+			HostCaps:  hostcap.FullLocal(),
 			TrustMode: true,
 			WorkDir:   dir,
 		})
@@ -202,8 +203,8 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 
 		srv, err := mcpserver.New(mcpserver.Config{
 			TrustMode:        true,
-			Presets:          []string{"coding"},
-			BootstrapScripts: helperApp.presetRegistry().BootstrapScripts([]string{"coding"}),
+			HostCaps:         hostcap.FullLocal(),
+			BootstrapScripts: buildRes.BootstrapScripts,
 			Modules:          buildRes.Registry,
 			WorkDirs:         []string{dir},
 		})
@@ -306,7 +307,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 			},
 		)
 
-		client, conn, stop := startCLITestACP(t, []string{"acp", "--preset", "coding"}, emptyEnv, t.TempDir(), mock)
+		client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec"}, emptyEnv, t.TempDir(), mock)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -544,7 +545,7 @@ func TestUnifiedEgressRedactionAcrossAllFrontends(t *testing.T) {
 			},
 			{
 				name: "coding_preset_dynamic_sessionBuilder",
-				args: []string{"acp", "--preset", "coding", "--config", cfgPath, "--max-result-bytes", "100"},
+				args: []string{"acp", "--cap", "fs,exec", "--config", cfgPath, "--max-result-bytes", "100"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

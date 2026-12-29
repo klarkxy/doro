@@ -15,8 +15,11 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/projectctx"
+	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -26,25 +29,26 @@ const (
 )
 
 type agentRunOptions struct {
-	Mode           Mode
-	Prompt         string
-	JSON           bool
-	OutputPath     string
-	OutputSchema   *llm.OutputSchema
-	Confirm        bool
-	HistoryPath    string
-	SystemPrompt   ResolvedSystemPrompt
-	SystemExtra    string
-	MaxSteps       int
-	MaxToolCalls   int
-	MaxDuration    time.Duration
-	MaxTotalTokens int64
-	ToolTimeout    time.Duration
-	ModelConfig    ModelConfig
-	Effective      EffectiveConfig
-	ModeOptions    mode.Options
-	InterruptCh    <-chan struct{}
-	DebugRecorder  *debuglog.Recorder
+	Mode             Mode
+	Prompt           string
+	JSON             bool
+	OutputPath       string
+	OutputSchema     *llm.OutputSchema
+	Confirm          bool
+	HistoryPath      string
+	SystemPrompt     ResolvedSystemPrompt
+	SystemExtra      string
+	MaxSteps         int
+	MaxToolCalls     int
+	MaxDuration      time.Duration
+	MaxTotalTokens   int64
+	ToolTimeout      time.Duration
+	ModelConfig      ModelConfig
+	Effective        EffectiveConfig
+	ModeOptions      mode.Options
+	BootstrapScripts []string
+	InterruptCh      <-chan struct{}
+	DebugRecorder    *debuglog.Recorder
 }
 
 func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
@@ -130,7 +134,14 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		emitJSON = jsonEncoderLine(a.stdout())
 	}
 
-	bootstrapScripts := a.presetRegistry().BootstrapScripts(opts.Effective.Presets)
+	bootstrapScripts := opts.BootstrapScripts
+	if len(bootstrapScripts) == 0 && len(opts.Effective.HostCaps) > 0 {
+		if resolvedCaps, err := hostcap.ParseList(opts.Effective.HostCaps); err == nil {
+			if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
+				bootstrapScripts = []string{script}
+			}
+		}
+	}
 	win, winRunner, err := buildPrintModeWindowRunner(ctx, opts.ModeOptions, opts.Effective, bootstrapScripts, opts.JSON, emitJSON, opts.DebugRecorder)
 	if err != nil {
 		msg := fmt.Sprintf("create window: %v", err)
@@ -153,28 +164,52 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 		})
 	}
 
-	var compactor agent.Compactor = agent.NewThinkingPruner(agent.ThinkingPrunerConfig{})
+	var compactor agent.Compactor = &agent.DevCompactor{
+		Thinking: agent.NewThinkingPruner(agent.ThinkingPrunerConfig{}),
+		State:    win.TaskStateProvider(),
+		Redact:   opts.ModeOptions.Redact,
+	}
 	if opts.ModelConfig.EnvContextWindowSet && opts.ModelConfig.EnvContextWindow == 0 && opts.ModelConfig.CLIContextWindow == 0 {
 		// Explicit DORO_CONTEXT_WINDOW=0 marks context_window unknown -> skip automatic percentage pruning.
 		compactor = nil
 	}
 
+	var systemPromptProvider func(context.Context) string
+	if !opts.SystemPrompt.ReplaceBase {
+		ws := hostcap.WindowStateForRegistry(opts.ModeOptions.Modules)
+		systemPromptProvider = func(stepCtx context.Context) string {
+			stepEff := opts.Effective
+			liveDir := ""
+			if ws != nil {
+				liveDir = strings.TrimSpace(ws.EffectiveCWD(stepCtx))
+			}
+			if liveDir == "" {
+				liveDir = strings.TrimSpace(win.WorkDir())
+			}
+			if liveDir != "" {
+				stepEff.WorkDir = liveDir
+			}
+			return a.buildAgentSystemPromptWithConfig(stepEff, opts.SystemPrompt, opts.SystemExtra)
+		}
+	}
+
 	loop, err := agent.NewLoop(agent.Config{
-		Client:            client,
-		Runner:            winRunner,
-		Model:             modelName,
-		Protocol:          historyProto,
-		System:            systemPrompt,
-		MaxTokens:         maxTokens,
-		Effort:            effort,
-		OutputSchema:      opts.OutputSchema,
-		Capabilities:      caps,
-		Compat:            compat,
-		ToolTimeout:       opts.ToolTimeout,
-		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls, MaxDuration: opts.MaxDuration, MaxTotalTokens: opts.MaxTotalTokens},
-		Compactor:         compactor,
-		PermissionDecider: decider,
-		InitialHistory:    initialHistory,
+		Client:               client,
+		Runner:               winRunner,
+		Model:                modelName,
+		Protocol:             historyProto,
+		System:               systemPrompt,
+		SystemPromptProvider: systemPromptProvider,
+		MaxTokens:            maxTokens,
+		Effort:               effort,
+		OutputSchema:         opts.OutputSchema,
+		Capabilities:         caps,
+		Compat:               compat,
+		ToolTimeout:          opts.ToolTimeout,
+		Budget:               agent.Budget{MaxSteps: maxSteps, MaxToolCalls: opts.MaxToolCalls, MaxDuration: opts.MaxDuration, MaxTotalTokens: opts.MaxTotalTokens},
+		Compactor:            compactor,
+		PermissionDecider:    decider,
+		InitialHistory:       initialHistory,
 	})
 	if err != nil {
 		return failConfig("initialize agent loop: %v", err)
@@ -608,16 +643,16 @@ func exitCodeForStopReason(reason agent.StopReason) int {
 }
 
 func (a *App) buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
-	return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, extra)
+	return buildAgentSystemPrompt(eff, extra)
 }
 
 func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedSystemPrompt, legacyExtra string) string {
 	if sp.IsZero() {
-		return buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, legacyExtra)
+		return buildAgentSystemPrompt(eff, legacyExtra)
 	}
 	defaultBase := ""
 	if !sp.ReplaceBase {
-		defaultBase = buildAgentSystemPromptWithRegistry(a.presetRegistry(), eff, "")
+		defaultBase = buildAgentSystemPrompt(eff, "")
 	}
 	if trimmed := strings.TrimSpace(legacyExtra); trimmed != "" {
 		cp := sp
@@ -627,15 +662,18 @@ func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedS
 	return sp.Build(defaultBase)
 }
 
-func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
-	return buildAgentSystemPromptWithRegistry(preset.DefaultRegistry(), eff, extra)
+func resolvedHostCapsForPrompt(eff EffectiveConfig) hostcap.HostCaps {
+	if len(eff.HostCaps) == 0 {
+		return hostcap.None()
+	}
+	caps, err := hostcap.ParseList(eff.HostCaps)
+	if err != nil {
+		return hostcap.None()
+	}
+	return caps
 }
 
-func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfig, extra string) string {
-	if reg == nil {
-		reg = preset.DefaultRegistry()
-	}
-
+func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	var sections []string
 
 	// Core persistent JS window guidance (always present, including zero-module mode).
@@ -649,39 +687,8 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	if eff.taskIndex != "" {
 		sections = append(sections, eff.taskIndex)
 	}
-	// Resolve active presets that provide co-located prompt sections.
-	var activeProviders []preset.PromptProvider
-	seenPreset := make(map[string]bool)
 
-	addPreset := func(name string) {
-		name = strings.TrimSpace(name)
-		if name == "" || seenPreset[name] {
-			return
-		}
-		p, ok := reg.Get(name)
-		if !ok {
-			return
-		}
-		seenPreset[name] = true
-		if pp, ok := p.(preset.PromptProvider); ok {
-			activeProviders = append(activeProviders, pp)
-		}
-	}
-
-	for _, name := range eff.Presets {
-		addPreset(name)
-	}
-	// Fallback when callers populate RegisteredModules without Presets (e.g. unit tests).
-	if len(eff.Presets) == 0 && len(eff.RegisteredModules) > 0 {
-		hasFS := slices.Contains(eff.RegisteredModules, "fs")
-		hasExec := slices.Contains(eff.RegisteredModules, "exec")
-		hasRO := slices.Contains(eff.RegisteredModules, preset.ReadOnlyPresetName)
-		if hasFS && hasExec {
-			addPreset(preset.CodingPresetName)
-		} else if hasFS && hasRO {
-			addPreset(preset.ReadOnlyPresetName)
-		}
-	}
+	caps := resolvedHostCapsForPrompt(eff)
 
 	// Determine actually mounted MCP modules from RegisteredModules (do not advertise
 	// require("mcp") solely from MCPServers metadata when the module is not mounted).
@@ -705,26 +712,9 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	hasMCP := hasMCPHub || len(mcpSubModules) > 0
 	hasModulesDir := strings.TrimSpace(eff.ModulesDir) != ""
 
-	baseCtx := preset.PromptContext{
-		WorkDir:             eff.WorkDir,
-		WorkDirs:            eff.WorkDirs,
-		ConfineWorkDir:      eff.ConfineWorkDir,
-		DynamicWorkDir:      eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
-		GlobalsBootstrapped: true,
-	}
-
-	// First pass: identify providers that actually produce a non-empty prompt section
-	// so empty-output providers neither swallow OwnedModules nor inflate HasOtherCaps.
-	var nonEmptyProviders []preset.PromptProvider
 	ownedModules := make(map[string]bool)
-	for _, pp := range activeProviders {
-		if strings.TrimSpace(pp.PromptSection(baseCtx)) == "" {
-			continue
-		}
-		nonEmptyProviders = append(nonEmptyProviders, pp)
-		for _, m := range pp.OwnedModules() {
-			ownedModules[m] = true
-		}
+	for _, m := range caps.NativeModules() {
+		ownedModules[m] = true
 	}
 
 	var customModules []string
@@ -737,14 +727,18 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	slices.Sort(customModules)
 	customModules = slices.Compact(customModules)
 
-	pctx := baseCtx
-	pctx.HasOtherCaps = len(nonEmptyProviders) > 1 || hasMCP || len(customModules) > 0 || hasModulesDir
+	pctx := hostcap.PromptContext{
+		WorkDir:             eff.WorkDir,
+		WorkDirs:            eff.WorkDirs,
+		ConfineWorkDir:      eff.ConfineWorkDir,
+		DynamicWorkDir:      eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
+		GlobalsBootstrapped: true,
+		HasOtherCaps:        hasMCP || len(customModules) > 0 || hasModulesDir,
+	}
 
 	var capParts []string
-	for _, pp := range nonEmptyProviders {
-		if sec := strings.TrimSpace(pp.PromptSection(pctx)); sec != "" {
-			capParts = append(capParts, sec)
-		}
+	if sec := strings.TrimSpace(hostcap.PromptSection(caps, pctx)); sec != "" {
+		capParts = append(capParts, sec)
 	}
 
 	if hasMCP {
@@ -780,15 +774,112 @@ func buildAgentSystemPromptWithRegistry(reg *preset.Registry, eff EffectiveConfi
 	}
 
 	if len(capParts) == 0 {
-		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, or MCP modules are mounted).")
+		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, environment, or MCP modules are mounted). If the user asks to read/edit files, run commands, or inspect host environment variables, explain that those host capabilities are not enabled in this window and tell them to rerun with the needed `--cap` flag (for example `--cap fs:read`, `--cap fs`, `--cap exec`, `--cap fs,exec`, or `--cap env`).")
 	} else {
+		if caps.IsEmpty() && eff.Mode == ModePrompt {
+			capParts = append([]string{zeroCapPromptNotice(customModules)}, capParts...)
+		}
 		sections = append(sections, strings.Join(capParts, "\n"))
+	}
+
+	// Read-only project root, cascading AGENTS.md, and static tooling discovery (#409).
+	if caps.HasFS() && strings.TrimSpace(eff.WorkDir) != "" {
+		workDirs := slices.Clone(eff.WorkDirs)
+		if len(workDirs) == 0 {
+			workDirs = []string{eff.WorkDir}
+		}
+		guard, _ := pathguard.NewPathGuard(workDirs, eff.ConfineWorkDir, eff.guardrails)
+		pc := projectctx.Resolve(projectctx.ResolveOptions{
+			ActiveDir:      eff.WorkDir,
+			WorkDirs:       workDirs,
+			UserConfigDir:  eff.userConfigDir,
+			HomeDir:        eff.homeDir,
+			ConfineWorkDir: eff.ConfineWorkDir,
+			Guard:          guard,
+		})
+		if sec := window.RenderProjectContextPromptSection(pc, caps.Exec); sec != "" {
+			sections = append(sections, sec)
+		}
+	}
+
+	// Default coding Agent guidance (#57) tailored strictly to mounted capabilities.
+	if caps.HasFSWrite() || caps.Exec {
+		var workflow []string
+		workflow = append(workflow, "Coding workflow:")
+		workflow = append(workflow, "- Inspect the project structure, conventions, and any pre-existing user changes before modifying files.")
+		if caps.HasFSWrite() {
+			workflow = append(workflow, "- Read files with `fs.read` before editing; prefer `fs.edit` / `fs.write` (version-checked, formatting-preserving) and review changes with `fs.diff()`.")
+		}
+		if caps.Exec {
+			workflow = append(workflow, "- Run relevant build, lint, or test checks after edits; if checks fail, diagnose and iterate until verified or report the exact remaining failure.")
+		}
+		workflow = append(workflow, "- Report strictly from observed receipts, diffs, and command outputs; never fabricate or claim unverified edits or test results.")
+		sections = append(sections, strings.Join(workflow, "\n"))
 	}
 
 	if trimmed := strings.TrimSpace(extra); trimmed != "" {
 		sections = append(sections, trimmed)
 	}
 	return strings.Join(sections, "\n\n")
+}
+
+func zeroCapPromptNotice(customModules []string) string {
+	shadowFS := slices.Contains(customModules, "fs")
+	shadowExec := slices.Contains(customModules, "exec")
+	shadowProcess := slices.Contains(customModules, "process")
+
+	var shadowed []string
+	if shadowFS {
+		shadowed = append(shadowed, "fs")
+	}
+	if shadowExec {
+		shadowed = append(shadowed, "exec")
+	}
+	if shadowProcess {
+		shadowed = append(shadowed, "process")
+	}
+
+	if len(shadowed) == 0 {
+		return "Built-in host capabilities: none (no local filesystem, command, or environment modules are mounted; unless an already-mounted MCP or custom module below can handle the request, explain that local file, command, or host env access is not enabled and suggest rerunning with `--cap fs:read`, `--cap fs,exec`, or `--cap env`)."
+	}
+
+	var capHints []string
+	if !shadowFS {
+		capHints = append(capHints, "`--cap fs:read`")
+	}
+	if !shadowFS && !shadowExec {
+		capHints = append(capHints, "`--cap fs,exec`")
+	} else if !shadowExec {
+		capHints = append(capHints, "`--cap exec`")
+	}
+	if !shadowProcess {
+		capHints = append(capHints, "`--cap env`")
+	}
+
+	var b strings.Builder
+	b.WriteString("Built-in host capabilities: none (custom module")
+	if len(shadowed) > 1 {
+		b.WriteString("s")
+	}
+	b.WriteString(" ")
+	b.WriteString(strings.Join(shadowed, ", "))
+	b.WriteString(" already occupy the corresponding built-in module name")
+	if len(shadowed) > 1 {
+		b.WriteString("s")
+	}
+	b.WriteString(" and will not be replaced by enabling those built-in `--cap` flags; unless an already-mounted MCP or custom module below can handle the request, explain that the needed built-in host capability is not enabled")
+	if len(capHints) > 0 {
+		b.WriteString(" and, for non-shadowed capabilities, suggest rerunning with ")
+		if len(capHints) == 1 {
+			b.WriteString(capHints[0])
+		} else {
+			b.WriteString(strings.Join(capHints[:len(capHints)-1], ", "))
+			b.WriteString(" or ")
+			b.WriteString(capHints[len(capHints)-1])
+		}
+	}
+	b.WriteString(").")
+	return b.String()
 }
 
 // resolveInjectedHistoryProtocol determines the concrete wire protocol for

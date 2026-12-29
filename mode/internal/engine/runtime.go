@@ -288,7 +288,7 @@ type Runtime struct {
 	bootstrapGlobals  map[string]*moejs.Object
 	inspectionGlobals map[string]inspectionGlobal
 
-	unavailableCaps     map[string]string
+	unavailableCaps     map[string]UnavailableCapability
 	unavailableCapsList []UnavailableCapability
 	misuseHints         []MisuseHint
 
@@ -621,10 +621,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if grace <= 0 {
 		grace = DefaultInterruptGrace
 	}
-	var unavailMap map[string]string
+	var unavailMap map[string]UnavailableCapability
 	var unavailList []UnavailableCapability
 	if len(opts.UnavailableCapabilities) > 0 {
-		unavailMap = make(map[string]string, len(opts.UnavailableCapabilities))
+		unavailMap = make(map[string]UnavailableCapability, len(opts.UnavailableCapabilities))
 		unavailList = make([]UnavailableCapability, 0, len(opts.UnavailableCapabilities))
 		for _, uc := range opts.UnavailableCapabilities {
 			name := strings.TrimSpace(uc.Name)
@@ -635,10 +635,22 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			if reason == "" {
 				reason = "not mounted in this window"
 			}
-			if _, exists := unavailMap[name]; !exists {
-				unavailList = append(unavailList, UnavailableCapability{Name: name, Reason: reason})
+			norm := UnavailableCapability{
+				Name:        name,
+				Reason:      reason,
+				OwnerModule: strings.TrimSpace(uc.OwnerModule),
 			}
-			unavailMap[name] = reason
+			if _, exists := unavailMap[name]; !exists {
+				unavailList = append(unavailList, norm)
+			} else {
+				for i := range unavailList {
+					if unavailList[i].Name == name {
+						unavailList[i] = norm
+						break
+					}
+				}
+			}
+			unavailMap[name] = norm
 		}
 	}
 	var hints []MisuseHint
@@ -691,6 +703,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		MapRejection: func(reason moejs.Value) *EvalError {
 			return r.mapRejectedReason("<promise>", reason)
 		},
+		CheckScopeCanceled: r.syncScopeCanceled,
 	})
 
 	initErr := make(chan error, 1)
@@ -708,7 +721,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			r.logMu.Lock()
 			r.logs = append(r.logs, entry)
 			r.logMu.Unlock()
-		})
+		}, r.checkConsoleAbort)
 
 		r.goErrorCtor, r.goErrorProto = installGoError(realm)
 		r.rangeErrorCtor = realm.ErrorConstructorFor(moejsengine.KindRangeError)
@@ -1189,36 +1202,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		hostCtx: hostCtx,
 		hosts:   &hostLifetime{deadline: deadline, timed: timed, frameCtx: opts.HostFrameCtx},
 	}
-	r.registerScope(scope)
-	r.loop.EnterScope(scopeID, scope.hosts)
-	defer func() {
-		if r.samplePreviews && (err != nil || result.ExitRequested) {
-			r.loop.RunOnLoop(func(*moejs.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
-		}
-		scope.takeSourceWarnings(&result)
-		r.loop.LeaveScope(scopeID)
-		r.unregisterScope(scopeID)
-	}()
-
-	if opts.OnLogScopeStart != nil {
-		opts.OnLogScopeStart(scopeID)
-	}
-	if opts.OnScopeStart != nil {
-		opts.OnScopeStart(seq)
-		if err := ctx.Err(); err != nil {
-			scope.aborted.Store(true)
-			ev := &EvalError{
-				Kind:     ErrKindInterrupted,
-				TurnSeq:  seq,
-				Message:  err.Error(),
-				Filename: filename,
-				Started:  false,
-				Cause:    err,
-			}
-			recordSynErr(ev)
-			return ExecResult{TurnSeq: seq}, ev
-		}
-	}
 
 	type outcome struct {
 		res ExecResult
@@ -1287,6 +1270,47 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		tok := intTok
 		intMu.Unlock()
 		return tok
+	}
+
+	// Enter the loop scope and publish into r.scopes only after onExitFunc and
+	// beginInterrupt are fully initialized so concurrent observers (e.g.
+	// background OnConsole invoking syncCanceledScopes) never race on them.
+	r.loop.EnterScope(scopeID, scope.hosts)
+	r.registerScope(scope)
+	defer func() {
+		if r.samplePreviews && (err != nil || result.ExitRequested) {
+			r.loop.RunOnLoop(func(*moejs.Runtime) { r.lastPreviewLength = importedPreviewLength{} })
+		}
+		scope.takeSourceWarnings(&result)
+		r.unregisterScope(scopeID)
+		r.loop.LeaveScope(scopeID)
+	}()
+
+	if opts.OnLogScopeStart != nil {
+		opts.OnLogScopeStart(scopeID)
+	}
+	if opts.OnScopeStart != nil {
+		opts.OnScopeStart(seq)
+		if err := ctx.Err(); err != nil {
+			intMu.Lock()
+			completed = true
+			tok := intTok
+			intMu.Unlock()
+			scope.aborted.Store(true)
+			if tok != 0 {
+				r.loop.EndInterrupt(tok, 0)
+			}
+			ev := &EvalError{
+				Kind:     ErrKindInterrupted,
+				TurnSeq:  seq,
+				Message:  err.Error(),
+				Filename: filename,
+				Started:  false,
+				Cause:    err,
+			}
+			recordSynErr(ev)
+			return ExecResult{TurnSeq: seq}, ev
+		}
 	}
 
 	stopWatch := make(chan struct{})

@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"unicode/utf16"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -229,7 +229,7 @@ func (l *dirSourceLoader) listPackages(root *os.Root, budget *moduleScanBudget, 
 			// A confined directory link can have an explicitly allowed
 			// entry even when the directory itself cannot be listed.
 			// Only classify it here. accept probes the guarded file.
-			if err != nil && (info == nil || !info.IsDir() || !errors.Is(err, preset.ErrPathGuardDenied)) {
+			if err != nil && (info == nil || !info.IsDir() || !errors.Is(err, pathguard.ErrPathGuardDenied)) {
 				return
 			}
 			kind = info.Mode()
@@ -318,7 +318,7 @@ func (m *ModuleMount) Close() error {
 
 type dirSourceLoader struct {
 	*ModuleMount
-	guard *preset.ModuleReadGuard
+	guard *pathguard.ModuleReadGuard
 }
 
 func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
@@ -335,12 +335,12 @@ type DirSourceLoader interface {
 // NewDirSourceLoader confines reads to dir and implements mode.PackageLister.
 // Virtual IDs and errors omit host OS paths. Links cannot escape dir.
 func NewDirSourceLoader(dir string) (DirSourceLoader, error) {
-	return NewGuardedDirSourceLoader(dir, preset.PathGuardConfig{})
+	return NewGuardedDirSourceLoader(dir, pathguard.PathGuardConfig{})
 }
 
 // NewGuardedDirSourceLoader treats the explicitly mounted directory as its
 // own read boundary, independently of the current window's mutable cwd.
-func NewGuardedDirSourceLoader(dir string, cfg preset.PathGuardConfig) (DirSourceLoader, error) {
+func NewGuardedDirSourceLoader(dir string, cfg pathguard.PathGuardConfig) (DirSourceLoader, error) {
 	mount, err := NewModuleMount(dir)
 	if err != nil {
 		return nil, err
@@ -404,20 +404,38 @@ func pinModuleRoot(absDir string, root *os.Root) (*ModuleMount, error) {
 
 // Loader borrows the mount with workspace-specific rules. Only the owner
 // closes the mount, after all windows finish. A nil mount means no modules.
-func (m *ModuleMount) Loader(workDirs []string, cfg preset.PathGuardConfig) (mode.SourceLoader, error) {
+func (m *ModuleMount) Loader(workDirs []string, cfg pathguard.PathGuardConfig) (mode.SourceLoader, error) {
 	if m == nil {
 		return nil, nil
 	}
 	return m.newLoader(workDirs, cfg)
 }
 
+// ConfiguredRoot returns the cleaned absolute directory path configured for
+// this mount without following symlinks.
+func (m *ModuleMount) ConfiguredRoot() string {
+	if m == nil {
+		return ""
+	}
+	return m.configuredRoot
+}
+
+// RealRoot returns the symlink-resolved canonical directory path verified when
+// opening this mount.
+func (m *ModuleMount) RealRoot() string {
+	if m == nil {
+		return ""
+	}
+	return m.realRoot
+}
+
 // The root handle enforces confinement independently of the rule matcher.
 // For mounts outside all workspaces, match relative to the mount.
-func (m *ModuleMount) newLoader(workDirs []string, cfg preset.PathGuardConfig) (DirSourceLoader, error) {
+func (m *ModuleMount) newLoader(workDirs []string, cfg pathguard.PathGuardConfig) (DirSourceLoader, error) {
 	if m.closed.Load() {
 		return nil, fs.ErrClosed
 	}
-	guard, err := preset.NewModuleReadGuard(workDirs, m.realRoot, cfg)
+	guard, err := pathguard.NewModuleReadGuard(workDirs, m.realRoot, cfg)
 	if err != nil {
 		return nil, err
 	}

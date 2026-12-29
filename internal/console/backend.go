@@ -6,7 +6,27 @@ import (
 	"context"
 	"errors"
 	"strings"
+
+	"github.com/klarkxy/doro/internal/approval"
 )
+
+// ActionApprovalHandler handles dispatch-time per-action confirmation prompts
+// (#411) on interactive frontends (TUI, Desktop GUI). It adapts directly to
+// approval.DeciderFunc.
+type ActionApprovalHandler func(ctx context.Context, act approval.Action) (approval.Reply, error)
+
+// DecideAction implements approval.Decider.
+func (h ActionApprovalHandler) DecideAction(ctx context.Context, act approval.Action) (approval.Reply, error) {
+	if h == nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "no approval handler"}, approval.ErrNoChannel
+	}
+	return h(ctx, act)
+}
+
+// SecretInputHandler captures a protected non-echoing secret answer for
+// `user.ask(question, { secret: true })` (#412). Implementations MUST NEVER
+// echo the plaintext answer into scrollback or persist it to transcript history.
+type SecretInputHandler func(ctx context.Context, req AskPromptEvent) (string, error)
 
 // ErrInterrupted reports a cancelled interactive answer.
 var ErrInterrupted = errors.New("tui: input interrupted")

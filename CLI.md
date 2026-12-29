@@ -39,8 +39,12 @@
 
 1. **独立 module。** 仓库根目录 `github.com/klarkxy/doro` 是 CLI 与各前端入口。运行时在 `mode/` 下单独一个 module（`github.com/klarkxy/doro/mode`），模型 SDK、MCP、ACP 和 TUI 依赖都不进 `mode/go.mod`。CLI 打 `vX.Y.Z` 标签，运行时打 `mode/vX.Y.Z`，版本各自独立。
 2. **`mcp` 不碰模型。** 不读取模型配置，没有模型配置也能启动。stdout 只写协议，诊断写 stderr。
-3. **按入口区分能力默认值（`mcp` 保持零模块）。** 能力默认值按调用方与信任边界区分：本机用户直接运行的 `doro`（含无模型纯窗口与 `doro repl`）和 `doro run` 默认提供标准本机能力（`fs`、`$`/`exec`、`cd`/`pwd`/`glob`/`process`）；`doro -p` 与 `doro acp` 默认零模块，由启动参数或用户配置显式启用预设；`doro mcp` 的调用方是外部 Agent，**继续保持默认零模块**，可用能力必须通过启动配置（如 `--preset coding`、`--modules-dir`、`--mcp-server`）显式声明。信任级别与能力集合只能由启动参数或用户级配置设定，窗口内 `session.*` / `doro.*` 均不可提权。
-4. **第一阶段默认 YOLO，多工作区与敏感目标护栏（[#93](https://github.com/klarkxy/doro/issues/93)）默认生效。** 在细粒度原位审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 CLI 默认启用信任模式（`--trust-mode=true`）；Agent 入口保留 `--confirm` 按次确认，传入 `--trust-mode=false` 时显式拒绝在进程内运行模型生成代码（`doro` 含模型、`-p`、`acp`）、`doro mcp` 或显式开启需信任的宿主预设/下游 MCP（纯无模型 `doro`/`repl` 与 `doro run` 在 `--trust-mode=false` 下退回零模块纯 JS 运行，不挂载默认本机文件/命令能力）。支持一次性配置多个工作区（重复传 `--workdir` 或用户级配置 `workdirs` 数组），`fs.*` 默认随每窗口 `cwd` 自由移动，按需通过 `--confine-workdir` 将 `fs.*`、`glob`、`cd` 与受控 `cwd` 约束在已配置工作区集合内（含符号链接 / NTFS Junction 越界拦截）。无论是否开启目录约束，默认保护 `.git/` 与关键系统目录禁写/禁删，默认读写保护 `.env` / `.env.*`（`.env.example` 等模板除外）、`.doro.json`（模板除外）、用户级 doro 配置文件（含 `~/.doro/config.json`、`<UserConfigDir>/doro/config.json` 与显式 `--config`/`DORO_CONFIG` 解析路径）、冷归档目录（默认 `~/.doro/sessions/`）以及 `~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`*.pem`、`*.key`、`.netrc` 等凭据路径，并支持通过用户级配置或 CLI 参数扩展保护/放行规则（工作区 `.doro.json` 不可放宽默认护栏或扩大工作区集合）。在进程隔离与命令级审批落地前，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束，本护栏用于防无意泄露与误操作，并作为 #17 审批预分类的直接底座。
+3. **按入口区分能力默认值（`HostCaps`，`mcp` 保持零模块）。** 主机能力通过 `--cap`（可重复或逗号分隔）与配置字段 `host_caps` 显式组合，支持 `none`、`fs:read`、`fs`、`exec`、`env` 五个词元，规范化为 **9 种标准组合**：
+   - `fs` 自动覆盖 `fs:read`；**`exec` 自动包含 `env`**（允许执行子进程时默认包含 `process.env`）；`none` 必须单独使用，用于显式清空默认能力；空值、未知词元与 `all` 均以退出码 `2` 拒绝。
+   - **默认能力**：本机用户直接运行的 `doro`（含无模型纯窗口与 `doro repl`）和 `doro run` 默认启用 `fs,exec`（规范化为 `["fs", "exec", "env"]`，挂载 `fs`、`workspace`、`exec`、`$`、`process`）；`doro -p` 与 `doro acp` 默认零模块，由 `--cap` 或用户级配置 `host_caps` 显式启用；`doro mcp` 的调用方是外部 Agent，**继续保持默认零模块**，且只接受显式 `--cap`、`--config`（MCP 文件 `host_caps`）、`--modules-dir` 或 `--mcp-server`，不继承用户配置里的 `host_caps`。
+   - **解析优先级**：`--cap` > 显式配置文件中的 `host_caps`（模型入口 `doro`、`doro -p`、`doro acp` 优先使用 `--config`，未指定时读取环境变量 `DORO_CONFIG`；`doro mcp` 仅接受 `--config`；`doro run`、`doro repl` 与 `doro mcp` 均忽略 `DORO_CONFIG`，其中 `run` 与 `repl` 不注册 `--config` 但仍读取默认用户级配置文件） > 默认用户级配置 `host_caps` > 入口默认值。注意两种配置文件的 `host_caps` 结构不同：用户级配置（`~/.doro/config.json` 或 `<UserConfigDir>/doro/config.json`）使用按入口映射的对象（例如 `{"interactive": ["fs", "exec"], "prompt": ["fs:read"]}`，不允许包含 `"mcp"` 键），而 `doro mcp --config` 文件使用扁平数组（例如 `["fs", "exec"]`）。信任级别与能力集合只能由启动参数或用户级/显式 MCP 配置设定，工作区 `.doro.json` 严禁声明 `host_caps`、`presets`、`trust_mode`、`mcp_servers`、`modules_dir`、`cli`、`mcp_hints`、`workdirs`、`confine_workdir`、`guardrails.allowed_paths`，窗口内 `session.*` / `doro.*` 均不可提权。
+   - **旧 `preset` 迁移说明**：旧 CLI 参数 `--preset`（如 `--preset coding` / `--preset readonly`）与 JSON 字段 `"presets"` 已移除，继续传入会以退出码 `2` 报错并给出明确迁移指引（`--preset coding` → `--cap fs,exec`，`--preset readonly` → `--cap fs:read`，`"presets"` → `"host_caps"`）。窗口内 `require("coding")` 与 `require("readonly")` 同样已移除，改为使用中性模块 `require("fs")`、`require("workspace")`（`{ cd, pwd }`）、`require("exec")`、`require("$")` 与 `require("process")`（宿主按已挂载模块自动注入对应全局快捷方式：`fs`/`glob`、`cd`/`pwd`、`exec`/`$`、`process`；不导出全局 `workspace` 对象）。
+4. **第一阶段默认 YOLO，多工作区与敏感目标护栏（[#93](https://github.com/klarkxy/doro/issues/93)）默认生效。** 在细粒度原位审批（[#17](https://github.com/klarkxy/doro/issues/17)）与进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)、[#7](https://github.com/klarkxy/doro/issues/7)）到来前，v0.1 CLI 默认启用信任模式（`--trust-mode=true`）；Agent 入口保留 `--confirm` 按次确认。传入 `--trust-mode=false` 时显式拒绝在进程内运行模型生成代码（`doro` 含模型、`-p`、`acp`）、`doro mcp`、任何需信任的主机能力（`fs` 写、`exec`、`env`）或下游 `--mcp-server`（无论是显式 `--cap` 还是用户级配置 `host_caps` 请求需信任能力，均直接以退出码 `2` 拒绝，绝不静默降级；若用户级配置为该入口显式指定 `fs:read` 则保留 `fs:read`；仅当纯无模型 `doro`/`repl` 或 `doro run` 未显式传 `--cap` 且用户级配置也未为该入口指定任何 `host_caps` 时，`--trust-mode=false` 才退回零可选能力，其中 `doro run` 仍保留不含 `process.env` 的基础脚本 `process` 接口，且仅 `none` 与 `fs:read` 可在 `--trust-mode=false` 下显式挂载）。支持一次性配置多个工作区（重复传 `--workdir` 或用户级配置 `workdirs` 数组），`fs.*` 默认随每窗口 `cwd` 自由移动，按需通过 `--confine-workdir` 将 `fs.*`、`glob`、`cd` 与受控 `cwd` 约束在已配置工作区集合内（含符号链接 / NTFS Junction 越界拦截）。无论是否开启目录约束，默认保护 `.git/` 与关键系统目录禁写/禁删，默认读写保护 `.env` / `.env.*`（`.env.example` 等模板除外）、`.doro.json`（模板除外）、用户级 doro 配置文件（含 `~/.doro/config.json`、`<UserConfigDir>/doro/config.json` 与显式 `--config`/`DORO_CONFIG` 解析路径）、冷归档目录（默认 `~/.doro/sessions/`）以及 `~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`*.pem`、`*.key`、`.netrc` 等凭据路径，并支持通过用户级配置或 CLI 参数扩展保护/放行规则（工作区 `.doro.json` 不可放宽默认护栏或扩大工作区集合）。**诚实边界说明**：`PathGuard` 属于宿主进程内路径护栏，**不是操作系统沙箱**；一旦启用 `exec`（包括 `fs:read,exec`），窗口绝非只读模式，子进程内部的文件和网络访问不受 OS 沙箱约束，本护栏用于防无意泄露与误操作，并作为 #17 审批预分类的直接底座。
 5. **Secrets 原则（API key 不进窗口，v0.1 见 [#81](https://github.com/klarkxy/doro/issues/81)）。** 模型网关与 API key 只能通过用户级配置文件或环境变量提供（首次运行引导以不回显方式写入用户级配置，不经过 JS 窗口）；在读取模型配置的入口中，工作区 `.doro.json` 含 `api_key` 或 `base_url`（含空字符串）时启动报错并提示改用用户级配置或环境变量（`doro mcp` 等不读取模型配置的入口不受影响），`doro.set({ model })` 只允许在已配置模型中切换。v0.1 已将 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与 `$`/`exec` 子进程环境中剔除，并在宿主返回给窗口及出口结果/日志/错误前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。在进程隔离到来前，建议通过个人网关接入、仅向 doro 提供低价值本地令牌；会话内容中的敏感信息过滤交给个人网关，doro 不处理。
 6. **防止递归与 Subagent 边界。** 开启命令能力后，子进程自动继承 `DORO_NESTED` 与嵌套深度标记，默认深度 1 拒绝嵌套启动子 `doro` Agent（`doro` 含模型、`-p`、`acp`），仅在显式 `--allow-nested` 时放行；无模型纯 JS 窗口（无模型 `doro` 与 `doro repl`）不含 Agent，不受嵌套 Agent 拒绝规则限制。多 Agent / 子 Agent（`doro.new`、`doro.fork`、`@`，[#83](https://github.com/klarkxy/doro/issues/83)）限定为 **TUI / GUI 专属特化能力**，**`doro mcp` 与 `doro acp` 不开放 subagent 能力**（编排权归上游 Harness）。
 
@@ -50,7 +54,7 @@
 
 | 策略项 | `doro`（TUI / 无模型与 `repl`） | `doro run` | `doro -p` / 内置 Agent | `doro mcp` | `doro acp` |
 | --- | --- | --- | --- | --- | --- |
-| 默认能力 | 本机标准能力 | 本机标准能力 | 零模块（须显式 `--preset` 或用户配置） | 零模块（须显式挂载） | 零模块（须显式 `--preset` 或用户配置） |
+| 默认能力 | `fs,exec`（自动含 `env`） | `fs,exec`（自动含 `env`） | 零模块（须显式 `--cap` 或用户配置 `host_caps`） | 零模块（须显式 `--cap` / MCP 配置挂载） | 零模块（须显式 `--cap` 或用户配置 `host_caps`） |
 | 默认执行期限 | 人提交：无超时（Ctrl+C 软中断）；内置 Agent 单次 `run_code`：30s（支持 `--timeout 0`） | 无超时（支持 `--timeout`） | 单次 `run_code` 30s（支持 `--timeout 0`） | 单次 `run_code` **120s**（支持 `timeout_ms` 覆盖与 `--timeout 0`） | 单次 `run_code` 30s（复用 Agent 循环策略，支持 `--timeout 0`） |
 | 出口展示预算 | 按终端高度折叠，完整值留在当前活 VM 的 `_n` | 流式直接打印 | 按事件流与上下文策略折叠 | 结果默认 `64 KiB` / 日志 `32 KiB`，完整值留在当前活 VM 的 `_n` | 按 ACP 事件流转发 |
 | `Archived` 会话续接 | 打开/attach 直接挂新 VM 并显示归档横幅，不拦截首行输入 | 匿名一次性，结束即 `Closed` | 整次任务绑定持久会话并在结束后关闭；若接入已归档命名会话，模型首拍走 `session_archived` 两拍唤醒 | **两拍唤醒**：首次不执行代码，就绪新 VM 并返回 `session_archived`，下轮续跑 | 模型首拍走 `session_archived` 两拍唤醒并同步会话事件通知客户端 |
@@ -60,7 +64,7 @@
 
 ### 调用前的能力摘要
 
-`doro mcp --preset coding --max-summary-bytes 256` 把每份启动摘要限制在 256 个 UTF-8 字节内。MCP 配置文件可写 `"max_summary_bytes": 256`，显式命令行参数优先。省略时沿用 **1024 字节**，只接受 **64–16384** 的整数，显式传 0 会报错。用 `--show-config` 查看生效的 `max_summary_bytes`。内嵌 MCP 服务的 `Config.MaxSummaryBytes` 零值沿用默认值。
+`doro mcp --cap fs,exec --max-summary-bytes 256` 把每份启动摘要限制在 256 个 UTF-8 字节内。MCP 配置文件可写 `"max_summary_bytes": 256`，显式命令行参数优先。省略时沿用 **1024 字节**，只接受 **64–16384** 的整数，显式传 0 会报错。用 `--show-config` 查看生效的 `max_summary_bytes`。内嵌 MCP 服务的 `Config.MaxSummaryBytes` 零值沿用默认值。
 
 - MCP 把同一份摘要放在唯一工具 `run_code` 的描述和 Server Instructions 开头。只读取工具描述的宿主也能按“小说”“章节”等词检索。两处都进入上下文时，摘要开销按两份计。预算包含搜索提示和省略标记，其他固定说明、挂载列表和系统提示单独计算。
 - 内置 Agent、`-p` 和固定工作区的 ACP 使用默认系统提示时会附带摘要。替换系统提示会移除默认摘要，追加提示会保留它。按会话选择工作区的 ACP 和使用模块工厂的 MCP 只提示在当前窗口搜索。空目录不添加任务条目。
@@ -72,19 +76,21 @@
 
 | 离线样例 | 完整摘要 | 限额与实测输出 |
 | --- | ---: | --- |
-| #153 同款 `coding` 挂载，真实 stdio | 189 | 64 → 62 |
+| #153 同款 `fs,exec` 挂载，真实 stdio | 189 | 64 → 62 |
 | #162 库存和价格两个回环服务 | 167 | 64 → 62 |
 | 40 个来源、80 个操作，中英文混合 | 2338 | 128 → 123（省略 39 个来源），256 → 252（38 个），1024 → 1013（20 个），16384 → 2338（0 个） |
 
-可用 `go test -count=1 -v ./internal/preset ./verify ./verify/eval -run 'TestSummarySizesAndPriority|TestMCPStartupSummaryBudget|TestLocalMCPJoin'` 复测。
+可用 `go test -count=1 -v ./internal/catalog ./verify ./verify/eval -run 'TestSummarySizesAndPriority|TestMCPStartupSummaryBudget|TestLocalMCPJoin'` 复测。
 
 ### MCP 窗口与诊断
 
-`doro mcp --preset readonly --workdir . --confine-workdir` 适合只读检查。用 `const { fs, cd, pwd } = require("readonly")` 获取文件和目录操作，用 `help(fs.grep)` 查看搜索参数。需要写文件或运行命令时可选 `--preset coding`。工作区路径约束只覆盖受控的文件操作，不为外部命令提供操作系统沙箱。
+`doro mcp --cap fs:read --workdir . --confine-workdir` 适合只读检查。用 `const fs = require("fs"); const { cd, pwd } = require("workspace")`（或直接使用自动挂载的全局快捷方式 `fs`、`cd`、`pwd`、`glob`）获取文件和目录操作，用 `help(fs.grep)` 查看搜索参数。需要写文件或运行命令时可选 `--cap fs` 或 `--cap fs,exec`（其中 `exec` 自动包含 `env`）。工作区路径约束（`PathGuard`）只覆盖受控的文件操作，不为外部命令提供操作系统沙箱；启用 `exec`（包括 `fs:read,exec`）后窗口绝非只读模式。
 
 在 JS 与宿主间传递参数或返回值时，`doro mcp` 按结构估算每次传递的数据量，上限为 68 MiB，嵌套深度上限为 128 层。`fs.read` 每次最多返回 32 MiB，按行请求最多扫描 64 MiB。聚合前先核对读取标志并保存缺口。回执顶层的 `truncated` 只描述 JS 结果预览。参见[大结果回读与分批示例](integrations/large-results.md)。
 
 同名窗口的 `cd()` 和显式环境变更会跨轮保留。重置或归档唤醒后，逻辑轮次延续，旧的 `_n` 随 VM 释放。返回 `session_archived` 时该轮代码尚未执行，可先查看 `await session.archive()` 再决定恢复哪些绑定。归档包含历史、目录和过滤后的变量变更，请将其放在私有目录。
+
+**归档作用域升级说明**：物理归档作用域按「逻辑 `namespace` + 规范化能力与资源边界指纹（主工作区与规范化工作区集合、`HostCaps`、`confine_workdir`、护栏规则、`modules_dir` 与下游 MCP 目标身份）」严格隔离。不同能力配置（例如 `--cap fs:read` 与 `--cap fs,exec`）即使共享同一工作目录和会话名也不会互相命中或串台，且不再自动回退读取缺少边界指纹的旧版工作区归档。用 `--show-config` 或 `doro doctor` 可核对生效的逻辑命名空间与归档作用域摘要。
 
 使用 `-tags debug` 构建并将 `DORO_DEBUG_LOG` 指向私有 JSONL 文件或目录，可在 MCP 执行记录中查看 `profile`。常规构建不启用这项记录。
 
@@ -104,7 +110,7 @@
 面向脚本、CI、调度器与 benchmark harness 的 Headless CLI 参数（覆盖 `-p` / TUI Agent / `doro acp`，不触碰无模型的 `doro mcp`）：
 
 - **System Prompt 控制**：
-  - `--system-prompt <text>` / `--system-prompt-file <path>`：完整替换内置基础 System Prompt（二者互斥）；仅替换模型指令文本，绝不改变 `run_code` 工具能力、预设、权限、执行期限或运行时护栏。
+  - `--system-prompt <text>` / `--system-prompt-file <path>`：完整替换内置基础 System Prompt（二者互斥）；仅替换模型指令文本，绝不改变 `run_code` 工具能力、`host_caps`、权限、执行期限或运行时护栏。
   - `--append-system-prompt <text>` / `--append-system-prompt-file <path>`：可重复传参，按命令行出现顺序追加到基础 Prompt 之后；保留 `--system <text>` 作为 `--append-system-prompt` 兼容别名。
   - 所有 Prompt 文件读取与 UTF-8 编码校验均在发起任何模型请求前前置失败（退出码 `2`）。
 - **最终结果原子落盘（`-o` / `--output-last-message <path>`，仅 `-p`）**：

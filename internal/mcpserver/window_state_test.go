@@ -10,7 +10,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -22,9 +23,11 @@ type windowClient struct {
 
 func openWindowClient(t *testing.T, root, archive, name string) windowClient {
 	t.Helper()
-	reg := preset.DefaultRegistry()
-	presets := []string{name}
-	res, err := reg.Build(t.Context(), presets, preset.ApplyOptions{
+	caps := hostcap.FullLocal()
+	if name == "readonly" {
+		caps = hostcap.ReadOnly()
+	}
+	res, err := hostcap.Build(t.Context(), caps, hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true, TrustMode: true,
 		InitialEnv: []string{"DORO_FIXTURE_BASE=original"},
 	}, nil)
@@ -33,8 +36,9 @@ func openWindowClient(t *testing.T, root, archive, name string) windowClient {
 	}
 	t.Cleanup(func() { _ = res.Close() })
 	srv, err := New(Config{
-		TrustMode: true, Modules: res.Registry, Presets: presets,
-		BootstrapScripts: reg.BootstrapScripts(presets), WorkDirs: []string{root},
+		TrustMode: true, Modules: res.Registry, HostCaps: caps,
+		BootstrapScripts: res.BootstrapScripts, WorkDirs: []string{root},
+		MisuseHints: res.MisuseHints, UnavailableCapabilities: res.UnavailableCapabilities,
 		DisableArchive: archive == "", ArchiveDir: archive,
 	})
 	if err != nil {
@@ -184,8 +188,7 @@ func TestMCPWindowChildFollowsMutableEnv(t *testing.T) {
 
 func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 	root := t.TempDir()
-	reg := preset.DefaultRegistry()
-	res, err := reg.Build(t.Context(), []string{"readonly"}, preset.ApplyOptions{
+	res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true,
 	}, nil)
 	if err != nil {
@@ -193,17 +196,18 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 	}
 	defer res.Close()
 	for _, tc := range []struct {
-		name             string
-		presets, scripts []string
-		want             string
+		name    string
+		caps    hostcap.HostCaps
+		scripts []string
+		want    string
 	}{
-		{"inferred", []string{"readonly", " readonly "}, nil, "readonly,fs,cd,pwd,glob"},
-		{"explicit", []string{"readonly"}, []string{`globalThis.fromHost = "ok"`}, ""},
-		{"no preset", nil, nil, ""},
+		{"inferred", hostcap.ReadOnly(), nil, "fs,cd,pwd,glob"},
+		{"explicit", hostcap.ReadOnly(), []string{`globalThis.fromHost = "ok"`}, ""},
+		{"no caps", hostcap.None(), nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := New(Config{
-				TrustMode: true, Modules: res.Registry, Presets: tc.presets,
+				TrustMode: true, Modules: res.Registry, HostCaps: tc.caps,
 				BootstrapScripts: tc.scripts, WorkDirs: []string{root}, DisableArchive: true,
 			})
 			if err != nil {
@@ -218,7 +222,7 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 				c.want(t, name, `String(["write","edit","remove"].every(k => !(k in require("fs"))))`, "true")
 			}
 			if tc.name == "inferred" {
-				c.want(t, "task", `String(_2===_ && fs===readonly.fs && pwd()===readonly.pwd() && help(fs.grep).includes("maxMatches"))`, "true")
+				c.want(t, "task", `String(_2===_ && fs===require("fs") && pwd()===require("workspace").pwd() && help(fs.grep).includes("maxMatches"))`, "true")
 				c.run(t, "task", `await session.reset()`)
 				c.want(t, "task", `[typeof _1,typeof _2,typeof fs.read,typeof fs.edit].join("|")`, "undefined|undefined|function|undefined")
 			} else if tc.name == "explicit" {
@@ -272,4 +276,56 @@ func TestMCPWindowInFlightPaths(t *testing.T) {
 				"true|mark.txt,second.txt|mark.txt,second.txt|top")
 		})
 	}
+}
+
+func TestMCPReadOnlyDoesNotEagerlyLoadLocalProcessOrDollar(t *testing.T) {
+	root := t.TempDir()
+	modDir := t.TempDir()
+	for _, rel := range []string{"process/index.js", "$/index.js"} {
+		if err := writeFileForTest(modDir, rel, `throw new Error("local package must not execute eagerly during bootstrap")`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mount, err := NewModuleMount(modDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	loader, err := mount.Loader([]string{root}, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDir:        root,
+		ConfineWorkDir: true,
+	}, loader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	// Omit BootstrapScripts deliberately so vm_adapter resolves them from res.Registry.
+	srv, err := New(Config{
+		TrustMode:               true,
+		Modules:                 res.Registry,
+		HasLocalModules:         true,
+		HostCaps:                hostcap.ReadOnly(),
+		WorkDirs:                []string{root},
+		MisuseHints:             res.MisuseHints,
+		UnavailableCapabilities: res.UnavailableCapabilities,
+		DisableArchive:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _, cleanup := connectTestClient(t, srv)
+	defer cleanup()
+	c := windowClient{srv: srv, cs: cs, close: cleanup}
+
+	out := c.run(t, "readonly-local", "1 + 1")
+	if out.Status != "completed" || out.Result != float64(2) {
+		t.Fatalf("1 + 1 = %+v, want 2", out)
+	}
+	c.want(t, "readonly-local", `String(typeof globalThis.process === "undefined" && typeof globalThis.$ === "undefined" && typeof globalThis.fs === "object")`, "true")
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -34,6 +35,11 @@ func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, questio
 }
 
 func (w *Window) askUser(ctx context.Context, u *UserParticipant, question string, secret bool) (any, error) {
+	// Fail closed BEFORE borrowing floor or emitting any ask event if the active
+	// frontend has not opted into protected non-echoing secret input (#412).
+	if secret && w.cfg.SecretAsker == nil && !w.cfg.SupportsSecretAsk {
+		return nil, secrets.ErrSecretInputUnavailable
+	}
 	sess := w.currentSession()
 	if sess == nil || sess.Closed() {
 		return nil, mode.ErrClosed
@@ -93,7 +99,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
 		replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
 		replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
-		reply, err := u.asker(replyCtx, UserAskRequest{
+		askReq := UserAskRequest{
 			Submission: submission,
 			SessionID:  sid,
 			ToolCallID: tool.id,
@@ -101,7 +107,69 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			FloorDepth: depth,
 			Question:   question,
 			Secret:     secret,
-		})
+		}
+		if secret {
+			var secretVal string
+			var askErr error
+			if w.cfg.SecretAsker != nil {
+				secretVal, askErr = w.cfg.SecretAsker(replyCtx, askReq)
+			} else {
+				var rep UserAskReply
+				rep, askErr = u.asker(replyCtx, askReq)
+				if askErr == nil {
+					if !rep.SecretProtected {
+						return nil, secrets.ErrSecretInputUnavailable
+					}
+					if rep.HasDirectValue {
+						if s, ok := rep.DirectValue.(string); ok {
+							secretVal = s
+						} else {
+							return nil, secrets.ErrSecretInputUnavailable
+						}
+					} else {
+						secretVal = rep.RawInput
+					}
+				}
+			}
+			if askErr != nil {
+				if errors.Is(askErr, console.ErrInterrupted) {
+					interruptedExec = tool.done
+					if cancel != nil {
+						cancel()
+					} else {
+						w.interruptDirect(floorCtx, sess)
+					}
+					if cancelAgent, ok := floorCtx.Value(agentInterruptKey{window: w.id}).(context.CancelFunc); ok {
+						cancelAgent()
+					}
+					return nil, context.Canceled
+				}
+				return nil, askErr
+			}
+			if floorCtx.Err() != nil {
+				return nil, context.Canceled
+			}
+			if submission.Number != 0 {
+				w.activeMu.RLock()
+				stillActive := w.activeSubmitID == submission.Number
+				w.activeMu.RUnlock()
+				if !stillActive {
+					return nil, context.Canceled
+				}
+			}
+			// Store secret exclusively in the per-window in-memory Vault; NEVER append
+			// plaintext to PublicRecord, EventInput, or JS return values (#412).
+			vault := w.activeVault(ctx)
+			label := sanitizeSecretLabel(question)
+			handle := vault.Put(label, secretVal)
+			secretVal = ""
+			return map[string]any{
+				askSentinelSecretHandle: true,
+				"id":                    handle.ID,
+				"label":                 handle.Label,
+			}, nil
+		}
+		reply, err := u.asker(replyCtx, askReq)
 		if err != nil {
 			if errors.Is(err, console.ErrInterrupted) {
 				interruptedExec = tool.done

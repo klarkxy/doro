@@ -1,6 +1,8 @@
 package mode
 
 import (
+	"context"
+
 	"github.com/klarkxy/doro/mode/internal/session"
 )
 
@@ -55,4 +57,11 @@ func NewFunc(name string, handler HostFuncHandler) *HostFunc {
 // preempted by execution timeouts or cancellation; the host must bound duration itself.
 func NewSyncFunc(name string, handler HostFuncHandler) *HostFunc {
 	return session.NewSyncFunc(name, handler)
+}
+
+// RequestExit signals a clean turn exit with status code from a synchronous
+// HostFunc (Sync: true), reusing the exact same immediate-stop and OnExit
+// lifecycle as the window builtin exit(code).
+func RequestExit(ctx context.Context, code int) error {
+	return session.RequestExit(ctx, code)
 }

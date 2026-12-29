@@ -8,10 +8,12 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -211,38 +213,129 @@ type ArchiveRecord struct {
 	Extra           map[string]any             `json:"extra,omitempty"`
 }
 
+// PersistedFileState records the last known on-disk digest of a file mutated
+// during a logical session so disk-reconciled resume (#416/#10) can detect
+// external drift without auto-replaying side effects.
+type PersistedFileState struct {
+	Path            string `json:"path"`
+	DisplayPath     string `json:"display_path,omitempty"`
+	RootIndex       int    `json:"root_index,omitempty"`
+	HasRootIndex    bool   `json:"has_root_index,omitempty"`
+	LastWrittenHash string `json:"last_written_hash,omitempty"`
+	ChangeType      string `json:"change_type,omitempty"` // "created" | "modified" | "deleted"
+}
+
+// ResumeMetadata captures optional task-level side-effect metadata attached at
+// archive time for disk-reconciled safe resume (#416/#10).
+type ResumeMetadata struct {
+	TouchedFiles       []PersistedFileState `json:"touched_files,omitempty"`
+	HadRunningBGProcs  int                  `json:"had_running_bg_procs,omitempty"`
+	HadUnknownReceipts bool                 `json:"had_unknown_receipts,omitempty"`
+}
+
+// SnapshotMetadataProvider optionally supplies ResumeMetadata when a logical
+// session transitions to StateArchived (e.g. reading active filediff.Tracker,
+// bgproc.Manager, and unknown-outcome receipt flags).
+type SnapshotMetadataProvider func(ctx context.Context, key SessionKey, vm VM) ResumeMetadata
+
+// ResumeMetadataProvider may optionally be implemented by a custom VM (or
+// decorator VM) to supply ResumeMetadata during archive capture.
+type ResumeMetadataProvider interface {
+	ResumeMetadata(ctx context.Context) ResumeMetadata
+}
+
+// MaxPersistedTouchedFiles bounds the number of deduplicated PersistedFileState
+// entries retained on an archive across re-archive generations.
+const MaxPersistedTouchedFiles = 512
+
+func dedupPersistedFiles(in []PersistedFileState) []PersistedFileState {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]PersistedFileState, 0, min(len(in), MaxPersistedTouchedFiles))
+	pos := make(map[string]int, len(in))
+	for _, tf := range in {
+		if strings.TrimSpace(tf.Path) == "" {
+			continue
+		}
+		clean := filepath.ToSlash(filepath.Clean(tf.Path))
+		key := clean
+		if tf.HasRootIndex {
+			key = fmt.Sprintf("root:%d:%s", tf.RootIndex, clean)
+		}
+		if idx, exists := pos[key]; exists {
+			out[idx] = tf
+		} else {
+			pos[key] = len(out)
+			out = append(out, tf)
+		}
+	}
+	if len(out) > MaxPersistedTouchedFiles {
+		out = append([]PersistedFileState(nil), out[len(out)-MaxPersistedTouchedFiles:]...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneResumeMetadata(in ResumeMetadata) ResumeMetadata {
+	return ResumeMetadata{
+		TouchedFiles:       dedupPersistedFiles(in.TouchedFiles),
+		HadRunningBGProcs:  max(0, in.HadRunningBGProcs),
+		HadUnknownReceipts: in.HadUnknownReceipts,
+	}
+}
+
+func mergeResumeMetadata(a, b ResumeMetadata) ResumeMetadata {
+	combined := make([]PersistedFileState, 0, len(a.TouchedFiles)+len(b.TouchedFiles))
+	combined = append(combined, a.TouchedFiles...)
+	combined = append(combined, b.TouchedFiles...)
+	out := ResumeMetadata{
+		TouchedFiles:       dedupPersistedFiles(combined),
+		HadRunningBGProcs:  max(0, max(a.HadRunningBGProcs, b.HadRunningBGProcs)),
+		HadUnknownReceipts: a.HadUnknownReceipts || b.HadUnknownReceipts,
+	}
+	return out
+}
+
 // PersistedSession is the serializable logical session payload exchanged with ArchiveStore.
 type PersistedSession struct {
-	SessionID    string            `json:"session_id"`
-	Key          SessionKey        `json:"key"`
-	VMGeneration int               `json:"vm_generation"`
-	TurnCount    int               `json:"turn_count"`
-	InitialCWD   string            `json:"initial_cwd,omitempty"`
-	CWD          string            `json:"cwd,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	UnsetEnv     []string          `json:"unset_env,omitempty"`
-	History      []TurnRecord      `json:"history,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
-	LastActiveAt time.Time         `json:"last_active_at"`
-	Archive      ArchiveRecord     `json:"archive"`
+	SessionID          string               `json:"session_id"`
+	Key                SessionKey           `json:"key"`
+	VMGeneration       int                  `json:"vm_generation"`
+	TurnCount          int                  `json:"turn_count"`
+	InitialCWD         string               `json:"initial_cwd,omitempty"`
+	CWD                string               `json:"cwd,omitempty"`
+	Env                map[string]string    `json:"env,omitempty"`
+	UnsetEnv           []string             `json:"unset_env,omitempty"`
+	History            []TurnRecord         `json:"history,omitempty"`
+	CreatedAt          time.Time            `json:"created_at"`
+	LastActiveAt       time.Time            `json:"last_active_at"`
+	Archive            ArchiveRecord        `json:"archive"`
+	TouchedFiles       []PersistedFileState `json:"touched_files,omitempty"`
+	HadRunningBGProcs  int                  `json:"had_running_bg_procs,omitempty"`
+	HadUnknownReceipts bool                 `json:"had_unknown_receipts,omitempty"`
 }
 
 // SessionSnapshot is an immutable point-in-time view of a logical Session.
 type SessionSnapshot struct {
-	SessionID    string            `json:"session_id"`
-	Key          SessionKey        `json:"key"`
-	State        SessionState      `json:"state"`
-	VMID         string            `json:"vm_id,omitempty"`
-	VMGeneration int               `json:"vm_generation"`
-	TurnCount    int               `json:"turn_count"`
-	Busy         bool              `json:"busy"`
-	CWD          string            `json:"cwd,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	UnsetEnv     []string          `json:"unset_env,omitempty"`
-	History      []TurnRecord      `json:"history,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
-	LastActiveAt time.Time         `json:"last_active_at"`
-	LastArchive  *ArchiveRecord    `json:"last_archive,omitempty"`
+	SessionID     string            `json:"session_id"`
+	Key           SessionKey        `json:"key"`
+	State         SessionState      `json:"state"`
+	VMID          string            `json:"vm_id,omitempty"`
+	VMGeneration  int               `json:"vm_generation"`
+	TurnCount     int               `json:"turn_count"`
+	Busy          bool              `json:"busy"`
+	CWD           string            `json:"cwd,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	UnsetEnv      []string          `json:"unset_env,omitempty"`
+	History       []TurnRecord      `json:"history,omitempty"`
+	CreatedAt     time.Time         `json:"created_at"`
+	LastActiveAt  time.Time         `json:"last_active_at"`
+	LastArchive   *ArchiveRecord    `json:"last_archive,omitempty"`
+	LastReconcile *ReconcileReport  `json:"last_reconcile,omitempty"`
+	Notice        string            `json:"notice,omitempty"`
 }
 
 // Stats reports point-in-time host pool counters and configuration.
@@ -278,11 +371,12 @@ type AcquireOptions struct {
 
 // AcquireResult describes the outcome of Manager.Acquire.
 type AcquireResult struct {
-	Session         SessionSnapshot `json:"session"`
-	Created         bool            `json:"created,omitempty"`
-	WokeFromArchive bool            `json:"woke_from_archive,omitempty"`
-	PreviousArchive *ArchiveRecord  `json:"previous_archive,omitempty"`
-	Notice          string          `json:"notice,omitempty"`
+	Session         SessionSnapshot  `json:"session"`
+	Created         bool             `json:"created,omitempty"`
+	WokeFromArchive bool             `json:"woke_from_archive,omitempty"`
+	PreviousArchive *ArchiveRecord   `json:"previous_archive,omitempty"`
+	Reconcile       *ReconcileReport `json:"reconcile,omitempty"`
+	Notice          string           `json:"notice,omitempty"`
 }
 
 // SubmitOptions configures a foreground turn submitted via Manager.Submit.
@@ -330,19 +424,20 @@ func (o SubmitOptions) previousArchive(rec *ArchiveRecord) *ArchiveRecord {
 // (StateArchived). Both set Result.SessionClosed without changing the VM's
 // status, value, or original error.
 type SubmitResult struct {
-	SessionID       string         `json:"session_id,omitempty"`
-	Key             SessionKey     `json:"key,omitempty"`
-	State           SessionState   `json:"state"`
-	VMID            string         `json:"vm_id,omitempty"`
-	VMGeneration    int            `json:"vm_generation"`
-	Turn            int            `json:"turn,omitempty"`
-	Ephemeral       bool           `json:"ephemeral,omitempty"`
-	WokeFromArchive bool           `json:"woke_from_archive,omitempty"`
-	ResetAfterTurn  bool           `json:"reset_after_turn,omitempty"`
-	CodeExecuted    bool           `json:"code_executed"`
-	Notice          string         `json:"notice,omitempty"`
-	PreviousArchive *ArchiveRecord `json:"previous_archive,omitempty"`
-	Result          mode.Result    `json:"result"`
+	SessionID       string           `json:"session_id,omitempty"`
+	Key             SessionKey       `json:"key,omitempty"`
+	State           SessionState     `json:"state"`
+	VMID            string           `json:"vm_id,omitempty"`
+	VMGeneration    int              `json:"vm_generation"`
+	Turn            int              `json:"turn,omitempty"`
+	Ephemeral       bool             `json:"ephemeral,omitempty"`
+	WokeFromArchive bool             `json:"woke_from_archive,omitempty"`
+	ResetAfterTurn  bool             `json:"reset_after_turn,omitempty"`
+	CodeExecuted    bool             `json:"code_executed"`
+	Notice          string           `json:"notice,omitempty"`
+	PreviousArchive *ArchiveRecord   `json:"previous_archive,omitempty"`
+	Reconcile       *ReconcileReport `json:"reconcile,omitempty"`
+	Result          mode.Result      `json:"result"`
 }
 
 // EphemeralOptions configures Manager.RunEphemeral.

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,7 +33,7 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 	if err := reg.RegisterNative("exec", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.RegisterNative("coding", map[string]any{}); err != nil {
+	if err := reg.RegisterNative("workspace", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.RegisterNative("mcp/github", map[string]any{}); err != nil {
@@ -45,7 +45,6 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 
 	srv, err := New(Config{
 		TrustMode:       true,
-		Presets:         []string{"coding"},
 		MCPServerNames:  []string{"github", "linear"},
 		Modules:         reg,
 		HasLocalModules: true,
@@ -70,8 +69,7 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 	inst := cs.InitializeResult().Instructions
 
 	for _, want := range []string{
-		"presets (coding)",
-		"mounted modules (coding, exec, fs, mcp/github, mcp/linear)",
+		"mounted modules (exec, fs, mcp/github, mcp/linear, workspace)",
 		"downstream MCP servers (github, linear)",
 		"local virtual modules",
 		`session: "new"`,
@@ -87,18 +85,18 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 			t.Errorf("tool description missing %q:\n%s", want, desc)
 		}
 	}
-	if !strings.Contains(inst, "presets (coding)") || !strings.Contains(inst, "Subagent orchestration is intentionally disabled") {
+	if !strings.Contains(inst, "mounted modules (exec, fs, mcp/github, mcp/linear, workspace)") || !strings.Contains(inst, "Subagent orchestration is intentionally disabled") {
 		t.Errorf("server instructions missing capability or subagent policy: %q", inst)
 	}
 
-	// Unmounted Presets / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
+	// Unmounted HostCaps / MCPServerNames without backing registry entries MUST NOT be falsely advertised.
 	fooOnlyReg := mode.NewStaticRegistry(nil)
 	if err := fooOnlyReg.RegisterNative("foo", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
 	unmountedSrv, err := New(Config{
 		TrustMode:      true,
-		Presets:        []string{"coding"},
+		HostCaps:       hostcap.FullLocal(),
 		MCPServerNames: []string{"ghost"},
 		Modules:        fooOnlyReg,
 	})
@@ -112,8 +110,67 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 		t.Fatalf("ListTools unmounted: %v", err)
 	}
 	desc2 := listRes2.Tools[0].Description
-	if strings.Contains(desc2, "coding") || strings.Contains(desc2, "ghost") {
-		t.Fatalf("unmounted capabilities falsely advertised in description: %q", desc2)
+	inst2 := cs2.InitializeResult().Instructions
+	for label, text := range map[string]string{"description": desc2, "instructions": inst2} {
+		if !strings.Contains(text, "mounted modules (foo)") {
+			t.Fatalf("unmounted test %s missing exact mounted modules (foo): %q", label, text)
+		}
+		for _, forbidden := range []string{
+			"mounted modules (exec",
+			"mounted modules (fs",
+			"fs, workspace",
+			"workspace",
+			"ghost",
+			"coding",
+			"downstream MCP servers",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("unmounted capabilities falsely advertised (%q) in %s: %q", forbidden, label, text)
+			}
+		}
+	}
+
+	// F13: Named MCP sessions must return normalized host_caps and modules in session.status().
+	wsDir := t.TempDir()
+	buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
+		WorkDirs:  []string{wsDir},
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer buildRes.Close()
+	capSrv, err := New(Config{
+		TrustMode:        true,
+		HostCaps:         hostcap.FullLocal(),
+		WorkDirs:         []string{wsDir},
+		Modules:          buildRes.Registry,
+		BootstrapScripts: buildRes.BootstrapScripts,
+	})
+	if err != nil {
+		t.Fatalf("New capSrv: %v", err)
+	}
+	csCap, _, cleanupCap := connectTestClient(t, capSrv)
+	defer cleanupCap()
+	callRes, err := csCap.CallTool(ctx, &mcp.CallToolParams{
+		Name: RunCodeToolName,
+		Arguments: map[string]any{
+			"session": "status-caps",
+			"code":    `const s = await session.status(); ({ host_caps: s.host_caps, modules: s.modules })`,
+		},
+	})
+	if err != nil || callRes.IsError {
+		t.Fatalf("session.status() call failed: res=%+v err=%v", callRes, err)
+	}
+	statusOut := decodeRunCodeOutput(t, callRes)
+	m, ok := statusOut.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected object result, got %#v", statusOut.Result)
+	}
+	gotCaps := fmt.Sprint(m["host_caps"])
+	gotMods := fmt.Sprint(m["modules"])
+	if gotCaps != "[fs exec env]" || gotMods != "[exec fs workspace]" {
+		t.Fatalf("MCP session.status() host_caps=%s modules=%s, want [fs exec env] / [exec fs workspace]", gotCaps, gotMods)
 	}
 }
 
@@ -879,26 +936,22 @@ func TestServer_ConcurrentSameKeyBusyAndCWDMaterialization(t *testing.T) {
 		t.Fatalf("first call did not complete cleanly: %+v", r1)
 	}
 
-	// Real coding preset CWD materialization: per-session CWD controls relative fs.read("same.txt").
-	codingReg := preset.NewRegistry()
-	if err := codingReg.Register(preset.NewCodingPreset()); err != nil {
-		t.Fatal(err)
-	}
-	buildRes, err := codingReg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+	// Real FullLocal hostcap CWD materialization: per-session CWD controls relative fs.read("same.txt").
+	buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
 		WorkDirs:       []string{wsA, wsB},
 		ConfineWorkDir: true,
 		TrustMode:      true,
 	}, nil)
 	if err != nil {
-		t.Fatalf("codingReg.Build: %v", err)
+		t.Fatalf("hostcap.Build: %v", err)
 	}
 	defer buildRes.Close()
 
 	cwdSrv, err := New(Config{
-		TrustMode: true,
-		Presets:   []string{"coding"},
-		Modules:   buildRes.Registry,
-		WorkDirs:  []string{wsA, wsB},
+		TrustMode:        true,
+		Modules:          buildRes.Registry,
+		BootstrapScripts: buildRes.BootstrapScripts,
+		WorkDirs:         []string{wsA, wsB},
 	})
 	if err != nil {
 		t.Fatalf("New cwdSrv: %v", err)
@@ -963,25 +1016,21 @@ func TestMCP_V01_CompletionCriterion3_And_LimitsE2E(t *testing.T) {
 
 	buildCodingServer := func(t *testing.T) (*Server, func()) {
 		t.Helper()
-		reg := preset.NewRegistry()
-		if err := reg.Register(preset.NewCodingPreset()); err != nil {
-			t.Fatal(err)
-		}
-		buildRes, err := reg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+		buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
 			WorkDirs:       []string{ws},
 			ConfineWorkDir: true,
 			TrustMode:      true,
 		}, nil)
 		if err != nil {
-			t.Fatalf("coding build: %v", err)
+			t.Fatalf("hostcap.Build: %v", err)
 		}
 		srv, err := New(Config{
-			TrustMode:  true,
-			Presets:    []string{"coding"},
-			Modules:    buildRes.Registry,
-			WorkDirs:   []string{ws},
-			ArchiveDir: archiveDir,
-			MaxHotVMs:  DefaultMaxHotVMs,
+			TrustMode:        true,
+			Modules:          buildRes.Registry,
+			BootstrapScripts: buildRes.BootstrapScripts,
+			WorkDirs:         []string{ws},
+			ArchiveDir:       archiveDir,
+			MaxHotVMs:        DefaultMaxHotVMs,
 		})
 		if err != nil {
 			_ = buildRes.Close()
@@ -1168,25 +1217,21 @@ func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
 
 	buildSrv := func(explicitBootstrap bool) (*Server, func()) {
 		t.Helper()
-		reg := preset.NewRegistry()
-		if err := reg.Register(preset.NewCodingPreset()); err != nil {
-			t.Fatal(err)
-		}
-		buildRes, err := reg.Build(ctx, []string{"coding"}, preset.ApplyOptions{
+		buildRes, err := hostcap.Build(ctx, hostcap.FullLocal(), hostcap.ApplyOptions{
 			WorkDirs:       []string{ws},
 			ConfineWorkDir: true,
 			TrustMode:      true,
 		}, nil)
 		if err != nil {
-			t.Fatalf("coding build: %v", err)
+			t.Fatalf("hostcap.Build: %v", err)
 		}
 		var boot []string
 		if explicitBootstrap {
-			boot = reg.BootstrapScripts([]string{"coding"})
+			boot = buildRes.BootstrapScripts
 		}
 		srv, err := New(Config{
 			TrustMode:        true,
-			Presets:          []string{"coding"},
+			HostCaps:         hostcap.FullLocal(),
 			BootstrapScripts: boot,
 			Modules:          buildRes.Registry,
 			WorkDirs:         []string{ws},

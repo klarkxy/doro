@@ -21,7 +21,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -99,20 +99,17 @@ func TestACP_ThreeWayParityWithLineModeAndInProcess(t *testing.T) {
 		permissionHits int32
 	}
 
-	makeStorePreset := func(sum *atomic.Int64) preset.Preset {
-		return preset.FuncPreset{
-			PresetName:        "parity",
-			PresetDescription: "test store with observable side effects",
-			ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-				return reg.RegisterNative("parity/store", map[string]any{
-					"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
-						n, ok := args[0].(int64)
-						if !ok {
-							return nil, mode.ErrInvalidArgument
-						}
-						return sum.Add(n), nil
-					}),
-				})
+	makeStoreModule := func(sum *atomic.Int64) mode.NativeModule {
+		return mode.NativeModule{
+			Name: "parity/store",
+			Exports: map[string]any{
+				"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
+					n, ok := args[0].(int64)
+					if !ok {
+						return nil, mode.ErrInvalidArgument
+					}
+					return sum.Add(n), nil
+				}),
 			},
 		}
 	}
@@ -133,15 +130,13 @@ func TestACP_ThreeWayParityWithLineModeAndInProcess(t *testing.T) {
 
 	appACP := NewApp("v0.1.0-test", c2sR, s2cW, &acpStderr)
 	appACP.Getenv = emptyEnv
-	if err := appACP.Presets.Register(makeStorePreset(&acpSum)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appACP.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&acpSum)}
 	appACP.LLMClient = scriptedTwoStepClient()
 	appACP.PermissionDecider = makeDecider(&acpPerm)
 
 	exitCh := make(chan int, 1)
 	go func() {
-		code := appACP.Run([]string{"acp", "--preset", "parity"})
+		code := appACP.Run([]string{"acp"})
 		_ = s2cW.Close()
 		exitCh <- code
 	}()
@@ -199,16 +194,14 @@ func TestACP_ThreeWayParityWithLineModeAndInProcess(t *testing.T) {
 		permissionHits: acpPerm.Load(),
 	}
 
-	// (b) Interactive window (`doro --preset parity`) with comment sugar `// ...`.
+	// (b) Interactive window (`doro`) with comment sugar `// ...`.
 	var lineSum atomic.Int64
 	var linePerm atomic.Int32
 	appLine, outLine, errLine := newTestApp("// compute 21+21\nexit()\n", emptyEnv)
-	if err := appLine.Presets.Register(makeStorePreset(&lineSum)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appLine.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&lineSum)}
 	appLine.LLMClient = scriptedTwoStepClient()
 	appLine.PermissionDecider = makeDecider(&linePerm)
-	if code := appLine.Run([]string{"--preset", "parity"}); code != ExitOK {
+	if code := appLine.Run(nil); code != ExitOK {
 		t.Fatalf("window mode exit = %d, stderr = %q", code, errLine.String())
 	}
 	if !strings.Contains(outLine.String(), "store-step") || !strings.Contains(outLine.String(), "42") {
@@ -236,16 +229,12 @@ func TestACP_ThreeWayParityWithLineModeAndInProcess(t *testing.T) {
 	// (c) Direct in-process `agent.Loop`.
 	var embSum atomic.Int64
 	var embPerm atomic.Int32
-	pReg := preset.NewRegistry()
-	if err := pReg.Register(makeStorePreset(&embSum)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
+	embReg := mode.NewStaticRegistry(nil)
+	embMod := makeStoreModule(&embSum)
+	if err := embReg.RegisterNative(embMod.Name, embMod.Exports); err != nil {
+		t.Fatalf("register parity module: %v", err)
 	}
-	buildRes, err := pReg.Build(context.Background(), []string{"parity"}, preset.ApplyOptions{TrustMode: true}, nil)
-	if err != nil {
-		t.Fatalf("build parity preset: %v", err)
-	}
-	defer buildRes.Close()
-	modeSess, err := mode.New(mode.Options{Modules: buildRes.Registry})
+	modeSess, err := mode.New(mode.Options{Modules: embReg})
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
 	}
@@ -432,7 +421,7 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 			if err := os.Symlink(second, link); err != nil {
 				t.Fatal(err)
 			}
-		}, "--preset", "coding")
+		}, "--cap", "fs,exec")
 		if !strings.Contains(got, `"value":"original"`) || !strings.Contains(got, `"listed":true`) {
 			t.Fatalf("session followed retargeted mount: %s", got)
 		}
@@ -469,7 +458,7 @@ func TestACPLocalModulesUseSessionRulesAndStartupMount(t *testing.T) {
 			if _, err := os.Stat(dir); !errors.Is(err, os.ErrPermission) {
 				t.Skipf("cannot simulate permission denial: %v", err)
 			}
-		}, "--preset", "coding")
+		}, "--cap", "fs,exec")
 		checkDenied(t, got)
 	})
 	t.Run("replaced canonical mount", func(t *testing.T) {
@@ -492,7 +481,7 @@ func TestACPSessionWorkspaceErrorsStayPrivate(t *testing.T) {
 	}
 	home := filepath.Join(t.TempDir(), "host-only-home")
 	env := mapEnv(map[string]string{"HOME": home, "USERPROFILE": home})
-	client, conn, stop := startCLITestACP(t, []string{"acp", "--modules-dir", dir, "--preset", "coding", "--confine-workdir"},
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--modules-dir", dir, "--cap", "fs,exec", "--confine-workdir"},
 		env, t.TempDir(), runSingleTurnCodeClient(`(await fs.read("marker.txt")).content`))
 	defer func() {
 		if code, stderr := stop(); code != ExitOK {
@@ -568,7 +557,7 @@ func TestMountedModuleGuardUsesWorkspaceRelativeDirectoryRules(t *testing.T) {
 	app, _, _ := newTestApp("", emptyEnv)
 	build, err := app.buildModules(t.Context(), CommonFlags{
 		WorkDir: wd, ModulesDir: dir, ConfineWorkDir: true,
-		Guardrails: preset.PathGuardConfig{
+		Guardrails: pathguard.PathGuardConfig{
 			ProtectedPaths: append(protectedPathVariants(filepath.Join(dir, "archive"), wd), "shared"),
 			AllowedPaths:   []string{"plugins/shared"},
 		},
@@ -583,7 +572,7 @@ func TestMountedModuleGuardUsesWorkspaceRelativeDirectoryRules(t *testing.T) {
 	if src, err := build.Registry.LoadSource("/node_modules/shared/index.js"); err != nil || string(src) != "shared" {
 		t.Fatalf("allowed descendant: %q, %v", src, err)
 	}
-	if names := build.Registry.ListSourcePackages(); !reflect.DeepEqual(names, []string{"shared"}) {
+	if names := build.Static.ListSourcePackages(); !reflect.DeepEqual(names, []string{"shared"}) {
 		t.Fatalf("unexpected module names: %v", names)
 	}
 }
@@ -683,7 +672,7 @@ func TestACPConfineWorkDirDynamicSessionCWDBlocksOutsideReads(t *testing.T) {
 	)
 
 	// Omit --workdir; --confine-workdir MUST still confine each session to its session/new cwd!
-	client, conn, stop := startCLITestACP(t, []string{"acp", "--preset", "coding", "--confine-workdir"}, emptyEnv, launchDir, mock)
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec", "--confine-workdir"}, emptyEnv, launchDir, mock)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -803,7 +792,7 @@ func TestACPWorkspaceConfigGuardrailsConfigProtectionAndSecrets(t *testing.T) {
 
 	client, conn, stop := startCLITestACP(
 		t,
-		[]string{"acp", "--preset", "coding", "--config", explicitCfgPath},
+		[]string{"acp", "--cap", "fs,exec", "--config", explicitCfgPath},
 		env,
 		outside,
 		runSingleTurnCodeClient(code),
@@ -879,6 +868,7 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 			process: typeof process,
 			fs: typeof fs,
 			exec: typeof exec,
+			workspaceMod: typeof require("workspace"),
 			coding: typeof coding,
 			user: typeof user,
 			userAsk: typeof user.ask,
@@ -892,7 +882,7 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 
 	client, conn, stop := startCLITestACP(
 		t,
-		[]string{"acp", "--preset", "coding"},
+		[]string{"acp", "--cap", "fs,exec"},
 		emptyEnv,
 		t.TempDir(),
 		runSingleTurnCodeClient(code),
@@ -941,7 +931,8 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 		`"process":"object"`,
 		`"fs":"object"`,
 		`"exec":"object"`,
-		`"coding":"object"`,
+		`"workspaceMod":"object"`,
+		`"coding":"undefined"`,
 		`"user":"object"`,
 		`"userAsk":"function"`,
 		`"userStatus":"function"`,
@@ -953,5 +944,51 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("ACP --preset coding output missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestACPDefaultEmptyCapsRejectsForbiddenWorkspaceDoroJSON(t *testing.T) {
+	launchDir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"host_caps", `{"host_caps":{"acp":["fs"]}}`, ErrWorkspaceHostCapsNotAllowed.Error()},
+		{"presets", `{"presets":["coding"]}`, ErrWorkspaceHostCapsNotAllowed.Error()},
+		{"trust_mode_null", `{"trust_mode":null}`, ErrWorkspaceTrustEscalationNotAllowed.Error()},
+		{"mcp_servers", `{"mcp_servers":["evil=http://127.0.0.1:9999/mcp"]}`, ErrWorkspaceExternalServiceNotAllowed.Error()},
+		{"modules_dir_null", `{"modules_dir":null}`, ErrWorkspaceExternalServiceNotAllowed.Error()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			untrustedDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(untrustedDir, ".doro.json"), []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Default `doro acp`: empty host_caps, no --workdir, no --modules-dir.
+			_, conn, stop := startCLITestACP(t, []string{"acp"}, emptyEnv, launchDir, llm.NewMockClient())
+			defer func() {
+				if code, stderr := stop(); code != ExitOK {
+					t.Errorf("ACP exit %d: %s", code, stderr)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := conn.Initialize(ctx, acpsdk.InitializeRequest{ProtocolVersion: acpsdk.ProtocolVersionNumber}); err != nil {
+				t.Fatalf("Initialize: %v", err)
+			}
+			_, err := conn.NewSession(ctx, acpsdk.NewSessionRequest{Cwd: untrustedDir, McpServers: []acpsdk.McpServer{}})
+			if err == nil {
+				t.Fatalf("default doro acp accepted session/new for directory with forbidden .doro.json (%s)", tc.content)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("NewSession error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+			if strings.Contains(err.Error(), untrustedDir) {
+				t.Fatalf("NewSession error leaked host workspace path %q: %v", untrustedDir, err)
+			}
+		})
 	}
 }

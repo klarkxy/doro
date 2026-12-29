@@ -12,15 +12,17 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
-// PathGuardedSaveFileFunc builds a SaveFileFunc hardened with preset.PathGuard
+// PathGuardedSaveFileFunc builds a SaveFileFunc hardened with pathguard.PathGuard
 // (symlink hop resolution, PathOpWrite sensitive-path & workspace confinement,
 // parent-dir creation, post-MkdirAll re-verification, and directory rejection).
-func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, path string, content []byte) (string, error) {
+func PathGuardedSaveFileFunc(guard *pathguard.PathGuard) func(ctx context.Context, path string, content []byte) (string, error) {
 	return func(ctx context.Context, rawPath string, content []byte) (string, error) {
 		if guard == nil {
 			return "", ErrSaveNotPermitted
@@ -36,7 +38,7 @@ func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, 
 		if err != nil {
 			return "", err
 		}
-		if err := guard.CheckOperationWithHops(preset.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
 			return "", err
 		}
 
@@ -52,7 +54,7 @@ func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, 
 		if err != nil {
 			return "", err
 		}
-		if err := guard.CheckOperationWithHops(preset.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+		if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
 			return "", err
 		}
 
@@ -73,7 +75,7 @@ func PathGuardedSaveFileFunc(guard *preset.PathGuard) func(ctx context.Context, 
 
 // setSessionDisplaySettings applies strictly display-only settings (`fold`,
 // `result_fold`, `agent_code_fold`, `color`). All security/capability keys
-// (`trust`, `presets`, `capabilities`, `modules`, `workdir`, `api_key`, etc.)
+// (`trust`, `host_caps`, `presets`, `capabilities`, `modules`, `workdir`, `api_key`, etc.)
 // and unknown keys are rejected with ErrPrivilegeEscalation.
 func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any, error) {
 	if len(opts) == 0 {
@@ -127,7 +129,7 @@ func (w *Window) setSessionDisplaySettings(opts map[string]any) (map[string]any,
 			}
 			color = b
 			hasColor = true
-		case "trust", "trust_mode", "capabilities", "presets", "modules", "workdir", "workdirs", "api_key", "apiKey", "key", "endpoint", "base_url", "confine_workdir":
+		case "trust", "trust_mode", "host_caps", "capabilities", "presets", "modules", "workdir", "workdirs", "api_key", "apiKey", "key", "endpoint", "base_url", "confine_workdir":
 			return nil, fmt.Errorf("%w: session.set() cannot modify %q (trust and capabilities are read-only inside the window)", ErrPrivilegeEscalation, k)
 		default:
 			return nil, fmt.Errorf("%w: session.set() does not accept %q (only display settings fold/result_fold/agent_code_fold/color are permitted)", ErrPrivilegeEscalation, k)
@@ -198,8 +200,7 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 	vmGen := w.vmGeneration
 	closed := w.closed
 	cwd := w.cfg.WorkDir
-	presets := slices.Clone(w.cfg.Presets)
-	capabilities := slices.Clone(w.cfg.Capabilities)
+	hostCaps := slices.Clone(w.cfg.HostCaps)
 	trustMode := w.cfg.TrustMode
 	ctrl := w.cfg.HostSessionControl
 	w.mu.RUnlock()
@@ -210,11 +211,8 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 		sess = w.cfg.HostBridge.CurrentSession()
 	}
 	modules := w.effectiveModules(owner)
-	if presets == nil {
-		presets = []string{}
-	}
-	if capabilities == nil {
-		capabilities = []string{}
+	if hostCaps == nil {
+		hostCaps = []string{}
 	}
 
 	floorDepth := 0
@@ -235,8 +233,7 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 		"vm_generation": vmGen,
 		"cwd":           cwd,
 		"modules":       modules,
-		"capabilities":  capabilities,
-		"presets":       presets,
+		"host_caps":     hostCaps,
 		"trust_mode":    trustMode,
 		"floor_depth":   floorDepth,
 		"turn_count":    w.record.Len(),
@@ -263,23 +260,42 @@ func (w *Window) sessionStatusFor(ctx context.Context, owner *statusVM) (map[str
 			out["state"] = string(view.State)
 			out["vm_generation"] = view.VMGeneration
 			activity = view.BackgroundActivity
+			if view.LastReconcile != nil && w.cfg.ModeOptions.InputLimits.MaxDepth != 1 {
+				if recMap, err := structToPlainMap(view.LastReconcile); err == nil {
+					out["last_reconcile"] = recMap
+				}
+			}
 		} else {
 			// Reset and wake publish the candidate's cd changes only after
 			// OnSessionReady succeeds. Read the same live directory as pwd().
 			activity = sess.BackgroundActivity()
-			if dir := preset.CWDFromContext(preset.CaptureCWD(ctx)); dir != "" {
+			if dir := pathguard.CWDFromContext(pathguard.CaptureCWD(ctx)); dir != "" {
 				out["cwd"] = filepath.ToSlash(dir)
 			}
 		}
 		out["has_archive"] = view.HasArchive
 	} else if sess != nil {
 		activity = sess.BackgroundActivity()
+		if ws := w.activeWindowState(ctx); ws != nil {
+			if live := ws.EffectiveCWD(ctx); live != "" {
+				out["cwd"] = filepath.ToSlash(live)
+			}
+		} else if dir := pathguard.CWDFromContext(pathguard.CaptureCWD(ctx)); dir != "" {
+			out["cwd"] = filepath.ToSlash(dir)
+		}
 	}
 	out["background_activity"] = map[string]any{
 		"state":             activity.State,
 		"timers":            activity.Timers,
 		"pending_calls":     activity.PendingCalls,
 		"unconfirmed_calls": activity.UnconfirmedCalls,
+	}
+	if liveCWD, ok := out["cwd"].(string); ok && strings.TrimSpace(liveCWD) != "" {
+		if pc := w.RefreshProjectContext(liveCWD); pc != nil && (pc.ProjectRoot != "" || len(pc.Instructions) > 0) {
+			out["project_context"] = pc.InspectSummary()
+		}
+	} else if pc := w.ProjectContext(); pc != nil && (pc.ProjectRoot != "" || len(pc.Instructions) > 0) {
+		out["project_context"] = pc.InspectSummary()
 	}
 	return out, nil
 }
@@ -398,7 +414,7 @@ func (w *Window) sessionShow(turnNum int64) (map[string]any, error) {
 
 func newSessionSaveFunc(handler mode.HostFuncHandler) *mode.HostFunc {
 	return mode.NewHostFunc(mode.HostFuncOptions{
-		Name: "session.save", CaptureContext: preset.CaptureCWD,
+		Name: "session.save", CaptureContext: pathguard.CaptureCWD,
 		Description: "await session.save(file) -> {path, turns, bytes}",
 		Detail:      "Write the public transcript as JavaScript to a host-authorized path. This may overwrite a file. Only present when saving is permitted.\nExample: await session.save(\"transcript.js\")",
 	}, handler)
@@ -413,11 +429,50 @@ func (w *Window) sessionSave(ctx context.Context, rawPath string) (map[string]an
 		return nil, ErrSaveNotPermitted
 	}
 
+	displayPath := p
+	outOfWS := false
+	if guard := w.activePathGuard(); guard != nil {
+		absPath, disp, hops, err := guard.ResolvePathWithHopsCtx(ctx, p, false)
+		if err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindSessionSave, true, p); rh != nil {
+				rh.MarkDenied("path_guard", err.Error())
+			}
+			return nil, err
+		}
+		if err := guard.CheckOperationWithHops(pathguard.PathOpWrite, p, absPath, disp, hops); err != nil {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindSessionSave, true, disp); rh != nil {
+				rh.MarkDenied("path_guard", err.Error())
+			}
+			return nil, err
+		}
+		displayPath = disp
+		_, inWS := guard.MatchRoot(absPath)
+		outOfWS = !inWS
+	}
+
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindSessionSave, true, displayPath)
+	if eng := w.activeApproval(ctx); eng != nil {
+		if err := eng.Check(ctx, approval.Action{
+			Kind:           approval.ActionSessionSave,
+			Mutating:       true,
+			OutOfWorkspace: outOfWS,
+			Target:         displayPath,
+			Detail:         fmt.Sprintf("turns=%d", w.record.Len()),
+		}, rh); err != nil {
+			return nil, err
+		}
+	}
+
+	rh.MarkStarted(nil)
 	content := w.record.ExportJS()
 	resolved, err := w.cfg.SaveFileFunc(ctx, p, []byte(content))
 	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			rh.MarkFailed("io_error", err.Error(), nil)
+		}
 		return nil, err
 	}
+	rh.MarkCompleted(nil, nil)
 	return map[string]any{
 		"path":  resolved,
 		"turns": w.record.Len(),
@@ -690,6 +745,10 @@ func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	// Mount `session.save` ONLY when an explicit host-authorized SaveFileFunc is supplied.
 	if w.cfg.SaveFileFunc != nil {
 		exports["save"] = newSessionSaveFunc(w.sessionSaveJS)
+	}
+	// Mount `session.undo` ONLY when FSReadWrite ("fs") capability is enabled.
+	if w.canUndo() {
+		exports["undo"] = newSessionUndoFunc(w.captureUndoContext, w.sessionUndoJS)
 	}
 	return exports
 }

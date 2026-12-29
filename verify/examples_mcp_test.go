@@ -218,7 +218,7 @@ func (m *exampleMCP) discoverBasket() {
 }
 
 func TestExamplesMCP(t *testing.T) {
-	m, checkCalls := startBasket(t, newExampleWorkspace(t, "mcp"), "--preset", "readonly")
+	m, checkCalls := startBasket(t, newExampleWorkspace(t, "mcp"), "--cap", "fs:read")
 	discover := m.script("discover.js")
 	// A missing or ambiguous match must not fall through to the first tool.
 	for query, message := range map[string]string{"快递": "0 matches", "lookup": "2 matches"} {
@@ -255,7 +255,7 @@ func TestExamplesMCPOffline(t *testing.T) {
 	var calls atomic.Int32
 	stock := exampleLookup(t, "按商品查询库存", exampleProduct{Available: 4}, &calls)
 	price := exampleLookup(t, "按商品查询单价（分）", exampleProduct{Cents: 325}, &calls)
-	m := ws.startMCP(t, "--preset", "readonly", "--mcp-server", "q7="+stock.URL, "--mcp-server", "b2="+price.URL)
+	m := ws.startMCP(t, "--cap", "fs:read", "--mcp-server", "q7="+stock.URL, "--mcp-server", "b2="+price.URL)
 	m.checkSummary("mcp/q7", "库存", "单价")
 	m.checkSummary("mcp/b2", "单价", "库存")
 

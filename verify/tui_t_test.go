@@ -23,7 +23,6 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
@@ -548,37 +547,32 @@ func TestVerify_T05(t *testing.T) {
 	app.AgentInterrupt = intCh2
 	app.AgentPrompt = true
 
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName:        "t05probe",
-		PresetDescription: "deterministic soft/hard Ctrl+C probe",
-		ApplyFunc: func(_ context.Context, _ preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("t05probe", map[string]any{
-				"loopEntered": mode.NewSyncFunc("t05probe.loopEntered", func(context.Context, []any) (any, error) {
-					select {
-					case <-loopEntered:
-					default:
-						close(loopEntered)
-					}
-					return nil, nil
-				}),
-				"block": mode.NewSyncFunc("t05probe.block", func(context.Context, []any) (any, error) {
-					select {
-					case <-stuckEntered:
-					default:
-						close(stuckEntered)
-					}
-					<-stuckRelease
-					return "never", nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "t05probe",
+		Exports: map[string]any{
+			"loopEntered": mode.NewSyncFunc("t05probe.loopEntered", func(context.Context, []any) (any, error) {
+				select {
+				case <-loopEntered:
+				default:
+					close(loopEntered)
+				}
+				return nil, nil
+			}),
+			"block": mode.NewSyncFunc("t05probe.block", func(context.Context, []any) (any, error) {
+				select {
+				case <-stuckEntered:
+				default:
+					close(stuckEntered)
+				}
+				<-stuckRelease
+				return "never", nil
+			}),
 		},
-	}); err != nil {
-		t.Fatalf("register t05probe: %v", err)
-	}
+	}}
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"--no-setup", "--preset", "coding,t05probe"})
+		exitCh <- app.Run([]string{"--no-setup", "--cap", "fs,exec"})
 	}()
 
 	waitFor := func(buf *tuiVerSyncBuffer, substr string) {

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/cli"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -157,21 +156,16 @@ func TestHelperDoroPresetMCPProcess(t *testing.T) {
 		return
 	}
 	app := cli.NewApp(version, os.Stdin, os.Stdout, os.Stderr)
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName:        "e2e-demo",
-		PresetDescription: "test preset for MCP subprocess e2e",
-		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("demo/greet", map[string]any{
-				"hello": mode.NewSyncFunc("hello", func(ctx context.Context, args []any) (any, error) {
-					name, _ := args[0].(string)
-					return "hello:" + name, nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "demo/greet",
+		Exports: map[string]any{
+			"hello": mode.NewSyncFunc("hello", func(ctx context.Context, args []any) (any, error) {
+				name, _ := args[0].(string)
+				return "hello:" + name, nil
+			}),
 		},
-	}); err != nil {
-		os.Exit(99)
-	}
-	os.Exit(app.Run([]string{"mcp", "--trust-mode", "--preset", "e2e-demo", "--timeout", "2s"}))
+	}}
+	os.Exit(app.Run([]string{"mcp", "--trust-mode", "--timeout", "2s"}))
 }
 
 func TestCLIMCPSubprocessWithPresetAndNoModelConfig(t *testing.T) {

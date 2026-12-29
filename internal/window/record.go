@@ -10,6 +10,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -18,30 +19,31 @@ import (
 // private Agent reasoning/thinking never enters PublicRecord.
 type PublicTurn struct {
 	agent.BackgroundWarnings
-	TurnSeq        int64            `json:"turn_seq"`
-	VMSeq          int64            `json:"vm_seq,omitempty"`
-	Actor          string           `json:"actor"`
-	FloorDepth     int              `json:"floor_depth"`
-	Timestamp      time.Time        `json:"timestamp"`
-	Code           string           `json:"code"`
-	CommentText    string           `json:"comment_text,omitempty"`
-	IsHuman        bool             `json:"is_human"`
-	IsCommentOnly  bool             `json:"is_comment_only,omitempty"`
-	Status         mode.Status      `json:"status"`
-	HasResult      bool             `json:"has_result,omitempty"`
-	Result         any              `json:"result,omitempty"`
-	ValueAvailable bool             `json:"value_available,omitempty"`
-	IsNull         bool             `json:"is_null,omitempty"`
-	IsUndefined    bool             `json:"is_undefined,omitempty"`
-	Preview        bool             `json:"preview,omitempty"`
-	Truncated      bool             `json:"truncated,omitempty"`
-	Logs           []mode.LogEntry  `json:"logs,omitempty"`
-	LogsTruncated  bool             `json:"logs_truncated,omitempty"`
-	LogsDropped    int              `json:"logs_dropped,omitempty"`
-	BackgroundLogs bool             `json:"background_logs,omitempty"`
-	Notice         string           `json:"notice,omitempty"`
-	ErrorMessage   string           `json:"error_message,omitempty"`
-	Error          *agent.ToolError `json:"error,omitempty"`
+	TurnSeq        int64                 `json:"turn_seq"`
+	VMSeq          int64                 `json:"vm_seq,omitempty"`
+	Actor          string                `json:"actor"`
+	FloorDepth     int                   `json:"floor_depth"`
+	Timestamp      time.Time             `json:"timestamp"`
+	Code           string                `json:"code"`
+	CommentText    string                `json:"comment_text,omitempty"`
+	IsHuman        bool                  `json:"is_human"`
+	IsCommentOnly  bool                  `json:"is_comment_only,omitempty"`
+	Status         mode.Status           `json:"status"`
+	HasResult      bool                  `json:"has_result,omitempty"`
+	Result         any                   `json:"result,omitempty"`
+	ValueAvailable bool                  `json:"value_available,omitempty"`
+	IsNull         bool                  `json:"is_null,omitempty"`
+	IsUndefined    bool                  `json:"is_undefined,omitempty"`
+	Preview        bool                  `json:"preview,omitempty"`
+	Truncated      bool                  `json:"truncated,omitempty"`
+	Logs           []mode.LogEntry       `json:"logs,omitempty"`
+	LogsTruncated  bool                  `json:"logs_truncated,omitempty"`
+	LogsDropped    int                   `json:"logs_dropped,omitempty"`
+	BackgroundLogs bool                  `json:"background_logs,omitempty"`
+	Notice         string                `json:"notice,omitempty"`
+	ErrorMessage   string                `json:"error_message,omitempty"`
+	Error          *agent.ToolError      `json:"error,omitempty"`
+	Receipts       *receipts.TurnSummary `json:"receipts,omitempty"`
 	// FoldedCode, FoldedResult, and FoldedLines freeze the screen-folded view at
 	// append time so immutable scrollback and Agent context remain identical even
 	// if session.set({ fold }) changes thresholds later.
@@ -127,6 +129,9 @@ func (p *PublicRecord) appendVM(vmID string, turn PublicTurn) int64 {
 		if turn.ErrorMessage == "" {
 			turn.ErrorMessage = cpErr.Message
 		}
+	}
+	if turn.Receipts != nil {
+		turn.Receipts = cloneTurnSummary(turn.Receipts)
 	}
 
 	plainRenderer := p.plainMirrorRenderer()
@@ -240,6 +245,9 @@ func clonePublicTurn(t PublicTurn) PublicTurn {
 			cp.Stack = append([]mode.StackFrame(nil), cp.Stack...)
 		}
 		t.Error = &cp
+	}
+	if t.Receipts != nil {
+		t.Receipts = cloneTurnSummary(t.Receipts)
 	}
 	return t
 }

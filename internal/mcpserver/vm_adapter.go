@@ -10,7 +10,7 @@ import (
 	"sync"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -94,7 +94,7 @@ func (r *vmOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 }
 
 // mcpSessionVM adapts *host.ModeVM (*mode.Session) for MCP execution:
-//   - Binds one private, mutable preset window for all turns and timers of this VM.
+//   - Binds one private, mutable host window for all turns and timers of this VM.
 //   - Delegates SlotInspector and SlotRestorer directly to native *host.ModeVM (#76
 //     mode.Session.InspectBindings & RestoreBindingWithContext).
 //   - Installs a lightweight non-enumerable global `session` facade in named sessions
@@ -113,7 +113,7 @@ type mcpSessionVM struct {
 type mcpVMBuildConfig struct {
 	ModeOpts         mode.Options
 	BaseRegistry     mode.ModuleRegistry
-	Presets          []string
+	HostCaps         hostcap.HostCaps
 	BootstrapScripts []string
 	Cleanup          func() error
 	HostMgr          *host.Manager
@@ -135,7 +135,17 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	}
 	isNamed := !cfg.Spec.Ephemeral && cfg.HostMgr != nil
 	if isNamed {
-		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExports(cfg.ModeOpts.InputLimits)
+		hostCaps := cfg.HostCaps.Normalize().Names()
+		if hostCaps == nil {
+			hostCaps = []string{}
+		}
+		modules := []string{}
+		if cfg.BaseRegistry != nil {
+			if native := cfg.BaseRegistry.ListNative(); len(native) > 0 {
+				modules = slices.Clone(native)
+			}
+		}
+		overlay.sessionExports = cfg.HostMgr.SessionControl(cfg.Spec.Key).ModuleExportsWithCapabilities(cfg.ModeOpts.InputLimits, hostCaps, modules)
 	}
 
 	opts := cfg.ModeOpts
@@ -158,16 +168,23 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		return nil, err
 	}
 
+	ok := false
 	vm := &mcpSessionVM{
 		inner:   host.NewModeVM(sess),
 		cleanup: cfg.Cleanup,
 	}
+	defer func() {
+		if !ok {
+			_ = vm.Close()
+		}
+	}()
 
-	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.Presets, cfg.BaseRegistry)
+	vm.inner = host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay))
+	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
 	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
-		_ = vm.Close()
 		return nil, err
 	}
+	ok = true
 	return vm, nil
 }
 
@@ -222,21 +239,94 @@ func (v *mcpSessionVM) RestoreSlots(ctx context.Context, values map[string]json.
 	return v.inner.RestoreSlots(ctx, values)
 }
 
-func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, presetScripts []string) error {
+func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, hostScripts []string) error {
 	if isNamed {
 		if err := v.runBootstrapScript(ctx, mcpSessionGlobalBootstrapJS); err != nil {
 			return fmt.Errorf("mcpserver: bootstrap session global: %w", err)
 		}
 	}
-	for _, script := range presetScripts {
-		if strings.TrimSpace(script) == "" {
-			continue
-		}
-		if err := v.runBootstrapScript(ctx, script); err != nil {
-			return fmt.Errorf("mcpserver: bootstrap preset globals: %w", err)
+	var nonEmpty []string
+	for _, script := range hostScripts {
+		if strings.TrimSpace(script) != "" {
+			nonEmpty = append(nonEmpty, script)
 		}
 	}
+	if len(nonEmpty) == 0 {
+		return nil
+	}
+	before, err := v.snapshotGlobalNames(ctx)
+	if err != nil {
+		return fmt.Errorf("mcpserver: inspect pre-bootstrap globals: %w", err)
+	}
+	for _, script := range nonEmpty {
+		if err := v.runBootstrapScript(ctx, script); err != nil {
+			return fmt.Errorf("mcpserver: bootstrap host globals: %w", err)
+		}
+	}
+	after, err := v.snapshotGlobalNames(ctx)
+	if err != nil {
+		return fmt.Errorf("mcpserver: inspect post-bootstrap globals: %w", err)
+	}
+	var added []string
+	for name := range after {
+		if _, existed := before[name]; !existed {
+			added = append(added, name)
+		}
+	}
+	if len(added) > 0 {
+		slices.Sort(added)
+		v.inner.AddProtectedGlobals(added...)
+	}
 	return nil
+}
+
+func (v *mcpSessionVM) snapshotGlobalNames(ctx context.Context) (map[string]struct{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := v.inner.Submit(ctx, mode.Request{
+		Code:     `Object.getOwnPropertyNames(globalThis)`,
+		Internal: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]struct{})
+	if !res.Truncated {
+		if arr, ok := res.Value.([]any); ok {
+			for _, item := range arr {
+				if s, ok := item.(string); ok {
+					names[s] = struct{}{}
+				}
+			}
+			return names, nil
+		}
+	}
+	// Fallback when a tiny MaxResultBytes truncated the full array: read in small pages.
+	const pageSize = 8
+	for offset := 0; ; offset += pageSize {
+		pageRes, pageErr := v.inner.Submit(ctx, mode.Request{
+			Code:     `Object.getOwnPropertyNames(globalThis).slice(inputs.offset, inputs.offset + inputs.limit)`,
+			Inputs:   map[string]any{"offset": offset, "limit": pageSize},
+			Internal: true,
+		})
+		if pageErr != nil {
+			return nil, pageErr
+		}
+		arr, ok := pageRes.Value.([]any)
+		if !ok || len(arr) == 0 {
+			break
+		}
+		for _, item := range arr {
+			if s, ok := item.(string); ok {
+				names[s] = struct{}{}
+			}
+		}
+		if len(arr) < pageSize {
+			break
+		}
+	}
+	return names, nil
 }
 
 // runBootstrapScript silently executes VM bootstrap scripts without incrementing
@@ -252,7 +342,7 @@ func (v *mcpSessionVM) runBootstrapScript(ctx context.Context, code string) erro
 	return err
 }
 
-func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegistry) []string {
+func resolveVMBootstrapScripts(explicit []string, caps hostcap.HostCaps, reg mode.ModuleRegistry) []string {
 	if len(explicit) > 0 {
 		out := make([]string, 0, len(explicit))
 		for _, s := range explicit {
@@ -262,53 +352,10 @@ func resolveVMBootstrapScripts(explicit, presets []string, reg mode.ModuleRegist
 		}
 		return out
 	}
-	if len(presets) == 0 || reg == nil {
+	if caps.IsEmpty() || reg == nil {
 		return nil
 	}
-	var out []string
-	seenCoding, seenReadOnly := false, false
-	for _, p := range presets {
-		switch strings.TrimSpace(p) {
-		case preset.CodingPresetName:
-			if seenCoding {
-				continue
-			}
-			seenCoding = true
-			if hasCodingBootstrapModules(reg) {
-				out = append(out, preset.CodingGlobalsBootstrapJS)
-			}
-		case preset.ReadOnlyPresetName:
-			if seenReadOnly {
-				continue
-			}
-			seenReadOnly = true
-			ro, ok := reg.LookupNative(preset.ReadOnlyPresetName)
-			if !ok || ro == nil || ro.Exports["fs"] == nil || ro.Exports["cd"] == nil ||
-				ro.Exports["pwd"] == nil || ro.Exports["glob"] == nil {
-				continue
-			}
-			if _, ok := reg.LookupNative("fs"); ok {
-				out = append(out, preset.ReadOnlyGlobalsBootstrapJS)
-			}
-		}
-	}
-	return out
-}
-
-func hasCodingBootstrapModules(reg mode.ModuleRegistry) bool {
-	if reg == nil {
-		return false
-	}
-	if _, ok := reg.LookupNative(preset.CodingPresetName); !ok {
-		return false
-	}
-	if _, err := reg.LoadSource("/node_modules/$/index.js"); err != nil {
-		return false
-	}
-	if _, err := reg.LoadSource("/node_modules/process/index.js"); err != nil {
-		return false
-	}
-	return true
+	return hostcap.BootstrapScriptsForRegistry(reg)
 }
 
 // mcpSessionGlobalBootstrapJS installs a non-enumerable `globalThis.session` facade

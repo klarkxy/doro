@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -17,7 +18,6 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
 )
 
@@ -131,7 +131,7 @@ func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 		Version:        archiveScopeVersion,
 		PrimaryWorkDir: wb.PrimaryWorkDir,
 		WorkDirs:       slices.Clone(wb.WorkDirs),
-		Presets:        slices.Clone(wb.Presets),
+		HostCaps:       slices.Clone(wb.HostCaps),
 		Capabilities:   slices.Clone(wb.Capabilities),
 		TrustMode:      wb.TrustMode,
 		ConfineWorkDir: wb.ConfineWorkDir,
@@ -151,6 +151,7 @@ func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 type wakeArchiveStore struct {
 	base       host.ArchiveStore
 	key        host.SessionKey
+	legacyKey  host.SessionKey
 	projectDir string
 	confine    bool
 	enrich     func(*host.PersistedSession)
@@ -162,10 +163,11 @@ type wakeArchiveStore struct {
 	lastHistory []host.TurnRecord
 }
 
-func newWakeArchiveStore(base host.ArchiveStore, key host.SessionKey, projectDir string, confine bool, enrich func(*host.PersistedSession)) *wakeArchiveStore {
+func newWakeArchiveStore(base host.ArchiveStore, key, legacyKey host.SessionKey, projectDir string, confine bool, enrich func(*host.PersistedSession)) *wakeArchiveStore {
 	return &wakeArchiveStore{
 		base:       base,
 		key:        key.Normalize(),
+		legacyKey:  legacyKey.Normalize(),
 		projectDir: projectDir,
 		confine:    confine,
 		enrich:     enrich,
@@ -203,17 +205,46 @@ func (w *wakeArchiveStore) Save(ctx context.Context, snap host.PersistedSession,
 	}
 	w.mu.Lock()
 	w.lastHistory = slices.Clone(snap.History)
+	legacyKey := w.legacyKey
 	w.mu.Unlock()
-	return w.base.Save(ctx, snap, vm)
+	rec, err := w.base.Save(ctx, snap, vm)
+	if err == nil && legacyKey.Name != "" && legacyKey != snap.Key.Normalize() {
+		if legacyDelErr := w.base.Delete(ctx, legacyKey); legacyDelErr != nil {
+			return rec, fmt.Errorf("清理旧版归档失败：%w", legacyDelErr)
+		}
+		w.mu.Lock()
+		w.legacyKey = host.SessionKey{}
+		w.mu.Unlock()
+	}
+	return rec, err
 }
 
 func (w *wakeArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host.PersistedSession, error) {
-	persisted, err := w.base.Load(ctx, key)
-	if err != nil || persisted == nil {
-		return persisted, err
+	normKey := key.Normalize()
+	persisted, err := w.base.Load(ctx, normKey)
+	if err != nil {
+		return nil, err
 	}
-	if key.Normalize() == w.key {
-		eff, notice := validateRestoreCWD(persisted.CWD, w.projectDir, w.confine)
+	w.mu.Lock()
+	targetKey := w.key
+	legacyKey := w.legacyKey
+	projectDir := w.projectDir
+	confine := w.confine
+	w.mu.Unlock()
+	if persisted == nil && legacyKey.Name != "" && normKey == targetKey && legacyKey != targetKey {
+		legacyPersisted, legacyErr := w.base.Load(ctx, legacyKey)
+		if legacyErr != nil || legacyPersisted == nil {
+			return legacyPersisted, legacyErr
+		}
+		cp := clonePersistedSession(*legacyPersisted)
+		cp.Key = targetKey
+		persisted = &cp
+	}
+	if persisted == nil {
+		return nil, nil
+	}
+	if normKey == targetKey {
+		eff, notice := validateRestoreCWD(persisted.CWD, projectDir, confine)
 		w.mu.Lock()
 		w.effective = eff
 		w.cwdNotice = notice
@@ -229,7 +260,22 @@ func (w *wakeArchiveStore) Load(ctx context.Context, key host.SessionKey) (*host
 }
 
 func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) error {
-	return w.base.Delete(ctx, key)
+	normKey := key.Normalize()
+	err := w.base.Delete(ctx, normKey)
+	w.mu.Lock()
+	targetKey := w.key
+	legacyKey := w.legacyKey
+	w.mu.Unlock()
+	if legacyKey.Name != "" && normKey == targetKey && legacyKey != targetKey {
+		legacyErr := w.base.Delete(ctx, legacyKey)
+		if legacyErr != nil {
+			return errors.Join(err, legacyErr)
+		}
+		w.mu.Lock()
+		w.legacyKey = host.SessionKey{}
+		w.mu.Unlock()
+	}
+	return err
 }
 
 func standalone(a *workspace, p *sheet) error {
@@ -253,7 +299,7 @@ func standalone(a *workspace, p *sheet) error {
 	var store host.ArchiveStore = a.archiveStore
 	var wakeStore *wakeArchiveStore
 	if a.archiveStore != nil {
-		wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+		wakeStore = newWakeArchiveStore(a.archiveStore, key, p.legacyArchiveKey, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
 			snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
 		})
 		store = wakeStore
@@ -412,11 +458,13 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		var store host.ArchiveStore = a.archiveStore
 		var wakeStore *wakeArchiveStore
 		if a.archiveStore != nil {
-			wakeStore = newWakeArchiveStore(a.archiveStore, key, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
+			wakeStore = newWakeArchiveStore(a.archiveStore, key, p.legacyArchiveKey, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
 				snap.History = p.collectRedactedHistory(snap.VMGeneration, snap.History)
 			})
 			store = wakeStore
 		}
+		var modelInfoMu sync.Mutex
+		var resolvedModelInfo cli.WindowModelInfo
 		app.PermissionDecider = agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
 			return a.permission(ctx, p, req)
 		})
@@ -426,6 +474,11 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			SessionKey:     key,
 			ArchiveStore:   store,
 			PrimaryWorkDir: primaryOverride,
+			OnModelInfo: func(info cli.WindowModelInfo) {
+				modelInfoMu.Lock()
+				resolvedModelInfo = info
+				modelInfoMu.Unlock()
+			},
 			ResolveSessionKey: func(wb cli.WindowBoundary) (host.SessionKey, error) {
 				rb := fromCLIBoundary(wb)
 				boundaryMu.Lock()
@@ -561,10 +614,17 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			// A configuration error must not leave a half-mounted workspace
 			// or echo the offending value (which may be a credential).
 			if cli.DetectNesting(app.Getenv).Nested {
+				p.modelState.Set(modelStateNested)
 				p.append("note", "嵌套", "在 doro 子进程中已停用嵌套 Agent。当前只运行本地 JS。")
 			} else {
+				p.modelState.Set(modelStateBroken)
 				p.append("note", "配置", "无法加载 doro 配置。当前只运行本地 JS，未挂载外部模块。可用 doro doctor 检查配置。")
 			}
+			p.modelInfo.Set(cli.WindowModelInfo{Configured: false})
+			p.model.Set("")
+			p.pendingModel.Set("")
+			p.pendingEffort.Set("")
+			p.pendingEffortSet.Set(false)
 			// Fall back under a clean standalone boundary so broken config
 			// never accesses a trusted boundary's archive namespace.
 			fallback := defaultBoundaryForDir(workDir)
@@ -609,13 +669,25 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 				})
 				return closeErr
 			}
+			modelInfoMu.Lock()
+			mInfo := resolvedModelInfo
+			modelInfoMu.Unlock()
+			p.modelInfo.Set(mInfo)
+			p.pendingModel.Set("")
+			p.pendingEffort.Set("")
+			p.pendingEffortSet.Set(false)
+			p.modelError.Set("")
 			if d := p.win.Doro(); d != nil {
+				p.modelState.Set(modelStateReady)
 				p.model.Set(d.Status().Model)
+				p.modelRevision.Update(func(n int) int { return n + 1 })
 				if !p.reopening {
 					p.ai.Set(true)
 				}
 			} else {
+				p.modelState.Set(modelStateMissing)
 				p.model.Set("")
+				p.modelRevision.Update(func(n int) int { return n + 1 })
 				if p.ai.Peek() {
 					// Model unavailable on reopen: swap buffers cleanly back to JS.
 					p.swapBuffersForMode(false)
@@ -860,37 +932,6 @@ func (v *interaction) cancelView() bool {
 		return false
 	}
 	return v.viewPrompt.Cancel(v.viewPrompt.Request.Submission, window.ErrViewCancelled)
-}
-
-func (p *sheet) selectModel(name string) error {
-	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
-		return errors.New("请等当前执行结束后再切换模型")
-	}
-	d := p.win.Doro()
-	if d == nil {
-		return window.ErrModelNotConfigured
-	}
-	if _, err := d.Set(map[string]any{"model": name}); err != nil {
-		return errors.New("切换模型失败，请检查模型配置")
-	}
-	p.model.Set(d.Status().Model)
-	p.modelRevision.Update(func(n int) int { return n + 1 })
-	return nil
-}
-
-func (p *sheet) setEffort(e llm.ReasoningEffort) error {
-	if p.state.Peek() != stateHot || p.win == nil || p.run.Peek() != nil || p.ended.Peek() {
-		return errors.New("请等当前执行结束后再调整推理强度")
-	}
-	d := p.win.Doro()
-	if d == nil {
-		return window.ErrModelNotConfigured
-	}
-	if err := d.SetReasoningEffort(e); err != nil {
-		return errors.New("当前模型不支持这个推理强度")
-	}
-	p.modelRevision.Update(func(n int) int { return n + 1 })
-	return nil
 }
 
 func (p *sheet) swapBuffersForMode(ai bool) {

@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -1653,8 +1653,8 @@ func TestManager_PanicSafetyLeavesNoDeadlockOrLeakedSlots(t *testing.T) {
 	}
 }
 
-// Verifies PresetVMFactory materializes VMSpec.CWD and VMSpec.Env across creation, archive wake, and Reset (P1 #7).
-func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
+// Verifies HostCapsVMFactory materializes VMSpec.CWD and VMSpec.Env across creation, archive wake, and Reset (P1 #7).
+func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	if err := writeTestFile(dirA, "marker.txt", "from-dir-A"); err != nil {
@@ -1664,17 +1664,11 @@ func TestPresetVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) {
 		t.Fatalf("write dirB: %v", err)
 	}
 
-	presetReg := preset.NewRegistry()
-	if err := presetReg.Register(preset.NewCodingPreset()); err != nil {
-		t.Fatalf("register coding preset: %v", err)
-	}
-
 	mgr, err := host.NewManager(host.Config{
 		MaxHotVMs:  4,
 		DefaultCWD: dirA,
-		VMFactory: host.PresetVMFactory(host.PresetVMConfig{
-			Registry:  presetReg,
-			Presets:   []string{preset.CodingPresetName},
+		VMFactory: host.HostCapsVMFactory(host.HostCapsVMConfig{
+			Caps:      hostcap.FullLocal(),
 			TrustMode: true,
 		}),
 	})

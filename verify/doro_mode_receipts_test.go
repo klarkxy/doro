@@ -24,7 +24,7 @@ func TestDoroModeReceipts(t *testing.T) {
 	defer cancel()
 	start := func() *mcpSubprocess {
 		return startRealMCPSubprocess(t, ctx, bin, env, work, "mcp",
-			"--preset", "coding", "--workdir", work, "--confine-workdir", "--archive-dir", archive)
+			"--cap", "fs,exec", "--workdir", work, "--confine-workdir", "--archive-dir", archive)
 	}
 	p := start()
 	call := func(args map[string]any) *mcp.CallToolResult {

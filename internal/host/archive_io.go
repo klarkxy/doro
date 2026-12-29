@@ -10,6 +10,8 @@ import (
 	"runtime"
 )
 
+var errNonRegularArchive = errors.New("host: archive path is not a regular file")
+
 func (s *FileArchiveStore) readScopeEntries(dir string) ([]os.DirEntry, error) {
 	if runtime.GOOS == "windows" {
 		s.mu.RLock()
@@ -18,8 +20,9 @@ func (s *FileArchiveStore) readScopeEntries(dir string) ([]os.DirEntry, error) {
 	return os.ReadDir(dir)
 }
 
-// readArchiveFile returns a consistent file and its identity for conditional
-// cleanup. An optional probe skips non-matches without retaining large histories.
+// readArchiveFile returns a consistent regular file and its identity for conditional
+// cleanup. Symlinks and other non-regular files are rejected consistently across
+// Load, List, LookupSessionID, and CountScopeArchives.
 // Save uses atomic replacement. On Windows an open handle may block replacement,
 // so protect only the lifetime of that handle, never decoding or a whole scan.
 func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string, probe *archiveIDProbe) ([]byte, os.FileInfo, error) {
@@ -27,14 +30,34 @@ func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string, pro
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 	}
-	if err := ctx.Err(); err != nil {
+	return readRegularArchiveFile(ctx, path, probe)
+}
+
+func readRegularArchiveFile(ctx context.Context, path string, probe *archiveIDProbe) ([]byte, os.FileInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	linfo, err := os.Lstat(path)
+	if err != nil {
 		return nil, nil, err
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, errNonRegularArchive
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
+		return nil, nil, errNonRegularArchive
+	}
 	if probe != nil {
 		if possible, err := probe.possible(ctx, f); err != nil || !possible {
 			return nil, nil, err
@@ -42,10 +65,6 @@ func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string, pro
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
 			return nil, nil, err
 		}
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return nil, nil, err
 	}
 	var buf bytes.Buffer
 	// Leave enough room for ReadFrom's final EOF probe. Bound the hint
@@ -56,19 +75,21 @@ func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string, pro
 	if _, err := buf.ReadFrom(f); err != nil {
 		return nil, nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 	return buf.Bytes(), info, nil
 }
 
 // A concurrent Save can replace path while we decode an expired or damaged
-// envelope. Only unlink the file actually read, with the same guard as prune.
+// envelope. Only unlink the regular file actually read, with the same guard as prune.
 func (s *FileArchiveStore) removeIfUnchanged(path string, original os.FileInfo, cleanupDir bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, err := os.Stat(path)
-	if err != nil || !os.SameFile(original, current) ||
+	current, err := os.Lstat(path)
+	if err != nil || !current.Mode().IsRegular() || !os.SameFile(original, current) ||
 		!original.ModTime().Equal(current.ModTime()) || original.Size() != current.Size() {
 		return false, nil
 	}

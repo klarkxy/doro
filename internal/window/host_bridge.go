@@ -10,6 +10,8 @@ import (
 	"sync"
 
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -47,12 +49,16 @@ type HostBridge struct {
 	win              *Window
 	sess             *mode.Session
 	vm               *bridgedHostVM
+	windowState      *hostcap.WindowState
+	boundaryMeta     hostcap.BoundaryMetadata
+	hasBoundaryMeta  bool
 	sessionID        string
 	generation       int
 	bootstrappedSess *mode.Session
 	mountedHasDoro   bool
 	mountedDoroName  string
 	mountedHasSave   bool
+	mountedHasUndo   bool
 	mountedHasView   bool
 	activeCatalog    windowCatalog
 }
@@ -91,6 +97,36 @@ func (b *HostBridge) CurrentSession() *mode.Session {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.sess
+}
+
+// ActiveWindowState returns the *hostcap.WindowState bound to the currently
+// active physical VM for this bridge (nil when no hostcap WindowState exists).
+func (b *HostBridge) ActiveWindowState() *hostcap.WindowState {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.windowState
+}
+
+// BoundaryMetadata returns the compiled hostcap.BoundaryMetadata captured from
+// the bridge's base or active VM module registry.
+func (b *HostBridge) BoundaryMetadata() (hostcap.BoundaryMetadata, bool) {
+	if b == nil {
+		return hostcap.BoundaryMetadata{}, false
+	}
+	b.mu.RLock()
+	has := b.hasBoundaryMeta
+	meta := b.boundaryMeta
+	b.mu.RUnlock()
+	if has {
+		return meta, true
+	}
+	if b.baseOpts.Modules != nil {
+		return hostcap.BoundaryMetadataForRegistry(b.baseOpts.Modules)
+	}
+	return hostcap.BoundaryMetadata{}, false
 }
 
 func (b *HostBridge) registeredModules() []string {
@@ -158,6 +194,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		wantDoroName = w.doro.Name()
 	}
 	wantHasSave := w.cfg.SaveFileFunc != nil
+	wantHasUndo := w.canUndo()
 	wantHasView := w.cfg.ViewHost != nil
 
 	b.mu.Lock()
@@ -172,9 +209,9 @@ func (b *HostBridge) attachWindow(w *Window) error {
 	}
 	alreadyBootstrapped := b.bootstrappedSess == sess
 	if alreadyBootstrapped {
-		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave || b.mountedHasView != wantHasView {
+		if b.mountedHasDoro != wantHasDoro || b.mountedDoroName != wantDoroName || b.mountedHasSave != wantHasSave || b.mountedHasUndo != wantHasUndo || b.mountedHasView != wantHasView {
 			b.mu.Unlock()
-			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save/view configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
+			return fmt.Errorf("%w: re-attaching to a live VM requires matching doro/save/undo/view configuration (reset the host session to change mounted globals)", mode.ErrInvalidArgument)
 		}
 		b.win = w
 		b.mu.Unlock()
@@ -198,6 +235,7 @@ func (b *HostBridge) attachWindow(w *Window) error {
 		b.mountedHasDoro = wantHasDoro
 		b.mountedDoroName = wantDoroName
 		b.mountedHasSave = wantHasSave
+		b.mountedHasUndo = wantHasUndo
 		b.mountedHasView = wantHasView
 	}
 	b.mu.Unlock()
@@ -287,6 +325,20 @@ func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any 
 				return nil, ErrSaveNotPermitted
 			}
 			return cur.sessionSaveJS(ctx, args)
+		})
+	}
+	if w, err := b.activeWindow(); err == nil && w.canUndo() {
+		sessionExports["undo"] = newSessionUndoFunc(func(ctx context.Context) context.Context {
+			if cur, err := b.activeWindow(); err == nil {
+				return cur.captureUndoContext(ctx)
+			}
+			return pathguard.CaptureCWD(ctx)
+		}, func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.sessionUndoJS(ctx, args)
 		})
 	}
 
@@ -422,8 +474,18 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			}
 		}
 
+		var boundRelease func() error
 		if opts.Modules != nil {
-			spec.BindWindow(&opts)
+			boundRelease = spec.BindWindowWithCleanup(&opts)
+		}
+		vmCleanup := combineCleanup(cleanup, boundRelease)
+
+		var vmWindowState *hostcap.WindowState
+		if opts.WithHostContext != nil {
+			vmWindowState = hostcap.WindowStateFromContext(opts.WithHostContext(context.Background()))
+		}
+		if vmWindowState == nil && opts.Modules != nil {
+			vmWindowState = hostcap.WindowStateForRegistry(opts.Modules)
 		}
 
 		// Isolate: ephemeral runs and unrelated session keys must NEVER overwrite
@@ -431,13 +493,13 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 		if spec.Ephemeral || spec.Key.Normalize() != b.key {
 			s, err := mode.New(opts)
 			if err != nil {
-				if cleanup != nil {
-					_ = cleanup()
+				if vmCleanup != nil {
+					_ = vmCleanup()
 				}
 				return nil, err
 			}
-			if cleanup != nil {
-				return &cleanupHostVM{sess: s, cleanup: cleanup}, nil
+			if vmCleanup != nil {
+				return &cleanupHostVM{sess: s, cleanup: vmCleanup}, nil
 			}
 			return s, nil
 		}
@@ -461,21 +523,28 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 			}
 		}
 		if err != nil {
-			if cleanup != nil {
-				_ = cleanup()
+			if vmCleanup != nil {
+				_ = vmCleanup()
 			}
 			return nil, err
 		}
 
 		vm := &bridgedHostVM{
-			bridge:  b,
-			sess:    sess,
-			cleanup: cleanup,
+			bridge:           b,
+			sess:             sess,
+			windowState:      vmWindowState,
+			cleanup:          vmCleanup,
+			protectedGlobals: host.ProtectedGlobalsForRegistry(opts.Modules),
 		}
 		b.mu.Lock()
 		b.sess = sess
 		b.sessionID, b.generation = spec.SessionID, spec.VMGeneration
 		b.vm = vm
+		b.windowState = vmWindowState
+		if meta, ok := hostcap.BoundaryMetadataForRegistry(opts.Modules); ok {
+			b.boundaryMeta = meta
+			b.hasBoundaryMeta = true
+		}
 		if bootstrapped {
 			b.bootstrappedSess = sess
 			b.mountedHasDoro = w.doro != nil
@@ -485,11 +554,13 @@ func (b *HostBridge) VMFactory() host.VMFactory {
 				b.mountedDoroName = ""
 			}
 			b.mountedHasSave = w.cfg.SaveFileFunc != nil
+			b.mountedHasUndo = w.canUndo()
 		} else {
 			b.bootstrappedSess = nil
 			b.mountedHasDoro = false
 			b.mountedDoroName = ""
 			b.mountedHasSave = false
+			b.mountedHasUndo = false
 		}
 		b.activeCatalog = catalog
 		b.mu.Unlock()
@@ -530,11 +601,13 @@ func (b *HostBridge) createDeferredSession(opts mode.Options, catalog windowCata
 }
 
 type bridgedHostVM struct {
-	bridge    *HostBridge
-	sess      *mode.Session
-	cleanup   func() error
-	closeOnce sync.Once
-	closeErr  error
+	bridge           *HostBridge
+	sess             *mode.Session
+	windowState      *hostcap.WindowState
+	cleanup          func() error
+	protectedGlobals []string
+	closeOnce        sync.Once
+	closeErr         error
 }
 
 var _ host.VM = (*bridgedHostVM)(nil)
@@ -552,6 +625,7 @@ func (v *bridgedHostVM) Close() error {
 		if v.bridge.sess == v.sess {
 			v.bridge.sess = nil
 			v.bridge.vm = nil
+			v.bridge.windowState = nil
 			v.bridge.bootstrappedSess = nil
 			v.bridge.mountedHasDoro = false
 			v.bridge.mountedDoroName = ""
@@ -594,6 +668,42 @@ func (v *cleanupHostVM) Close() error {
 	return v.closeErr
 }
 func (v *cleanupHostVM) UnwrapVM() host.VM { return v.sess }
+
+func combineCleanup(first, second func() error) func() error {
+	switch {
+	case first == nil:
+		return second
+	case second == nil:
+		return first
+	default:
+		var once sync.Once
+		var err error
+		return func() error {
+			once.Do(func() {
+				err = errors.Join(first(), second())
+			})
+			return err
+		}
+	}
+}
+
+var _ host.ResumeMetadataProvider = (*bridgedHostVM)(nil)
+
+// ResumeMetadata supplies active task file/bgproc/unknown-receipt metadata when
+// host.Manager archives this logical session for disk-reconciled resume (#416).
+func (v *bridgedHostVM) ResumeMetadata(ctx context.Context) host.ResumeMetadata {
+	if v == nil || v.bridge == nil {
+		return host.ResumeMetadata{}
+	}
+	w, err := v.bridge.activeWindow()
+	if err != nil {
+		return host.ResumeMetadata{}
+	}
+	if v.windowState != nil && hostcap.WindowStateFromContext(ctx) == nil {
+		ctx = hostcap.WithWindowState(ctx, v.windowState)
+	}
+	return w.resumeMetadata(ctx)
+}
 
 // InspectSlots delegates directly to mode.Session.InspectBindings (#76) so host
 // archives capture true IsConst metadata and bounded JSON snapshots (up to 1 MiB
@@ -657,6 +767,7 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 	}
 
 	isConstByName := host.RestoreConstMapFromContext(ctx)
+	ctxProtected := host.RestoreProtectedGlobalsFromContext(ctx)
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
@@ -672,10 +783,11 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 			return rep, err
 		}
 		raw := values[name]
-		if isReservedWindowGlobal(name) {
+		_, inCtxProtected := ctxProtected[name]
+		if host.IsReservedRuntimeBinding(name) || inCtxProtected || slices.Contains(v.protectedGlobals, name) {
 			rep.Skipped = append(rep.Skipped, host.SkippedBinding{
 				Name:   name,
-				Reason: "reserved window global cannot be overwritten",
+				Reason: "reserved window or host capability global cannot be overwritten",
 			})
 			continue
 		}
@@ -704,15 +816,6 @@ func (v *bridgedHostVM) RestoreSlots(ctx context.Context, values map[string]json
 		rep.Values = nil
 	}
 	return rep, nil
-}
-
-func isReservedWindowGlobal(name string) bool {
-	switch name {
-	case "session", "user", "doro", "_", "_error", "__proto__", "constructor", "prototype":
-		return true
-	default:
-		return false
-	}
 }
 
 type deferredWindowOverlayRegistry struct {

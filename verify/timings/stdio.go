@@ -71,7 +71,7 @@ func withServer(ctx context.Context, bin *measuredBinary, dir string, profile bo
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	work := filepath.Join(dir, "work")
-	cmd := exec.CommandContext(ctx, bin.path, "mcp", "--preset", "coding", "--confine-workdir",
+	cmd := exec.CommandContext(ctx, bin.path, "mcp", "--cap", "fs,exec", "--confine-workdir",
 		"--workdir", ".", "--archive-dir", filepath.Join(dir, "archive"))
 	cmd.Dir = work
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "XDG_CONFIG_HOME=" + dir,

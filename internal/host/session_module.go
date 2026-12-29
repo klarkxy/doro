@@ -61,16 +61,17 @@ type HistoryEntryView struct {
 
 // SessionStatusView is the read-only metadata returned by session.status().
 type SessionStatusView struct {
-	SessionID    string       `json:"session_id"`
-	Namespace    string       `json:"namespace,omitempty"`
-	Name         string       `json:"name"`
-	State        SessionState `json:"state"`
-	VMID         string       `json:"vm_id,omitempty"`
-	VMGeneration int          `json:"vm_generation"`
-	TurnCount    int          `json:"turn_count"`
-	CWD          string       `json:"cwd,omitempty"`
-	HasArchive   bool         `json:"has_archive"`
-	ArchivedAt   string       `json:"archived_at,omitempty"`
+	SessionID     string           `json:"session_id"`
+	Namespace     string           `json:"namespace,omitempty"`
+	Name          string           `json:"name"`
+	State         SessionState     `json:"state"`
+	VMID          string           `json:"vm_id,omitempty"`
+	VMGeneration  int              `json:"vm_generation"`
+	TurnCount     int              `json:"turn_count"`
+	CWD           string           `json:"cwd,omitempty"`
+	HasArchive    bool             `json:"has_archive"`
+	ArchivedAt    string           `json:"archived_at,omitempty"`
+	LastReconcile *ReconcileReport `json:"last_reconcile,omitempty"`
 
 	BackgroundActivity mode.BackgroundActivity `json:"background_activity"`
 }
@@ -84,6 +85,7 @@ type SessionActionResult struct {
 	SessionID    string       `json:"session_id"`
 	State        SessionState `json:"state"`
 	VMGeneration int          `json:"vm_generation"`
+	Notice       string       `json:"notice,omitempty"`
 }
 
 // SessionControl provides host-side control operations for a single logical Session,
@@ -143,14 +145,15 @@ func (c *SessionControl) metadata() (sessionMetadata, error) {
 	}
 	return sessionMetadata{
 		SessionStatusView: SessionStatusView{
-			SessionID:    s.id,
-			Namespace:    s.key.Namespace,
-			Name:         s.key.Name,
-			State:        s.state,
-			VMID:         s.vmIDLocked(),
-			VMGeneration: s.vmGen,
-			TurnCount:    s.turnCount,
-			CWD:          s.cwd,
+			SessionID:     s.id,
+			Namespace:     s.key.Namespace,
+			Name:          s.key.Name,
+			State:         s.state,
+			VMID:          s.vmIDLocked(),
+			VMGeneration:  s.vmGen,
+			TurnCount:     s.turnCount,
+			CWD:           s.cwd,
+			LastReconcile: s.lastReconcile,
 		},
 		LastArchive:  s.lastArchive,
 		historyCount: len(s.history),
@@ -299,6 +302,7 @@ func (c *SessionControl) Status() (SessionStatusView, error) {
 		return SessionStatusView{}, ErrSessionNotFound
 	}
 	view := snap.SessionStatusView
+	view.LastReconcile = snap.LastReconcile.Clone()
 	if snap.vm == nil && snap.State == StateArchived {
 		view.BackgroundActivity.State = "stopped"
 	} else if view.BackgroundActivity.State == "" {
@@ -336,6 +340,7 @@ func (c *SessionControl) Reset(ctx context.Context) (SessionActionResult, error)
 		SessionID:    snap.SessionID,
 		State:        snap.State,
 		VMGeneration: snap.VMGeneration,
+		Notice:       snap.Notice,
 	}, nil
 }
 
@@ -387,6 +392,22 @@ func SessionModuleExports(mgr *Manager, key SessionKey) map[string]any {
 // ModuleExports builds the session module for a VM with the given host
 // boundary limits. The Go status view always includes activity.
 func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]any {
+	return ctrl.ModuleExportsWithCapabilities(limits, nil, nil)
+}
+
+// ModuleExportsWithCapabilities builds the session module like ModuleExports
+// while attaching normalized host_caps and mounted public module names to
+// session.status() (preserving help metadata and single-level depth limits).
+func (ctrl *SessionControl) ModuleExportsWithCapabilities(limits mode.InputLimits, hostCaps, modules []string) map[string]any {
+	hasCapMeta := hostCaps != nil || modules != nil
+	normCaps := slices.Clone(hostCaps)
+	if hasCapMeta && normCaps == nil {
+		normCaps = []string{}
+	}
+	normMods := slices.Clone(modules)
+	if hasCapMeta && normMods == nil {
+		normMods = []string{}
+	}
 	return map[string]any{
 		"archive": sessionModuleFunc("archive", func(_ context.Context, _ []any) (any, error) {
 			view, err := ctrl.ArchiveInfo()
@@ -444,11 +465,18 @@ func (ctrl *SessionControl) ModuleExports(limits mode.InputLimits) map[string]an
 				return nil, err
 			}
 			out, err := structToPlainMap(st)
+			if err != nil {
+				return nil, err
+			}
 			if limits.MaxDepth == 1 {
 				// Preserve the original flat status on single-level hosts.
 				delete(out, "background_activity")
+				delete(out, "last_reconcile")
+			} else if hasCapMeta {
+				out["host_caps"] = slices.Clone(normCaps)
+				out["modules"] = slices.Clone(normMods)
 			}
-			return out, err
+			return out, nil
 		}),
 		"reset": sessionModuleFunc("reset", func(ctx context.Context, _ []any) (any, error) {
 			res, err := ctrl.Reset(ctx)

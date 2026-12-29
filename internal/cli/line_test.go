@@ -19,7 +19,6 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -71,20 +70,17 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 		toolResults    []string
 	}
 
-	makeStorePreset := func(sum *atomic.Int64) preset.Preset {
-		return preset.FuncPreset{
-			PresetName:        "parity",
-			PresetDescription: "test store with observable side effects",
-			ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-				return reg.RegisterNative("parity/store", map[string]any{
-					"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
-						n, ok := args[0].(int64)
-						if !ok {
-							return nil, mode.ErrInvalidArgument
-						}
-						return sum.Add(n), nil
-					}),
-				})
+	makeStoreModule := func(sum *atomic.Int64) mode.NativeModule {
+		return mode.NativeModule{
+			Name: "parity/store",
+			Exports: map[string]any{
+				"add": mode.NewSyncFunc("parity/store.add", func(_ context.Context, args []any) (any, error) {
+					n, ok := args[0].(int64)
+					if !ok {
+						return nil, mode.ErrInvalidArgument
+					}
+					return sum.Add(n), nil
+				}),
 			},
 		}
 	}
@@ -96,16 +92,14 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 		})
 	}
 
-	// (a) Interactive window (`doro --trust-mode --preset parity`) using comment sugar `// ...`.
+	// (a) Interactive window (`doro --trust-mode`) using comment sugar `// ...`.
 	var lineSum atomic.Int64
 	var linePerm atomic.Int32
 	appLine, outLine, errLine := newTestApp("// compute 21+21\nexit()\n", emptyEnv)
-	if err := appLine.Presets.Register(makeStorePreset(&lineSum)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appLine.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&lineSum)}
 	appLine.LLMClient = scriptedTwoStepClient()
 	appLine.PermissionDecider = makeDecider(&linePerm)
-	if code := appLine.Run([]string{"--trust-mode", "--preset", "parity"}); code != ExitOK {
+	if code := appLine.Run([]string{"--trust-mode"}); code != ExitOK {
 		t.Fatalf("window mode exit = %d, stderr = %q", code, errLine.String())
 	}
 	if !strings.Contains(outLine.String(), "store-step") || !strings.Contains(outLine.String(), "42") {
@@ -128,16 +122,14 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 		permissionHits: linePerm.Load(),
 	}
 
-	// (b) One-shot `-p --json` (`doro -p "compute 21+21" --json --trust-mode --preset parity`).
+	// (b) One-shot `-p --json` (`doro -p "compute 21+21" --json --trust-mode`).
 	var jsonSum atomic.Int64
 	var jsonPerm atomic.Int32
 	appJSON, outJSON, errJSON := newTestApp("", emptyEnv)
-	if err := appJSON.Presets.Register(makeStorePreset(&jsonSum)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
-	}
+	appJSON.ExtraNativeModules = []mode.NativeModule{makeStoreModule(&jsonSum)}
 	appJSON.LLMClient = scriptedTwoStepClient()
 	appJSON.PermissionDecider = makeDecider(&jsonPerm)
-	if code := appJSON.Run([]string{"-p", "compute 21+21", "--json", "--trust-mode", "--preset", "parity"}); code != ExitOK {
+	if code := appJSON.Run([]string{"-p", "compute 21+21", "--json", "--trust-mode"}); code != ExitOK {
 		t.Fatalf("-p --json exit = %d, stderr = %q", code, errJSON.String())
 	}
 	rawLines := strings.Split(strings.TrimSpace(outJSON.String()), "\n")
@@ -187,16 +179,12 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 	// (c) Direct in-process `agent.Loop` embedding.
 	var embSum atomic.Int64
 	var embPerm atomic.Int32
-	pReg := preset.NewRegistry()
-	if err := pReg.Register(makeStorePreset(&embSum)); err != nil {
-		t.Fatalf("register parity preset: %v", err)
+	embReg := mode.NewStaticRegistry(nil)
+	embMod := makeStoreModule(&embSum)
+	if err := embReg.RegisterNative(embMod.Name, embMod.Exports); err != nil {
+		t.Fatalf("register parity module: %v", err)
 	}
-	buildRes, err := pReg.Build(context.Background(), []string{"parity"}, preset.ApplyOptions{TrustMode: true}, nil)
-	if err != nil {
-		t.Fatalf("build parity preset: %v", err)
-	}
-	defer buildRes.Close()
-	sess, err := mode.New(mode.Options{Modules: buildRes.Registry})
+	sess, err := mode.New(mode.Options{Modules: embReg})
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
 	}
@@ -361,24 +349,19 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 	app.AgentInterrupt = interruptCh
 	app.AgentPrompt = true
 
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName:        "probe",
-		PresetDescription: "deterministic JS entry probe",
-		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("probe", map[string]any{
-				"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
-					select {
-					case <-jsEntered:
-					default:
-						close(jsEntered)
-					}
-					return nil, nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "probe",
+		Exports: map[string]any{
+			"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
+				select {
+				case <-jsEntered:
+				default:
+					close(jsEntered)
+				}
+				return nil, nil
+			}),
 		},
-	}); err != nil {
-		t.Fatalf("register probe preset: %v", err)
-	}
+	}}
 
 	app.LLMClient = llm.NewMockClient(
 		// Turn 1 (step 1): set persistent var `keep = "alive"` (approved via inline 'y').
@@ -435,7 +418,7 @@ func TestAgent_InteractiveConfirmAndCtrlCSplit(t *testing.T) {
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"--trust-mode", "--confirm", "--preset", "probe"})
+		exitCh <- app.Run([]string{"--trust-mode", "--confirm"})
 	}()
 
 	writeLine := func(s string) {
@@ -517,9 +500,9 @@ func TestAgent_CleanTeardownAndNoSelfRecursionWithCodingPreset(t *testing.T) {
 			}
 			var cmdJS string
 			if runtime.GOOS == "windows" {
-				cmdJS = `const { exec } = require("coding"); const r = await exec.run("cmd", ["/c", "echo %DORO_NESTED%"]); r.stdout.trim()`
+				cmdJS = `const exec = require("exec"); const r = await exec.run("cmd", ["/c", "echo %DORO_NESTED%"]); r.stdout.trim()`
 			} else {
-				cmdJS = `const { exec } = require("coding"); const r = await exec.run("sh", ["-c", "echo $DORO_NESTED"]); r.stdout.trim()`
+				cmdJS = `const exec = require("exec"); const r = await exec.run("sh", ["-c", "echo $DORO_NESTED"]); r.stdout.trim()`
 			}
 			args, _ := json.Marshal(map[string]any{"code": cmdJS})
 			tc := llm.ToolCall{ID: "c-exec", Name: "run_code", Arguments: args}
@@ -535,7 +518,7 @@ func TestAgent_CleanTeardownAndNoSelfRecursionWithCodingPreset(t *testing.T) {
 		},
 	)
 
-	if code := app.Run([]string{"-p", "check nesting env", "--preset", "coding", "--trust-mode"}); code != ExitOK {
+	if code := app.Run([]string{"-p", "check nesting env", "--cap", "fs,exec", "--trust-mode"}); code != ExitOK {
 		t.Fatalf("-p --preset coding exit = %d, stderr = %q", code, stderr.String())
 	}
 	if strings.TrimSpace(stdout.String()) != "DONE" {

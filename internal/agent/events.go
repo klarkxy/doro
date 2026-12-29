@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -107,19 +108,19 @@ func OutcomeForTurn(stop StopReason, cause error) OutcomeCategory {
 
 // Event is a single JSON-serializable agent loop event shaped for ACP mapping.
 type Event struct {
-	Type              EventType               `json:"type"`
-	Seq               int64                   `json:"seq"`
-	Timestamp         time.Time               `json:"timestamp"`
-	Step              int                     `json:"step,omitempty"`
-	Text              string                  `json:"text,omitempty"`
-	Thinking          string                  `json:"thinking,omitempty"`
-	ToolCall          *ToolCallStartEvent     `json:"tool_call,omitempty"`
-	ToolResult        *ToolCallResultEvent    `json:"tool_result,omitempty"`
-	BackgroundLogs    *BackgroundLogsEvent    `json:"background_logs,omitempty"`
-	PermissionRequest *PermissionRequestEvent `json:"permission_request,omitempty"`
-	PermissionReply   *PermissionReplyEvent   `json:"permission_reply,omitempty"`
-	LimitReminder     *LimitReminderEvent     `json:"limit_reminder,omitempty"`
-	ContextPruned     *ContextPrunedEvent     `json:"context_pruned,omitempty"`
+	Type                   EventType                    `json:"type"`
+	Seq                    int64                        `json:"seq"`
+	Timestamp              time.Time                    `json:"timestamp"`
+	Step                   int                          `json:"step,omitempty"`
+	Text                   string                       `json:"text,omitempty"`
+	Thinking               string                       `json:"thinking,omitempty"`
+	ToolCall               *ToolCallStartEvent          `json:"tool_call,omitempty"`
+	ToolResult             *ToolCallResultEvent         `json:"tool_result,omitempty"`
+	BackgroundLogs         *BackgroundLogsEvent         `json:"background_logs,omitempty"`
+	PermissionRequest      *PermissionRequestEvent      `json:"permission_request,omitempty"`
+	PermissionReply        *PermissionReplyEvent        `json:"permission_reply,omitempty"`
+	LimitReminder          *LimitReminderEvent          `json:"limit_reminder,omitempty"`
+	ContextPruned          *ContextPrunedEvent          `json:"context_pruned,omitempty"`
 	LoopGuard              *LoopGuardEvent              `json:"loop_guard,omitempty"`
 	StreamRetry            *StreamRetryEvent            `json:"stream_retry,omitempty"`
 	OutputValidationFailed *OutputValidationFailedEvent `json:"output_validation_failed,omitempty"`
@@ -153,27 +154,28 @@ func BackgroundWarningsFrom(res mode.Result) BackgroundWarnings {
 // ToolCallResultEvent carries structured execution results for a tool call.
 type ToolCallResultEvent struct {
 	BackgroundWarnings
-	CallID         string          `json:"call_id"`
-	ToolName       string          `json:"tool_name"`
-	Index          int64           `json:"index,omitempty"`
-	VMGeneration   int             `json:"vm_generation,omitempty"`
-	Status         string          `json:"status"`
-	IsError        bool            `json:"is_error,omitempty"`
-	HasResult      bool            `json:"has_result"`
-	Result         any             `json:"result,omitempty"`
-	Preview        bool            `json:"preview,omitempty"`
-	Truncated      bool            `json:"truncated,omitempty"`
-	IsNull         bool            `json:"is_null,omitempty"`
-	IsUndefined    bool            `json:"is_undefined,omitempty"`
-	Logs           []mode.LogEntry `json:"logs,omitempty"`
-	LogsTruncated  bool            `json:"logs_truncated,omitempty"`
-	LogsDropped    int             `json:"logs_dropped,omitempty"`
-	Error          *ToolError      `json:"error,omitempty"`
-	StatePartial   bool            `json:"state_partial,omitempty"`
-	SessionClosed  bool            `json:"session_closed,omitempty"`
-	SessionRebuilt bool            `json:"session_rebuilt,omitempty"`
-	Notice         string          `json:"notice,omitempty"`
-	Unconfirmed    bool            `json:"unconfirmed,omitempty"`
+	CallID         string                `json:"call_id"`
+	ToolName       string                `json:"tool_name"`
+	Index          int64                 `json:"index,omitempty"`
+	VMGeneration   int                   `json:"vm_generation,omitempty"`
+	Status         string                `json:"status"`
+	IsError        bool                  `json:"is_error,omitempty"`
+	HasResult      bool                  `json:"has_result"`
+	Result         any                   `json:"result,omitempty"`
+	Preview        bool                  `json:"preview,omitempty"`
+	Truncated      bool                  `json:"truncated,omitempty"`
+	IsNull         bool                  `json:"is_null,omitempty"`
+	IsUndefined    bool                  `json:"is_undefined,omitempty"`
+	Logs           []mode.LogEntry       `json:"logs,omitempty"`
+	LogsTruncated  bool                  `json:"logs_truncated,omitempty"`
+	LogsDropped    int                   `json:"logs_dropped,omitempty"`
+	Error          *ToolError            `json:"error,omitempty"`
+	StatePartial   bool                  `json:"state_partial,omitempty"`
+	SessionClosed  bool                  `json:"session_closed,omitempty"`
+	SessionRebuilt bool                  `json:"session_rebuilt,omitempty"`
+	Notice         string                `json:"notice,omitempty"`
+	Unconfirmed    bool                  `json:"unconfirmed,omitempty"`
+	Receipts       *receipts.TurnSummary `json:"receipts,omitempty"`
 }
 
 // BackgroundLogsEvent carries background timer logs or unhandled promise rejections.

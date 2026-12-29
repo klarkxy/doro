@@ -27,8 +27,8 @@ func windowSessionFunc(member string, sync bool, handler mode.HostFuncHandler) *
 func windowSessionHelp(member string) (summary, detail string) {
 	switch member {
 	case "status":
-		return "session.status() -> {session_id, state, vm_generation, turn_count, cwd, modules, ...}",
-			`Read the window's presets, capabilities, trust_mode, floor_depth, fold and color settings. has_archive is only present for a host-managed session.
+		return "session.status() -> {session_id, state, vm_generation, turn_count, cwd, modules, host_caps, ...}",
+			`Read the window's host_caps, modules, trust_mode, floor_depth, fold and color settings. has_archive is only present for a host-managed session.
 Example: session.status().modules`
 	case "history":
 		return "session.history(limit?) -> [{turn_seq, actor, code, status, folded_result, ...}]",
@@ -52,6 +52,10 @@ Example: session.reset()`
 Example: session.close()`
 	case "archive", "restore":
 		return host.SessionHelp(member)
+	case "undo":
+		return "await session.undo(path?) -> UndoResult | {undone, conflicts}",
+			`Revert current-task file modifications for one path or all tracked files. Refuses to overwrite files modified externally after doro's edit.
+Example: await session.undo("src/app.ts")`
 	}
 	return "", ""
 }

@@ -438,14 +438,14 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 			return nil
 		}
 		return makeHostFunc(rlm, "reaction", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
-			if l.IsScopeCanceled(sub.origin.id) {
+			if l.IsScopeCanceled(sub.origin.id) || (l.checkScopeCanceled != nil && l.checkScopeCanceled(sub.origin.id)) {
 				l.retireReaction(sub)
 				return moejs.Undefined(), nil
 			}
 			var out moejs.Value
 			var callErr error
 			l.withAsyncScope(sub.origin, func() {
-				if l.currentScopeCanceled() {
+				if l.currentScopeCanceled() || (l.checkScopeCanceled != nil && l.checkScopeCanceled(sub.origin.id)) {
 					l.retireReaction(sub)
 					return
 				}

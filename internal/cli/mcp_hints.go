@@ -6,7 +6,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/mcpbridge"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -37,14 +38,14 @@ func validateMCPHints(hints []MCPHint, servers []string) error {
 	if len(hints) > 512 {
 		return fmt.Errorf("at most 512 MCP hints are allowed")
 	}
-	specs, err := preset.ParseMCPServerSpecs(servers)
+	specs, err := mcpbridge.ParseMCPServerSpecs(servers)
 	if err != nil {
 		return err
 	}
 	seen := make(map[[2]string]bool)
 	for i, h := range hints {
 		key := [2]string{h.Server, h.Tool}
-		if seen[key] || h.Tool == "" || strings.TrimSpace(h.Tool) != h.Tool || len(h.Tool) > 256 || strings.IndexFunc(h.Tool, unicode.IsControl) >= 0 || !slices.ContainsFunc(specs, func(s preset.MCPServerSpec) bool { return s.Name == h.Server }) {
+		if seen[key] || h.Tool == "" || strings.TrimSpace(h.Tool) != h.Tool || len(h.Tool) > 256 || strings.IndexFunc(h.Tool, unicode.IsControl) >= 0 || !slices.ContainsFunc(specs, func(s mcpbridge.MCPServerSpec) bool { return s.Name == h.Server }) {
 			return fmt.Errorf("mcp_hints[%d] must identify a unique tool on a configured server", i)
 		}
 		seen[key] = true
@@ -66,7 +67,7 @@ func validateMCPHints(hints []MCPHint, servers []string) error {
 	return nil
 }
 
-func applyMCPHints(reg *mode.StaticRegistry, hints []MCPHint, scrub *preset.SecretScrubber) error {
+func applyMCPHints(reg *mode.StaticRegistry, hints []MCPHint, scrub *secrets.SecretScrubber) error {
 	byServer := map[string]map[string]MCPHint{}
 	for _, h := range hints {
 		if byServer[h.Server] == nil {

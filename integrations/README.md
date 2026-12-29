@@ -26,7 +26,7 @@ Install `integrations/doro-plugin/` directly in any Agent Plugins 1.1-compatible
 Add [`.mcp.json`](./.mcp.json) to your project root (or register via CLI):
 
 ```bash
-claude mcp add doro -- doro mcp --preset coding --workdir .
+claude mcp add doro -- doro mcp --cap fs,exec --workdir .
 ```
 
 Or using a config file:
@@ -51,7 +51,7 @@ Add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
   "mcpServers": {
     "doro": {
       "command": "doro",
-      "args": ["mcp", "--preset", "coding", "--workdir", "${workspaceFolder}"]
+      "args": ["mcp", "--cap", "fs,exec", "--workdir", "${workspaceFolder}"]
     }
   }
 }
@@ -67,7 +67,7 @@ Add to `~/.codex/config.toml`:
 ```toml
 [mcp_servers.doro]
 command = "doro"
-args = ["mcp", "--preset", "coding"]
+args = ["mcp", "--cap", "fs,exec"]
 ```
 
 ## 4. Antigravity
@@ -107,7 +107,7 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
   "mcpServers": {
     "doro": {
       "command": "doro",
-      "args": ["mcp", "--preset", "coding", "--max-hot-vms", "64", "--idle-ttl", "30m"]
+      "args": ["mcp", "--cap", "fs,exec", "--max-hot-vms", "64", "--idle-ttl", "30m"]
     }
   }
 }
@@ -117,9 +117,9 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 
 ## Common CLI Flags (`doro mcp`)
 
-- `--config <path>`: load `presets`, `workdirs`, `confine_workdir`, `guardrails`, `modules_dir`, `mcp_servers`, hot VM pool, archive, and egress budget settings from JSON (explicit CLI flags override config values).
-- `--preset readonly` mounts `fs` and `readonly` for file inspection, directory changes, and search. Use `help(require("fs").grep)` to check the search options.
-- `--preset coding` includes file mutation, `exec`, `$`, `process`, and the `coding` facade. No preset is mounted by default.
+- `--config <path>`: load `host_caps`, `workdirs`, `confine_workdir`, `guardrails`, `modules_dir`, `mcp_servers`, hot VM pool, archive, and egress budget settings from JSON (explicit CLI flags override config values).
+- `--cap fs:read` mounts read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`) and `workspace` (`cd`, `pwd`) along with global shortcuts `fs`, `glob`, `cd`, `pwd`. Use `help(require("fs").grep)` to check search options.
+- `--cap fs,exec` mounts full `fs` (including `write`, `edit`, `remove`), `workspace`, `exec`, `$`, and `process` (`exec` automatically implies `env`). Other canonical combinations (`none`, `env`, `exec`, `fs:read,env`, `fs:read,exec`, `fs`, `fs,env`) are supported via repeatable or comma-separated `--cap` flags. No host capability is mounted by default. (`PathGuard` is not an OS sandbox; whenever `exec` is enabled — including `fs:read,exec` — the window is not read-only.)
 - `--workdir <dir>` (repeatable) & `--confine-workdir`: configure one or more workspace directories.
 - `--max-summary-bytes <n>` limits the startup task index in each of the tool description and server instructions (64–16384 UTF-8 bytes, default 1024). The flag overrides `max_summary_bytes` in the MCP config. Use `help.search(query)` for the live catalog. Restart the server and refresh the client's tool list to update the index.
 - `--max-hot-vms <n>`: max live Hot VMs (default `64`, `0` = unlimited).
@@ -129,7 +129,7 @@ Configure `doro` as a stdio MCP server in your DSH MCP settings:
 
 ## Read once and inspect later
 
-Start `doro mcp --preset readonly --workdir . --confine-workdir` in a workspace with an `events.jsonl` file containing one record such as `{"id":1,"score":4}` per line. Send the following code to `run_code` with `session: "new"`. Only the count, score sum and two IDs leave the window.
+Start `doro mcp --cap fs:read --workdir . --confine-workdir` in a workspace with an `events.jsonl` file containing one record such as `{"id":1,"score":4}` per line. Send the following code to `run_code` with `session: "new"`. Only the count, score sum and two IDs leave the window.
 
 ```js results-summary
 const rows = await (async () => {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/mode"
 )
 
 func TestIntegrationsPluginBundleConsistency(t *testing.T) {
@@ -165,5 +169,138 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	if compatSrv.Command != modeSrv.Command || !reflect.DeepEqual(compatSrv.Args, modeSrv.Args) {
 		t.Fatalf("mcp_config.json mode server (%q %v) drifted from mcp.json (%q %v)",
 			compatSrv.Command, compatSrv.Args, modeSrv.Command, modeSrv.Args)
+	}
+
+	// 4. Verify official MCP templates and Skill use HostCaps (--cap / host_caps)
+	// and never guide users to removed --preset / "presets" / coding / readonly facades.
+	hasLegacyPresetArg := func(args []string) bool {
+		for _, arg := range args {
+			if arg == "--preset" || strings.HasPrefix(arg, "--preset=") ||
+				arg == "-preset" || strings.HasPrefix(arg, "-preset=") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, args := range [][]string{modeSrv.Args, compatSrv.Args} {
+		if hasLegacyPresetArg(args) {
+			t.Fatalf("plugin MCP template must not pass removed --preset flag: %v", args)
+		}
+		if idx := slices.Index(args, "--cap"); idx < 0 || idx+1 >= len(args) || args[idx+1] != "fs,exec" {
+			t.Fatalf("plugin MCP template must pass --cap fs,exec, got %v", args)
+		}
+	}
+	dotMCPPath := filepath.Join("integrations", ".mcp.json")
+	dotMCPRaw, err := os.ReadFile(dotMCPPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", dotMCPPath, err)
+	}
+	var dotMCPDoc struct {
+		MCPServers map[string]struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(dotMCPRaw, &dotMCPDoc); err != nil {
+		t.Fatalf("unmarshal %s: %v", dotMCPPath, err)
+	}
+	if doroSrv, ok := dotMCPDoc.MCPServers["doro"]; !ok || hasLegacyPresetArg(doroSrv.Args) {
+		t.Fatalf("%s must define doro server without --preset, got %+v", dotMCPPath, dotMCPDoc.MCPServers)
+	} else if idx := slices.Index(doroSrv.Args, "--cap"); idx < 0 || idx+1 >= len(doroSrv.Args) || doroSrv.Args[idx+1] != "fs,exec" {
+		t.Fatalf("%s must pass --cap fs,exec, got %v", dotMCPPath, doroSrv.Args)
+	}
+
+	exampleCfgPath := filepath.Join("integrations", "doro.mcp.example.json")
+	exampleCfgRaw, err := os.ReadFile(exampleCfgPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", exampleCfgPath, err)
+	}
+	var exampleCfg map[string]any
+	if err := json.Unmarshal(exampleCfgRaw, &exampleCfg); err != nil {
+		t.Fatalf("unmarshal %s: %v", exampleCfgPath, err)
+	}
+	if _, legacy := exampleCfg["presets"]; legacy {
+		t.Fatalf("%s must not contain removed presets field", exampleCfgPath)
+	}
+	capsRaw, ok := exampleCfg["host_caps"].([]any)
+	if !ok || !reflect.DeepEqual(capsRaw, []any{"fs", "exec"}) {
+		t.Fatalf("%s host_caps = %#v, want [\"fs\", \"exec\"]", exampleCfgPath, exampleCfg["host_caps"])
+	}
+
+	skillText := string(srcSkill)
+	for _, forbidden := range []string{"--preset", `"presets"`, `require("coding")`, `require("readonly")`} {
+		if strings.Contains(skillText, forbidden) {
+			t.Fatalf("%s contains removed contract token %q", srcSkillPath, forbidden)
+		}
+	}
+
+	// Scope `.cwd(` check strictly to the `$` chain documentation lines so valid
+	// `process.cwd()` examples elsewhere in SKILL.md / API.md remain allowed.
+	checkDollarDocLine := func(path, content, marker string) {
+		t.Helper()
+		idx := strings.Index(content, marker)
+		if idx < 0 {
+			t.Fatalf("%s missing $ documentation marker %q", path, marker)
+		}
+		lineEnd := strings.IndexByte(content[idx:], '\n')
+		section := content[idx:]
+		if lineEnd >= 0 {
+			// Inspect the marker block up to the next blank line or next top-level bullet.
+			if nextBullet := strings.Index(content[idx+1:], "\n- "); nextBullet >= 0 {
+				section = content[idx : idx+1+nextBullet]
+			}
+		}
+		if strings.Contains(section, ".cwd(") {
+			t.Fatalf("%s $ documentation advertises nonexistent .cwd(...) chain method:\n%s", path, section)
+		}
+	}
+	checkDollarDocLine(srcSkillPath, skillText, "`require(\"$\")`")
+	apiRaw, err := os.ReadFile("API.md")
+	if err != nil {
+		t.Fatalf("read API.md: %v", err)
+	}
+	checkDollarDocLine("API.md", string(apiRaw), "`` $`...` ``")
+
+	// Mount the real `$` module in a JS VM and verify wrapper methods match SKILL.md
+	// (rather than matching source comments), and confirm wrapper.cwd is undefined.
+	ctx := context.Background()
+	buildRes, err := hostcap.Build(ctx, hostcap.HostCaps{Exec: true}.Normalize(), hostcap.ApplyOptions{
+		WorkDir:   t.TempDir(),
+		TrustMode: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build(exec): %v", err)
+	}
+	defer buildRes.Close()
+	sess, err := mode.New(buildRes.ApplyModeOptions(mode.Options{}))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	if err := hostcap.BootstrapSession(ctx, sess, buildRes.BootstrapScripts); err != nil {
+		t.Fatalf("BootstrapSession: %v", err)
+	}
+	evalRes, err := sess.Submit(ctx, mode.Request{Code: `
+		const w = require("$")` + "`dummy-unstarted-cmd`" + `;
+		const methods = ["env", "nothrow", "quiet", "timeout", "stdin", "text", "lines", "json", "bytes"];
+		({
+			missing: methods.filter(m => typeof w[m] !== "function"),
+			hasCwd: typeof w.cwd !== "undefined",
+		})
+	`})
+	if err != nil || evalRes.Status != mode.StatusCompleted {
+		t.Fatalf("inspect real $ wrapper failed: res=%+v err=%v", evalRes, err)
+	}
+	got, _ := evalRes.Value.(map[string]any)
+	if missing, _ := got["missing"].([]any); len(missing) != 0 {
+		t.Fatalf("real $ wrapper missing documented methods: %v", missing)
+	}
+	if hasCwd, _ := got["hasCwd"].(bool); hasCwd {
+		t.Fatalf("real $ wrapper unexpectedly defines .cwd")
+	}
+	for _, method := range []string{".env(", ".nothrow(", ".quiet(", ".timeout(", ".stdin(", ".text(", ".lines(", ".json(", ".bytes("} {
+		if !strings.Contains(skillText, method) {
+			t.Fatalf("%s missing documented $ method %q", srcSkillPath, method)
+		}
 	}
 }

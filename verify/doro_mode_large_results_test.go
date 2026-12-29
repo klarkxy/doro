@@ -21,7 +21,7 @@ func TestDoroModeLargeResults(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	p := startRealMCPSubprocess(t, ctx, bin, isolatedEnv(t), work,
-		"mcp", "--preset", "readonly", "--workdir", ".", "--confine-workdir", "--no-archive")
+		"mcp", "--cap", "fs:read", "--workdir", ".", "--confine-workdir", "--no-archive")
 	run := func(session, code string) mcpserver.RunCodeOutput {
 		t.Helper()
 		res, err := p.session.CallTool(ctx, &mcp.CallToolParams{

@@ -75,7 +75,7 @@ func TestDoroModeCodex(t *testing.T) {
 				t.Helper()
 				// Avoid archive wake-ups when repeating the published window
 				// name through several short-lived app-server instances.
-				args := []string{"--no-daemon", "mcp", "add", name, "--", h.bin, "mcp", "--preset", "coding", "--no-archive"}
+				args := []string{"--no-daemon", "mcp", "add", name, "--", h.bin, "mcp", "--cap", "fs,exec", "--no-archive"}
 				if withCLI {
 					args = append(args, "--cli", shopCLIHint)
 				}

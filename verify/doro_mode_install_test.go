@@ -91,7 +91,7 @@ func checkModeWindow(t *testing.T, call func(map[string]any) mcpserver.RunCodeOu
 
 func checkModeDescription(t *testing.T, field, value string, withCLI bool) {
 	t.Helper()
-	for _, term := range []string{"help.search", "filesystem", "subprocess", "coding"} {
+	for _, term := range []string{"help.search", "filesystem", "subprocess", "workspace"} {
 		if !strings.Contains(value, term) {
 			t.Fatalf("%s missing %q", field, term)
 		}
@@ -143,7 +143,7 @@ func checkModeStdio(t *testing.T, bin string, args []string, withCLI bool) {
 	}
 	checkModeDescription(t, "server instructions", init.Instructions, withCLI)
 	checkModeDescription(t, "run_code.description", list.Tools[0].Description, withCLI)
-	t.Logf("stdio protocol %s: server instructions and run_code.description include coding tasks, help.search, declared CLI=%t", init.ProtocolVersion, withCLI)
+	t.Logf("stdio protocol %s: server instructions and run_code.description include fs,exec tasks, help.search, declared CLI=%t", init.ProtocolVersion, withCLI)
 	call := func(args map[string]any) mcpserver.RunCodeOutput {
 		t.Helper()
 		res, err := p.session.CallTool(ctx, &mcp.CallToolParams{Name: "run_code", Arguments: args})

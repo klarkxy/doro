@@ -321,9 +321,16 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 		if _, mounted := globals["require"]; mounted && c.visibleText("require") {
 			i.Modules = append(i.Modules, m.Name)
 		}
-		// Surface live global shortcuts (pwd/cd/glob) even if globalThis.coding/readonly was replaced.
-		if m.Kind == "native" && (m.Name == "coding" || m.Name == "readonly") && slices.Contains(c.native, m.Name) {
-			for _, k := range []string{"glob", "pwd", "cd"} {
+		// Surface live global shortcuts (glob from fs; cd/pwd from workspace) even if module globals are absent or replaced.
+		if m.Kind == "native" && slices.Contains(c.native, m.Name) {
+			var shortcuts []string
+			switch m.Name {
+			case "fs":
+				shortcuts = []string{"glob"}
+			case "workspace":
+				shortcuts = []string{"cd", "pwd"}
+			}
+			for _, k := range shortcuts {
 				if seenGlobalShortcuts[k] {
 					continue
 				}
@@ -374,7 +381,7 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 		if m.Kind != "native" || c.registry == nil || !slices.Contains(c.native, m.Name) {
 			continue
 		}
-		if !slices.Contains([]string{"fs", "exec", "coding", "readonly"}, m.Name) {
+		if !slices.Contains([]string{"fs", "exec", "workspace"}, m.Name) {
 			continue
 		}
 		add("", m.Name, "require("+strconv.Quote(m.Name)+")")
@@ -387,12 +394,6 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 				continue
 			}
 			add(m.Name, k, desc)
-			if (m.Name == "coding" || m.Name == "readonly") && (k == "glob" || k == "pwd" || k == "cd") && !seenGlobalShortcuts[k] {
-				if _, mounted := globals[k]; mounted {
-					add("", k, desc)
-					seenGlobalShortcuts[k] = true
-				}
-			}
 		}
 	}
 	slices.Sort(i.Modules)

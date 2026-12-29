@@ -10,7 +10,7 @@ go run . run --trust-mode=false examples/basic/average.js
 ```
 
 应看到 `{"averageMs":25,"samples":4}`。脚本最后的表达式就是返回值。
-`--trust-mode=false` 关闭默认本机预设，纯 JavaScript 和 `inputs` 仍可用。
+`--trust-mode=false` 关闭默认本机能力，纯 JavaScript 和 `inputs` 仍可用（也可用 `--cap none` 显式清空可选主机能力）。
 每次 `doro run` 都创建一个新窗口，退出时关闭。三个基础例子均不写文件，无需清理。
 
 继续试 [JSONL 汇总](#统计目录与-jsonl) 或 [批量命令](#并行运行三条命令)。
@@ -31,16 +31,16 @@ go run . run --trust-mode=false --inputs '{"ms":[4,9,20],"limit":9}' examples/ba
 ### 加载本地 CommonJS
 
 ```sh
-go run . run --preset readonly --modules-dir examples/basic/modules --inputs '@examples/basic/timings.json' examples/basic/report.js
+go run . run --cap fs:read --modules-dir examples/basic/modules --inputs '@examples/basic/timings.json' examples/basic/report.js
 ```
 
 [report.js](basic/report.js) 用 `require("latency")` 加载本地的
 [latency.js](basic/modules/latency.js)，输出 `{"medianMs":26.5}`。
-这里只挂载只读预设与指定模块目录，无需 npm。去掉 `--modules-dir` 后无法加载模块。
+这里只挂载 `fs:read` 只读文件能力与指定模块目录，无需 npm。去掉 `--modules-dir` 后无法加载模块。
 
 ## 统计目录与 JSONL
 
-用 `coding` 生成合成请求，成功后用 `readonly` 逐层统计。每次都要创建独占的空临时目录，
+用 `--cap fs`（或 `--cap fs,exec`）生成合成请求，成功后用 `--cap fs:read` 逐层统计。每次都要创建独占的空临时目录，
 并行运行时每个生成进程各用一个目录。脚本只能防止串行重跑时覆盖已有的 `logs`，
 `fs.write` 不支持原子独占创建。生成失败或中断后，丢弃该目录，从创建新目录开始重试。
 
@@ -51,16 +51,16 @@ PowerShell 7.3+
 
 ```powershell
 $dir = [System.IO.Directory]::CreateTempSubdirectory("doro-data-").FullName
-go run . run --preset coding --workdir $dir --confine-workdir examples/analysis/generate.js &&
-  go run . run --preset readonly --workdir $dir --confine-workdir examples/analysis/summarize.js
+go run . run --cap fs,exec --workdir $dir --confine-workdir examples/analysis/generate.js &&
+  go run . run --cap fs:read --workdir $dir --confine-workdir examples/analysis/summarize.js
 ```
 
 Bash
 
 ```sh
 dir="$(mktemp -d)" &&
-  go run . run --preset coding --workdir "$dir" --confine-workdir examples/analysis/generate.js &&
-  go run . run --preset readonly --workdir "$dir" --confine-workdir examples/analysis/summarize.js
+  go run . run --cap fs,exec --workdir "$dir" --confine-workdir examples/analysis/generate.js &&
+  go run . run --cap fs:read --workdir "$dir" --confine-workdir examples/analysis/summarize.js
 ```
 
 [生成器](analysis/generate.js) 写完两批数据后写入 `logs/manifest.json`，返回
@@ -77,12 +77,12 @@ dir="$(mktemp -d)" &&
 
 ## 并行运行三条命令
 
-[batch.js](automation/batch.js) 用 `coding` 预设的 `$` 和 `Promise.all` 并行运行
+[batch.js](automation/batch.js) 用 `--cap fs,exec` 提供的 `$` 和 `Promise.all` 并行运行
 三次 [slow.js](basic/slow.js)。最后一个参数指定可信的本地 doro 二进制。
 若二进制所在的**绝对目录**已加入 `PATH`，可直接执行以下命令。
 
 ```sh
-doro run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js doro
+doro run --cap fs,exec --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js doro
 ```
 
 `$` 查找裸命令名时跳过 `PATH` 中的相对目录。若只配置了相对目录，请把上面命令开头
@@ -94,7 +94,7 @@ doro run --preset coding --workdir . --confine-workdir --inputs '@examples/basic
 
 ```sh
 go build -o "$dir/doro.exe" .
-go run . run --preset coding --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js "$dir/doro.exe"
+go run . run --cap fs,exec --workdir . --confine-workdir --inputs '@examples/basic/timings.json' examples/automation/batch.js "$dir/doro.exe"
 ```
 
 参数插值不会经过 shell。`--confine-workdir` 只约束受控工作目录，无法隔离子进程。
@@ -113,7 +113,7 @@ go run . run --preset coding --workdir . --confine-workdir --inputs '@examples/b
 ## 用命名 MCP 窗口组合服务
 
 从仓库根目录启动[本地测试宿主](../verify/examples_mcp_test.go)。它启动两个只监听回环地址的
-模拟 MCP 服务，再通过 stdio 驱动 `doro mcp --preset readonly --no-archive`。
+模拟 MCP 服务，再通过 stdio 驱动 `doro mcp --cap fs:read --no-archive`。
 宿主为两个 `--mcp-server` 参数填入临时地址，不需要自己启动服务或登记配置。
 
 ```sh
@@ -137,7 +137,7 @@ go test -count=1 -v ./verify -run '^TestExamplesMCP$'
 `truncated` 即停止。第二轮才并行调用服务，之后直接复用窗口里的 `quote`。
 
 将第一轮的 `stockQuery` 改成 `快递` 会得到 `0 matches`，改成 `lookup` 会得到
-`2 matches`。两种情况都停止。只读预设无法加载 `exec`，下游服务由宿主单独挂载。
+`2 matches`。两种情况都停止。`--cap fs:read` 无法加载 `exec`，下游服务由宿主单独挂载。
 省略 `session` 会创建一次性窗口，读不到原窗口的 `quote`。宿主会验证这些分支，
 最后调用 `await session.close()`，关闭本地进程和服务并删除临时目录。
 
@@ -156,7 +156,7 @@ go test -count=1 -v ./verify -run '^TestExamplesMCPOffline$'
 
 ## 由宿主驱动的其他示例
 
-前四例由 Go 宿主直接提供能力，无需 CLI 预设。回执测试会自行启用 `coding`。
+前四例由 Go 宿主直接提供能力，无需 CLI `--cap` 参数。回执测试会自行启用 `--cap fs,exec`。
 在仓库根目录运行表内的回归命令，测试结束自动清理。
 
 | 场景 | 回归命令 | 观察重点 |

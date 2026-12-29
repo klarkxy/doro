@@ -708,9 +708,6 @@ func TestSecurityCutover_P2_PolishRegressions(t *testing.T) {
 			if !looksLikeESM(src) {
 				t.Errorf("looksLikeESM(%q) = false, want true", src)
 			}
-			if !turnLooksLikeESM(src) {
-				t.Errorf("turnLooksLikeESM(%q) = false, want true", src)
-			}
 		}
 	})
 

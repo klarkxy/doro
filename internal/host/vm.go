@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -41,11 +41,13 @@ type VMSpec struct {
 	VMGeneration int
 	Ephemeral    bool
 	// InitialCWD anchors workspace configuration even after cd changes CWD.
-	InitialCWD     string
-	CWD            string
-	Env            map[string]string
-	UnsetEnv       []string
-	onWindowChange func(preset.WindowChange)
+	InitialCWD          string
+	CWD                 string
+	Env                 map[string]string
+	UnsetEnv            []string
+	onWindowChange      func(hostcap.WindowChange)
+	onWindowBound       func(*hostcap.WindowState, mode.ModuleRegistry, func(context.Context) context.Context)
+	validateExternalCWD func(string) (string, bool)
 }
 
 // VMFactory constructs a fresh physical VM for a logical session or ephemeral run.
@@ -55,15 +57,39 @@ type VMFactory func(ctx context.Context, spec VMSpec) (VM, error)
 // ModeVM adapts *mode.Session to host.VM, host.SlotInspector, and host.SlotRestorer
 // using mode.Session's native InspectBindings and RestoreBindingWithContext APIs (#76).
 type ModeVM struct {
-	session *mode.Session
+	session           *mode.Session
+	mu                sync.RWMutex
+	protectedGlobals  map[string]struct{}
+	windowState       *hostcap.WindowState
+	boundRegistry     mode.ModuleRegistry
+	windowCleanup     func() error
+	hadUnknownReceipt bool
 }
 
 // NewModeVM wraps sess in a ModeVM implementing VM, SlotInspector, and SlotRestorer.
 func NewModeVM(sess *mode.Session) *ModeVM {
+	return NewModeVMWithProtectedGlobals(sess, nil)
+}
+
+// NewModeVMWithProtectedGlobals wraps sess in a ModeVM while marking the supplied
+// mounted module / global shortcut names as protected from session.restore().
+func NewModeVMWithProtectedGlobals(sess *mode.Session, globals []string) *ModeVM {
 	if sess == nil {
 		return nil
 	}
-	return &ModeVM{session: sess}
+	var protected map[string]struct{}
+	if len(globals) > 0 {
+		protected = make(map[string]struct{}, len(globals))
+		for _, g := range globals {
+			if name := strings.TrimSpace(g); name != "" {
+				protected[name] = struct{}{}
+			}
+		}
+		if len(protected) == 0 {
+			protected = nil
+		}
+	}
+	return &ModeVM{session: sess, protectedGlobals: protected}
 }
 
 // Session returns the underlying *mode.Session.
@@ -78,8 +104,80 @@ func (m *ModeVM) ID() string { return m.session.ID() }
 func (m *ModeVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
 	return m.session.Submit(ctx, req)
 }
-func (m *ModeVM) Close() error { return m.session.Close() }
+func (m *ModeVM) Close() error {
+	err := m.session.Close()
+	m.mu.RLock()
+	cleanup := m.windowCleanup
+	m.mu.RUnlock()
+	if cleanup != nil {
+		err = errors.Join(err, cleanup())
+	}
+	return err
+}
 func (m *ModeVM) Closed() bool { return m.session.Closed() }
+
+// BindWindowCleanup attaches an idempotent per-VM WindowState cleanup callback
+// invoked after the underlying mode.Session closes.
+func (m *ModeVM) BindWindowCleanup(fn func() error) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.windowCleanup == nil {
+		m.windowCleanup = retryCleanup(fn)
+	} else {
+		prev := m.windowCleanup
+		next := retryCleanup(fn)
+		m.windowCleanup = func() error {
+			return errors.Join(prev(), next())
+		}
+	}
+	m.mu.Unlock()
+}
+
+// BindResumeState attaches the per-generation WindowState and registry so
+// ModeVM can supply ResumeMetadata on archive without custom wiring.
+func (m *ModeVM) BindResumeState(ws *hostcap.WindowState, reg mode.ModuleRegistry) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if ws != nil {
+		m.windowState = ws
+	}
+	if reg != nil {
+		m.boundRegistry = reg
+	}
+	m.mu.Unlock()
+}
+
+// MarkUnknownReceipt records that this VM generation had an interrupted or
+// timed-out mutating host action whose final outcome is unknown.
+func (m *ModeVM) MarkUnknownReceipt() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.hadUnknownReceipt = true
+	m.mu.Unlock()
+}
+
+// ResumeMetadata implements ResumeMetadataProvider for default MCP/ACP/host VMs.
+func (m *ModeVM) ResumeMetadata(ctx context.Context) ResumeMetadata {
+	if m == nil {
+		return ResumeMetadata{}
+	}
+	m.mu.RLock()
+	ws := m.windowState
+	reg := m.boundRegistry
+	unknown := m.hadUnknownReceipt
+	m.mu.RUnlock()
+	meta := ResumeMetadataFromWindowState(ctx, ws, pathGuardFromRegistry(reg), nil)
+	if unknown {
+		meta.HadUnknownReceipts = true
+	}
+	return meta
+}
 
 // InspectSlots implements SlotInspector via mode.Session.InspectBindings (#76).
 // Inspection is strictly read-only and never invokes JS getters or Proxy traps.
@@ -146,6 +244,7 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 	}
 
 	isConstByName := RestoreConstMapFromContext(ctx)
+	ctxProtected := RestoreProtectedGlobalsFromContext(ctx)
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
@@ -159,10 +258,10 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		if isReservedRuntimeBinding(name) {
+		if IsReservedRuntimeBinding(name) || m.isProtectedGlobal(name) || hasProtectedGlobal(ctxProtected, name) {
 			rep.Skipped = append(rep.Skipped, SkippedBinding{
 				Name:   name,
-				Reason: "reserved runtime global cannot be overwritten by archive restore",
+				Reason: "reserved runtime or host capability global cannot be overwritten by archive restore",
 			})
 			continue
 		}
@@ -187,23 +286,166 @@ func (m *ModeVM) RestoreSlots(ctx context.Context, values map[string]json.RawMes
 	return rep, nil
 }
 
+type restoreProtectedGlobalsCtxKey struct{}
+
+// WithRestoreProtectedGlobals attaches additional protected global names
+// (mounted host modules, shortcuts, or window control objects) to ctx so
+// SlotRestorer implementations refuse to overwrite them during session.restore().
+func WithRestoreProtectedGlobals(ctx context.Context, names []string) context.Context {
+	if len(names) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	merged := RestoreProtectedGlobalsFromContext(ctx)
+	if merged == nil {
+		merged = make(map[string]struct{}, len(names))
+	}
+	for _, raw := range names {
+		if n := strings.TrimSpace(raw); n != "" {
+			merged[n] = struct{}{}
+		}
+	}
+	if len(merged) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, restoreProtectedGlobalsCtxKey{}, merged)
+}
+
+// RestoreProtectedGlobalsFromContext returns a copy of any protected global names
+// attached via WithRestoreProtectedGlobals, or nil if none were attached.
+func RestoreProtectedGlobalsFromContext(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(restoreProtectedGlobalsCtxKey{}).(map[string]struct{})
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]struct{}, len(m))
+	for k := range m {
+		cp[k] = struct{}{}
+	}
+	return cp
+}
+
+func hasProtectedGlobal(set map[string]struct{}, name string) bool {
+	if len(set) == 0 {
+		return false
+	}
+	_, ok := set[name]
+	return ok
+}
+
+// AddProtectedGlobals merges additional global names (such as host shortcuts
+// installed by explicit BootstrapScripts) into m's restore-protection set.
+func (m *ModeVM) AddProtectedGlobals(names ...string) {
+	if m == nil || len(names) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, raw := range names {
+		if name := strings.TrimSpace(raw); name != "" {
+			if m.protectedGlobals == nil {
+				m.protectedGlobals = make(map[string]struct{}, len(names))
+			}
+			m.protectedGlobals[name] = struct{}{}
+		}
+	}
+}
+
+func (m *ModeVM) isProtectedGlobal(name string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	ok := hasProtectedGlobal(m.protectedGlobals, name)
+	m.mu.RUnlock()
+	return ok
+}
+
 var reservedRuntimeBindings = map[string]struct{}{
 	"__proto__": {}, "prototype": {}, "constructor": {},
 	"globalThis": {}, "require": {}, "session": {}, "help": {}, "dir": {},
-	"exit": {}, "console": {}, "inputs": {}, "arguments": {}, "eval": {},
+	"exit": {}, "sleep": {}, "console": {}, "inputs": {}, "arguments": {}, "eval": {},
 	"undefined": {}, "NaN": {}, "Infinity": {},
+	"doro": {}, "user": {}, "show_view": {}, "ask_view": {},
+	"_": {}, "_error": {},
+	"setTimeout": {}, "clearTimeout": {}, "setInterval": {}, "clearInterval": {},
+	"setImmediate": {}, "clearImmediate": {}, "queueMicrotask": {},
 }
 
-func isReservedRuntimeBinding(name string) bool {
+// IsReservedRuntimeBinding reports whether name belongs to built-in JS/mode
+// runtime primitives, turn-history bindings (_ / _n / _error), window control
+// objects (session / doro / user / show_view / ask_view), or internal __doro_*
+// slots that session.restore() must never overwrite.
+func IsReservedRuntimeBinding(name string) bool {
 	if _, bad := reservedRuntimeBindings[name]; bad {
 		return true
 	}
-	return strings.HasPrefix(name, "__doro_")
+	if strings.HasPrefix(name, "__doro_") {
+		return true
+	}
+	return isTurnResultBindingName(name)
+}
+
+func isTurnResultBindingName(name string) bool {
+	if len(name) < 2 || name[0] != '_' || name[1] < '1' || name[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ProtectedGlobalsForRegistry inspects reg and returns the sorted list of mounted
+// native module names and host global convenience shortcuts that session.restore()
+// must refuse to overwrite for a VM created with reg.
+func ProtectedGlobalsForRegistry(reg mode.ModuleRegistry) []string {
+	if reg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		n := strings.TrimSpace(name)
+		if n == "" || strings.Contains(n, "/") {
+			return
+		}
+		seen[n] = struct{}{}
+	}
+	for _, modName := range reg.ListNative() {
+		add(modName)
+		if strings.HasPrefix(modName, "mcp/") {
+			add("mcp")
+		}
+	}
+	for _, g := range hostcap.ProtectedGlobalsForRegistry(reg) {
+		add(g)
+	}
+	if helper, ok := reg.(interface{ HelpGlobals() []string }); ok {
+		for _, g := range helper.HelpGlobals() {
+			add(g)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ModeVMFactory returns a VMFactory backed by *ModeVM (*mode.Session) using static opts.
 //
-// Shared presets use the logical window's cwd and environment on each generation.
+// Shared host modules use the logical window's cwd and environment on each generation.
 func ModeVMFactory(opts mode.Options) VMFactory {
 	return func(ctx context.Context, spec VMSpec) (VM, error) {
 		if ctx != nil {
@@ -212,14 +454,30 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 			}
 		}
 		local := opts
+		var winCleanup func() error
 		if local.Modules != nil {
-			spec.BindWindow(&local)
+			winCleanup = spec.BindWindowWithCleanup(&local)
 		}
+		ok := false
+		defer func() {
+			if !ok && winCleanup != nil {
+				_ = winCleanup()
+			}
+		}()
 		sess, err := mode.New(local)
 		if err != nil {
 			return nil, err
 		}
-		return NewModeVM(sess), nil
+		defer func() {
+			if !ok {
+				_ = sess.Close()
+			}
+		}()
+		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(local.Modules))
+		mvm.BindResumeState(resolveBoundWindowState(&local), local.Modules)
+		mvm.BindWindowCleanup(winCleanup)
+		ok = true
+		return mvm, nil
 	}
 }
 
@@ -246,36 +504,58 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 		if err != nil {
 			return nil, err
 		}
+		var winCleanup func() error
 		if opts.Modules != nil {
-			spec.BindWindow(&opts)
+			winCleanup = spec.BindWindowWithCleanup(&opts)
 		}
+		ok := false
+		defer func() {
+			if !ok {
+				if winCleanup != nil {
+					_ = winCleanup()
+				}
+				if cleanup != nil {
+					_ = cleanup()
+				}
+			}
+		}()
 		sess, err := mode.New(opts)
 		if err != nil {
-			if cleanup != nil {
-				_ = cleanup()
-			}
 			return nil, err
 		}
-		mvm := NewModeVM(sess)
+		defer func() {
+			if !ok {
+				_ = sess.Close()
+			}
+		}()
+		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(opts.Modules))
+		mvm.BindResumeState(resolveBoundWindowState(&opts), opts.Modules)
+		mvm.BindWindowCleanup(winCleanup)
 		if cleanup == nil {
+			ok = true
 			return mvm, nil
 		}
-		return &cleanupVM{inner: mvm, closeRuntime: sync.OnceValue(mvm.Close), cleanup: retryCleanup(cleanup)}, nil
+		wrapped := &cleanupVM{inner: mvm, closeRuntime: sync.OnceValue(mvm.Close), cleanup: retryCleanup(cleanup)}
+		ok = true
+		return wrapped, nil
 	}
 }
 
-// PresetVMConfig configures PresetVMFactory so each new VM generation materializes
-// VMSpec.CWD and VMSpec.Env (shared by process.env and child commands)
-// into a fresh per-generation preset.BuildResult whose cleanup runs when that VM closes.
-type PresetVMConfig struct {
-	// Registry holds the presets to build per VM generation.
-	Registry *preset.Registry
+// HostCapsVMConfig configures HostCapsVMFactory so each new VM generation
+// materializes VMSpec.CWD and VMSpec.Env (shared by process.env and child commands)
+// into a fresh per-generation hostcap.BuildResult whose cleanup runs when that VM closes.
+type HostCapsVMConfig struct {
+	// Caps specifies the HostCaps to build on each VM generation (e.g. hostcap.FullLocal()).
+	Caps hostcap.HostCaps
 
-	// Presets lists the preset names to apply on each VM generation (e.g. ["coding"]).
-	Presets []string
-
-	// TrustMode is forwarded to preset.ApplyOptions.TrustMode.
+	// TrustMode is forwarded to hostcap.ApplyOptions.TrustMode.
 	TrustMode bool
+
+	// RunMode is forwarded to hostcap.ApplyOptions.RunMode.
+	RunMode bool
+
+	// ConfineWorkDir is forwarded to hostcap.ApplyOptions.ConfineWorkDir.
+	ConfineWorkDir bool
 
 	// BaseChildEnv optionally transforms the window's current subprocess environment
 	// (e.g. attaching recursion-guard markers).
@@ -293,40 +573,32 @@ type PresetVMConfig struct {
 	BaseModeOptions mode.Options
 }
 
-// PresetVMFactory returns a VMFactory that builds a per-generation preset registry
-// applying VMSpec.CWD and VMSpec.Env so fs/exec and other presets observe updated
+// HostCapsVMFactory returns a VMFactory that builds a per-generation hostcap registry
+// applying VMSpec.CWD and VMSpec.Env so fs/exec and other host modules observe updated
 // logical session environments across creation, archive wake-up, and Reset.
-func PresetVMFactory(cfg PresetVMConfig) VMFactory {
-	presetNames := append([]string(nil), cfg.Presets...)
+func HostCapsVMFactory(cfg HostCapsVMConfig) VMFactory {
+	caps := cfg.Caps.Normalize()
 	return ModeVMFactoryWithBuilder(func(ctx context.Context, spec VMSpec) (mode.Options, func() error, error) {
 		opts := cfg.BaseModeOptions
-		var buildRes *preset.BuildResult
-
-		if cfg.Registry != nil && (len(presetNames) > 0 || cfg.SourceLoader != nil) {
-			root := spec.InitialCWD
-			if root == "" {
-				root = spec.CWD
-			}
-			applyOpts := preset.ApplyOptions{
-				WorkDir:   root,
-				TrustMode: cfg.TrustMode,
-				ChildEnv:  cfg.BaseChildEnv,
-			}
-			var err error
-			buildRes, err = cfg.Registry.Build(ctx, presetNames, applyOpts, cfg.SourceLoader)
-			if err != nil {
-				return mode.Options{}, nil, err
-			}
+		root := spec.InitialCWD
+		if root == "" {
+			root = spec.CWD
+		}
+		applyOpts := hostcap.ApplyOptions{
+			WorkDir:        root,
+			ConfineWorkDir: cfg.ConfineWorkDir,
+			TrustMode:      cfg.TrustMode,
+			RunMode:        cfg.RunMode,
+			ChildEnv:       cfg.BaseChildEnv,
+			VMGeneration:   spec.VMGeneration,
+		}
+		buildRes, err := hostcap.Build(ctx, caps, applyOpts, cfg.SourceLoader)
+		if err != nil {
+			return mode.Options{}, nil, err
 		}
 
-		var reg *mode.StaticRegistry
-		if buildRes != nil && buildRes.Registry != nil {
-			reg = buildRes.Registry
-		} else if len(cfg.SharedNativeModules) > 0 || cfg.SourceLoader != nil {
-			reg = mode.NewStaticRegistry(cfg.SourceLoader)
-		}
-
-		if reg != nil && len(cfg.SharedNativeModules) > 0 {
+		if len(cfg.SharedNativeModules) > 0 {
+			reg := buildRes.EnsureRegistry(cfg.SourceLoader)
 			names := make([]string, 0, len(cfg.SharedNativeModules))
 			for name := range cfg.SharedNativeModules {
 				names = append(names, name)
@@ -334,23 +606,14 @@ func PresetVMFactory(cfg PresetVMConfig) VMFactory {
 			slices.Sort(names)
 			for _, name := range names {
 				if err := reg.RegisterNative(name, cfg.SharedNativeModules[name]); err != nil {
-					if buildRes != nil {
-						_ = buildRes.Close()
-					}
+					_ = buildRes.Close()
 					return mode.Options{}, nil, fmt.Errorf("register shared module %q: %w", name, err)
 				}
 			}
 		}
 
-		if reg != nil {
-			opts.Modules = reg
-		}
-
-		var cleanup func() error
-		if buildRes != nil {
-			cleanup = buildRes.Close
-		}
-		return opts, cleanup, nil
+		opts = buildRes.ApplyModeOptions(opts)
+		return opts, buildRes.Close, nil
 	})
 }
 
@@ -391,11 +654,13 @@ func retryCleanup(fn func() error) func() error {
 // managedVM wraps a physical VM inside Manager to cache its ID outside locks and
 // guarantee Close() is serialized (never called concurrently on the same VM).
 type managedVM struct {
-	raw VM
-	id  string
+	raw        VM
+	id         string
+	boundClose func() error
 
-	closeMu  sync.Mutex
-	closedOK bool
+	closeMu     sync.Mutex
+	rawClosedOK bool
+	closedOK    bool
 }
 
 func newManagedVM(raw VM) *managedVM {
@@ -414,7 +679,18 @@ func (v *managedVM) closeOnce() error {
 	if v.closedOK {
 		return nil
 	}
-	err := v.raw.Close()
+	var rawErr error
+	if !v.rawClosedOK {
+		rawErr = v.raw.Close()
+		if rawErr == nil {
+			v.rawClosedOK = true
+		}
+	}
+	var boundErr error
+	if v.boundClose != nil && (v.rawClosedOK || v.raw.Closed()) {
+		boundErr = v.boundClose()
+	}
+	err := errors.Join(rawErr, boundErr)
 	if err == nil {
 		v.closedOK = true
 	}

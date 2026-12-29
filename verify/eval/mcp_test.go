@@ -12,7 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/catalog"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -59,12 +60,12 @@ func (p *provider) server() *mcp.Server {
 	return srv
 }
 
-func (p *provider) serve(t *testing.T) preset.MCPServerSpec {
+func (p *provider) serve(t *testing.T) mcpbridge.MCPServerSpec {
 	t.Helper()
 	srv := p.server()
 	server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	t.Cleanup(server.Close)
-	return preset.MCPServerSpec{Name: p.name, URL: server.URL}
+	return mcpbridge.MCPServerSpec{Name: p.name, URL: server.URL}
 }
 
 func (p *provider) checkCalls(t *testing.T, want ...string) {
@@ -76,7 +77,7 @@ func (p *provider) checkCalls(t *testing.T, want ...string) {
 	p.calls = nil
 }
 
-func directLookup(t *testing.T, ctx context.Context, spec preset.MCPServerSpec) []int {
+func directLookup(t *testing.T, ctx context.Context, spec mcpbridge.MCPServerSpec) []int {
 	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "direct", Version: "1"}, nil)
 	conn, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: spec.URL, DisableStandaloneSSE: true}, nil)
@@ -98,10 +99,10 @@ func directLookup(t *testing.T, ctx context.Context, spec preset.MCPServerSpec) 
 	return values
 }
 
-func shopRegistry(t *testing.T, ctx context.Context, specs []preset.MCPServerSpec) *mode.StaticRegistry {
+func shopRegistry(t *testing.T, ctx context.Context, specs []mcpbridge.MCPServerSpec) *mode.StaticRegistry {
 	t.Helper()
 	isolateModelEnv(t)
-	bridge, err := preset.ConnectMCPBridge(ctx, specs, func([]string) []string { return []string{} })
+	bridge, err := mcpbridge.ConnectMCPBridge(ctx, specs, func([]string) []string { return []string{} })
 	check(t, err)
 	t.Cleanup(func() { check(t, bridge.Close()) })
 	reg := mode.NewStaticRegistry(nil)
@@ -114,7 +115,7 @@ func TestLocalMCPJoin(t *testing.T) {
 	t.Cleanup(cancel)
 	providers := shop()
 	stock, price := providers[0], providers[1]
-	specs := []preset.MCPServerSpec{stock.serve(t), price.serve(t)}
+	specs := []mcpbridge.MCPServerSpec{stock.serve(t), price.serve(t)}
 	units := directLookup(t, ctx, specs[0])
 	cents := directLookup(t, ctx, specs[1])
 	direct := []any{units, cents, units[0]*cents[0] + units[1]*cents[1]}
@@ -123,8 +124,8 @@ func TestLocalMCPJoin(t *testing.T) {
 	price.checkCalls(t, "A", "B")
 
 	reg := shopRegistry(t, ctx, specs)
-	full := preset.CapabilitySummary(reg, nil)
-	small := preset.CapabilitySummaryWithBudget(reg, nil, 64)
+	full := catalog.CapabilitySummary(reg, nil)
+	small := catalog.CapabilitySummaryWithBudget(reg, nil, 64)
 	t.Logf("stock + price: default=%d bytes, budget=64 emitted=%d bytes", len(full), len(small))
 	if !strings.Contains(full, "mcp/svc_a") || !strings.Contains(full, "mcp/svc_b") ||
 		!strings.Contains(full, "库存") || !strings.Contains(full, "单价") ||

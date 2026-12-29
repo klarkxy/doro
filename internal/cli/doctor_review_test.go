@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
-	"github.com/klarkxy/doro/internal/preset"
-	"github.com/klarkxy/doro/mode"
 )
 
 func TestDoctorExplicitConfigWithoutKey(t *testing.T) {
@@ -100,24 +97,17 @@ func TestDoctorOfflineMCPValidation(t *testing.T) {
 		name, config string
 		exit         int
 	}{
-		{"conflict", `{"presets":["coding","readonly"]}`, 1},
-		{"unknown", `{"presets":["private-missing"]}`, 1},
+		{"legacy presets", `{"presets":["coding"]}`, 1},
+		{"none combined", `{"host_caps":["none","fs:read"]}`, 1},
+		{"unknown", `{"host_caps":["private-missing"]}`, 1},
+		{"null host_caps", `{"host_caps":null}`, 1},
 		{"duplicate", `{"mcp_servers":["same=stdio:private-a","same=stdio:private-b"]}`, 1},
 		{"missing directory", `{"modules_dir":"private-missing"}`, 1},
 		{"regular file", `{"modules_dir":"private.json"}`, 1},
-		{"unlimited", `{"max_hot_vms":0,"presets":["private-probe"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
+		{"unlimited", `{"max_hot_vms":0,"host_caps":["fs:read"],"mcp_servers":["test=stdio:private-command"],"modules_dir":"."}`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, out, stderr := doctorFixture(t)
-			if err := app.Presets.Register(preset.FuncPreset{
-				PresetName: "private-probe",
-				ApplyFunc: func(context.Context, preset.ApplyOptions, *mode.StaticRegistry) error {
-					t.Fatal("diagnosis applied a preset")
-					return nil
-				},
-			}); err != nil {
-				t.Fatal(err)
-			}
 			file := filepath.Join(app.WorkDir, "private.json")
 			if err := os.WriteFile(file, []byte(tc.config), 0600); err != nil {
 				t.Fatal(err)
@@ -147,24 +137,33 @@ func TestDoctorArchiveNamespace(t *testing.T) {
 			app, out, stderr := doctorFixture(t)
 			dirs := []string{t.TempDir(), t.TempDir()}
 			root := t.TempDir()
-			ns := tc.namespace
-			if ns == "" {
-				ns = host.NamespaceForWorkspaces(dirs...)
-			}
-			scope := host.ArchiveScopeDir(root, ns)
-			if tc.dangling {
-				if err := os.Symlink(filepath.Join(root, "missing"), scope); err != nil {
-					t.Skipf("cannot create test symlink: %v", err)
-				}
-			} else if err := os.WriteFile(scope, []byte("private"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			cfg, err := json.Marshal(MCPConfigFile{Namespace: tc.namespace, WorkDirs: dirs, Archive: &MCPArchiveJSON{Dir: root}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			file := filepath.Join(app.WorkDir, "mcp.json")
 			if err := os.WriteFile(file, cfg, 0600); err != nil {
+				t.Fatal(err)
+			}
+			common := DefaultCommonFlagsForMode(ModeMCP)
+			pool := DefaultMCPPoolFlags()
+			pool.ConfigPath = file
+			resolvedCfg, err := LoadMCPConfigFileForWorkDirs(file, common.EffectiveWorkDirs(app.workDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			applyMCPConfigFile(resolvedCfg, &common, &pool, map[string]bool{})
+			common.finalizeHostCaps(ModeMCP)
+			archiveScope, archiveDir, _, err := app.resolveMCPArchiveScope(common, pool)
+			if err != nil {
+				t.Fatalf("resolveMCPArchiveScope: %v", err)
+			}
+			scope := host.ArchiveScopeDir(archiveDir, archiveScope.PhysicalNamespace)
+			if tc.dangling {
+				if err := os.Symlink(filepath.Join(root, "missing"), scope); err != nil {
+					t.Skipf("cannot create test symlink: %v", err)
+				}
+			} else if err := os.WriteFile(scope, []byte("private"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if code := app.Run([]string{"doctor", "--mcp-config", file}); code != 1 || stderr.Len() != 0 || strings.Contains(out.String(), root) || strings.Contains(out.String(), "private") {
@@ -175,12 +174,52 @@ func TestDoctorArchiveNamespace(t *testing.T) {
 	}
 }
 
+func doctorTestScope() host.ArchiveScope {
+	return host.DeriveArchiveScope("test", host.ArchiveBoundary{})
+}
+
 func checkDoctorStorage(t *testing.T, root string, want int) {
 	t.Helper()
 	var out bytes.Buffer
 	r := &doctorReport{out: &out}
-	r.storage(MCPPoolFlags{ArchiveDir: root, Namespace: "test"}, nil)
+	r.storage(MCPPoolFlags{ArchiveDir: root, Namespace: "test"}, root, doctorTestScope())
 	if r.exit != want || strings.Contains(out.String(), root) {
 		t.Fatalf("storage exit %d, want %d", r.exit, want)
 	}
+}
+
+func TestDoctorLegacyPresetsEmitsHostCapsMigrationHint(t *testing.T) {
+	t.Run("mcp_config_legacy_presets", func(t *testing.T) {
+		app, out, stderr := doctorFixture(t)
+		file := filepath.Join(app.WorkDir, "private-legacy.json")
+		if err := os.WriteFile(file, []byte(`{"presets":["private-secret-name"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code := app.Run([]string{"doctor", "--mcp-config", file}); code != 1 || stderr.Len() != 0 {
+			t.Fatalf("exit=%d want 1; stderr=%q out=%q", code, stderr.String(), out.String())
+		}
+		if strings.Contains(out.String(), "private") {
+			t.Fatalf("doctor leaked private filename or value: %q", out.String())
+		}
+		requireDoctorOutput(t, out.String(), "FAIL  mcp config", `"presets"`, `"host_caps"`)
+	})
+
+	t.Run("user_config_legacy_presets", func(t *testing.T) {
+		app, out, stderr := doctorFixture(t)
+		home := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(home, ".doro"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".doro", "config.json"), []byte(`{"presets":["private-secret-name"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		app.Getenv = mapEnv(map[string]string{"HOME": home, "USERPROFILE": home})
+		if code := app.Run([]string{"doctor"}); code != 1 || stderr.Len() != 0 {
+			t.Fatalf("exit=%d want 1; stderr=%q out=%q", code, stderr.String(), out.String())
+		}
+		if strings.Contains(out.String(), "private") || strings.Contains(out.String(), home) {
+			t.Fatalf("doctor leaked private home or value: %q", out.String())
+		}
+		requireDoctorOutput(t, out.String(), "FAIL  config", `"presets"`, `"host_caps"`)
+	})
 }

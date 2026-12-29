@@ -16,7 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -74,7 +75,7 @@ func (f files) verify(t *testing.T, root string) {
 	}
 }
 
-func newWindow(t *testing.T, reg *mode.StaticRegistry) *mode.Session {
+func newWindow(t *testing.T, reg mode.ModuleRegistry) *mode.Session {
 	t.Helper()
 	s, err := mode.New(mode.Options{Modules: reg})
 	check(t, err)
@@ -86,7 +87,7 @@ func isolateModelEnv(t *testing.T) {
 	t.Helper()
 	// Avoid matching a developer's model variables against synthetic data.
 	// These changes apply to this test process only and are restored by Go.
-	for _, key := range preset.DefaultSecretEnvVars {
+	for _, key := range secrets.DefaultSecretEnvVars {
 		t.Setenv(key, "")
 	}
 }
@@ -97,11 +98,12 @@ func (f files) workspace(t *testing.T) (string, *mode.Session) {
 	root := t.TempDir()
 	f.write(t, root)
 	t.Cleanup(func() { f.verify(t, root) })
-	reg := mode.NewStaticRegistry(nil)
-	check(t, preset.NewReadOnlyPreset().Apply(t.Context(), preset.ApplyOptions{
+	res, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true, InitialEnv: []string{},
-	}, reg))
-	return root, newWindow(t, reg)
+	}, nil)
+	check(t, err)
+	t.Cleanup(func() { check(t, res.Close()) })
+	return root, newWindow(t, res.Registry)
 }
 
 func turn(t *testing.T, s *mode.Session, code string, inputs map[string]any) any {

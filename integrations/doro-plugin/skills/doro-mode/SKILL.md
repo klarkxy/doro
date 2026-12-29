@@ -5,7 +5,7 @@ description: Use doro mode (MCP `run_code`) for batch analysis, data transformat
 
 # doro mode (`run_code`)
 
-`doro mcp` exposes a single `run_code` tool backed by a persistent JavaScript window (powered by MoeJS) with host-mounted capabilities (such as `--preset coding`, local CommonJS modules, or bridged downstream MCP servers).
+`doro mcp` exposes a single `run_code` tool backed by a persistent JavaScript window (powered by MoeJS) with host-mounted capabilities (such as `--cap fs,exec` or `--cap fs:read`, local CommonJS modules, or bridged downstream MCP servers).
 
 ## When to Reach for `run_code`
 
@@ -17,10 +17,10 @@ Prefer `run_code` over chaining many individual tool calls or writing brittle on
 
 ## 1. Discover Capabilities Inside the Window
 
-`doro mcp` mounts **zero modules by default** unless launched with `--preset`, `--modules-dir`, `--mcp-server`, or `--config`. Never assume or guess method signatures — inspect live capabilities inside the window:
+`doro mcp` mounts **zero modules by default** unless launched with `--cap`, `--modules-dir`, `--mcp-server`, or `--config`. Never assume or guess method signatures — inspect live capabilities inside the window:
 - `help()` shows the window overview, mounted modules, unavailable capabilities, built-ins, globals, and the names of up to 16 recent numbered results.
 - `help("fs")` shows mounted methods. Check `help(match.id)` for options, limits, results and examples before loading anything. Use `help(fn)` for an already bound function.
-- `dir()` lists window symbols, including installed preset shortcuts and up to 64 recently registered result names. Older bindings can remain live after leaving the index. `dir(obj)` shows own names. Help and directory views are bounded. Inspect a smaller value or search for a specific member when entries are omitted.
+- `dir()` lists window symbols, including auto-generated host capability shortcuts and up to 64 recently registered result names. Older bindings can remain live after leaving the index. `dir(obj)` shows own names. Help and directory views are bounded. Inspect a smaller value or search for a specific member when entries are omitted.
 - `require.available()` lists visible names. `require.list()` reports loaded native names and virtual file IDs, including files without a top-level entry.
 - `require.resolve(name)` looks up a visible top-level module without loading it or probing files. It returns an opaque ID for `help(id)` or `null` when no safe ID is available. Pass the original name to `require`. Check IDs again in each window. Package listings reflect VM startup.
 
@@ -29,7 +29,7 @@ const id = require.resolve("fs")
 return id === null ? null : help(id)
 ```
 
-> The built-in `coding` and `readonly` presets install convenience globals such as `fs`, `cd`, and `pwd`. Explicit `require(...)` also works with custom bootstraps. In named MCP sessions, use the global `session` or `require("session")` to reach session controls.
+> Mounted host capabilities automatically install matching convenience globals (`fs`, `glob`, `cd`, `pwd`, `exec`, `$`, `process`) identical to their `require(...)` exports (`glob` is `fs.glob`; `cd`/`pwd` come from `require("workspace")`). Explicit `require(...)` also works with custom bootstraps. In named MCP sessions, use the global `session` or `require("session")` to reach session controls.
 
 ### Find an operation and inspect it before calling
 
@@ -102,21 +102,21 @@ A bare `return;` also has no result. `return undefined` has a result, flagged
 `is_undefined` even when the preview says `"undefined"`. `0`, `false`, `""` and
 `null` are values. For `null`, `is_null` is set and `result` can be absent.
 
-## 3. Common Capabilities (`--preset coding`)
+## 3. Common Capabilities (`--cap fs,exec` / `--cap fs:read`)
 
-With `--preset readonly`, use `const { fs, cd, pwd, glob } = require("readonly")`. The preset supplies `fs.read`, `list`, `grep`, `glob`, and `stat`. It exposes no file mutation, subprocess, or `process` module.
+With `--cap fs:read`, use `require("fs")` and `require("workspace")` (or globals `fs`, `glob`, `cd`, `pwd`). `fs` supplies `read`, `list`, `grep`, `glob`, and `stat`. It exposes no file mutation, subprocess, or `process` module. The same read-only `require("fs")` + `require("workspace")` script runs unmodified under `--cap fs:read`, `--cap fs`, and `--cap fs,exec`.
 
 Read text from `.content` and check the source's `.truncated` before filtering. For `list` or `glob`, inspect the original array before slicing. If it has page fields, follow numeric `.nextOffset` with unchanged options on a stable tree. Only `.complete === true` confirms the end. Without page fields, split by directory and keep coverage unknown. Check `grep` results for `.truncatedReason`, `.ioError` and `.textTruncated`. When present, receipt `source_warnings` can flag incomplete input even for a short result. A turn's `preview` or `truncated` describes its output.
 
-With `--preset coding`, the following modules are available.
-- `require("fs")` includes the read-only methods plus `write`, `edit`, and `remove`. `await fs.read(path, { startLine, endLine, maxBytes })` uses optional, one-based inclusive line bounds and returns `{ path, content, bytes, truncated }`. The default read limit is 4 MiB. Check `truncated` before parsing the content as a complete file. Each line-range read scans from the start of the file, up to 64 MiB. If a truncated page has empty content, keep verified pages, mark the remaining range as unverified, and stop.
-- `require("exec")` provides `await exec.run(command, args, options)` for structured subprocess execution. Check `help(require("exec").run)` for limits and output fields.
+With `--cap fs,exec` (`exec` automatically implies `env`; `PathGuard` is not an OS sandbox, and any window with `exec` — including `fs:read,exec` — is not read-only), the following neutral modules are available:
+- `require("fs")` includes the read-only methods plus `write`, `edit`, and `remove` (and `fs.glob`, also exposed as global `glob`). `await fs.read(path, { startLine, endLine, maxBytes })` uses optional, one-based inclusive line bounds and returns `{ path, content, bytes, truncated }`. The default read limit is 4 MiB. Check `truncated` before parsing the content as a complete file. Each line-range read scans from the start of the file, up to 64 MiB. If a truncated page has empty content, keep verified pages, mark the remaining range as unverified, and stop.
+- `require("workspace")` provides `{ cd, pwd }` (`cd` and `pwd` are also exposed as globals). `cd(dir)` is synchronous. A relative operation uses the directory at the time you call it. When using the chainable `$` wrapper, await it or start the command before changing directories.
+- `require("exec")` provides `await exec.run(command, args, options)` for structured subprocess execution (including per-call `options.cwd` and `options.env` overrides without mutating window `cwd` or `process.env`). Check `help(require("exec").run)` for limits and output fields.
 - `require("$")`: zero-shell tagged template over `exec.run` with identical behavior on Windows, macOS, and Linux:
   - Backslashes are literal (`C:\path` stays `C:\path`), no shell glob/variable expansion.
   - Scalar `${arg}` is always one argument; array `${args}` expands into multiple arguments.
-  - Returns a chainable thenable (`.nothrow()`, `.quiet()`, `.timeout(ms)`, `.stdin(str)`) resolving to `{ stdout, stderr, exitCode, ... }`; non-zero exits reject by default unless `.nothrow()` is chained before `await`. Both the wrapper and resolved result expose `.text()`, `.lines()`, `.json()`, and `.bytes()`.
-- `require("coding")` bundles `{ fs, exec, cd, pwd, glob, workdir }`. `cd(dir)` is synchronous. A relative operation uses the directory at the time you call it. When using the chainable `$` wrapper, await it or start the command before changing directories.
-- `require("process")`: window-scoped `cwd()`, `env`, `platform`, `argv` (doro model API keys are automatically scrubbed from env and output).
+  - Returns a chainable thenable (`.env(map)`, `.nothrow()`, `.quiet()`, `.timeout(ms)`, `.stdin(str)`) resolving to `{ stdout, stderr, exitCode, ... }` (for a per-command working directory, use `exec.run(command, args, { cwd })` or `cd(dir)`); non-zero exits reject by default unless `.nothrow()` is chained before `await`. Both the wrapper and resolved result expose `.text()`, `.lines()`, `.json()`, and `.bytes()`.
+- `require("process")` (mounted when `env` or `exec` is enabled): window-scoped writable `process.env` (doro model API keys are automatically scrubbed from env and output). Without `env`/`exec`, check `help("process")` for the required `--cap env` / `--cap exec` flag.
 - **Optional mounts**: downstream MCP servers appear as `require("mcp")` / `require("mcp/<name>")` (`--mcp-server`), and local CommonJS modules via `--modules-dir`.
 
 ### Quick Idioms

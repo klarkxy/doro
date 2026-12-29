@@ -14,7 +14,6 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/attribution"
@@ -455,7 +454,7 @@ func TestVerify_P02(t *testing.T) {
 			}, "\n") + "\n"
 
 			app, stdout, stderr := pNewCLIApp(script, t.TempDir(), drv)
-			if code := app.Run([]string{"--preset", "coding"}); code != cli.ExitOK {
+			if code := app.Run([]string{"--cap", "fs,exec"}); code != cli.ExitOK {
 				t.Fatalf("cli window collab exit = %d, stderr = %q", code, stderr.String())
 			}
 			out := stdout.String()
@@ -866,9 +865,9 @@ func TestVerify_P04(t *testing.T) {
 // all preserve the live JS window & variables.
 func TestVerify_P05(t *testing.T) {
 	for run := 1; run <= pL1RepeatRuns; run++ {
-		// 1. Self-correction from real fs.readFileSync misuse hint via `-p --preset coding`.
+		// 1. Self-correction from real fs.readFileSync misuse hint via `-p --cap fs,exec`.
 		t.Run(fmt.Sprintf("cli_p_self_correct_run_%d", run), func(t *testing.T) {
-			guardCanonicalEvidence(t, "P05", evidence.LayerL1, run, "cli-p", "Coding preset error hint guides recovery in -p")
+			guardCanonicalEvidence(t, "P05", evidence.LayerL1, run, "cli-p", "HostCaps fs error hint guides recovery in -p")
 			wsDir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(wsDir, "sample.txt"), []byte("hello-p05-data\n"), 0o600); err != nil {
 				t.Fatalf("write sample.txt: %v", err)
@@ -914,7 +913,7 @@ func TestVerify_P05(t *testing.T) {
 			)
 
 			app, stdout, stderr := pNewCLIApp("", wsDir, drv)
-			if code := app.Run([]string{"-p", "read sample.txt", "--preset", preset.CodingPresetName}); code != cli.ExitOK {
+			if code := app.Run([]string{"-p", "read sample.txt", "--cap", "fs,exec"}); code != cli.ExitOK {
 				t.Fatalf("-p self-correct exit = %d, stderr = %q", code, stderr.String())
 			}
 			if !strings.Contains(stdout.String(), "SELF_CORRECTED:hello-p05-data:77") {

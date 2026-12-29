@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/receipts"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -82,6 +84,7 @@ type ExecResult struct {
 	Error                   *ToolError
 	Unconfirmed             bool
 	CapabilityMissing       bool
+	Receipts                *receipts.TurnSummary
 
 	// A source warning alone must not suppress the loop's cancellation notice.
 	sourceNoticeOnly bool
@@ -121,13 +124,25 @@ func (f RunnerFunc) Closed() bool {
 // Interruptions use soft-interrupt semantics: the session and its variables survive
 // unless execution cannot stop within InterruptGrace (SessionClosed: true).
 type SessionRunner struct {
-	mu   sync.Mutex
-	sess *mode.Session
+	mu       sync.Mutex
+	sess     *mode.Session
+	redactor *secrets.SecretScrubber
 }
 
 // NewSessionRunner wraps an existing *mode.Session.
 func NewSessionRunner(sess *mode.Session) *SessionRunner {
 	return &SessionRunner{sess: sess}
+}
+
+// SetReceiptRedactor configures an optional SecretScrubber applied to per-turn
+// host action receipts automatically collected by SessionRunner.Execute.
+func (r *SessionRunner) SetReceiptRedactor(scrubber *secrets.SecretScrubber) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.redactor = scrubber
+	r.mu.Unlock()
 }
 
 // Session returns the underlying *mode.Session.
@@ -160,6 +175,7 @@ func (r *SessionRunner) Close() error {
 func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResult, error) {
 	r.mu.Lock()
 	sess := r.sess
+	redactor := r.redactor
 	r.mu.Unlock()
 
 	if sess == nil {
@@ -175,13 +191,36 @@ func (r *SessionRunner) Execute(ctx context.Context, req ExecRequest) (ExecResul
 		}, ErrCapabilityMissing
 	}
 
-	res, err := sess.Submit(ctx, mode.Request{
+	// Start a per-turn receipts collector if the caller did not already attach one.
+	execCtx := ctx
+	var ownCollector *receipts.Collector
+	if receipts.FromContext(execCtx) == nil {
+		execCtx, ownCollector = receipts.Start(execCtx, receipts.Options{
+			Redactor: redactor,
+		})
+	}
+
+	res, err := sess.Submit(execCtx, mode.Request{
 		Code:    req.Code,
 		Inputs:  req.Inputs,
 		Timeout: req.Timeout,
 	})
 
+	var turnReceipts *receipts.TurnSummary
+	if ownCollector != nil {
+		interrupted := execCtx.Err() != nil ||
+			res.Status == mode.StatusInterrupted ||
+			res.Status == mode.StatusCanceled ||
+			res.Status == mode.StatusTimeout ||
+			res.Status == mode.StatusClosed
+		summary := ownCollector.Finalize(interrupted)
+		if summary.Total > 0 {
+			turnReceipts = &summary
+		}
+	}
+
 	out := ExecResultFromMode(res, 1, res.SessionClosed || sess.Closed())
+	out.Receipts = turnReceipts
 	NormalizeExecResult(&out, res, ctx.Err(), err)
 	out.ApplySourceWarnings(res)
 	return out, err

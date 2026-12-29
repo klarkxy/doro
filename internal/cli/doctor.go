@@ -11,9 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -65,21 +67,24 @@ func (a *App) runDoctor(args []string) int {
 	fs.SetOutput(io.Discard) // flag errors echo the offending argument
 	common := DefaultCommonFlagsForMode(ModeMCP)
 	pool := DefaultMCPPoolFlags()
-	var presets presetListFlag
-	fs.Var(&presets, "preset", "check an MCP preset declaration (repeatable)")
+	var capsFlag capListFlag
+	fs.Var(&capsFlag, "cap", "check MCP built-in host capabilities: fs:read, fs, exec, env, or none (repeatable)")
 	fs.Func("cli", "inspect command metadata: name=purpose (repeatable, replaces file list; PATH lookup only with exec.run)", common.declareCLI)
 	fs.StringVar(&common.ModulesDir, "modules-dir", "", "inspect local module names without loading code")
 	fs.Var((*mcpServerListFlag)(&common.MCPServers), "mcp-server", "validate a downstream name=URL or name=stdio:command without connecting (repeatable)")
 	fs.StringVar(&common.ConfigPath, "config", "", "user/model JSON file (default: DORO_CONFIG or normal discovery)")
 	fs.StringVar(&pool.ConfigPath, "mcp-config", "", "inspect a doro mcp --config file offline (the stdio probe uses isolated defaults, see DOCTOR.md)")
 	fs.Var(&workdirListFlag{dst: &common}, "workdir", "workspace to check (repeatable)")
+	fs.BoolVar(&common.ConfineWorkDir, "confine-workdir", false, "check confined workspace boundary as for doro mcp --confine-workdir")
 	fs.BoolVar(&common.TrustMode, "trust-mode", true, "inspect MCP trust policy")
 	fs.IntVar(&common.MaxSummaryBytes, "max-summary-bytes", common.MaxSummaryBytes,
-		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", preset.MinSummaryBytes, preset.MaxSummaryBytes))
+		fmt.Sprintf("offline task index size in UTF-8 bytes (%d-%d)", catalog.MinSummaryBytes, catalog.MaxSummaryBytes))
 	fs.StringVar(&pool.ArchiveDir, "archive-dir", "", "check session directory permissions without writing")
 	fs.BoolVar(&pool.NoArchive, "no-archive", false, "skip session storage as for doro mcp --no-archive")
+	fs.DurationVar(&pool.ArchiveRetention, "archive-retention", mcpserver.DefaultArchiveRetention, "retention window for counting active cold archives (0 = keep indefinitely)")
+	fs.StringVar(&pool.Namespace, "namespace", "", "inspect an explicit logical session namespace scope without echoing its name")
 	r := &doctorReport{out: a.stdout()}
-	err := fs.Parse(args)
+	err := parseFlagsWithLegacyPresetCheck(fs, args, nil, "doctor", true)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(r, "Usage: doro doctor [flags]\nOffline checks only. No model requests, user scripts or downstream services.")
 		fmt.Fprintln(r, "Exit 0 for no failures, 1 for a failed check, 2 for invalid arguments.")
@@ -87,7 +92,13 @@ func (a *App) runDoctor(args []string) int {
 		fs.PrintDefaults()
 		return r.finish(a.stderr())
 	}
-	if err != nil || fs.NArg() != 0 || preset.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
+	var legacyErr errLegacyPresetFlag
+	if errors.As(err, &legacyErr) {
+		fmt.Fprintf(a.stderr(), "doctor: %s. See doro doctor --help.\n", legacyErr.msg)
+		return 2
+	}
+	if err != nil || fs.NArg() != 0 || catalog.ValidateSummaryBytes(common.MaxSummaryBytes) != nil ||
+		pool.ArchiveRetention < 0 ||
 		(pool.NoArchive && strings.TrimSpace(pool.ArchiveDir) != "") {
 		fmt.Fprintln(a.stderr(), "doctor: invalid arguments. See doro doctor --help.")
 		return 2
@@ -95,11 +106,14 @@ func (a *App) runDoctor(args []string) int {
 
 	r.pass("version", a.versionString())
 	a.doctorModel(r, common)
-	common.Presets = presets.Values()
+	capsFlag.ApplyTo(&common)
 	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	common.ConfineWorkDirSet = visited["confine-workdir"]
 	pool.ArchiveDirSet = visited["archive-dir"]
 	pool.NoArchiveSet = visited["no-archive"]
+	pool.ArchiveRetentionSet = visited["archive-retention"]
+	pool.NamespaceSet = visited["namespace"]
 	a.doctorMCPConfig(r, common, pool, visited)
 	r.runtime()
 	r.stdio()
@@ -123,6 +137,10 @@ func (a *App) doctorModel(r *doctorReport, common CommonFlags) {
 			r.fail("config", "Move credentials and gateway settings out of workspace .doro.json into user config.")
 		case errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
 			r.fail("config", "Remove workspace overrides of workdirs, confinement and allowed paths.")
+		case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed):
+			r.fail("config", "Remove workspace overrides of host_caps, trust_mode, external services, or local modules.")
+		case errors.Is(err, ErrLegacyPresetsConfig):
+			r.fail("config", `Field "presets" was removed. Migrate user config to per-entry "host_caps" (e.g. "host_caps": {"interactive": ["fs", "exec"], "prompt": ["fs:read"]}).`)
 		default:
 			r.fail("config", "Check user and workspace JSON, --config, DORO_CONFIG and model environment settings.")
 		}
@@ -148,14 +166,23 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 	if strings.TrimSpace(pool.ConfigPath) != "" {
 		cfg, err := LoadMCPConfigFileForWorkDirs(pool.ConfigPath, common.EffectiveWorkDirs(a.workDir()))
 		if err != nil {
-			r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
+			switch {
+			case errors.Is(err, ErrWorkspaceHostCapsNotAllowed), errors.Is(err, ErrWorkspaceTrustEscalationNotAllowed), errors.Is(err, ErrWorkspaceExternalServiceNotAllowed), errors.Is(err, ErrWorkspaceConfinementNotAllowed), errors.Is(err, ErrWorkspaceAllowlistNotAllowed):
+				r.fail("mcp config", "Do not pass workspace .doro.json with host_caps, trust_mode, external services, workdir confinement, or local modules to --mcp-config.")
+			case errors.Is(err, ErrLegacyPresetsConfig):
+				r.fail("mcp config", `Field "presets" was removed. Replace "presets" with "host_caps" in the MCP config file (e.g. "host_caps": ["fs", "exec"] or ["fs:read"]).`)
+			default:
+				r.fail("mcp config", "Check --mcp-config readability, JSON fields, budget limits, CLI names and aliases, and conflicting settings.")
+			}
 			r.skip("mcp workdir / storage / trust / capabilities", "Fix MCP configuration first.")
 			r.skip("summary", "Fix MCP configuration first.")
 			return
 		}
 		applyMCPConfigFile(cfg, &common, &pool, visited)
 	}
+	mcpConfigOK := true
 	if problem := a.doctorMCPSettings(common, pool); problem != "" {
+		mcpConfigOK = false
 		r.fail("mcp config", problem)
 	} else {
 		r.pass("mcp config", "Local settings parsed.")
@@ -166,13 +193,27 @@ func (a *App) doctorMCPConfig(r *doctorReport, common CommonFlags, pool MCPPoolF
 		r.skip("capabilities", "Resolve workspace settings before inspecting module visibility.")
 		r.skip("summary", "Resolve workspace settings first.")
 	} else {
+		common.finalizeHostCaps(ModeMCP)
 		dirs := common.EffectiveWorkDirs(a.workDir())
-		r.workdirs("mcp workdir", dirs)
-		r.storage(pool, dirs)
-		a.protectMCPPaths(&common, pool)
-		r.capabilities(a.readDoctorCapabilities(common))
+		workdirsOK := r.workdirs("mcp workdir", dirs)
+		var mount *mcpserver.ModuleMount
+		if mcpConfigOK && strings.TrimSpace(common.ModulesDir) != "" {
+			if m, mErr := mcpserver.NewModuleMount(common.ModulesDir); mErr == nil {
+				mount = m
+				defer mount.Close()
+			}
+		}
+		scope, archiveDir, protectedCommon, scopeErr := a.resolveMCPArchiveScopeWithMount(common, pool, mount)
+		if !mcpConfigOK || scopeErr != nil {
+			r.skip("storage", "Fix MCP configuration to resolve the session archive scope.")
+		} else if !workdirsOK {
+			r.skip("storage", "Fix inaccessible workspace directories to resolve the session archive scope.")
+		} else {
+			r.storage(pool, archiveDir, scope)
+		}
+		r.capabilities(a.readDoctorCapabilities(protectedCommon))
 	}
-	if CheckTrustMode(ModeMCP, common.TrustMode, nil) != nil {
+	if CheckTrustMode(ModeMCP, common.TrustMode, hostcap.None()) != nil {
 		r.pass("trust", "Disabled. doro mcp will refuse to start. Enable only for trusted callers.")
 	} else {
 		r.pass("trust", "Enabled. In-process MCP execution requires a trusted caller.")
@@ -186,7 +227,7 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if common.MaxSessions == 0 { // unlimited, but Validate requires a positive legacy limit
 		common.MaxSessions = mcpserver.DefaultMaxHotVMs
 	}
-	if _, err := preset.ParseMCPServerSpecs(common.MCPServers); err != nil {
+	if _, err := mcpbridge.ParseMCPServerSpecs(common.MCPServers); err != nil {
 		return "Check downstream declarations and use a unique name for each MCP server."
 	}
 	if err := validateMCPHints(common.MCPHints, common.MCPServers); err != nil {
@@ -195,8 +236,8 @@ func (a *App) doctorMCPSettings(common CommonFlags, pool MCPPoolFlags) string {
 	if err := common.Validate(ModeMCP); err != nil {
 		return "Check limits, CLI declarations and unique downstream MCP names."
 	}
-	if _, err := a.presetRegistry().Resolve(common.Presets); err != nil {
-		return "Check for unknown or conflicting presets."
+	if err := common.HostCaps.Validate(); err != nil {
+		return "Check host capability names in the MCP configuration."
 	}
 	if err := validateModulesDir(common.ModulesDir); err != nil {
 		return "Check that the configured modules directory exists and is accessible."
@@ -212,38 +253,57 @@ const (
 	doctorCreateFile
 )
 
-func (r *doctorReport) workdirs(check string, dirs []string) {
+func (r *doctorReport) workdirs(check string, dirs []string) bool {
 	for i, dir := range dirs {
 		dir = host.ResolveWorkspaceDir(dir)
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() || !doctorDirectoryAccess(dir, doctorListWorkspace) {
 			r.fail(check, fmt.Sprintf("Check directory #%d exists and permits listing and traversal.", i+1))
-			return
+			return false
 		}
 	}
 	if len(dirs) == 0 {
 		r.fail(check, "Set --workdir to an accessible directory.")
-		return
+		return false
 	}
 	r.pass(check, fmt.Sprintf("%d accessible.", len(dirs)))
+	return true
 }
 
-func (r *doctorReport) storage(pool MCPPoolFlags, workDirs []string) {
+func formatDoctorArchiveScope(scope host.ArchiveScope) string {
+	nsLabel := "default"
+	if scope.ExplicitNamespace {
+		nsLabel = "explicit:" + scope.LogicalNamespaceDigest()
+	} else if scope.LogicalNamespace != "" {
+		nsLabel = "default:" + scope.LogicalNamespace
+	}
+	return fmt.Sprintf(
+		"namespace=%s, scope=%s, boundary=%s, host_caps=%s, workdirs=%d, confine=%t, mcp_servers=%d",
+		nsLabel,
+		scope.ScopeID,
+		scope.BoundaryID,
+		scope.Boundary.HostCaps.String(),
+		len(scope.Boundary.WorkDirs),
+		scope.Boundary.ConfineWorkDir,
+		len(scope.Boundary.MCPServers),
+	)
+}
+
+func (r *doctorReport) storage(pool MCPPoolFlags, dir string, scope host.ArchiveScope) {
 	if pool.NoArchive {
 		r.skip("storage", "Session archiving disabled.")
 		return
 	}
-	dir := strings.TrimSpace(pool.ArchiveDir)
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = strings.TrimSpace(pool.ArchiveDir)
+	}
 	if dir == "" {
 		dir, _ = host.DefaultArchiveDir()
 	}
-	ns := strings.TrimSpace(pool.Namespace)
-	if ns == "" {
-		ns = host.NamespaceForWorkspaces(workDirs...)
-	}
-	// Save writes a temporary file in the namespace itself. An existing
-	// parent only needs to allow directory creation if that scope is missing.
-	scope := host.ArchiveScopeDir(dir, ns)
-	for path := scope; dir != ""; path = filepath.Dir(path) {
+	// Save writes a temporary file in the physical scope directory itself. An
+	// existing parent only needs to allow directory creation if that scope is missing.
+	scopeDir := host.ArchiveScopeDir(dir, scope.PhysicalNamespace)
+	for path := scopeDir; dir != ""; path = filepath.Dir(path) {
 		st, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) && filepath.Dir(path) != path {
 			if _, linkErr := os.Lstat(path); errors.Is(linkErr, os.ErrNotExist) {
@@ -251,16 +311,20 @@ func (r *doctorReport) storage(pool MCPPoolFlags, workDirs []string) {
 			}
 		}
 		access := doctorCreateDirectory
-		if path == scope {
+		if path == scopeDir {
 			access = doctorCreateFile
 		}
 		if err != nil || !st.IsDir() || !doctorDirectoryAccess(path, access) {
 			break
 		}
-		if path == scope {
-			r.pass("storage", "Session directory permissions allow access. No files written.")
+		if path == scopeDir {
+			archives, _, countErr := host.CountScopeArchives(dir, scope.PhysicalNamespace, pool.ArchiveRetention, time.Now())
+			if countErr != nil {
+				break
+			}
+			r.pass("storage", fmt.Sprintf("Session directory permissions allow access. No files written. (%s, archives=%d)", formatDoctorArchiveScope(scope), archives))
 		} else {
-			r.pass("storage", "Not created yet. Parent permits directory creation.")
+			r.pass("storage", fmt.Sprintf("Not created yet. Parent permits directory creation. (%s, archives=0)", formatDoctorArchiveScope(scope)))
 		}
 		return
 	}

@@ -42,7 +42,8 @@ func (p *rawProfile) checked(duration *int64) *observation {
 	}
 	for name, op := range p.Operations {
 		switch name {
-		case "fs.read", "fs.write", "fs.list":
+		case "fs.read", "fs.write", "fs.edit", "fs.remove", "fs.list", "fs.grep", "fs.glob", "fs.stat",
+			"exec.run", "exec.start", "exec.stop", "exec.restart", "mcp.call":
 		default:
 			return nil
 		}

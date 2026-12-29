@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/secrets"
 )
 
 // Sentinel errors returned by window participants and privilege guards.
@@ -89,11 +90,12 @@ type UserAskRequest struct {
 // execute inside the borrowed `user` floor and return their live evaluated value.
 // When HasDirectValue is true (ACP / `--json`), DirectValue is returned verbatim.
 type UserAskReply struct {
-	RawInput       string
-	CommentText    *string // optional original TUI text before JS comment wrapping
-	EvaluateAsJS   bool
-	DirectValue    any
-	HasDirectValue bool
+	RawInput        string
+	CommentText     *string // optional original TUI text before JS comment wrapping
+	EvaluateAsJS    bool
+	DirectValue     any
+	HasDirectValue  bool
+	SecretProtected bool // must be true when answering a req.Secret==true request via a non-echoing protected channel
 }
 
 // UserAsker bridges `user.ask()` to the active frontend.
@@ -106,7 +108,10 @@ func UnattendedUserAsker(frontend string) UserAsker {
 	if name == "" {
 		name = "unattended"
 	}
-	return func(_ context.Context, _ UserAskRequest) (UserAskReply, error) {
+	return func(_ context.Context, req UserAskRequest) (UserAskReply, error) {
+		if req.Secret {
+			return UserAskReply{}, fmt.Errorf("%w (%s)", secrets.ErrSecretInputUnavailable, name)
+		}
 		return UserAskReply{}, fmt.Errorf("%w (%s): no interactive user present to answer user.ask()", ErrUnattended, name)
 	}
 }
@@ -190,6 +195,9 @@ func JSONEventUserAsker(emit func(console.WindowEvent) error, responder UserAske
 			}
 		}
 		if responder == nil {
+			if req.Secret {
+				return UserAskReply{}, fmt.Errorf("%w (json): no protected secret responder attached", secrets.ErrSecretInputUnavailable)
+			}
 			return UserAskReply{}, fmt.Errorf("%w (json): no interactive responder attached", ErrUnattended)
 		}
 		return responder(ctx, req)
@@ -224,13 +232,12 @@ func (u *UserParticipant) Ask(ctx context.Context, question string) (any, error)
 }
 
 // AskWithOptions lends the window floor back to the human participant.
-// Setting secret=true is rejected with ErrSecretUnsupported until secret handles
-// (#82) are implemented so plaintext secrets can never leak into JS/LLM context.
+// When secret=true, input MUST be collected via a non-echoing protected channel
+// (never echoed plaintext) and stored in the per-window Vault, returning an
+// opaque SecretHandle to JS (#412). Frontends without protected secret input
+// fail closed with secrets.ErrSecretInputUnavailable.
 func (u *UserParticipant) AskWithOptions(ctx context.Context, question string, secret bool) (any, error) {
-	if secret {
-		return nil, ErrSecretUnsupported
-	}
-	return u.win.askUser(ctx, u, question, false)
+	return u.win.askUser(ctx, u, question, secret)
 }
 
 // Status returns read-only status metadata for the human participant.

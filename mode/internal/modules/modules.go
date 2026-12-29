@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -311,6 +312,9 @@ func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 // SetHostContextInitializer installs an optional Go-side initializer for
 // the registry's shared host state. It is never exposed as a JS export.
 func (r *StaticRegistry) SetHostContextInitializer(init func(context.Context)) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	r.initHostContext = init
 	r.mu.Unlock()
@@ -318,6 +322,9 @@ func (r *StaticRegistry) SetHostContextInitializer(init func(context.Context)) {
 
 // HostContextInitializer snapshots the initializer when binding a VM.
 func (r *StaticRegistry) HostContextInitializer() func(context.Context) {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.initHostContext
@@ -400,6 +407,34 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 	}
 	r.mu.Unlock()
 	return nil
+}
+
+// MatchRegisteredSources reports whether every virtual path in want is currently
+// registered in memory on r with exact matching bytes (never invoking any
+// external SourceLoader) and none of excludedNatives is registered as a native
+// module — evaluated atomically under a single read lock.
+func (r *StaticRegistry) MatchRegisteredSources(want map[string][]byte, excludedNatives ...string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, name := range excludedNatives {
+		if _, shadowed := r.native[name]; shadowed {
+			return false
+		}
+	}
+	for vp, expected := range want {
+		cleaned, err := cleanRegisteredVirtualPath(vp)
+		if err != nil {
+			return false
+		}
+		src := r.sources[cleaned]
+		if src == nil || !bytes.Equal(src.data, expected) {
+			return false
+		}
+	}
+	return true
 }
 
 // LookupNative returns a shallow copy of the registered native module's exports.

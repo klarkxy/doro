@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -302,39 +301,34 @@ func TestREPL_CtrlCSoftInterruptPreservesWindowAndSecondCtrlCDestroys(t *testing
 	app.Getenv = emptyEnv
 	app.REPLInterrupt = interruptCh
 
-	// Register a test preset exposing synchronous probes so the test triggers
+	// Register an extra native module exposing synchronous probes so the test triggers
 	// Ctrl+C deterministically during an infinite loop and during a stuck host call.
-	if err := app.Presets.Register(preset.FuncPreset{
-		PresetName:        "probe",
-		PresetDescription: "test probe for deterministic Ctrl+C",
-		ApplyFunc: func(ctx context.Context, opts preset.ApplyOptions, reg *mode.StaticRegistry) error {
-			return reg.RegisterNative("probe", map[string]any{
-				"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
-					select {
-					case <-entered:
-					default:
-						close(entered)
-					}
-					return nil, nil
-				}),
-				"stuck": mode.NewSyncFunc("probe.stuck", func(context.Context, []any) (any, error) {
-					select {
-					case <-stuckEntered:
-					default:
-						close(stuckEntered)
-					}
-					<-stuckRelease
-					return "never", nil
-				}),
-			})
+	app.ExtraNativeModules = []mode.NativeModule{{
+		Name: "probe",
+		Exports: map[string]any{
+			"entered": mode.NewSyncFunc("probe.entered", func(context.Context, []any) (any, error) {
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				return nil, nil
+			}),
+			"stuck": mode.NewSyncFunc("probe.stuck", func(context.Context, []any) (any, error) {
+				select {
+				case <-stuckEntered:
+				default:
+					close(stuckEntered)
+				}
+				<-stuckRelease
+				return "never", nil
+			}),
 		},
-	}); err != nil {
-		t.Fatalf("register probe preset: %v", err)
-	}
+	}}
 
 	exitCh := make(chan int, 1)
 	go func() {
-		exitCh <- app.Run([]string{"repl", "--preset", "probe"})
+		exitCh <- app.Run([]string{"repl"})
 	}()
 
 	writeLine := func(line string) {
@@ -875,10 +869,10 @@ const mods = require.available();
 	for _, tc := range []struct {
 		name     string
 		args     []string
-		wantMods int
+		wantMods []any
 	}{
 		{name: "default_coding", args: []string{"run", "--json", "-"}},
-		{name: "zero_module_no_trust", args: []string{"run", "--trust-mode=false", "--json", "-"}, wantMods: 0},
+		{name: "zero_module_no_trust", args: []string{"run", "--trust-mode=false", "--json", "-"}, wantMods: []any{"process"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, stdout, stderr := newTestApp(script, emptyEnv)
@@ -918,10 +912,255 @@ const mods = require.available();
 					t.Fatalf("internal module %q leaked into require.available(): %v", internalRunUserModuleName, mods)
 				}
 			}
-			if tc.name == "zero_module_no_trust" && len(mods) != tc.wantMods {
-				t.Fatalf("zero-module mode require.available() = %v, want empty", mods)
+			if tc.name == "zero_module_no_trust" && !reflect.DeepEqual(mods, tc.wantMods) {
+				t.Fatalf("zero-module run mode require.available() = %v, want %v", mods, tc.wantMods)
 			}
 		})
+	}
+}
+
+func TestRun_ZeroCapLiveStreamingConsoleProcessExitAndJSONPurity(t *testing.T) {
+	wsDir := t.TempDir()
+	writeScript := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(wsDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+	const secret = "sk-run-live-secret-987654321"
+	envWithSecret := func(k string) string {
+		if k == "DORO_API_KEY" {
+			return secret
+		}
+		return ""
+	}
+
+	// 1. Zero-cap `doro run --trust-mode=false`: streams console.log & console.error live
+	//    BEFORE script exits, provides argv/stdin/exit, omits fs/exec/process.env, redacts secrets,
+	//    and stops immediately on process.exit(37) past try/catch/finally.
+	streamScript := writeScript("zero_cap_stream.js", `
+const stdinVal = (await process.stdin.text()).trim();
+console.log("ZERO_FIRST", stdinVal, process.argv.slice(2).join("|"));
+console.error("ZERO_ERR", { tok: "`+secret+`" });
+if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "undefined") {
+  throw new Error("unexpected host capabilities mounted");
+}
+if (process.env !== undefined || ("env" in process)) {
+  throw new Error("process.env must be absent when env cap is disabled");
+}
+await sleep(250);
+console.log("ZERO_SECOND");
+try {
+  process.exit(37);
+} catch (e) {
+  console.log("MUST_NOT_CATCH");
+} finally {
+  console.log("MUST_NOT_FINALLY");
+}
+console.log("MUST_NOT_REACH");
+`)
+
+	firstSeen := make(chan struct{})
+	var firstOnce sync.Once
+	liveOut := &callbackWriter{
+		onWrite: func(s string) {
+			if strings.Contains(s, "ZERO_FIRST") {
+				firstOnce.Do(func() { close(firstSeen) })
+			}
+		},
+	}
+	var liveErr syncBuffer
+	app := NewApp("v0.1.0-test", strings.NewReader("piped-zero-stdin\n"), liveOut, &liveErr)
+	app.Getenv = envWithSecret
+	app.WorkDir = wsDir
+
+	doneRun := make(chan int, 1)
+	go func() {
+		doneRun <- app.Run([]string{"run", "--trust-mode=false", streamScript, "argA", "arg B"})
+	}()
+
+	select {
+	case <-firstSeen:
+		// Confirm script is STILL running when ZERO_FIRST was already written to stdout!
+		select {
+		case code := <-doneRun:
+			t.Fatalf("zero-cap script finished too early (exit %d) before streaming could be distinguished", code)
+		default:
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for live streamed ZERO_FIRST in zero-cap run")
+	}
+
+	var exitCode int
+	select {
+	case exitCode = <-doneRun:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("zero-cap run script hung")
+	}
+	if exitCode != 37 {
+		t.Fatalf("zero-cap process.exit(37) returned %d, want 37 (stdout=%q stderr=%q)", exitCode, liveOut.String(), liveErr.String())
+	}
+
+	gotOut := liveOut.String()
+	gotErr := liveErr.String()
+	wantOut := "ZERO_FIRST piped-zero-stdin argA|arg B\nZERO_SECOND\n"
+	if gotOut != wantOut {
+		t.Fatalf("zero-cap stdout = %q, want %q (no duplicate logs)", gotOut, wantOut)
+	}
+	if strings.Contains(gotErr, secret) || !strings.Contains(gotErr, `ZERO_ERR {"tok":"***"}`) {
+		t.Fatalf("zero-cap stderr redaction/stream mismatch: %q", gotErr)
+	}
+	if strings.Count(gotErr, "ZERO_ERR") != 1 {
+		t.Fatalf("zero-cap stderr duplicated console.error: %q", gotErr)
+	}
+
+	// 2. `doro run --trust-mode=false --json`: protocol stdout stays pure JSON (unpolluted by
+	//    live console), logs stay budgeted & redacted, and process.exit(37) yields clean receipt.
+	jsonScript := writeScript("zero_cap_json.js", `
+console.log("json-line-1", "`+secret+`");
+console.error("json-err-2");
+for (let i = 0; i < 40; i++) {
+  console.log("overflow-" + i + "-" + "x".repeat(20));
+}
+process.exit(37);
+`)
+	appJSON, outJSON, errJSON := newTestApp("", envWithSecret)
+	appJSON.WorkDir = wsDir
+	if code := appJSON.Run([]string{"run", "--trust-mode=false", "--json", "--max-log-bytes", "128", jsonScript}); code != 37 {
+		t.Fatalf("zero-cap --json exit = %d, want 37 (out=%q err=%q)", code, outJSON.String(), errJSON.String())
+	}
+	if errJSON.Len() != 0 {
+		t.Fatalf("zero-cap --json polluted stderr: %q", errJSON.String())
+	}
+	if strings.Contains(outJSON.String(), secret) {
+		t.Fatalf("secret leaked in --json output: %q", outJSON.String())
+	}
+	var receipt mode.Result
+	if err := json.Unmarshal(outJSON.Bytes(), &receipt); err != nil {
+		t.Fatalf("--json stdout is not pure valid JSON: %v (raw=%q)", err, outJSON.String())
+	}
+	if receipt.Status != mode.StatusCompleted || !receipt.ExitRequested || receipt.ExitCode != 37 || receipt.Error != nil {
+		t.Fatalf("unexpected --json exit receipt: %+v", receipt)
+	}
+	if !receipt.LogsTruncated || receipt.LogsDropped <= 0 || len(receipt.Logs) == 0 {
+		t.Fatalf("expected bounded LogsTruncated/LogsDropped in --json receipt: %+v", receipt)
+	}
+	if receipt.Logs[0].Message != "json-line-1 ***" {
+		t.Fatalf("receipt.Logs[0] = %+v, want redacted json-line-1 ***", receipt.Logs[0])
+	}
+
+	// 3. `process.exit("bad")`, `process.exit(null)`, non-int, and out-of-range throw TypeError (consistent with builtin exit).
+	for _, expr := range []string{`process.exit("bad")`, `process.exit(null)`, `process.exit(1.5)`, `process.exit(NaN)`, `process.exit(2147483648)`} {
+		appBad, outBad, errBad := newTestApp(expr, envWithSecret)
+		appBad.WorkDir = wsDir
+		if code := appBad.Run([]string{"run", "--trust-mode=false", "--json", "-"}); code != ExitRuntimeError {
+			t.Fatalf("%s returned %d, want %d (out=%q err=%q)", expr, code, ExitRuntimeError, outBad.String(), errBad.String())
+		}
+		var badReceipt mode.Result
+		if err := json.Unmarshal(outBad.Bytes(), &badReceipt); err != nil {
+			t.Fatalf("%s JSON unmarshal: %v (raw=%q)", expr, err, outBad.String())
+		}
+		if badReceipt.Error == nil || !strings.Contains(badReceipt.Error.Message, "TypeError") {
+			t.Fatalf("%s expected TypeError in receipt, got: %+v", expr, badReceipt.Error)
+		}
+	}
+}
+
+func TestRunCascadingStarMaskSecretRedaction(t *testing.T) {
+	wsDir := t.TempDir()
+	const cascadingSecret = "***aaaaa"
+	env := mapEnv(map[string]string{
+		"DORO_API_KEY": cascadingSecret,
+	})
+	script := `console.log("***" + "a".repeat(15)); "ok"`
+
+	// 1. JSON mode (Result.Logs): cascading "***aaaaa" must never reappear.
+	appJSON, outJSON, errJSON := newTestApp(script, env)
+	appJSON.WorkDir = wsDir
+	if code := appJSON.Run([]string{"run", "--trust-mode=false", "--json", "-"}); code != ExitOK {
+		t.Fatalf("run --json returned %d (out=%q err=%q)", code, outJSON.String(), errJSON.String())
+	}
+	if strings.Contains(outJSON.String(), cascadingSecret) {
+		t.Fatalf("run --json leaked cascading secret %q: %s", cascadingSecret, outJSON.String())
+	}
+	var receipt mode.Result
+	if err := json.Unmarshal(outJSON.Bytes(), &receipt); err != nil {
+		t.Fatalf("unmarshal receipt: %v", err)
+	}
+	if len(receipt.Logs) != 1 || strings.Contains(receipt.Logs[0].Message, cascadingSecret) || receipt.Logs[0].Message != "***" {
+		t.Fatalf("Result.Logs = %+v, want single redacted '***' entry", receipt.Logs)
+	}
+
+	// 2. Streaming mode (OnConsole -> stdout): cascading "***aaaaa" must never reappear.
+	appLive, outLive, errLive := newTestApp(script, env)
+	appLive.WorkDir = wsDir
+	if code := appLive.Run([]string{"run", "--trust-mode=false", "-"}); code != ExitOK {
+		t.Fatalf("run live returned %d (out=%q err=%q)", code, outLive.String(), errLive.String())
+	}
+	if strings.Contains(outLive.String(), cascadingSecret) {
+		t.Fatalf("run live stdout leaked cascading secret %q: %q", cascadingSecret, outLive.String())
+	}
+	if !strings.Contains(outLive.String(), "***") {
+		t.Fatalf("run live stdout missing mask: %q", outLive.String())
+	}
+}
+
+func TestRunControlDrainAndRejectsLateOutputAfterClose(t *testing.T) {
+	var outBuf, errBuf bytes.Buffer
+	ctrl := newRunControl(&outBuf, &errBuf)
+
+	drainStarted := make(chan struct{})
+	releaseDrain := make(chan struct{})
+	ctrl.setDrain(func(timeout time.Duration) bool {
+		close(drainStarted)
+		// Write during drain must still reach the live output sink.
+		ctrl.writeStdout("drained-tail\n")
+		select {
+		case <-releaseDrain:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		ctrl.drainAndCloseOutput(50 * time.Millisecond)
+		close(done)
+	}()
+
+	<-drainStarted
+	close(releaseDrain)
+	<-done
+
+	// Late callbacks arriving after drainAndCloseOutput must be dropped.
+	ctrl.writeStdout("late-stdout\n")
+	ctrl.writeStderr("late-stderr\n")
+
+	if got := outBuf.String(); got != "drained-tail\n" {
+		t.Fatalf("stdout = %q, want %q", got, "drained-tail\n")
+	}
+	if got := errBuf.String(); got != "" {
+		t.Fatalf("stderr = %q, want empty", got)
+	}
+
+	// Bounded drain must still close output when an in-flight exec exceeds timeout.
+	var outBuf2 bytes.Buffer
+	ctrl2 := newRunControl(&outBuf2, nil)
+	ctrl2.setDrain(func(timeout time.Duration) bool {
+		time.Sleep(timeout)
+		return false
+	})
+	start := time.Now()
+	ctrl2.drainAndCloseOutput(20 * time.Millisecond)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drainAndCloseOutput blocked too long: %v", elapsed)
+	}
+	ctrl2.writeStdout("after-timeout\n")
+	if got := outBuf2.String(); got != "" {
+		t.Fatalf("late write after bounded drain leaked: %q", got)
 	}
 }
 

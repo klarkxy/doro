@@ -15,22 +15,24 @@ import (
 
 	"github.com/klarkxy/doro/internal/acp"
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
 
-// modeACP identifies the `doro acp` stdio Agent Client Protocol server mode internally.
-const modeACP Mode = "acp"
+// modeACP aliases ModeACP for internal callers.
+const modeACP = ModeACP
 
 func (a *App) runACP(args []string) int {
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 
-	common := DefaultCommonFlagsForMode(ModeAgent)
-	var presetsFlag presetListFlag
-	registerCommonFlags(fs, &common, &presetsFlag)
+	common := DefaultCommonFlagsForMode(ModeACP)
+	var capsFlag capListFlag
+	registerCommonFlags(fs, &common, &capsFlag)
 
 	var (
 		modelFlag         string
@@ -61,7 +63,7 @@ func (a *App) runACP(args []string) int {
 	fs.BoolVar(&confirmFlag, "confirm", false, "require per-call ACP session/request_permission approval before run_code")
 	sysPromptFlags.register(fs)
 
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsWithLegacyPresetCheck(fs, args, a.stderr(), "acp", false); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -73,8 +75,8 @@ func (a *App) runACP(args []string) int {
 	}
 
 	markVisitedCommonFlags(fs, &common)
-	common.Presets = presetsFlag.Values()
-	if err := common.Validate(ModeAgent); err != nil {
+	capsFlag.ApplyTo(&common)
+	if err := common.Validate(ModeACP); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 2
 	}
@@ -116,43 +118,34 @@ func (a *App) runACP(args []string) int {
 	defer stop()
 
 	if common.ShowConfig {
-		eff, err := a.EffectiveConfig(ctx, ModeAgent, common)
+		eff, err := a.EffectiveConfig(ctx, ModeACP, common)
 		if err != nil {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 			return 2
 		}
-		eff.Mode = modeACP
 		return a.writeEffectiveConfig(eff)
 	}
 
 	// 1. Recursion guard runs first so nested startups fail fast on stderr with zero stdout bytes.
-	if _, err := CheckNesting(ModeAgent, common.AllowNested, a.getenv); err != nil {
+	if _, err := CheckNesting(ModeACP, common.AllowNested, a.getenv); err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return 2
 	}
 
-	// 2. Validate presets and enforce unified trust-mode guard (v0.1 default YOLO).
-	resolvedPresets, err := a.presetRegistry().Resolve(common.Presets)
-	if err != nil {
-		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
-	}
-	if err := CheckTrustMode(ModeAgent, common.TrustMode, resolvedPresets); err != nil {
-		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return 2
-	}
-
-	// 2b. Resolve user-level workspace config (workdirs, confine_workdir, guardrails)
-	// and pinned <PrimaryWorkDir>/.doro.json when --workdir or user workdirs are set.
-	// Pass empty fallbackWD so dynamic-session ACP startups do NOT bake the unrelated
-	// process startup directory's .doro.json guardrails into baseGuardrails; each
-	// session/new validates and merges its own <cwd>/.doro.json in sessionBuilder.
+	// 2. Resolve user-level workspace config (host_caps.acp, workdirs, confine_workdir,
+	// guardrails) and pinned <PrimaryWorkDir>/.doro.json when --workdir or user workdirs
+	// are set. Pass empty fallbackWD so dynamic-session ACP startups do NOT bake the
+	// unrelated process startup directory's .doro.json guardrails into baseGuardrails;
+	// each session/new validates and merges its own <cwd>/.doro.json in sessionBuilder.
 	explicitCLIWD := common.PrimaryWorkDir("")
-	if err := a.applyWorkspaceConfigWithFallback(ModeAgent, &common, ""); err != nil {
-		if a.LLMClient == nil || !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-			return 2
-		}
+	if err := a.applyWorkspaceConfigWithOptions(ModeACP, &common, "", a.LLMClient != nil); err != nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+		return 2
+	}
+	hostCaps := common.finalizeHostCaps(ModeACP)
+	if err := CheckTrustModeWithMCP(ModeACP, common.TrustMode, hostCaps, common.MCPServers); err != nil {
+		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
+		return 2
 	}
 	effectiveWD := common.PrimaryWorkDir(a.workDir())
 
@@ -292,14 +285,14 @@ func (a *App) runACP(args []string) int {
 	}
 	defer buildRes.Close()
 
-	dynamicSessionWD := common.PrimaryWorkDir("") == "" && (len(common.Presets) > 0 || mount != nil)
-	eff := a.assembleEffectiveConfig(ModeAgent, common, resolvedPresets, buildRes.Modules)
+	unpinnedWD := common.PrimaryWorkDir("") == ""
+	dynamicSessionWD := unpinnedWD && (!hostCaps.IsEmpty() || mount != nil)
+	eff := a.assembleEffectiveConfig(ModeACP, common, hostCaps, buildRes.Modules)
 	if !dynamicSessionWD {
-		eff.taskIndex = preset.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
+		eff.taskIndex = catalog.CapabilitySummaryWithBudget(buildRes.Registry, a.buildSecretScrubber(secretValues...).Redact, eff.MaxSummaryBytes)
 	} else {
 		eff.taskIndex = "Capabilities vary by workspace. Use help.search(query)."
 	}
-	eff.Mode = modeACP
 	if dynamicSessionWD {
 		// Each ACP session/new chooses its own cwd; keep WorkDir unset in prompt
 		// so the system prompt describes per-session scoping instead of the process startup dir.
@@ -309,21 +302,21 @@ func (a *App) runACP(args []string) int {
 		eff.WorkDir = effectiveWD
 	}
 
-	modeOpts := a.buildModeOptions(common, buildRes.Registry, secretValues...)
+	modeOpts := a.buildModeOptions(common, buildRes, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
-	bootstrapScripts := a.presetRegistry().BootstrapScripts(eff.Presets)
+	bootstrapScripts := slices.Clone(buildRes.BootstrapScripts)
 
-	// Build per-session mode.Options so NewSession.Cwd takes effect on presets
-	// when --workdir / user workdirs were not explicitly pinned, preserving
-	// ConfineWorkDir, guardrails, explicit config/archive protections, SecretValues,
-	// and any shared downstream MCP native modules.
+	// Build per-session mode.Options so NewSession.Cwd always validates workspace
+	// <cwd>/.doro.json (even when host_caps is empty and mount is nil) and
+	// materializes per-session host capabilities/modules when unpinned.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
-	if dynamicSessionWD {
-		pinnedPresets := append([]string(nil), common.Presets...)
+	if unpinnedWD {
+		pinnedCaps := hostCaps
 		baseOpts := modeOpts
 		baseCommon := common
 		baseSecrets := slices.Clone(secretValues)
-		sharedRegistry := buildRes.Registry
+		sharedRegistry := buildRes.Static
+		rebuildHostModules := dynamicSessionWD
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			// The workspace config follows session/new, never a later cd().
 			wd := strings.TrimSpace(spec.InitialCWD)
@@ -357,6 +350,10 @@ func (a *App) runACP(args []string) int {
 				}
 			}
 
+			if !rebuildHostModules {
+				return baseOpts, nil, nil
+			}
+
 			var sessProtected []string
 			if defaultArchiveDir != "" {
 				sessProtected = append(sessProtected, protectedPathVariants(defaultArchiveDir, wd)...)
@@ -373,12 +370,12 @@ func (a *App) runACP(args []string) int {
 				return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace module rules")
 			}
 
-			perSessRes, buildErr := a.presetRegistry().Build(buildCtx, pinnedPresets, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
+			perSessRes, buildErr := hostcap.Build(buildCtx, pinnedCaps, a.applyOptionsForFlags(sessCommon, baseSecrets), loader)
 			if buildErr != nil {
-				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace presets")
+				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace host capabilities")
 			}
 			if len(sessCommon.CLI) > 0 {
-				if err := addCLIMetadata(perSessRes.Registry, sessCommon, a.buildSecretScrubber(baseSecrets...)); err != nil {
+				if err := addCLIMetadata(perSessRes.Static, sessCommon, a.buildSecretScrubber(baseSecrets...)); err != nil {
 					_ = perSessRes.Close()
 					return mode.Options{}, nil, err
 				}
@@ -397,10 +394,7 @@ func (a *App) runACP(args []string) int {
 					}
 				}
 			}
-			opts := baseOpts
-			if perSessRes.Registry != nil {
-				opts.Modules = perSessRes.Registry
-			}
+			opts := perSessRes.ApplyModeOptions(baseOpts)
 			return opts, perSessRes.Close, nil
 		}
 	}
@@ -458,6 +452,8 @@ func (a *App) runACP(args []string) int {
 func acpWorkspaceError(err error, fallback string) error {
 	for _, public := range []error{
 		ErrWorkspaceAllowlistNotAllowed, ErrWorkspaceConfinementNotAllowed,
+		ErrWorkspaceHostCapsNotAllowed, ErrWorkspaceTrustEscalationNotAllowed,
+		ErrWorkspaceExternalServiceNotAllowed,
 		context.Canceled, context.DeadlineExceeded,
 	} {
 		if errors.Is(err, public) {
@@ -467,8 +463,8 @@ func acpWorkspaceError(err error, fallback string) error {
 	return errors.New(fallback)
 }
 
-func clonePathGuardConfig(cfg preset.PathGuardConfig) preset.PathGuardConfig {
-	return preset.PathGuardConfig{
+func clonePathGuardConfig(cfg pathguard.PathGuardConfig) pathguard.PathGuardConfig {
+	return pathguard.PathGuardConfig{
 		ProtectedPaths:      slices.Clone(cfg.ProtectedPaths),
 		ProtectedWritePaths: slices.Clone(cfg.ProtectedWritePaths),
 		AllowedPaths:        slices.Clone(cfg.AllowedPaths),

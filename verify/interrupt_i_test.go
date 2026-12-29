@@ -19,8 +19,8 @@ import (
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
-	"github.com/klarkxy/doro/internal/preset"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/evidence"
@@ -792,7 +792,7 @@ func TestVerify_I07(t *testing.T) {
 		actual string
 		sid    string
 	)
-	iRecordEvidence(t, "I07", "mode+preset",
+	iRecordEvidence(t, "I07", "mode+hostcap",
 		"Abandoned Promise from interrupted turn cannot resurrect in next turn; interrupting $/exec terminates entire OS process tree including grandchild",
 		func() string { return actual },
 		func() string { return sid },
@@ -849,16 +849,12 @@ func TestVerify_I07(t *testing.T) {
 	helperExe := iBuildGrandchildHelper(t, wsDir)
 	pidFile := filepath.Join(wsDir, "grandchild.pid")
 
-	pReg := preset.NewRegistry()
-	if err := pReg.Register(preset.NewCodingPreset()); err != nil {
-		t.Fatalf("register coding preset: %v", err)
-	}
-	buildRes, err := pReg.Build(context.Background(), []string{preset.CodingPresetName}, preset.ApplyOptions{
+	buildRes, err := hostcap.Build(context.Background(), hostcap.FullLocal(), hostcap.ApplyOptions{
 		WorkDir:   wsDir,
 		TrustMode: true,
 	}, nil)
 	if err != nil {
-		t.Fatalf("preset.Build: %v", err)
+		t.Fatalf("hostcap.Build: %v", err)
 	}
 	defer buildRes.Close()
 
@@ -867,8 +863,10 @@ func TestVerify_I07(t *testing.T) {
 		t.Fatalf("mode.New execSess: %v", err)
 	}
 	defer execSess.Close()
-	if err := preset.BootstrapCodingSession(context.Background(), execSess); err != nil {
-		t.Fatalf("BootstrapCodingSession: %v", err)
+	for _, js := range buildRes.BootstrapScripts {
+		if err := execSess.Bootstrap(context.Background(), js); err != nil {
+			t.Fatalf("Bootstrap: %v", err)
+		}
 	}
 
 	execCtx, cancelExec := context.WithCancel(context.Background())

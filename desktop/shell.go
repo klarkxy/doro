@@ -140,6 +140,7 @@ func (a *workspace) view() {
 	once(ui.KeyK, a.focusSearch)
 	once(ui.KeyI, a.showDetails)
 	once(ui.KeyJ, a.openInspector)
+	once(ui.KeyE, func() { a.jumpToFailedStep(a.active(), "") })
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
 	once(ui.KeyC, func() {
 		if cur := a.activeOrNil(); cur != nil {
@@ -212,7 +213,7 @@ func (a *workspace) mainPane() {
 	ui.Column().Style(full, s.Background(surface)).Children(func() {
 		ui.Row().Style(s.Height(54), s.Padding(0, 14), s.Gap(7), s.Align(s.Center)).Children(func() {
 			action("panel-left", "项目导航", "", a.toggleLeft)
-			ui.Text(func() string { return a.active().title.Get() }).Style(s.FontWeight(s.Semibold), s.FontSize(14), s.NoWrap(true), s.MinWidth(0))
+			ui.Text(func() string { return a.active().title.Get() }).Style(s.FontWeight(s.Semibold), s.FontSize(14), s.SingleLine(true), s.Overflow(s.Clip), s.MinWidth(0), s.MaxWidth(240))
 			ui.DynamicOn(func() windowState { return a.active().state.Get() }, func(st windowState) {
 				switch st {
 				case stateArchived:
@@ -225,6 +226,14 @@ func (a *workspace) mainPane() {
 			ui.Spacer()
 			ui.Show(func() bool { return a.active().run.Get() != nil }, func() {
 				action("circle-stop", "停止执行", "停止", func() { a.active().stop() }).Style(s.TextColor(s.Palette.Danger))
+			})
+			ui.Show(func() bool {
+				cur := a.active()
+				return cur.state.Get() == stateHot && a.failedCount(cur) > 0
+			}, func() {
+				action("alert-circle", "定位失败步骤", "失败步骤", func() {
+					a.jumpToFailedStep(a.active(), "")
+				}).KeepFocus().Style(s.TextColor(s.Palette.Danger))
 			})
 			ui.Show(func() bool {
 				cur := a.active()
@@ -253,6 +262,7 @@ func (a *workspace) mainPane() {
 			action("panel-right", "窗口详情", "", a.showDetails)
 		})
 		ui.Divider()
+		a.modelErrorBanner()
 		ui.Show(func() bool { return a.errorText.Get() != "" }, func() {
 			ui.Row().Style(s.Padding(6, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(a.errorText).Style(s.TextColor(s.Palette.Danger), s.Grow(1), s.MinWidth(0))
@@ -281,8 +291,18 @@ func (a *workspace) bottom() {
 		page.list.ScrollToEnd()
 	}
 	a.c.Post(func() {
-		if !a.closed.Load() {
-			a.focus()
+		if a.closed.Load() {
+			return
+		}
+		if page.state.Peek() != stateHot || a.picker.Peek() || a.drawer.Peek() || a.inspector.Peek() || a.addProjectOpen.Peek() || a.renameOpen.Peek() {
+			return
+		}
+		if v := page.waiting.Peek(); v != nil && (v.question != nil || v.viewPrompt != nil) && v.field.Valid() {
+			v.field.Focus(ui.FocusOptions{PreventScroll: true})
+			return
+		}
+		if page.field.Valid() {
+			page.field.Focus(ui.FocusOptions{PreventScroll: true})
 		}
 	})
 }

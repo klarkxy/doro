@@ -70,11 +70,39 @@ func (w *workspace) activeVault(ctx context.Context) *secrets.Vault {
 }
 
 func (w *workspace) activeBGProc(ctx context.Context) *bgproc.Manager {
-	if st := w.activeState(ctx); st != nil && st.bgproc != nil {
-		return st.bgproc
+	st := w.activeState(ctx)
+	if st != nil && st != w.state {
+		if mgr := st.BGProc(); mgr != nil {
+			return mgr
+		}
+	}
+	if w.buildBGProc != nil {
+		return w.buildBGProc
+	}
+	if st != nil {
+		if mgr := st.BGProc(); mgr != nil {
+			return mgr
+		}
 	}
 	if w.state != nil {
-		return w.state.bgproc
+		return w.state.BGProc()
+	}
+	return nil
+}
+
+func (w *workspace) activeBGSecrets(ctx context.Context) *bgSecretStore {
+	st := w.activeState(ctx)
+	if st != nil && st != w.state && st.bgSecrets != nil {
+		return st.bgSecrets
+	}
+	if w.buildBGSecrets != nil {
+		return w.buildBGSecrets
+	}
+	if st != nil && st.bgSecrets != nil {
+		return st.bgSecrets
+	}
+	if w.state != nil {
+		return w.state.bgSecrets
 	}
 	return nil
 }

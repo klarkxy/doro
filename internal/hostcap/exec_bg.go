@@ -197,7 +197,7 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 		})
 		return nil, safeErr
 	}
-	state.recordBGSecretNames(info.ID, secretEnvNames)
+	w.activeBGSecrets(ctx).record(info.ID, secretEnvNames)
 	rh.MarkCompleted(nil, &receipts.CommandMeta{
 		Command:   cmdBase,
 		ArgCount:  len(cmdArgs),
@@ -583,9 +583,8 @@ func (w *workspace) execRestart(ctx context.Context, args []any) (any, error) {
 		return nil, bgproc.ErrManagerClosed
 	}
 
-	state := w.activeState(ctx)
 	scrubber := w.activeSecrets(ctx)
-	secretNames := state.getBGSecretNames(id)
+	secretNames := w.activeBGSecrets(ctx).get(id)
 	outOfWS := false
 	detail := fmt.Sprintf("restart background process %s", id)
 	if spec, specErr := bgMgr.Spec(id); specErr == nil {
@@ -614,7 +613,7 @@ func (w *workspace) execRestart(ctx context.Context, args []any) (any, error) {
 		rh.MarkFailed(receiptErrorCategory(err, "exec_error"), safeErr.Error(), &receipts.CommandMeta{ProcessID: id})
 		return nil, safeErr
 	}
-	state.recordBGSecretNames(info.ID, secretNames)
+	w.activeBGSecrets(ctx).record(info.ID, secretNames)
 	rh.MarkCompleted(nil, &receipts.CommandMeta{
 		Command:   info.Command,
 		ProcessID: info.ID,

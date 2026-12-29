@@ -82,12 +82,13 @@ type UndoResult struct {
 	NewVersion string `json:"new_version,omitempty"`
 }
 
-// TrackerOptions configures optional size bounds on a Tracker.
+// TrackerOptions configures optional size bounds and secret scrubbing on a Tracker.
 type TrackerOptions struct {
 	MaxSnapshotBytes      int
 	MaxTotalSnapshotBytes int
 	MaxDiffLines          int
 	MaxDiffBytes          int
+	ExtraSecretNames      []string
 }
 
 type pendingBaseline struct {
@@ -124,13 +125,14 @@ type trackedFile struct {
 // staged/unstaged/untracked user edits and non-Git directories), current-task
 // bounded unified diffs, external drift, and conflict-checked undo per session.
 type Tracker struct {
-	mu           sync.Mutex
-	guard        *pathguard.PathGuard
-	scrubber     *secrets.SecretScrubber
-	maxSnapBytes int
-	maxTotalSnap int
-	maxDiffLines int
-	maxDiffBytes int
+	mu               sync.Mutex
+	guard            *pathguard.PathGuard
+	scrubber         *secrets.SecretScrubber
+	extraSecretNames []string
+	maxSnapBytes     int
+	maxTotalSnap     int
+	maxDiffLines     int
+	maxDiffBytes     int
 
 	nextID         int
 	totalSnapBytes int
@@ -164,15 +166,16 @@ func NewTrackerWithOptions(guard *pathguard.PathGuard, scrubber *secrets.SecretS
 		maxBytes = DefaultMaxDiffBytes
 	}
 	return &Tracker{
-		guard:        guard,
-		scrubber:     scrubber,
-		maxSnapBytes: maxSnap,
-		maxTotalSnap: maxTotal,
-		maxDiffLines: maxLines,
-		maxDiffBytes: maxBytes,
-		lastReadVer:  make(map[string]string),
-		pending:      make(map[string]*pendingBaseline),
-		files:        make(map[string]*trackedFile),
+		guard:            guard,
+		scrubber:         scrubber,
+		extraSecretNames: slices.Clone(opts.ExtraSecretNames),
+		maxSnapBytes:     maxSnap,
+		maxTotalSnap:     maxTotal,
+		maxDiffLines:     maxLines,
+		maxDiffBytes:     maxBytes,
+		lastReadVer:      make(map[string]string),
+		pending:          make(map[string]*pendingBaseline),
+		files:            make(map[string]*trackedFile),
 	}
 }
 
@@ -187,6 +190,19 @@ func (t *Tracker) RecordRead(absPath, displayPath, version string) {
 	t.mu.Unlock()
 }
 
+// HasKnownVersion reports whether this tracker has previously recorded a read
+// or written version for absPath.
+func (t *Tracker) HasKnownVersion(absPath string) bool {
+	if t == nil || absPath == "" {
+		return false
+	}
+	key := canonicalTrackKey(absPath)
+	t.mu.Lock()
+	known, ok := t.lastReadVer[key]
+	t.mu.Unlock()
+	return ok && known != ""
+}
+
 // CheckPrecondition validates optimistic concurrency before modifying absPath.
 // If expectedVersion is supplied, actual disk version must match it.
 // Even when expectedVersion is empty, if this session previously read or wrote
@@ -195,6 +211,17 @@ func (t *Tracker) CheckPrecondition(absPath, expectedVersion string, currentRaw 
 	actual := "missing"
 	if exists {
 		actual = VersionOf(currentRaw)
+	}
+	return t.CheckPreconditionVersion(absPath, expectedVersion, actual)
+}
+
+// CheckPreconditionVersion validates optimistic concurrency against a
+// precomputed version token (such as a streamed version for >32 MiB files or
+// "missing" when the file does not exist).
+func (t *Tracker) CheckPreconditionVersion(absPath, expectedVersion, actualVersion string) error {
+	actual := strings.TrimSpace(actualVersion)
+	if actual == "" {
+		actual = "missing"
 	}
 	expected := strings.TrimSpace(expectedVersion)
 	if expected != "" {
@@ -782,19 +809,27 @@ func DetectGitState(ctx context.Context, absPath string) GitState {
 }
 
 // DetectGitState performs a bounded, strictly read-only Git status check for
-// absPath using the tracker's PathGuard and secret scrubber.
+// absPath using the tracker's PathGuard, secret scrubber, and extra secret names.
 func (t *Tracker) DetectGitState(ctx context.Context, absPath string) GitState {
 	if t == nil {
 		return DetectGitStateWithGuard(ctx, absPath, nil)
 	}
-	return detectGitStateWithEnv(ctx, absPath, t.guard, gitSafeEnv(os.Environ(), t.scrubber, nil))
+	return DetectGitStateWithSecrets(ctx, absPath, t.guard, t.scrubber, t.extraSecretNames)
 }
 
 // DetectGitStateWithGuard performs a bounded, strictly read-only Git status
 // check for absPath while respecting confined PathGuard workspace boundaries
 // so parent Git repos outside the workspace are never inspected.
 func DetectGitStateWithGuard(ctx context.Context, absPath string, guard *pathguard.PathGuard) GitState {
-	return detectGitStateWithEnv(ctx, absPath, guard, gitSafeEnv(os.Environ(), nil, nil))
+	return DetectGitStateWithSecrets(ctx, absPath, guard, nil, nil)
+}
+
+// DetectGitStateWithSecrets performs a bounded, strictly read-only Git status
+// check for absPath while respecting confined PathGuard workspace boundaries
+// and stripping both scrubber-registered secret values and custom secret env
+// variable names (e.g. --secret-env USER) from the spawned git environment.
+func DetectGitStateWithSecrets(ctx context.Context, absPath string, guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber, extraSecretNames []string) GitState {
+	return detectGitStateWithEnv(ctx, absPath, guard, gitSafeEnv(os.Environ(), scrubber, extraSecretNames))
 }
 
 func detectGitStateWithEnv(ctx context.Context, absPath string, guard *pathguard.PathGuard, env []string) GitState {

@@ -418,6 +418,64 @@ func TestComputeUnifiedDiffRedactsMultilineSecrets(t *testing.T) {
 	}
 }
 
+func TestCheckPreconditionVersionAndHasKnownVersion(t *testing.T) {
+	tr := NewTracker(nil, nil)
+	target := filepath.Join(t.TempDir(), "data.txt")
+	if tr.HasKnownVersion(target) {
+		t.Fatal("expected HasKnownVersion=false before read/write")
+	}
+
+	orig := []byte("small-v1\n")
+	origVer := VersionOf(orig)
+	tr.RecordRead(target, "data.txt", origVer)
+	if !tr.HasKnownVersion(target) {
+		t.Fatal("expected HasKnownVersion=true after RecordRead")
+	}
+
+	// Implicit precondition against a streamed version token must reject external changes.
+	otherVer := VersionOf([]byte("externally-replaced-oversized-content"))
+	if err := tr.CheckPreconditionVersion(target, "", otherVer); !errors.Is(err, ErrConcurrentModification) {
+		t.Fatalf("implicit CheckPreconditionVersion mismatch = %v, want ErrConcurrentModification", err)
+	}
+	if err := tr.CheckPreconditionVersion(target, "", origVer); err != nil {
+		t.Fatalf("implicit CheckPreconditionVersion match = %v, want nil", err)
+	}
+	if err := tr.CheckPreconditionVersion(target, otherVer, otherVer); err != nil {
+		t.Fatalf("explicit CheckPreconditionVersion match = %v, want nil", err)
+	}
+	if err := tr.CheckPreconditionVersion(target, origVer, otherVer); !errors.Is(err, ErrConcurrentModification) {
+		t.Fatalf("explicit CheckPreconditionVersion mismatch = %v, want ErrConcurrentModification", err)
+	}
+}
+
+func TestGitSafeEnvStripsExtraSecretNamesAndScrubberValues(t *testing.T) {
+	sc := secrets.NewSecretScrubber()
+	const tzSecret = "plain-tz-secret-value-99"
+	sc.RegisterValue(tzSecret)
+
+	base := []string{
+		"PATH=/usr/bin",
+		"USER=plain-user-secret",
+		"TZ=" + tzSecret,
+		"LANG=en_US.UTF-8",
+		"OPENAI_API_KEY=sk-proj-abc1234567890",
+	}
+	got := gitSafeEnv(base, sc, []string{"USER"})
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, "USER=") || strings.Contains(joined, "plain-user-secret") {
+		t.Fatalf("gitSafeEnv leaked --secret-env USER: %v", got)
+	}
+	if strings.Contains(joined, "TZ=") || strings.Contains(joined, tzSecret) {
+		t.Fatalf("gitSafeEnv leaked scrubber-registered TZ secret: %v", got)
+	}
+	if strings.Contains(joined, "OPENAI_API_KEY") {
+		t.Fatalf("gitSafeEnv leaked OPENAI_API_KEY: %v", got)
+	}
+	if !strings.Contains(joined, "LANG=en_US.UTF-8") {
+		t.Fatalf("gitSafeEnv dropped benign allowlisted LANG: %v", got)
+	}
+}
+
 func TestTrackerFailedFirstWriteDoesNotDeleteUserCreatedFileOnUndo(t *testing.T) {
 	ws := t.TempDir()
 	target := filepath.Join(ws, "a.txt")

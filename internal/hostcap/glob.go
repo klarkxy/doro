@@ -58,10 +58,11 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
-	activeCWD := w.readCWD(w.withActiveCWD(ctx))
+	windowCWD := w.readCWD(w.withActiveCWD(ctx))
+	activeCWD := windowCWD
 	displayBase := "."
 	if strings.TrimSpace(baseDirRaw) != "" {
-		resolvedBase, disp, hops, err := w.guard.ResolvePathFrom(activeCWD, baseDirRaw, true)
+		resolvedBase, disp, hops, err := w.guard.ResolvePathFrom(windowCWD, baseDirRaw, true)
 		if err != nil {
 			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, baseDirRaw); rh != nil {
 				rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
@@ -99,7 +100,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 		}
 		seenRoots[root] = struct{}{}
 		if disp == "" {
-			disp = w.safeDisplayDir(ctx, root)
+			disp = w.guard.DisplayPath(root, windowCWD)
 		}
 		approvalTargets = append(approvalTargets, approvalTarget{
 			root:           root,
@@ -109,7 +110,7 @@ func (w *workspace) fsGlob(ctx context.Context, args []any) (any, error) {
 	}
 
 	for _, pat := range patterns {
-		plan, planErr := w.planGlobPattern(activeCWD, pat)
+		plan, planErr := w.planGlobPattern(windowCWD, activeCWD, pat)
 		if planErr != nil {
 			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, displayBase); rh != nil {
 				rh.MarkDenied(receiptErrorCategory(planErr, "path_guard"), planErr.Error())
@@ -242,7 +243,7 @@ type globPatternPlan struct {
 	unknownIO   bool
 }
 
-func (w *workspace) planGlobPattern(activeCWD, rawPat string) (globPatternPlan, error) {
+func (w *workspace) planGlobPattern(windowCWD, activeCWD, rawPat string) (globPatternPlan, error) {
 	if strings.ContainsRune(rawPat, '\x00') {
 		return globPatternPlan{}, fmt.Errorf("%w: glob pattern contains NUL byte", pathguard.ErrPathGuardDenied)
 	}
@@ -260,14 +261,14 @@ func (w *workspace) planGlobPattern(activeCWD, rawPat string) (globPatternPlan, 
 	patSegs := pathguard.SplitSlashSegments(patRemainder)
 	excluded := globRequiresSkippedDir(patSegs)
 	walkRoot := activeCWD
-	displayRoot := "."
+	displayRoot := w.guard.DisplayPath(walkRoot, windowCWD)
 	if basePrefix != "" {
 		if pathHasSkippedDir(basePrefix) {
 			return globPatternPlan{skip: true}, nil
 		}
 		var hops []string
 		var err error
-		walkRoot, displayRoot, hops, err = w.guard.ResolvePathFrom(activeCWD, basePrefix, true)
+		walkRoot, _, hops, err = w.guard.ResolvePathFrom(activeCWD, basePrefix, true)
 		if errors.Is(err, pathguard.ErrPathInspection) {
 			if excluded || (!w.guard.HasAllowedRules() &&
 				errors.Is(w.guard.CheckOperationWithHops(pathguard.PathOpList, basePrefix, "", "", hops), pathguard.ErrPathGuardDenied)) {
@@ -281,6 +282,7 @@ func (w *workspace) planGlobPattern(activeCWD, rawPat string) (globPatternPlan, 
 		if err != nil {
 			return globPatternPlan{}, err
 		}
+		displayRoot = w.guard.DisplayPath(walkRoot, windowCWD)
 		if err := w.guard.CheckOperationWithHops(pathguard.PathOpList, basePrefix, walkRoot, displayRoot, hops); err != nil {
 			if errors.Is(err, pathguard.ErrPathGuardDenied) {
 				return globPatternPlan{skip: true}, nil

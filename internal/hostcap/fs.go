@@ -7,11 +7,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/bgproc"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -57,27 +60,34 @@ const (
 	execRunUsage  = "await exec.run(cmd, args?, { cwd?, env?, secretEnv?, timeoutMs?, maxOutputBytes?, stdin?, quiet? }?) -> { exitCode, stdout, stderr, stdoutTruncated, stderrTruncated, timedOut, durationMs }"
 )
 
-// Package-level safety caps for fs.grep so unit tests can exercise truncation
-// boundaries deterministically without allocating huge fixtures on disk.
+// Package-level safety caps for fs.grep/fs.write/fs.remove so unit tests can
+// exercise size and truncation boundaries deterministically without allocating
+// huge fixtures on disk.
 var (
-	grepMaxScannedFiles = defaultGrepMaxFiles
-	grepMaxHunkLines    = defaultGrepMaxHunkLines
-	grepMaxContextLines = defaultGrepMaxContextLines
-	grepMaxOutputBytes  = defaultGrepMaxOutputBytes
+	grepMaxScannedFiles          = defaultGrepMaxFiles
+	grepMaxHunkLines             = defaultGrepMaxHunkLines
+	grepMaxContextLines          = defaultGrepMaxContextLines
+	grepMaxOutputBytes           = defaultGrepMaxOutputBytes
+	editMaxFileBytes       int64 = maxEditFileBytes
+	removeSnapshotMaxBytes int64 = filediff.DefaultMaxSnapshotBytes
 )
 
 type workspace struct {
-	guard           *pathguard.PathGuard
-	readDirs        singleflight.Group
-	state           *WindowState
-	externalState   bool
-	fsAccess        FSAccess
-	childEnv        func([]string) []string
-	secrets         *secrets.SecretScrubber
-	modelKeySecrets *secrets.SecretScrubber
-	modelKeyValues  []string
-	approval        *approval.Engine
-	onExecOutput    func(stream, chunk string)
+	guard            *pathguard.PathGuard
+	readDirs         singleflight.Group
+	state            *WindowState
+	externalState    bool
+	buildBGProc      *bgproc.Manager
+	buildBGSecrets   *bgSecretStore
+	closeBuildBGProc func() error
+	fsAccess         FSAccess
+	childEnv         func([]string) []string
+	secrets          *secrets.SecretScrubber
+	modelKeySecrets  *secrets.SecretScrubber
+	modelKeyValues   []string
+	extraSecretNames []string
+	approval         *approval.Engine
+	onExecOutput     func(stream, chunk string)
 
 	spawnedMu sync.Mutex
 	spawned   map[*WindowState]struct{}
@@ -167,6 +177,11 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 		modelKeySecrets.RegisterValue(v)
 	}
 	scrubber := modelKeySecrets.Clone()
+	var (
+		buildBGProc      *bgproc.Manager
+		buildBGSecrets   *bgSecretStore
+		closeBuildBGProc func() error
+	)
 	state := opts.WindowState
 	if state == nil {
 		state = newWindowState(guard, scrubber, opts)
@@ -187,18 +202,23 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 		if opts.Approval != nil && state.ApprovalEngine() == nil {
 			state.SetApprovalEngine(opts.Approval)
 		}
+		buildBGProc, buildBGSecrets, closeBuildBGProc = state.attachBuildBGProc(opts.VMGeneration, opts.MaxBGProcs, scrubber)
 	}
 
 	return &workspace{
-		guard:           guard,
-		state:           state,
-		externalState:   opts.WindowState != nil,
-		childEnv:        childEnv,
-		secrets:         scrubber,
-		modelKeySecrets: modelKeySecrets,
-		modelKeyValues:  modelKeyValues,
-		approval:        opts.Approval,
-		onExecOutput:    opts.OnExecOutput,
+		guard:            guard,
+		state:            state,
+		externalState:    opts.WindowState != nil,
+		buildBGProc:      buildBGProc,
+		buildBGSecrets:   buildBGSecrets,
+		closeBuildBGProc: closeBuildBGProc,
+		childEnv:         childEnv,
+		secrets:          scrubber,
+		modelKeySecrets:  modelKeySecrets,
+		modelKeyValues:   modelKeyValues,
+		extraSecretNames: slices.Clone(opts.ExtraSecretEnvVars),
+		approval:         opts.Approval,
+		onExecOutput:     opts.OnExecOutput,
 	}, nil
 }
 
@@ -247,13 +267,36 @@ func (w *workspace) closeOwnedResources() error {
 			if err := w.state.CloseResources(); err != nil {
 				errs = append(errs, err)
 			}
-		} else {
-			if err := w.state.closeBGProc(2 * time.Second); err != nil {
+		} else if w.closeBuildBGProc != nil {
+			if err := w.closeBuildBGProc(); err != nil {
 				errs = append(errs, err)
 			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (w *workspace) detectGitState(ctx context.Context, absPath string) filediff.GitState {
+	var extraNames []string
+	if len(w.extraSecretNames) > 0 {
+		extraNames = append(extraNames, w.extraSecretNames...)
+	}
+	if st := w.activeState(ctx); st != nil {
+		extraNames = append(extraNames, st.allExtraSecretNames()...)
+	}
+	if w.state != nil {
+		extraNames = append(extraNames, w.state.allExtraSecretNames()...)
+	}
+	return filediff.DetectGitStateWithSecrets(ctx, absPath, w.guard, w.activeSecrets(ctx), extraNames)
+}
+
+func sameResolvedPath(a, b string) bool {
+	ca := filepath.ToSlash(filepath.Clean(a))
+	cb := filepath.ToSlash(filepath.Clean(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 func (w *workspace) activeState(ctx context.Context) *WindowState {
@@ -446,7 +489,23 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
-	parentDir := filepath.Dir(absPath)
+	approvedAbsPath := absPath
+	reAbsBefore, reDispBefore, reHopsBefore, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	if err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+		return nil, err
+	}
+	if err := w.guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, reAbsBefore, reDispBefore, reHopsBefore); err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+		return nil, err
+	}
+	if !sameResolvedPath(approvedAbsPath, reAbsBefore) {
+		err := fmt.Errorf("%w: target path %q changed during write", filediff.ErrConcurrentModification, displayPath)
+		rh.MarkFailed("conflict", err.Error(), nil)
+		return nil, err
+	}
+
+	parentDir := filepath.Dir(approvedAbsPath)
 	if w.guard.Confined() {
 		if _, ok := w.guard.MatchRoot(parentDir); !ok {
 			err := fmt.Errorf("path %q escapes workspace", rawPath)
@@ -462,7 +521,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	existingOversized := false
 	existingStreamVer := ""
 	perm := fs.FileMode(0o644)
-	if info, statErr := os.Stat(absPath); statErr == nil {
+	if info, statErr := os.Stat(approvedAbsPath); statErr == nil {
 		if info.IsDir() {
 			err := fmt.Errorf("cannot overwrite directory %q with a file", displayPath)
 			rh.MarkFailed("invalid_target", err.Error(), nil)
@@ -470,8 +529,8 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		}
 		existed = true
 		perm = info.Mode().Perm()
-		if info.Size() <= maxEditFileBytes {
-			raw, readErr := os.ReadFile(absPath)
+		if info.Size() <= editMaxFileBytes {
+			raw, readErr := os.ReadFile(approvedAbsPath)
 			if readErr != nil {
 				err := fmt.Errorf("read existing %q failed", displayPath)
 				rh.MarkFailed("io_error", err.Error(), nil)
@@ -480,7 +539,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 			existingRaw = raw
 		} else {
 			existingOversized = true
-			ver, verErr := computeFileVersionByPath(absPath)
+			ver, verErr := computeFileVersionByPath(approvedAbsPath)
 			if verErr != nil {
 				err := fmt.Errorf("read existing %q failed", displayPath)
 				rh.MarkFailed("io_error", err.Error(), nil)
@@ -496,13 +555,12 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 
 	tracker := w.activeTracker(ctx)
 	if existingOversized {
-		if expectedVersion != "" && existingStreamVer != expectedVersion {
-			err := fmt.Errorf("%w (expected %s, current %s)", filediff.ErrConcurrentModification, expectedVersion, existingStreamVer)
+		if err := tracker.CheckPreconditionVersion(approvedAbsPath, expectedVersion, existingStreamVer); err != nil {
 			rh.MarkFailed(receiptErrorCategory(err, "conflict"), err.Error(), nil)
 			return nil, err
 		}
 	} else {
-		if err := tracker.CheckPrecondition(absPath, expectedVersion, existingRaw, existed); err != nil {
+		if err := tracker.CheckPrecondition(approvedAbsPath, expectedVersion, existingRaw, existed); err != nil {
 			rh.MarkFailed(receiptErrorCategory(err, "conflict"), err.Error(), nil)
 			return nil, err
 		}
@@ -553,27 +611,87 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
-	// Re-verify parent symlinks after MkdirAll and ensure target is not protected or a directory.
-	absPath, displayPath, hops, err = w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	// Re-verify parent symlinks after MkdirAll and ensure the canonical target,
+	// file type, permissions, and checked version have not drifted before writing.
+	reAbsPath, reDisplayPath, reHops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 	if err != nil {
 		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
 		return nil, err
 	}
-	if err := w.guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, absPath, displayPath, hops); err != nil {
+	if err := w.guard.CheckOperationWithHops(pathguard.PathOpWrite, rawPath, reAbsPath, reDisplayPath, reHops); err != nil {
 		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+		return nil, err
+	}
+	if !sameResolvedPath(approvedAbsPath, reAbsPath) {
+		err := fmt.Errorf("%w: target path %q changed during write", filediff.ErrConcurrentModification, displayPath)
+		rh.MarkFailed("conflict", err.Error(), nil)
+		return nil, err
+	}
+	if linfo, lErr := os.Lstat(approvedAbsPath); lErr == nil {
+		if linfo.IsDir() {
+			err := fmt.Errorf("cannot overwrite directory %q with a file", displayPath)
+			rh.MarkFailed("invalid_target", err.Error(), nil)
+			return nil, err
+		}
+		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
+			err := fmt.Errorf("%w: target path %q changed to symlink during write", filediff.ErrConcurrentModification, displayPath)
+			rh.MarkFailed("conflict", err.Error(), nil)
+			return nil, err
+		}
+		if !existed || linfo.Mode().Perm() != perm {
+			err := fmt.Errorf("%w: target %q changed during write", filediff.ErrConcurrentModification, displayPath)
+			rh.MarkFailed("conflict", err.Error(), nil)
+			return nil, err
+		}
+		expectedPrevVer := existingStreamVer
+		if !existingOversized {
+			expectedPrevVer = filediff.VersionOf(existingRaw)
+		}
+		var liveVer string
+		if linfo.Size() <= editMaxFileBytes {
+			liveRaw, readErr := os.ReadFile(approvedAbsPath)
+			if readErr != nil {
+				err := fmt.Errorf("read existing %q failed", displayPath)
+				rh.MarkFailed("io_error", err.Error(), nil)
+				return nil, err
+			}
+			liveVer = filediff.VersionOf(liveRaw)
+		} else {
+			ver, verErr := computeFileVersionByPath(approvedAbsPath)
+			if verErr != nil {
+				err := fmt.Errorf("read existing %q failed", displayPath)
+				rh.MarkFailed("io_error", err.Error(), nil)
+				return nil, err
+			}
+			liveVer = ver
+		}
+		if liveVer != expectedPrevVer {
+			err := fmt.Errorf("%w (expected %s, current %s)", filediff.ErrConcurrentModification, expectedPrevVer, liveVer)
+			rh.MarkFailed("conflict", err.Error(), nil)
+			return nil, err
+		}
+	} else if errors.Is(lErr, fs.ErrNotExist) {
+		if existed {
+			err := fmt.Errorf("%w: target %q disappeared during write", filediff.ErrConcurrentModification, displayPath)
+			rh.MarkFailed("conflict", err.Error(), nil)
+			return nil, err
+		}
+	} else {
+		err := fmt.Errorf("cannot stat %q", displayPath)
+		rh.MarkFailed("io_error", err.Error(), nil)
 		return nil, err
 	}
 
 	if tracker != nil {
-		gitState := filediff.DetectGitStateWithGuard(ctx, absPath, w.guard)
+		gitState := w.detectGitState(ctx, approvedAbsPath)
 		baselineRaw := existingRaw
 		if existingOversized {
 			baselineRaw = make([]byte, filediff.DefaultMaxSnapshotBytes+1)
 		}
-		tracker.CaptureBaselineOnce(absPath, displayPath, baselineRaw, perm, existed, gitState)
+		tracker.CaptureBaselineOnce(approvedAbsPath, displayPath, baselineRaw, perm, existed, gitState)
 	}
 
-	if err := filediff.WriteFileAtomic(ctx, absPath, finalBytes, perm); err != nil {
+	if err := filediff.WriteFileAtomic(ctx, approvedAbsPath, finalBytes, perm); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			rh.MarkFailed(receiptErrorCategory(err, "canceled"), err.Error(), nil)
 			return nil, err
@@ -758,6 +876,21 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
+	reEditAbs, reEditDisp, reEditHops, err := w.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	if err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+		return nil, err
+	}
+	if err := w.guard.CheckOperationWithHops(pathguard.PathOpEdit, rawPath, reEditAbs, reEditDisp, reEditHops); err != nil {
+		rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+		return nil, err
+	}
+	if !sameResolvedPath(absPath, reEditAbs) {
+		err := fmt.Errorf("%w: target path %q changed during edit", filediff.ErrConcurrentModification, displayPath)
+		rh.MarkFailed("conflict", err.Error(), nil)
+		return nil, err
+	}
+
 	info, err := os.Stat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -773,8 +906,8 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		rh.MarkFailed("invalid_target", err.Error(), nil)
 		return nil, err
 	}
-	if info.Size() > maxEditFileBytes {
-		err := fmt.Errorf("file %q exceeds maximum editable size (%d bytes)", displayPath, maxEditFileBytes)
+	if info.Size() > editMaxFileBytes {
+		err := fmt.Errorf("file %q exceeds maximum editable size (%d bytes)", displayPath, editMaxFileBytes)
 		rh.MarkFailed("size_limit", err.Error(), nil)
 		return nil, err
 	}
@@ -860,7 +993,7 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 
 	rh.MarkStarted(nil)
 	if tracker != nil {
-		gitState := filediff.DetectGitStateWithGuard(ctx, absPath, w.guard)
+		gitState := w.detectGitState(ctx, absPath)
 		tracker.CaptureBaselineOnce(absPath, displayPath, raw, info.Mode().Perm(), true, gitState)
 	}
 
@@ -1227,6 +1360,24 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
+	reTargetPath, reDisp, reHops, reErr := w.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	if reErr != nil && !errors.Is(reErr, fs.ErrNotExist) {
+		rh.MarkFailed(receiptErrorCategory(reErr, "path_guard"), reErr.Error(), nil)
+		return nil, reErr
+	}
+	if reErr == nil {
+		if err := w.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, reTargetPath, reDisp, reHops); err != nil {
+			rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+			return nil, err
+		}
+		if !sameResolvedPath(targetPath, reTargetPath) {
+			err := fmt.Errorf("%w: target path %q changed during remove", filediff.ErrConcurrentModification, displayPath)
+			rh.MarkFailed("conflict", err.Error(), nil)
+			return nil, err
+		}
+	}
+	err = reErr
+
 	var linfo fs.FileInfo
 	if err == nil {
 		linfo, err = os.Lstat(targetPath)
@@ -1284,26 +1435,54 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		}, nil
 	}
 
-	// Regular file deletion: capture pre-delete baseline for diff/undo when within snapshot cap.
+	// Regular file deletion: validate optimistic concurrency against any known
+	// read/write version (using a streamed hash when exceeding the snapshot cap)
+	// and capture pre-delete baseline for diff/undo BEFORE mutating disk.
 	// Never pass nil as a valid 0-byte snapshot when the file exceeded the cap or failed to read,
 	// otherwise Undo would truncate the file to 0 bytes instead of returning ErrUndoSnapshotTooLarge.
 	tracker := w.activeTracker(ctx)
 	var preRaw []byte
 	preOversized := false
+	preStreamVer := ""
 	if linfo.Mode().IsRegular() {
-		if linfo.Size() <= filediff.DefaultMaxSnapshotBytes {
+		if linfo.Size() <= removeSnapshotMaxBytes {
 			if raw, rErr := os.ReadFile(targetPath); rErr == nil {
 				preRaw = raw
+			} else if tracker != nil && tracker.HasKnownVersion(targetPath) {
+				rmErr := fmt.Errorf("read %q failed", displayPath)
+				rh.MarkFailed("io_error", rmErr.Error(), nil)
+				return nil, rmErr
 			} else {
 				preOversized = true
 			}
 		} else {
 			preOversized = true
+			if tracker != nil && tracker.HasKnownVersion(targetPath) {
+				ver, verErr := computeFileVersionByPath(targetPath)
+				if verErr != nil {
+					rmErr := fmt.Errorf("read %q failed", displayPath)
+					rh.MarkFailed("io_error", rmErr.Error(), nil)
+					return nil, rmErr
+				}
+				preStreamVer = ver
+			}
+		}
+		if tracker != nil {
+			var preErr error
+			if preOversized {
+				preErr = tracker.CheckPreconditionVersion(targetPath, "", preStreamVer)
+			} else {
+				preErr = tracker.CheckPrecondition(targetPath, "", preRaw, true)
+			}
+			if preErr != nil {
+				rh.MarkFailed(receiptErrorCategory(preErr, "conflict"), preErr.Error(), nil)
+				return nil, preErr
+			}
 		}
 	}
 	rh.MarkStarted(nil)
 	if tracker != nil && linfo.Mode().IsRegular() {
-		gitState := filediff.DetectGitStateWithGuard(ctx, targetPath, w.guard)
+		gitState := w.detectGitState(ctx, targetPath)
 		baselineRaw := preRaw
 		if preOversized {
 			baselineRaw = make([]byte, filediff.DefaultMaxSnapshotBytes+1)

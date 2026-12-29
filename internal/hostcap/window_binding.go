@@ -250,7 +250,7 @@ func (b *windowBinding) fromTemplate(base *WindowState) *WindowState {
 		secrets:          clonedScrubber,
 		vault:            clonedVault,
 		sharedVault:      false,
-		tracker:          filediff.NewTracker(base.guard, clonedScrubber),
+		tracker:          filediff.NewTrackerWithOptions(base.guard, clonedScrubber, filediff.TrackerOptions{ExtraSecretNames: base.extraSecretNames}),
 		bgproc:           bgproc.NewManager(vmGen, base.maxBGProcs, clonedScrubber),
 		bgSecrets:        newBGSecretStore(),
 		approval:         base.approval,
@@ -299,6 +299,8 @@ func notifyWindowChange(ctx context.Context, change WindowChange) {
 func (w *workspace) captureChildContext(ctx context.Context) context.Context {
 	ctx = w.withActiveCWD(ctx)
 	s := w.activeState(ctx)
+	bgMgr := w.activeBGProc(ctx)
+	bgSec := w.activeBGSecrets(ctx)
 	s.mu.RLock()
 	child := &WindowState{
 		guard:            s.guard,
@@ -306,8 +308,8 @@ func (w *workspace) captureChildContext(ctx context.Context) context.Context {
 		vault:            s.vault,
 		sharedVault:      true,
 		tracker:          s.tracker,
-		bgproc:           s.bgproc,
-		bgSecrets:        s.bgSecrets,
+		bgproc:           bgMgr,
+		bgSecrets:        bgSec,
 		approval:         s.approval,
 		extraSecretNames: s.extraSecretNames,
 		caseFold:         s.caseFold,

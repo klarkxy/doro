@@ -158,13 +158,13 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 }
 
 func computeFileVersionAndRewind(f *os.File, size int64) string {
-	if f == nil || size < 0 || size > maxEditFileBytes {
+	if f == nil || size < 0 || size > editMaxFileBytes {
 		return ""
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, maxEditFileBytes+1))
+	n, err := io.Copy(h, io.LimitReader(f, editMaxFileBytes+1))
 	_, seekErr := f.Seek(0, io.SeekStart)
-	if err != nil || seekErr != nil || n > maxEditFileBytes {
+	if err != nil || seekErr != nil || n > editMaxFileBytes {
 		return ""
 	}
 	sum := h.Sum(nil)

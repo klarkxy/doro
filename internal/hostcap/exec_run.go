@@ -406,12 +406,17 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}
 
 	ec := int(exitCode)
-	rh.MarkCompleted(nil, &receipts.CommandMeta{
+	cmdMeta := &receipts.CommandMeta{
 		Command:   cmdBase,
 		ArgCount:  len(cmdArgs),
 		ExitCode:  &ec,
 		Truncated: stdoutTruncated || stderrTruncated,
-	})
+	}
+	if exitCode != 0 {
+		rh.MarkFailed("non_zero_exit", fmt.Sprintf("exit status %d", ec), cmdMeta)
+	} else {
+		rh.MarkCompleted(nil, cmdMeta)
+	}
 
 	return map[string]any{
 		"exitCode":        exitCode,

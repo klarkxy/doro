@@ -2,6 +2,7 @@ package hostcap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -124,6 +125,11 @@ func (b *bgSecretStore) clear() {
 	b.mu.Unlock()
 }
 
+type attachedBGEntry struct {
+	mgr     *bgproc.Manager
+	secrets *bgSecretStore
+}
+
 // WindowState holds per-window mutable working directory and environment state
 // isolated to a single preset build / session. It never calls os.Chdir or os.Setenv,
 // allowing multiple concurrent windows to cd() and mutate process.env independently.
@@ -139,6 +145,8 @@ type WindowState struct {
 	tracker          *filediff.Tracker
 	bgproc           *bgproc.Manager
 	bgSecrets        *bgSecretStore
+	attachedBG       []*attachedBGEntry
+	closed           bool
 	approval         *approval.Engine
 	extraSecretNames []string
 	hiddenEnvNames   []string
@@ -206,7 +214,7 @@ func newWindowState(guard *pathguard.PathGuard, scrubber *secrets.SecretScrubber
 		caseFold:         caseFold,
 		secrets:          scrubber,
 		vault:            vault,
-		tracker:          filediff.NewTracker(guard, scrubber),
+		tracker:          filediff.NewTrackerWithOptions(guard, scrubber, filediff.TrackerOptions{ExtraSecretNames: opts.ExtraSecretEnvVars}),
 		bgproc:           bgproc.NewManager(vmGen, opts.MaxBGProcs, scrubber),
 		bgSecrets:        newBGSecretStore(),
 		approval:         opts.Approval,
@@ -238,15 +246,83 @@ func (s *WindowState) Tracker() *filediff.Tracker {
 	return s.tracker
 }
 
-// BGProc returns the per-window generation-bound background process manager.
+// BGProc returns the active generation-bound background process manager for
+// this window state (preferring the latest attached build generation when the
+// state is reused via ApplyOptions.WindowState).
 func (s *WindowState) BGProc() *bgproc.Manager {
 	if s == nil {
 		return nil
 	}
 	s.mu.RLock()
-	mgr := s.bgproc
+	var mgr *bgproc.Manager
+	if n := len(s.attachedBG); n > 0 {
+		mgr = s.attachedBG[n-1].mgr
+	} else {
+		mgr = s.bgproc
+	}
 	s.mu.RUnlock()
 	return mgr
+}
+
+// attachBuildBGProc allocates a generation-scoped bgproc.Manager and secret
+// metadata store for a Build reusing this externally managed WindowState.
+// Closing the returned callback tears down ONLY that build's processes without
+// closing s.bgproc or any other active build generation sharing s.
+func (s *WindowState) attachBuildBGProc(vmGen, maxBGProcs int, fallbackScrubber *secrets.SecretScrubber) (*bgproc.Manager, *bgSecretStore, func() error) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	s.mu.Lock()
+	gen := vmGen
+	if gen <= 0 {
+		gen = int(s.nextSpawnGen.Add(1))
+	}
+	maxProcs := maxBGProcs
+	if maxProcs <= 0 {
+		maxProcs = s.maxBGProcs
+	}
+	sc := s.secrets
+	if sc == nil {
+		sc = fallbackScrubber
+	}
+	mgr := bgproc.NewManager(gen, maxProcs, sc)
+	sec := newBGSecretStore()
+	if s.closed {
+		s.mu.Unlock()
+		_ = mgr.CloseAll(0)
+		return mgr, sec, func() error {
+			sec.clear()
+			return mgr.CloseAll(2 * time.Second)
+		}
+	}
+	entry := &attachedBGEntry{mgr: mgr, secrets: sec}
+	s.attachedBG = append(s.attachedBG, entry)
+	s.mu.Unlock()
+
+	var once sync.Once
+	var closeErr error
+	return mgr, sec, func() error {
+		once.Do(func() {
+			s.mu.Lock()
+			s.attachedBG = slices.DeleteFunc(s.attachedBG, func(e *attachedBGEntry) bool { return e == entry })
+			s.mu.Unlock()
+			sec.clear()
+			closeErr = mgr.CloseAll(2 * time.Second)
+		})
+		return closeErr
+	}
+}
+
+func (s *WindowState) allExtraSecretNames() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	out := make([]string, 0, len(s.extraSecretNames)+len(s.hiddenEnvNames))
+	out = append(out, s.extraSecretNames...)
+	out = append(out, s.hiddenEnvNames...)
+	s.mu.RUnlock()
+	return out
 }
 
 // HiddenEnvNames returns the sorted list of developer secret environment
@@ -290,6 +366,9 @@ func (s *WindowState) CloseResources() error {
 		return nil
 	}
 	s.mu.Lock()
+	s.closed = true
+	attached := s.attachedBG
+	s.attachedBG = nil
 	mgr := s.bgproc
 	vault := s.vault
 	sharedVault := s.sharedVault
@@ -298,17 +377,29 @@ func (s *WindowState) CloseResources() error {
 	s.modelKeyValues = nil
 	s.mu.Unlock()
 
+	var errs []error
+	for _, entry := range attached {
+		if entry.secrets != nil {
+			entry.secrets.clear()
+		}
+		if entry.mgr != nil {
+			if err := entry.mgr.CloseAll(2 * time.Second); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
 	if bgSec != nil {
 		bgSec.clear()
 	}
-	var err error
 	if mgr != nil {
-		err = mgr.CloseAll(2 * time.Second)
+		if err := mgr.CloseAll(2 * time.Second); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if vault != nil && !sharedVault {
 		vault.Close()
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 func (s *WindowState) recordBGSecretNames(id string, names []string) {
@@ -323,19 +414,6 @@ func (s *WindowState) getBGSecretNames(id string) []string {
 		return nil
 	}
 	return s.bgSecrets.get(id)
-}
-
-func (s *WindowState) closeBGProc(grace time.Duration) error {
-	if s == nil {
-		return nil
-	}
-	s.mu.RLock()
-	mgr := s.bgproc
-	s.mu.RUnlock()
-	if mgr == nil {
-		return nil
-	}
-	return mgr.CloseAll(grace)
 }
 
 func canonicalEnvKey(key string, caseFold bool) string {

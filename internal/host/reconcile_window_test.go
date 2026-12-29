@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/klarkxy/doro/internal/host"
@@ -124,5 +125,62 @@ func TestFix425_DefaultModeVMArchivePopulatesResumeMetadata(t *testing.T) {
 	}
 	if !wakeRes.Reconcile.HadUnknownReceipts {
 		t.Fatalf("expected HadUnknownReceipts == true, got %+v", wakeRes.Reconcile)
+	}
+}
+
+func TestFix425_BindWindowCleanupReapsBGProcAndUsesVMGeneration(t *testing.T) {
+	wsDir := t.TempDir()
+	built, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite, Exec: true}, hostcap.ApplyOptions{
+		WorkDirs:       []string{wsDir},
+		ConfineWorkDir: true,
+		TrustMode:      true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer built.Close()
+
+	factory := host.ModeVMFactory(mode.Options{Modules: built.Registry})
+	vm, err := factory(context.Background(), host.VMSpec{
+		SessionID:    "sess-gen-7",
+		VMGeneration: 7,
+		CWD:          wsDir,
+		InitialCWD:   wsDir,
+	})
+	if err != nil {
+		t.Fatalf("ModeVMFactory: %v", err)
+	}
+
+	startCall := `const p = await require("exec").start("sh", ["-c", "sleep 30"], { name: "srv" }); p.id`
+	if runtime.GOOS == "windows" {
+		startCall = `const p = await require("exec").start("cmd", ["/c", "ping -n 30 127.0.0.1 >nul"], { name: "srv" }); p.id`
+	}
+	res, err := vm.Submit(context.Background(), mode.Request{Code: startCall})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("exec.start failed: err=%v res=%+v", err, res)
+	}
+	procID, _ := res.Value.(string)
+	if !strings.HasPrefix(procID, "bg_7_") {
+		t.Fatalf("expected bgproc id to carry VMGeneration=7 (bg_7_*), got %q", procID)
+	}
+
+	// Grab the bound WindowState before Close so we can assert its bgproc manager
+	// reaped the child immediately on vm.Close() (while built.Registry stays alive).
+	mvm, ok := vm.(*host.ModeVM)
+	if !ok {
+		t.Fatalf("expected *host.ModeVM, got %T", vm)
+	}
+	preMeta := mvm.ResumeMetadata(context.Background())
+	if preMeta.HadRunningBGProcs != 1 {
+		t.Fatalf("expected 1 running bgproc before vm.Close(), got %+v", preMeta)
+	}
+
+	if err := vm.Close(); err != nil {
+		t.Fatalf("vm.Close(): %v", err)
+	}
+
+	postMeta := mvm.ResumeMetadata(context.Background())
+	if postMeta.HadRunningBGProcs != 0 {
+		t.Fatalf("expected 0 running bgprocs immediately after vm.Close() (before built.Close()), got %+v", postMeta)
 	}
 }

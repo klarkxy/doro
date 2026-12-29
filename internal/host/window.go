@@ -24,10 +24,18 @@ import (
 // BindWindow scopes a shared hostcap registry to this VM generation. Both
 // foreground HostFuncs and timers see the same state, even across submissions.
 func (spec VMSpec) BindWindow(opts *mode.Options) {
-	bind := hostcap.BindWindowWithOptions(hostcap.BindWindowOptions{
+	_ = spec.BindWindowWithCleanup(opts)
+}
+
+// BindWindowWithCleanup scopes a shared hostcap registry to this VM generation
+// and returns an idempotent cleanup callback that closes and untracks any
+// template-spawned hostcap.WindowState when the physical VM closes.
+func (spec VMSpec) BindWindowWithCleanup(opts *mode.Options) func() error {
+	bind, release := hostcap.BindWindowWithCleanup(hostcap.BindWindowOptions{
 		CWD:                 spec.CWD,
 		Env:                 spec.Env,
 		Unset:               spec.UnsetEnv,
+		VMGeneration:        spec.VMGeneration,
 		Changed:             spec.onWindowChange,
 		ValidateExternalCWD: spec.validateExternalCWD,
 	})
@@ -46,6 +54,7 @@ func (spec VMSpec) BindWindow(opts *mode.Options) {
 	if spec.onWindowBound != nil {
 		spec.onWindowBound(resolveBoundWindowState(opts), opts.Modules, opts.WithHostContext)
 	}
+	return release
 }
 
 func resolveBoundWindowState(opts *mode.Options) *hostcap.WindowState {

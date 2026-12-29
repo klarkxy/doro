@@ -62,6 +62,7 @@ type ModeVM struct {
 	protectedGlobals  map[string]struct{}
 	windowState       *hostcap.WindowState
 	boundRegistry     mode.ModuleRegistry
+	windowCleanup     func() error
 	hadUnknownReceipt bool
 }
 
@@ -103,8 +104,36 @@ func (m *ModeVM) ID() string { return m.session.ID() }
 func (m *ModeVM) Submit(ctx context.Context, req mode.Request) (mode.Result, error) {
 	return m.session.Submit(ctx, req)
 }
-func (m *ModeVM) Close() error { return m.session.Close() }
+func (m *ModeVM) Close() error {
+	err := m.session.Close()
+	m.mu.RLock()
+	cleanup := m.windowCleanup
+	m.mu.RUnlock()
+	if cleanup != nil {
+		err = errors.Join(err, cleanup())
+	}
+	return err
+}
 func (m *ModeVM) Closed() bool { return m.session.Closed() }
+
+// BindWindowCleanup attaches an idempotent per-VM WindowState cleanup callback
+// invoked after the underlying mode.Session closes.
+func (m *ModeVM) BindWindowCleanup(fn func() error) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.windowCleanup == nil {
+		m.windowCleanup = retryCleanup(fn)
+	} else {
+		prev := m.windowCleanup
+		next := retryCleanup(fn)
+		m.windowCleanup = func() error {
+			return errors.Join(prev(), next())
+		}
+	}
+	m.mu.Unlock()
+}
 
 // BindResumeState attaches the per-generation WindowState and registry so
 // ModeVM can supply ResumeMetadata on archive without custom wiring.
@@ -425,14 +454,20 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 			}
 		}
 		local := opts
+		var winCleanup func() error
 		if local.Modules != nil {
-			spec.BindWindow(&local)
+			winCleanup = spec.BindWindowWithCleanup(&local)
 		}
+		ok := false
+		defer func() {
+			if !ok && winCleanup != nil {
+				_ = winCleanup()
+			}
+		}()
 		sess, err := mode.New(local)
 		if err != nil {
 			return nil, err
 		}
-		ok := false
 		defer func() {
 			if !ok {
 				_ = sess.Close()
@@ -440,6 +475,7 @@ func ModeVMFactory(opts mode.Options) VMFactory {
 		}()
 		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(local.Modules))
 		mvm.BindResumeState(resolveBoundWindowState(&local), local.Modules)
+		mvm.BindWindowCleanup(winCleanup)
 		ok = true
 		return mvm, nil
 	}
@@ -468,27 +504,33 @@ func ModeVMFactoryWithBuilder(build func(ctx context.Context, spec VMSpec) (mode
 		if err != nil {
 			return nil, err
 		}
+		var winCleanup func() error
 		if opts.Modules != nil {
-			spec.BindWindow(&opts)
-		}
-		sess, err := mode.New(opts)
-		if err != nil {
-			if cleanup != nil {
-				_ = cleanup()
-			}
-			return nil, err
+			winCleanup = spec.BindWindowWithCleanup(&opts)
 		}
 		ok := false
 		defer func() {
 			if !ok {
-				_ = sess.Close()
+				if winCleanup != nil {
+					_ = winCleanup()
+				}
 				if cleanup != nil {
 					_ = cleanup()
 				}
 			}
 		}()
+		sess, err := mode.New(opts)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !ok {
+				_ = sess.Close()
+			}
+		}()
 		mvm := NewModeVMWithProtectedGlobals(sess, ProtectedGlobalsForRegistry(opts.Modules))
 		mvm.BindResumeState(resolveBoundWindowState(&opts), opts.Modules)
+		mvm.BindWindowCleanup(winCleanup)
 		if cleanup == nil {
 			ok = true
 			return mvm, nil
@@ -548,6 +590,7 @@ func HostCapsVMFactory(cfg HostCapsVMConfig) VMFactory {
 			TrustMode:      cfg.TrustMode,
 			RunMode:        cfg.RunMode,
 			ChildEnv:       cfg.BaseChildEnv,
+			VMGeneration:   spec.VMGeneration,
 		}
 		buildRes, err := hostcap.Build(ctx, caps, applyOpts, cfg.SourceLoader)
 		if err != nil {
@@ -611,11 +654,13 @@ func retryCleanup(fn func() error) func() error {
 // managedVM wraps a physical VM inside Manager to cache its ID outside locks and
 // guarantee Close() is serialized (never called concurrently on the same VM).
 type managedVM struct {
-	raw VM
-	id  string
+	raw        VM
+	id         string
+	boundClose func() error
 
-	closeMu  sync.Mutex
-	closedOK bool
+	closeMu     sync.Mutex
+	rawClosedOK bool
+	closedOK    bool
 }
 
 func newManagedVM(raw VM) *managedVM {
@@ -634,7 +679,18 @@ func (v *managedVM) closeOnce() error {
 	if v.closedOK {
 		return nil
 	}
-	err := v.raw.Close()
+	var rawErr error
+	if !v.rawClosedOK {
+		rawErr = v.raw.Close()
+		if rawErr == nil {
+			v.rawClosedOK = true
+		}
+	}
+	var boundErr error
+	if v.boundClose != nil && (v.rawClosedOK || v.raw.Closed()) {
+		boundErr = v.boundClose()
+	}
+	err := errors.Join(rawErr, boundErr)
 	if err == nil {
 		v.closedOK = true
 	}

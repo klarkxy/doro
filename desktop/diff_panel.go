@@ -37,11 +37,14 @@ const (
 type diffTargetInfo struct {
 	absPath   string
 	relToRoot string
+	root      string
+	normKey   string
 	ambiguous bool
 }
 
 type cumulativeDiffBackend interface {
 	ListFileDiffs() []filediff.FileDiff
+	ListFileDiffMetadata() []filediff.FileDiff
 	DiffAbsPath(id string) (string, bool)
 }
 
@@ -142,10 +145,19 @@ func (s *sheet) resolveDiffTarget(d filediff.FileDiff, claimed map[string]bool) 
 	root := s.diffPreviewRoot()
 	if s.diffTargets != nil {
 		if prev, ok := s.diffTargets[key]; ok && prev.absPath != "" && !prev.ambiguous {
+			if prev.root == root && prev.normKey != "" {
+				return prev
+			}
 			rel, _ := previewRelPathForTarget(root, prev.absPath)
+			normKey := prev.normKey
+			if normKey == "" {
+				normKey = normalizeAbsPathKey(prev.absPath)
+			}
 			return diffTargetInfo{
 				absPath:   prev.absPath,
 				relToRoot: rel,
+				root:      root,
+				normKey:   normKey,
 			}
 		}
 	}
@@ -186,6 +198,8 @@ func (s *sheet) resolveDiffTarget(d filediff.FileDiff, claimed map[string]bool) 
 		return diffTargetInfo{
 			absPath:   chosen,
 			relToRoot: rel,
+			root:      root,
+			normKey:   normalizeAbsPathKey(chosen),
 		}
 	}
 
@@ -311,6 +325,17 @@ func (s *sheet) clearFileDiffs() {
 // exact baseline restored by session.undo(). Returns false when the backend
 // does not expose a live diff tracker (e.g. standalone/mock test backends).
 func (s *sheet) syncFileDiffsFromTracker() bool {
+	return s.syncFileDiffsFromTrackerMode(true)
+}
+
+// syncFileDiffsMetadataFromTracker refreshes the sheet's task-level diff panel
+// from the zero-I/O Tracker.ListChangesMetadata() snapshot during streaming
+// edits without stalling the UI thread on per-file disk reads.
+func (s *sheet) syncFileDiffsMetadataFromTracker() bool {
+	return s.syncFileDiffsFromTrackerMode(false)
+}
+
+func (s *sheet) syncFileDiffsFromTrackerMode(liveDrift bool) bool {
 	if s == nil || s.fileDiffs == nil || s.backend == nil {
 		return false
 	}
@@ -318,7 +343,12 @@ func (s *sheet) syncFileDiffsFromTracker() bool {
 	if !ok {
 		return false
 	}
-	changes := db.ListFileDiffs()
+	var changes []filediff.FileDiff
+	if liveDrift {
+		changes = db.ListFileDiffs()
+	} else {
+		changes = db.ListFileDiffMetadata()
+	}
 	root := s.diffPreviewRoot()
 	nextTargets := make(map[string]diffTargetInfo, len(changes))
 	claimed := make(map[string]bool, len(changes))
@@ -326,18 +356,30 @@ func (s *sheet) syncFileDiffsFromTracker() bool {
 		k := diffStableKey(d)
 		if absPath, found := db.DiffAbsPath(d.ID); found && strings.TrimSpace(absPath) != "" {
 			clean := filepath.Clean(absPath)
-			rel, _ := previewRelPathForTarget(root, clean)
-			nextTargets[k] = diffTargetInfo{
-				absPath:   clean,
-				relToRoot: rel,
+			var info diffTargetInfo
+			if prev, cached := s.diffTargets[k]; cached && !prev.ambiguous && prev.absPath == clean && prev.root == root && prev.normKey != "" {
+				info = prev
+			} else {
+				rel, _ := previewRelPathForTarget(root, clean)
+				info = diffTargetInfo{
+					absPath:   clean,
+					relToRoot: rel,
+					root:      root,
+					normKey:   normalizeAbsPathKey(clean),
+				}
 			}
-			claimed[normalizeAbsPathKey(clean)] = true
+			nextTargets[k] = info
+			claimed[info.normKey] = true
 			continue
 		}
 		info := s.resolveDiffTarget(d, claimed)
 		nextTargets[k] = info
 		if info.absPath != "" && !info.ambiguous {
-			claimed[normalizeAbsPathKey(info.absPath)] = true
+			nk := info.normKey
+			if nk == "" {
+				nk = normalizeAbsPathKey(info.absPath)
+			}
+			claimed[nk] = true
 		}
 	}
 	s.diffTargets = nextTargets

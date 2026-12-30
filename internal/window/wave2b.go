@@ -514,7 +514,7 @@ func (w *Window) captureTurnDiffState(ctx context.Context) *turnDiffSnapshot {
 	if tr == nil {
 		return nil
 	}
-	changes := tr.ListChanges()
+	changes := tr.ListChangesMetadata()
 	snap := &turnDiffSnapshot{
 		files: make(map[string]turnDiffFileState, len(changes)),
 		order: make([]string, 0, len(changes)),
@@ -705,7 +705,7 @@ func (w *Window) TaskStateProvider() agent.TaskStateProvider {
 			}
 		}
 		if tr := w.activeTracker(context.Background()); tr != nil {
-			for _, ch := range tr.ListChanges() {
+			for _, ch := range tr.ListChangesMetadata() {
 				tag := "M"
 				switch ch.ChangeType {
 				case "created":

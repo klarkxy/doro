@@ -1917,7 +1917,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if len(ev.FileDiffs) > 0 {
-			if !s.syncFileDiffsFromTracker() {
+			if !s.syncFileDiffsMetadataFromTracker() {
 				s.mergeFileDiffs(ev.FileDiffs)
 			}
 		}

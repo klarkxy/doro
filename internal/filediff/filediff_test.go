@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
@@ -800,5 +802,345 @@ func TestMargo442_8d0d6ff45f0f_AnchoredUndoRejectsNonDirOrSymlinkSegment(t *test
 	}
 	if _, statErr := os.Stat(filepath.Join(outside, "escape.txt")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("writeFileAnchoredAtomic wrote through concurrent symlink into outside dir!")
+	}
+}
+
+func TestListChangesMetadataPerformsNoDiskReads(t *testing.T) {
+	ws := t.TempDir()
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(guard, nil)
+
+	files := []string{"a.txt", "b.txt", "c.txt"}
+	for i, name := range files {
+		p := filepath.Join(ws, name)
+		orig := []byte(fmt.Sprintf("orig-%d\n", i))
+		next := []byte(fmt.Sprintf("next-%d\n", i))
+		if err := os.WriteFile(p, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tr.CaptureBaselineOnce(p, name, orig, 0o644, true, GitStateClean)
+		if err := WriteFileAtomic(context.Background(), p, next, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tr.RecordMutation(p, name, "modified", orig, next, VersionOf(next))
+	}
+
+	// Mutate disk outside the tracker: delete a.txt, modify b.txt, replace c.txt with a directory.
+	if err := os.Remove(filepath.Join(ws, "a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("external-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(ws, "c.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(ws, "c.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// ListChangesMetadata must NOT inspect disk and must preserve deterministic order and in-memory flags.
+	meta := tr.ListChangesMetadata()
+	if len(meta) != 3 {
+		t.Fatalf("ListChangesMetadata len = %d, want 3", len(meta))
+	}
+	for i, name := range files {
+		if meta[i].Path != name {
+			t.Fatalf("meta[%d].Path = %q, want %q", i, meta[i].Path, name)
+		}
+		if meta[i].ExternalDrift || !meta[i].CanUndo {
+			t.Fatalf("meta[%d] unexpectedly performed disk drift check: %+v", i, meta[i])
+		}
+	}
+
+	// Live ListChanges must still detect all three disk mutations.
+	live := tr.ListChanges()
+	if len(live) != 3 {
+		t.Fatalf("ListChanges len = %d, want 3", len(live))
+	}
+	for i, ch := range live {
+		if !ch.ExternalDrift || ch.CanUndo {
+			t.Fatalf("live[%d] (%s) expected ExternalDrift=true CanUndo=false, got %+v", i, ch.Path, ch)
+		}
+	}
+}
+
+func TestListChangesStatFastPathAndGranularityWindow(t *testing.T) {
+	ws := t.TempDir()
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseNow := time.Now()
+	curNow := baseNow
+	tr := NewTracker(guard, nil)
+	tr.nowFunc = func() time.Time { return curNow }
+
+	// 1. Rapid same-size external edit within the 2s granularity window (preserving mtime to simulate same FS tick).
+	p1 := filepath.Join(ws, "rapid.txt")
+	orig1 := []byte("aaaa1111\n")
+	edit1 := []byte("bbbb2222\n")
+	ext1 := []byte("cccc3333\n")
+	if err := os.WriteFile(p1, orig1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr.CaptureBaselineOnce(p1, "rapid.txt", orig1, 0o644, true, GitStateNonGit)
+	if err := WriteFileAtomic(context.Background(), p1, edit1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d1 := tr.RecordMutation(p1, "rapid.txt", "modified", orig1, edit1, VersionOf(edit1))
+	st1, err := os.Lstat(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite in place with same size and restore exact mtime within the 2s window.
+	if err := os.WriteFile(p1, ext1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p1, st1.ModTime(), st1.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	curNow = baseNow.Add(10 * time.Millisecond)
+
+	if got, ok := tr.GetDiff(p1); !ok || !got.ExternalDrift || got.CanUndo {
+		t.Fatalf("GetDiff missed rapid same-size edit within granularity window: ok=%v diff=%+v", ok, got)
+	}
+	changes := tr.ListChanges()
+	if len(changes) != 1 || !changes[0].ExternalDrift || changes[0].CanUndo {
+		t.Fatalf("ListChanges missed rapid same-size edit within granularity window: %+v", changes)
+	}
+	if _, err := tr.UndoExpected(context.Background(), p1, d1.ID); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("UndoExpected expected ErrUndoConflict on rapid external edit, got %v", err)
+	}
+
+	// 2. Aged file outside granularity window: unchanged passes fast path, same-size edit with new mtime or inode is detected,
+	//    and even a same-size in-place edit with forced identical mtime is STILL caught by UndoExpected!
+	p2 := filepath.Join(ws, "aged.txt")
+	orig2 := bytes.Repeat([]byte("a"), 4096)
+	edit2 := bytes.Repeat([]byte("b"), 4096)
+	ext2 := bytes.Repeat([]byte("c"), 4096)
+	if err := os.WriteFile(p2, orig2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr2 := NewTracker(guard, nil)
+	now2 := time.Now()
+	tr2.nowFunc = func() time.Time { return now2 }
+	tr2.CaptureBaselineOnce(p2, "aged.txt", orig2, 0o644, true, GitStateNonGit)
+	if err := WriteFileAtomic(context.Background(), p2, edit2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d2 := tr2.RecordMutation(p2, "aged.txt", "modified", orig2, edit2, VersionOf(edit2))
+	st2, err := os.Lstat(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance clock past statGranularityWindow (2s).
+	now2 = st2.ModTime().Add(10 * time.Second)
+
+	live2 := tr2.ListChanges()
+	if len(live2) != 1 || live2[0].ExternalDrift || !live2[0].CanUndo {
+		t.Fatalf("aged unchanged file expected ExternalDrift=false CanUndo=true, got %+v", live2)
+	}
+
+	// Same-size external edit with bumped mtime -> ListChanges must detect drift.
+	if err := os.WriteFile(p2, ext2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p2, st2.ModTime().Add(time.Second), st2.ModTime().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	live2 = tr2.ListChanges()
+	if len(live2) != 1 || !live2[0].ExternalDrift || live2[0].CanUndo {
+		t.Fatalf("aged same-size edit with changed mtime was not detected: %+v", live2)
+	}
+
+	// Force identical mtime back on the modified file: UndoExpected must NEVER skip ReadFile + SHA-256!
+	if err := os.Chtimes(p2, st2.ModTime(), st2.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr2.UndoExpected(context.Background(), p2, d2.ID); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("UndoExpected must always hash file and return ErrUndoConflict even with forged mtime, got %v", err)
+	}
+
+	// 3. Swapped symlink at file and swapped parent directory symlink must be rejected by both ListChanges and UndoExpected.
+	subDir := filepath.Join(ws, "sub")
+	outsideDir := t.TempDir()
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p3 := filepath.Join(subDir, "sym.txt")
+	if err := os.WriteFile(p3, []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr3 := NewTracker(guard, nil)
+	now3 := time.Now()
+	tr3.nowFunc = func() time.Time { return now3 }
+	tr3.CaptureBaselineOnce(p3, "sub/sym.txt", []byte("orig\n"), 0o644, true, GitStateNonGit)
+	if err := WriteFileAtomic(context.Background(), p3, []byte("edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d3 := tr3.RecordMutation(p3, "sub/sym.txt", "modified", []byte("orig\n"), []byte("edit\n"), VersionOf([]byte("edit\n")))
+	now3 = now3.Add(10 * time.Second)
+
+	// Replace file with symlink to outside file.
+	outTarget := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outTarget, []byte("edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(p3); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outTarget, p3); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	live3 := tr3.ListChanges()
+	if len(live3) != 1 || !live3[0].ExternalDrift || live3[0].CanUndo {
+		t.Fatalf("ListChanges failed to flag swapped file symlink: %+v", live3)
+	}
+	if _, err := tr3.UndoExpected(context.Background(), p3, d3.ID); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("UndoExpected failed to block swapped file symlink, got %v", err)
+	}
+
+	// Replace parent directory with symlink to outside directory.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "sym.txt"), []byte("edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, subDir); err != nil {
+		t.Skipf("dir symlink creation unavailable: %v", err)
+	}
+	live3 = tr3.ListChanges()
+	if len(live3) != 1 || !live3[0].ExternalDrift || live3[0].CanUndo {
+		t.Fatalf("ListChanges failed to flag swapped parent dir symlink: %+v", live3)
+	}
+	if _, err := tr3.UndoExpected(context.Background(), p3, d3.ID); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("UndoExpected failed to block swapped parent dir symlink, got %v", err)
+	}
+}
+
+func setupTrackerWithFiles(tb testing.TB, count, fileBytes int) (*Tracker, string) {
+	tb.Helper()
+	ws := tb.TempDir()
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	now := time.Now()
+	tr := NewTracker(guard, nil)
+	tr.nowFunc = func() time.Time { return now }
+
+	orig := bytes.Repeat([]byte("a"), fileBytes)
+	edited := bytes.Repeat([]byte("b"), fileBytes)
+	edited[0] = 'x'
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("file_%03d.txt", i)
+		p := filepath.Join(ws, name)
+		if err := os.WriteFile(p, orig, 0o644); err != nil {
+			tb.Fatal(err)
+		}
+		tr.CaptureBaselineOnce(p, name, orig, 0o644, true, GitStateNonGit)
+		if err := os.WriteFile(p, edited, 0o644); err != nil {
+			tb.Fatal(err)
+		}
+		tr.RecordMutation(p, name, "modified", orig, edited, VersionOf(edited))
+	}
+	// Advance tracker clock beyond statGranularityWindow to simulate steady-state unchanged files.
+	now = time.Now().Add(10 * time.Second)
+	return tr, ws
+}
+
+func TestListChangesMetadataAndStatFastPathAllocationBound(t *testing.T) {
+	const (
+		fileCount = 200
+		fileSize  = 64 * 1024
+	)
+	tr, _ := setupTrackerWithFiles(t, fileCount, fileSize)
+
+	// Measure bytes allocated per ListChangesMetadata call.
+	// Reading 200 x 64 KiB files would allocate > 12.8 MiB; zero-I/O metadata copy should allocate < 256 KiB.
+	metaRes := testing.Benchmark(func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			changes := tr.ListChangesMetadata()
+			if len(changes) != fileCount {
+				b.Fatalf("len = %d, want %d", len(changes), fileCount)
+			}
+		}
+	})
+	if metaRes.AllocedBytesPerOp() > 256*1024 {
+		t.Fatalf("ListChangesMetadata allocated %d B/op (> 256 KiB); suspected regression to full-file disk reads", metaRes.AllocedBytesPerOp())
+	}
+
+	// Measure bytes allocated per stat-guarded ListChanges call on 200 aged unchanged 64 KiB files.
+	// Reading all files would allocate > 12.8 MiB; stat-guarded fast path should allocate < 1 MiB.
+	liveRes := testing.Benchmark(func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			changes := tr.ListChanges()
+			if len(changes) != fileCount {
+				b.Fatalf("len = %d, want %d", len(changes), fileCount)
+			}
+		}
+	})
+	if liveRes.AllocedBytesPerOp() > 1024*1024 {
+		t.Fatalf("ListChanges (stat fast path) allocated %d B/op (> 1 MiB); suspected regression to full-file os.ReadFile", liveRes.AllocedBytesPerOp())
+	}
+}
+
+func BenchmarkListChanges(b *testing.B) {
+	tr, _ := setupTrackerWithFiles(b, 200, 64*1024)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		changes := tr.ListChanges()
+		if len(changes) != 200 {
+			b.Fatalf("len = %d, want 200", len(changes))
+		}
+	}
+}
+
+func BenchmarkSessionCumulativeRescans(b *testing.B) {
+	const (
+		fileCount = 200
+		fileSize  = 64 * 1024
+	)
+	orig := bytes.Repeat([]byte("a"), fileSize)
+	edited := bytes.Repeat([]byte("b"), fileSize)
+	edited[0] = 'z'
+
+	b.ReportAllocs()
+	for iter := 0; iter < b.N; iter++ {
+		b.StopTimer()
+		ws := b.TempDir()
+		guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		tr := NewTracker(guard, nil)
+		for i := 0; i < fileCount; i++ {
+			name := fmt.Sprintf("file_%03d.txt", i)
+			p := filepath.Join(ws, name)
+			if err := os.WriteFile(p, orig, 0o644); err != nil {
+				b.Fatal(err)
+			}
+			tr.CaptureBaselineOnce(p, name, orig, 0o644, true, GitStateNonGit)
+			if err := os.WriteFile(p, edited, 0o644); err != nil {
+				b.Fatal(err)
+			}
+			tr.RecordMutation(p, name, "modified", orig, edited, VersionOf(edited))
+		}
+		b.StartTimer()
+
+		// Simulate 200 sequential turn/tool rescans calling metadata-only listing
+		// (pre-turn, post-turn, CLI/ACP snapshot, Desktop streaming consume).
+		for i := 0; i < fileCount; i++ {
+			_ = tr.ListChangesMetadata()
+			_ = tr.ListChangesMetadata()
+			_ = tr.ListChangesMetadata()
+			_ = tr.ListChangesMetadata()
+		}
 	}
 }

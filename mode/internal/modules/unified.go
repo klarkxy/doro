@@ -3,6 +3,7 @@ package modules
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -288,23 +289,43 @@ func DefaultNodeBuiltins() []string {
 }
 
 // CanonicalVirtualURL converts a virtual POSIX module path into its canonical
-// doro-pkg:// URL identity.
+// doro-pkg:// URL identity, percent-encoding URL-reserved characters (such as
+// '#', '?', '%', and spaces) while preserving '/' path separators.
 func CanonicalVirtualURL(virtualPath string) string {
 	clean := path.Clean("/" + strings.TrimPrefix(virtualPath, "/"))
-	return CanonicalVirtualURLScheme + clean
+	return CanonicalVirtualURLScheme + (&url.URL{Path: clean}).EscapedPath()
 }
 
 // StripCanonicalVirtualURL strips the doro-pkg:// prefix if present and returns
-// the cleaned virtual POSIX path.
+// the cleaned virtual POSIX path. For canonical URLs, each segment is decoded
+// once while refusing encoded path separators, NUL bytes, or encoded dot
+// segments; raw virtual paths without the scheme are never URL-decoded.
 func StripCanonicalVirtualURL(ref string) string {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return ""
 	}
 	if rest, ok := strings.CutPrefix(ref, CanonicalVirtualURLScheme); ok {
-		return path.Clean("/" + strings.TrimPrefix(rest, "/"))
+		segs := strings.Split(strings.TrimPrefix(rest, "/"), "/")
+		decoded := make([]string, 0, len(segs))
+		for _, seg := range segs {
+			u, err := url.PathUnescape(seg)
+			if err != nil || strings.ContainsAny(u, "/\\\x00") || ((u == "." || u == "..") && seg != u) {
+				decoded = append(decoded, seg)
+				continue
+			}
+			decoded = append(decoded, u)
+		}
+		return path.Clean("/" + strings.Join(decoded, "/"))
 	}
 	return path.Clean("/" + strings.TrimPrefix(ref, "/"))
+}
+
+func isWithinVirtualRoot(p, root string) bool {
+	if root == "/" {
+		return strings.HasPrefix(p, "/")
+	}
+	return p == root || strings.HasPrefix(p, root+"/")
 }
 
 const maxImportChainDepth = 16
@@ -666,7 +687,7 @@ func (r *unifiedResolver) resolveScopePackageType(virtualPath, pkgRoot string) (
 			break
 		}
 		parent := path.Dir(cur)
-		if parent == cur || (!strings.HasPrefix(parent, cleanRoot+"/") && parent != cleanRoot) {
+		if parent == cur || !isWithinVirtualRoot(parent, cleanRoot) {
 			break
 		}
 		cur = parent
@@ -693,8 +714,9 @@ func (r *unifiedResolver) resolveRelative(spec, refPath, refPkgRoot string) (*Re
 	}
 
 	pkgName, pkgVer := r.packageIdentity(root)
+	dirOnly := strings.HasSuffix(spec, "/") || spec == "." || spec == ".."
 	if r.mode == ModeImport {
-		if strings.HasSuffix(spec, "/") || spec == "." || spec == ".." {
+		if dirOnly {
 			return nil, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, spec, refPath, fmt.Sprintf("directory import %q is not supported in ESM", spec))
 		}
 		mod, loadErr := r.loadExactUnified(target, root, pkgName, pkgVer, "", spec, refPath)
@@ -707,7 +729,7 @@ func (r *unifiedResolver) resolveRelative(spec, refPath, refPkgRoot string) (*Re
 		return mod, nil
 	}
 
-	mod, loadErr := r.resolveCJSFileOrDir(target, root, pkgName, pkgVer, "", spec, refPath, nil)
+	mod, loadErr := r.resolveCJSFileOrDir(target, root, pkgName, pkgVer, "", spec, refPath, nil, dirOnly)
 	if loadErr != nil {
 		return nil, loadErr
 	}
@@ -742,6 +764,9 @@ func (r *unifiedResolver) resolvePackageImports(spec, refPath, refPkgRoot string
 		if err := validateExportTargetPath(targetStr, spec, refPath, true); err != nil {
 			return nil, err
 		}
+		if strings.HasSuffix(targetStr, "/") {
+			return nil, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, spec, refPath, fmt.Sprintf("directory import %q is not supported", spec))
+		}
 		targetPath, err := joinWithinRoot(scopeDir, scopeDir, targetStr)
 		if err != nil {
 			return nil, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, spec, refPath, fmt.Sprintf("imports target %q escapes package root %q", targetStr, scopeDir))
@@ -757,7 +782,7 @@ func (r *unifiedResolver) resolvePackageImports(spec, refPath, refPkgRoot string
 	if err := validateExportTargetPath(targetStr, spec, refPath, true); err != nil {
 		return nil, err
 	}
-	effectiveCallerRoot := r.effectivePackageRoot(scopeDir, refPkgRoot)
+	effectiveCallerRoot := r.effectivePackageRoot(scopeDir, scopeDir)
 	return r.resolve(targetStr, path.Join(scopeDir, "package.json"), effectiveCallerRoot, depth+1)
 }
 
@@ -782,7 +807,7 @@ func (r *unifiedResolver) findEnclosingPackageJSON(refPath, refPkgRoot string) (
 			break
 		}
 		parent := path.Dir(cur)
-		if parent == cur || (!strings.HasPrefix(parent, cleanRoot+"/") && parent != cleanRoot) {
+		if parent == cur || !isWithinVirtualRoot(parent, cleanRoot) {
 			break
 		}
 		cur = parent
@@ -817,7 +842,8 @@ func (r *unifiedResolver) resolveBare(spec, refPath, refPkgRoot string) (*Resolv
 	if selfDir, selfPkg, sErr := r.findEnclosingPackageJSON(refPath, refPkgRoot); sErr != nil {
 		return nil, sErr
 	} else if selfPkg != nil && selfPkg.name == pkgName && selfPkg.exports != nil && selfPkg.exports.Kind != jsonNull {
-		return r.resolveInPackageDir(selfDir, pkgName, subpath, spec, refPath)
+		mod, _, err := r.resolveInPackageDir(selfDir, pkgName, subpath, spec, refPath)
+		return mod, err
 	}
 
 	// 3. Locked multi-version PackageContext routing (strictly scoped to caller's declared dependencies).
@@ -825,7 +851,8 @@ func (r *unifiedResolver) resolveBare(spec, refPath, refPkgRoot string) (*Resolv
 		if _, callerInst := r.lockedInstanceForCaller(refPath, refPkgRoot); callerInst != nil {
 			if targetRoot, depOK := callerInst.Dependencies[pkgName]; depOK && targetRoot != "" {
 				cleanTarget := StripCanonicalVirtualURL(targetRoot)
-				return r.resolveInPackageDir(cleanTarget, pkgName, subpath, spec, refPath)
+				mod, _, err := r.resolveInPackageDir(cleanTarget, pkgName, subpath, spec, refPath)
+				return mod, err
 			}
 			// Caller is a locked package instance in PackageContext: do NOT leak
 			// undeclared phantom dependencies from other packages or root.
@@ -833,18 +860,19 @@ func (r *unifiedResolver) resolveBare(spec, refPath, refPkgRoot string) (*Resolv
 		}
 		if targetRoot, ok := r.pkgCtx.RootDependencies[pkgName]; ok && targetRoot != "" {
 			cleanTarget := StripCanonicalVirtualURL(targetRoot)
-			return r.resolveInPackageDir(cleanTarget, pkgName, subpath, spec, refPath)
+			mod, _, err := r.resolveInPackageDir(cleanTarget, pkgName, subpath, spec, refPath)
+			return mod, err
 		}
 	}
 
 	// 4. Virtual /node_modules/ upward search.
 	searchDirs := nodeModulesSearchDirs(refPkgRoot, pkgName)
 	for _, pkgDir := range searchDirs {
-		mod, pErr := r.resolveInPackageDir(pkgDir, pkgName, subpath, spec, refPath)
+		mod, matchedExports, pErr := r.resolveInPackageDir(pkgDir, pkgName, subpath, spec, refPath)
 		if pErr == nil {
 			return mod, nil
 		}
-		if errors.Is(pErr, ErrModuleNotFound) {
+		if !matchedExports && errors.Is(pErr, ErrModuleNotFound) {
 			continue
 		}
 		return nil, pErr
@@ -903,11 +931,11 @@ func (r *unifiedResolver) packageIdentity(pkgDir string) (name, version string) 
 	return name, version
 }
 
-func (r *unifiedResolver) resolveInPackageDir(pkgDir, pkgName, subpath, origSpec, refPath string) (*ResolvedModule, error) {
+func (r *unifiedResolver) resolveInPackageDir(pkgDir, pkgName, subpath, origSpec, refPath string) (*ResolvedModule, bool, error) {
 	cleanPkgDir := path.Clean("/" + strings.TrimPrefix(pkgDir, "/"))
 	pkg := r.loadParsedPackageJSON(cleanPkgDir)
 	if pkg.err != nil {
-		return nil, pkg.err
+		return nil, false, pkg.err
 	}
 
 	resolvedPkgName, resolvedPkgVer := r.packageIdentity(cleanPkgDir)
@@ -924,60 +952,69 @@ func (r *unifiedResolver) resolveInPackageDir(pkgDir, pkgName, subpath, origSpec
 	if pkg.exists && pkg.exports != nil && pkg.exports.Kind != jsonNull {
 		targetRel, err := r.resolvePackageExportsOrdered(pkg.exports, subpathKey, resolvedPkgName, origSpec, refPath)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		if err := validateExportTargetPath(targetRel, origSpec, refPath, false); err != nil {
-			return nil, err
+			return nil, true, err
+		}
+		// Never strip a trailing '/' into a plain file load (prevents bypassing
+		// exact null exclusions like {"./secret.js": null, "./*": "./*"} via "p/secret.js/").
+		if strings.HasSuffix(targetRel, "/") {
+			return nil, true, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, origSpec, refPath, fmt.Sprintf("directory import %q is not supported", origSpec))
 		}
 		targetPath, err := joinWithinRoot(cleanPkgDir, cleanPkgDir, targetRel)
 		if err != nil {
-			return nil, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, origSpec, refPath, fmt.Sprintf("exports target %q escapes package %q", targetRel, resolvedPkgName))
+			return nil, true, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, origSpec, refPath, fmt.Sprintf("exports target %q escapes package %q", targetRel, resolvedPkgName))
 		}
-		return r.loadExactUnified(targetPath, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
+		mod, loadErr := r.loadExactUnified(targetPath, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
+		return mod, true, loadErr
 	}
 
 	// 2. Explicit subpath when "exports" is absent.
 	if subpath != "" {
-		if r.mode == ModeImport && strings.HasSuffix(subpath, "/") {
-			return nil, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, origSpec, refPath, fmt.Sprintf("directory import %q is not supported in ESM", origSpec))
+		dirOnly := strings.HasSuffix(subpath, "/")
+		if r.mode == ModeImport && dirOnly {
+			return nil, false, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, origSpec, refPath, fmt.Sprintf("directory import %q is not supported in ESM", origSpec))
 		}
 		targetPath, err := joinWithinRoot(cleanPkgDir, cleanPkgDir, subpath)
 		if err != nil {
-			return nil, newResolveError(CodeInvalidModuleSpecifier, ErrInvalidSpecifier, origSpec, refPath, err.Error())
+			return nil, false, newResolveError(CodeInvalidModuleSpecifier, ErrInvalidSpecifier, origSpec, refPath, err.Error())
 		}
 		if r.mode == ModeImport {
 			mod, loadErr := r.loadExactUnified(targetPath, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
 			if loadErr != nil {
 				if errors.Is(loadErr, ErrModuleNotFound) && r.looksLikeVirtualDir(targetPath) {
-					return nil, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, origSpec, refPath, fmt.Sprintf("directory import %q is not supported in ESM", origSpec))
+					return nil, false, newResolveError(CodeUnsupportedDirImport, ErrUnsupportedDirImport, origSpec, refPath, fmt.Sprintf("directory import %q is not supported in ESM", origSpec))
 				}
-				return nil, loadErr
+				return nil, false, loadErr
 			}
-			return mod, nil
+			return mod, false, nil
 		}
-		return r.resolveCJSFileOrDir(targetPath, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath, nil)
+		mod, loadErr := r.resolveCJSFileOrDir(targetPath, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath, nil, dirOnly)
+		return mod, false, loadErr
 	}
 
 	// 3. Package root without "exports": check package.json "main" (both CJS and Node LEGACY_MAIN_RESOLVE for ESM).
 	if pkg.exists && strings.TrimSpace(pkg.main) != "" {
 		mainTarget, err := joinWithinRoot(cleanPkgDir, cleanPkgDir, strings.TrimSpace(pkg.main))
 		if err != nil {
-			return nil, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, origSpec, refPath, fmt.Sprintf("package %q main %q escapes package root", resolvedPkgName, pkg.main))
+			return nil, false, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, origSpec, refPath, fmt.Sprintf("package %q main %q escapes package root", resolvedPkgName, pkg.main))
 		}
 		if mainTarget != cleanPkgDir {
 			visited := map[string]struct{}{cleanPkgDir: {}}
-			mod, mErr := r.resolveLegacyMain(mainTarget, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath, visited)
+			mod, mErr := r.resolveLegacyMain(mainTarget, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath, visited, strings.HasSuffix(strings.TrimSpace(pkg.main), "/"))
 			if mErr == nil || !errors.Is(mErr, ErrModuleNotFound) {
-				return mod, mErr
+				return mod, false, mErr
 			}
 		}
 	}
 
 	// 4. Fallback: direct single-file module (e.g. /node_modules/cyc_a.js) or directory index.
 	if mod, fErr := r.resolveDirectSingleFile(cleanPkgDir, path.Dir(cleanPkgDir), resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath); fErr == nil || !errors.Is(fErr, ErrModuleNotFound) {
-		return mod, fErr
+		return mod, false, fErr
 	}
-	return r.resolveDirIndexUnified(cleanPkgDir, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
+	mod, idxErr := r.resolveDirIndexUnified(cleanPkgDir, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
+	return mod, false, idxErr
 }
 
 type targetMatchStatus uint8
@@ -1132,7 +1169,8 @@ func (r *unifiedResolver) resolveSubpathMap(obj *orderedJSONValue, matchKey stri
 
 	for _, c := range candidates {
 		if c.isStar {
-			if len(matchKey) >= len(c.prefix)+len(c.suffix) &&
+			// Per Node.js PATTERN_MATCH, single-'*' wildcard must capture >= 1 char.
+			if len(matchKey) > len(c.prefix)+len(c.suffix) &&
 				strings.HasPrefix(matchKey, c.prefix) &&
 				strings.HasSuffix(matchKey, c.suffix) {
 				submatch := matchKey[len(c.prefix) : len(matchKey)-len(c.suffix)]
@@ -1147,6 +1185,30 @@ func (r *unifiedResolver) resolveSubpathMap(obj *orderedJSONValue, matchKey stri
 	}
 
 	return "", targetNotMatched, nil
+}
+
+// isJSArrayIndex reports whether key is a canonical ECMAScript array index
+// ("0" .. "4294967294"), which Node.js rejects in conditional exports/imports
+// objects with ERR_INVALID_PACKAGE_CONFIG.
+func isJSArrayIndex(key string) bool {
+	if key == "" {
+		return false
+	}
+	if key == "0" {
+		return true
+	}
+	if key[0] < '1' || key[0] > '9' || len(key) > 10 {
+		return false
+	}
+	var n uint64
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	return n < 0xffffffff
 }
 
 // resolveOrderedTarget evaluates an exports/imports target respecting exact JSON
@@ -1175,37 +1237,52 @@ func (r *unifiedResolver) resolveOrderedTarget(target *orderedJSONValue, pattern
 			return "", targetNullBlocked, nil
 		}
 		var lastErr error
-		sawNull := false
+		lastWasNull := false
 		for _, item := range target.Arr {
 			res, status, err := r.resolveOrderedTarget(item, patternMatch, pKind, isImports, origSpec, refPath)
 			if err != nil {
+				// Invalid package configuration (e.g. numeric condition keys) must
+				// propagate immediately rather than being swallowed by fallback arrays.
+				if errors.Is(err, ErrInvalidPackageConfig) {
+					return "", targetNotMatched, err
+				}
 				// Per Node.js PACKAGE_TARGET_RESOLVE, fallback array skips invalid targets and tries next.
 				lastErr = err
+				lastWasNull = false
 				continue
 			}
 			if status == targetResolved {
-				// Validate target path inside fallback arrays so an invalid string target falls back to next item.
-				if strings.HasPrefix(res, "./") || !isImports {
-					if vErr := validateExportTargetPath(res, origSpec, refPath, isImports); vErr != nil {
-						lastErr = vErr
-						continue
-					}
+				// Validate EVERY matched string target inside fallback arrays (including
+				// non-relative imports targets like "node:path") so invalid targets fall back.
+				if vErr := validateExportTargetPath(res, origSpec, refPath, isImports); vErr != nil {
+					lastErr = vErr
+					lastWasNull = false
+					continue
 				}
 				return res, targetResolved, nil
 			}
 			if status == targetNullBlocked {
-				sawNull = true
+				// A subsequent explicit null supersedes any earlier invalid-target error.
+				lastErr = nil
+				lastWasNull = true
 			}
 		}
 		if lastErr != nil {
 			return "", targetNotMatched, lastErr
 		}
-		if sawNull {
+		if lastWasNull {
 			return "", targetNullBlocked, nil
 		}
 		return "", targetNotMatched, nil
 
 	case jsonObject:
+		// Per Node.js, condition objects containing numeric array-index keys are
+		// invalid package configurations regardless of which conditions are active.
+		for _, entry := range target.Entries {
+			if isJSArrayIndex(entry.Key) {
+				return "", targetNotMatched, newResolveError(CodeInvalidPackageConfig, ErrInvalidPackageConfig, origSpec, refPath, fmt.Sprintf("invalid numeric condition key %q in package.json", entry.Key))
+			}
+		}
 		// Iterate entries in EXACT JSON source declaration order!
 		for _, entry := range target.Entries {
 			if entry.Key == "default" || r.condSet[entry.Key] {
@@ -1340,22 +1417,27 @@ func (r *unifiedResolver) loadExactUnified(virtualPath, pkgRoot, pkgName, pkgVer
 	return mod, nil
 }
 
-func (r *unifiedResolver) resolveLegacyMain(mainTarget, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string, visited map[string]struct{}) (*ResolvedModule, error) {
+func (r *unifiedResolver) resolveLegacyMain(mainTarget, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string, visited map[string]struct{}, dirOnly bool) (*ResolvedModule, error) {
 	if r.mode == ModeRequire {
-		return r.resolveCJSFileOrDir(mainTarget, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath, visited)
+		return r.resolveCJSFileOrDir(mainTarget, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath, visited, dirOnly)
 	}
 	// Node.js LEGACY_MAIN_RESOLVE for ESM importing a package without "exports".
-	candidates := []string{
-		mainTarget,
-		mainTarget + ".js",
-		mainTarget + ".json",
-		mainTarget + ".mjs",
-		mainTarget + ".cjs",
+	var candidates []string
+	if !dirOnly {
+		candidates = append(candidates,
+			mainTarget,
+			mainTarget+".js",
+			mainTarget+".json",
+			mainTarget+".mjs",
+			mainTarget+".cjs",
+		)
+	}
+	candidates = append(candidates,
 		path.Join(mainTarget, "index.js"),
 		path.Join(mainTarget, "index.json"),
 		path.Join(mainTarget, "index.mjs"),
 		path.Join(mainTarget, "index.cjs"),
-	}
+	)
 	for _, cand := range candidates {
 		mod, err := r.loadExactUnified(cand, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
 		if err == nil || !errors.Is(err, ErrModuleNotFound) {
@@ -1371,10 +1453,10 @@ func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, 
 	}
 	var candidates []string
 	switch strings.ToLower(path.Ext(targetPath)) {
-	case ".js", ".json", ".cjs", ".mjs":
+	case "", ".js", ".cjs", ".json", ".mjs":
 		candidates = append(candidates, targetPath)
 	}
-	exts := []string{".js", ".json", ".cjs"}
+	exts := cjsProbeExts
 	if r.mode == ModeImport {
 		exts = []string{".js", ".mjs", ".cjs", ".json"}
 	}
@@ -1391,7 +1473,7 @@ func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, 
 }
 
 func (r *unifiedResolver) resolveDirIndexUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string) (*ResolvedModule, error) {
-	indexes := []string{"index.js", "index.json", "index.cjs"}
+	indexes := cjsIndexFiles
 	if r.mode == ModeImport {
 		indexes = []string{"index.js", "index.json", "index.mjs", "index.cjs"}
 	}
@@ -1404,37 +1486,46 @@ func (r *unifiedResolver) resolveDirIndexUnified(targetPath, pkgRoot, pkgName, p
 	return nil, newResolveError(CodeModuleNotFound, ErrModuleNotFound, origSpec, refPath, fmt.Sprintf("cannot find module %q", origSpec))
 }
 
-func (r *unifiedResolver) resolveCJSFileOrDir(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string, visited map[string]struct{}) (*ResolvedModule, error) {
+func (r *unifiedResolver) resolveCJSFileOrDir(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string, visited map[string]struct{}, dirOnly bool) (*ResolvedModule, error) {
 	if strings.EqualFold(path.Ext(targetPath), ".node") {
 		return nil, newResolveError(CodeUnsupportedFormat, ErrUnsupportedFormat, origSpec, refPath, fmt.Sprintf("native addon %q (.node) is not supported", targetPath))
 	}
 
-	if targetPath != "/" {
+	// Skip file and extension probing when targetPath is "/" or equals pkgRoot
+	// (e.g. require(".") inside a package) or explicitly requested a directory
+	// (trailing "/"), so appending an extension can never probe sibling files
+	// outside pkgRoot.
+	if !dirOnly && targetPath != "/" && targetPath != pkgRoot && isWithinVirtualRoot(targetPath, pkgRoot) {
 		switch strings.ToLower(path.Ext(targetPath)) {
-		case ".js", ".json", ".cjs", ".mjs":
+		case "", ".js", ".cjs", ".json", ".mjs":
 			mod, err := r.loadExactUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
 			if err == nil || !errors.Is(err, ErrModuleNotFound) {
 				return mod, err
 			}
 		}
 
-		// CJS extension probing order: .js, .json, .cjs (never .mjs implicitly).
-		for _, ext := range []string{".js", ".json", ".cjs"} {
-			mod, err := r.loadExactUnified(targetPath+ext, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
+		// CJS extension probing order: .js, .cjs, .json (matching legacy Resolve; never .mjs implicitly).
+		for _, ext := range cjsProbeExts {
+			cand := targetPath + ext
+			if !isWithinVirtualRoot(cand, pkgRoot) {
+				continue
+			}
+			mod, err := r.loadExactUnified(cand, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
 			if err == nil || !errors.Is(err, ErrModuleNotFound) {
 				return mod, err
 			}
 		}
 	}
 
-	// Directory package.json "main" (nested subdirs) or index.{js,json,cjs}.
-	if targetPath != pkgRoot {
+	// Directory package.json "main" (nested subdirs or require(".") at pkgRoot) or index.{js,cjs,json}.
+	if _, alreadyVisited := visited[targetPath]; !alreadyVisited {
 		subPkg := r.loadParsedPackageJSON(targetPath)
 		if subPkg.err != nil {
 			return nil, subPkg.err
 		}
 		if subPkg.exists && strings.TrimSpace(subPkg.main) != "" {
-			subMain, err := joinWithinRoot(pkgRoot, targetPath, strings.TrimSpace(subPkg.main))
+			rawMain := strings.TrimSpace(subPkg.main)
+			subMain, err := joinWithinRoot(pkgRoot, targetPath, rawMain)
 			if err != nil {
 				return nil, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, origSpec, refPath, err.Error())
 			}
@@ -1443,8 +1534,7 @@ func (r *unifiedResolver) resolveCJSFileOrDir(targetPath, pkgRoot, pkgName, pkgV
 			}
 			visited[targetPath] = struct{}{}
 			if _, seen := visited[subMain]; !seen {
-				visited[subMain] = struct{}{}
-				mod, err := r.resolveCJSFileOrDir(subMain, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath, visited)
+				mod, err := r.resolveCJSFileOrDir(subMain, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath, visited, strings.HasSuffix(rawMain, "/"))
 				if err == nil || !errors.Is(err, ErrModuleNotFound) {
 					return mod, err
 				}

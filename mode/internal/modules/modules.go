@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -117,6 +118,42 @@ type BuiltinSourceLookup interface {
 	LookupBuiltinSource(bareName string) (source []byte, ok bool)
 }
 
+const maxRegistryUnwrapDepth = 4096
+
+// walkRegistryOverlays walks reg and any delegated overlays safely without
+// panicking on non-comparable value types (e.g. structs containing slices) and
+// bounding multi-node or NaN-containing cycles. visit returns true to stop.
+func walkRegistryOverlays(reg Registry, includeHelpOverlay bool, visit func(Registry) bool) {
+	var seen map[any]struct{}
+	for cur, steps := reg, 0; cur != nil && steps < maxRegistryUnwrapDepth; steps++ {
+		if visit(cur) {
+			return
+		}
+		if reflect.ValueOf(cur).Comparable() && cur == cur {
+			if seen == nil {
+				seen = make(map[any]struct{})
+			}
+			if _, dup := seen[cur]; dup {
+				return
+			}
+			seen[cur] = struct{}{}
+		}
+		var next Registry
+		if overlay, ok := cur.(interface{ UnwrapModuleSources() Registry }); ok {
+			next = overlay.UnwrapModuleSources()
+		} else if includeHelpOverlay {
+			if helpOverlay, ok := cur.(interface{ UnwrapInMemoryHelp() Registry }); ok {
+				next = helpOverlay.UnwrapInMemoryHelp()
+			} else {
+				return
+			}
+		} else {
+			return
+		}
+		cur = next
+	}
+}
+
 // LookupBuiltinSource searches reg (and any unwrapped source registries) for a
 // host-registered JavaScript built-in source matching bareName (without "node:").
 func LookupBuiltinSource(reg Registry, bareName string) ([]byte, bool) {
@@ -124,24 +161,18 @@ func LookupBuiltinSource(reg Registry, bareName string) ([]byte, bool) {
 	if reg == nil || bareName == "" {
 		return nil, false
 	}
-	cur := reg
-	for cur != nil {
+	var out []byte
+	var found bool
+	walkRegistryOverlays(reg, false, func(cur Registry) bool {
 		if l, ok := cur.(BuiltinSourceLookup); ok {
-			if src, found := l.LookupBuiltinSource(bareName); found {
-				return src, true
+			if src, ok := l.LookupBuiltinSource(bareName); ok {
+				out, found = src, true
+				return true
 			}
 		}
-		overlay, ok := cur.(interface{ UnwrapModuleSources() Registry })
-		if !ok {
-			break
-		}
-		next := overlay.UnwrapModuleSources()
-		if next == cur {
-			break
-		}
-		cur = next
-	}
-	return nil, false
+		return false
+	})
+	return out, found
 }
 
 // LookupInMemorySourceHelp resolves spec strictly against in-memory registered
@@ -155,28 +186,13 @@ func LookupInMemorySourceHelp(reg Registry, spec string) (*PackageHelp, string, 
 		return nil, "", false
 	}
 	var sr *StaticRegistry
-	cur := reg
-	for range 16 {
-		if cur == nil {
-			break
-		}
+	walkRegistryOverlays(reg, true, func(cur Registry) bool {
 		if s, ok := cur.(*StaticRegistry); ok {
 			sr = s
-			break
+			return true
 		}
-		var next Registry
-		if overlay, ok := cur.(interface{ UnwrapModuleSources() Registry }); ok {
-			next = overlay.UnwrapModuleSources()
-		} else if helpOverlay, ok := cur.(interface{ UnwrapInMemoryHelp() Registry }); ok {
-			next = helpOverlay.UnwrapInMemoryHelp()
-		} else {
-			break
-		}
-		if next == cur {
-			break
-		}
-		cur = next
-	}
+		return false
+	})
 	if sr == nil {
 		return nil, "", false
 	}
@@ -572,10 +588,7 @@ func canonicalDepContextKey(deps map[string]string) string {
 	var b strings.Builder
 	for _, name := range names {
 		target := StripCanonicalVirtualURL(deps[name])
-		b.WriteString(name)
-		b.WriteByte('=')
-		b.WriteString(target)
-		b.WriteByte('\n')
+		fmt.Fprintf(&b, "%d:%s=%d:%s;", len(name), name, len(target), target)
 	}
 	return b.String()
 }

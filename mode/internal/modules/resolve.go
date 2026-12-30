@@ -386,6 +386,11 @@ func parsePackageJSON(pkgPath string, raw []byte) (*packageJSON, error) {
 	return &pkg, nil
 }
 
+var (
+	cjsProbeExts  = []string{".js", ".cjs", ".json"}
+	cjsIndexFiles = []string{"index.js", "index.cjs", "index.json"}
+)
+
 func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModule, error) {
 	if extErr := checkUnsupportedExt(targetPath); extErr != nil {
 		return nil, extErr
@@ -396,7 +401,7 @@ func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModul
 	case ".js", ".cjs", ".json":
 		candidates = append(candidates, targetPath)
 	}
-	for _, ext := range []string{".js", ".cjs", ".json"} {
+	for _, ext := range cjsProbeExts {
 		candidates = append(candidates, targetPath+ext)
 	}
 
@@ -422,7 +427,7 @@ func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModul
 }
 
 func resolveDirIndex(reg Registry, targetPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
-	for _, idx := range []string{"index.js", "index.cjs", "index.json"} {
+	for _, idx := range cjsIndexFiles {
 		mod, err := loadExactFile(reg, path.Join(targetPath, idx), pkgRoot, isESMDefault)
 		if err == nil || !errors.Is(err, ErrModuleNotFound) {
 			return mod, err
@@ -447,7 +452,7 @@ func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault boo
 		}
 
 		// 2. Append extensions: .js, .cjs, .json.
-		for _, ext := range []string{".js", ".cjs", ".json"} {
+		for _, ext := range cjsProbeExts {
 			mod, err := loadExactFile(reg, targetPath+ext, pkgRoot, isESMDefault)
 			if err == nil || !errors.Is(err, ErrModuleNotFound) {
 				return mod, err
@@ -501,14 +506,12 @@ func checkUnsupportedExt(p string) error {
 func moduleSourceRegistry(reg Registry) Registry {
 	// Only overlays that explicitly delegate all virtual files can preserve
 	// a registration. Embedding StaticRegistry can override LoadSource.
-	for {
-		overlay, ok := reg.(interface{ UnwrapModuleSources() Registry })
-		if !ok {
-			break
-		}
-		reg = overlay.UnwrapModuleSources()
-	}
-	return reg
+	last := reg
+	walkRegistryOverlays(reg, false, func(cur Registry) bool {
+		last = cur
+		return false
+	})
+	return last
 }
 
 func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {

@@ -3,10 +3,11 @@ package preview
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/klarkxy/doro/desktop/internal/safepath"
 )
 
 // Structured error kinds returned by workspace-bounded preview operations.
@@ -20,8 +21,6 @@ var (
 	ErrOversized        = errors.New("file exceeds preview size limit")
 	ErrIO               = errors.New("file read error")
 )
-
-const maxLinkHops = 40
 
 // Error carries a machine-readable sentinel kind alongside a user-facing explanation.
 type Error struct {
@@ -84,20 +83,22 @@ func HumanMessage(err error) string {
 
 // ResolveWorkspaceRoot canonicalizes the authorized workspace root directory.
 func ResolveWorkspaceRoot(rootDir string) (string, error) {
-	if strings.TrimSpace(rootDir) == "" {
-		return "", &Error{Kind: ErrInvalidRoot, Message: "当前工作区目录为空，无法预览文件。"}
-	}
-	abs, err := filepath.Abs(rootDir)
+	realRoot, err := safepath.ResolveRoot(rootDir)
 	if err != nil {
+		var re *safepath.RootError
+		if errors.As(err, &re) {
+			switch re.Stage {
+			case safepath.RootStageEmpty:
+				return "", &Error{Kind: ErrInvalidRoot, Message: "当前工作区目录为空，无法预览文件。"}
+			case safepath.RootStageAbs:
+				return "", &Error{Kind: ErrInvalidRoot, Cause: re.Cause, Message: "无法解析工作区根目录。"}
+			case safepath.RootStageEvalSymlinks:
+				return "", &Error{Kind: ErrInvalidRoot, Cause: re.Cause, Message: "工作区根目录不存在或无法访问。"}
+			case safepath.RootStageStat, safepath.RootStageNotDir:
+				return "", &Error{Kind: ErrInvalidRoot, Cause: re.Cause, Message: "工作区根路径不是有效目录。"}
+			}
+		}
 		return "", &Error{Kind: ErrInvalidRoot, Cause: err, Message: "无法解析工作区根目录。"}
-	}
-	realRoot, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", &Error{Kind: ErrInvalidRoot, Cause: err, Message: "工作区根目录不存在或无法访问。"}
-	}
-	info, err := os.Stat(realRoot)
-	if err != nil || !info.IsDir() {
-		return "", &Error{Kind: ErrInvalidRoot, Cause: err, Message: "工作区根路径不是有效目录。"}
 	}
 	return realRoot, nil
 }
@@ -119,7 +120,7 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 	}
 
 	var relClean string
-	if isAbsoluteOrDrivePath(target) {
+	if safepath.IsAbsoluteOrDrivePath(target) {
 		// Allow absolute paths ONLY if they resolve strictly inside realRoot.
 		candidate := target
 		if evaled, evalErr := filepath.EvalSymlinks(candidate); evalErr == nil {
@@ -127,7 +128,7 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 		} else {
 			candidate = filepath.Clean(candidate)
 		}
-		if !withinDir(realRoot, candidate) {
+		if !safepath.WithinDir(realRoot, candidate) {
 			return "", "", &Error{
 				Kind:    ErrUnauthorizedPath,
 				Path:    target,
@@ -135,7 +136,7 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 			}
 		}
 		rel, relErr := filepath.Rel(realRoot, candidate)
-		if relErr != nil || !withinDir(realRoot, candidate) {
+		if relErr != nil || !safepath.WithinDir(realRoot, candidate) {
 			return "", "", &Error{
 				Kind:    ErrUnauthorizedPath,
 				Path:    target,
@@ -167,7 +168,7 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 		}
 	}
 
-	resolved, err := walkContained(realRoot, relClean)
+	resolved, err := safepath.WalkContained(realRoot, relClean)
 	if err != nil {
 		return "", "", &Error{
 			Kind:    ErrUnauthorizedPath,
@@ -177,7 +178,7 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 		}
 	}
 	finalRel, err := filepath.Rel(realRoot, resolved)
-	if err != nil || !withinDir(realRoot, resolved) {
+	if err != nil || !safepath.WithinDir(realRoot, resolved) {
 		return "", "", &Error{
 			Kind:    ErrUnauthorizedPath,
 			Path:    target,
@@ -185,108 +186,4 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 		}
 	}
 	return resolved, filepath.ToSlash(finalRel), nil
-}
-
-func walkContained(realRoot, cleanSlash string) (string, error) {
-	if cleanSlash == "." || cleanSlash == "" {
-		return realRoot, nil
-	}
-	queue := strings.Split(cleanSlash, "/")
-	cur := realRoot
-	hops := 0
-
-	for len(queue) > 0 {
-		seg := queue[0]
-		queue = queue[1:]
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			parent := filepath.Dir(cur)
-			if cur == realRoot || !withinDir(realRoot, parent) {
-				return "", ErrUnauthorizedPath
-			}
-			cur = parent
-			continue
-		}
-		next := filepath.Join(cur, seg)
-		if !withinDir(realRoot, next) {
-			return "", ErrUnauthorizedPath
-		}
-		// os.Readlink resolves both POSIX/Windows symlinks and Windows NTFS junctions.
-		if linkTarget, err := os.Readlink(next); err == nil {
-			hops++
-			if hops > maxLinkHops {
-				return "", ErrUnauthorizedPath
-			}
-			linkTarget = strings.TrimPrefix(linkTarget, `\??\`)
-			if filepath.IsAbs(linkTarget) || isAbsoluteOrDrivePath(linkTarget) {
-				resolved := linkTarget
-				if evaled, err := filepath.EvalSymlinks(linkTarget); err == nil {
-					resolved = evaled
-				} else {
-					resolved = filepath.Clean(linkTarget)
-				}
-				if !withinDir(realRoot, resolved) {
-					return "", ErrUnauthorizedPath
-				}
-				relTarget, err := filepath.Rel(realRoot, resolved)
-				if err != nil {
-					return "", ErrUnauthorizedPath
-				}
-				cur = realRoot
-				if relTarget != "." {
-					prefix := strings.Split(filepath.ToSlash(relTarget), "/")
-					queue = append(prefix, queue...)
-				}
-				continue
-			}
-			relLink := linkTarget
-			if filepath.Separator == '\\' {
-				relLink = strings.ReplaceAll(relLink, "\\", "/")
-			}
-			prefix := strings.Split(relLink, "/")
-			queue = append(prefix, queue...)
-			continue
-		}
-		cur = next
-	}
-
-	if evaled, err := filepath.EvalSymlinks(cur); err == nil {
-		if !withinDir(realRoot, evaled) {
-			return "", ErrUnauthorizedPath
-		}
-		return evaled, nil
-	}
-	if !withinDir(realRoot, cur) {
-		return "", ErrUnauthorizedPath
-	}
-	return cur, nil
-}
-
-func isAbsoluteOrDrivePath(p string) bool {
-	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") {
-		return true
-	}
-	if filepath.VolumeName(p) != "" {
-		return true
-	}
-	if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
-		return true
-	}
-	return false
-}
-
-func withinDir(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
 }

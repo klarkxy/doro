@@ -796,9 +796,10 @@ func skipBalancedBraces(src string, openPos int) int {
 				continue
 			}
 		}
-		if c == '{' {
+		switch c {
+		case '{':
 			depth++
-		} else if c == '}' {
+		case '}':
 			depth--
 			if depth == 0 {
 				return i + 1
@@ -903,7 +904,7 @@ func skipBlockComment(src string, pos int) (int, bool) {
 	n := len(src)
 	sawNL := false
 	pos += 2
-	for pos+1 < n && !(src[pos] == '*' && src[pos+1] == '/') {
+	for pos+1 < n && (src[pos] != '*' || src[pos+1] != '/') {
 		if step, nl := lineTerminatorAt(src, pos); nl {
 			sawNL = true
 			pos += step

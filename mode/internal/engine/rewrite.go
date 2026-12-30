@@ -347,18 +347,6 @@ func newTurnRewriter(wrapped, origUserCode string, fnLit *syntax.Function, hoist
 	}
 }
 
-func freshIdent(src, base string) string {
-	if !strings.Contains(src, base) {
-		return base
-	}
-	for i := 0; ; i++ {
-		cand := fmt.Sprintf("%s_%d", base, i)
-		if !strings.Contains(src, cand) {
-			return cand
-		}
-	}
-}
-
 func (rw *turnRewriter) nextSeq() int {
 	rw.editSeq++
 	return rw.editSeq

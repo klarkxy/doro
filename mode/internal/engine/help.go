@@ -352,7 +352,7 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 	if !strings.Contains(bare, "/") {
 		return "", false
 	}
-	rootPkg := bare
+	var rootPkg string
 	if strings.HasPrefix(bare, "@") {
 		parts := strings.SplitN(bare, "/", 3)
 		if len(parts) < 3 {
@@ -374,7 +374,7 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 	//    or every wrapper layer explicitly opts into help delegation via
 	//    UnwrapInMemoryHelp() / AllowSubpathHelp(spec).
 	_, _, rootVisible := r.modLoader.catalogModule(rootPkg)
-	if !rootVisible && !(pkgHelp != nil && subpathHelpChainAuthorized(r.modLoader.reg, name, bare)) {
+	if !rootVisible && (pkgHelp == nil || !subpathHelpChainAuthorized(r.modLoader.reg, name, bare)) {
 		return "", false
 	}
 

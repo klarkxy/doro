@@ -21,25 +21,6 @@ func canWrapWithBody(body syntax.Stmt) bool {
 	}
 }
 
-// findImportCall locates the first dynamic import(...) expression in node.
-func findImportCall(node syntax.Node) *syntax.ImportCall {
-	if node == nil {
-		return nil
-	}
-	var found *syntax.ImportCall
-	syntax.Inspect(node, func(n syntax.Node) bool {
-		if found != nil || n == nil {
-			return false
-		}
-		if ic, ok := n.(*syntax.ImportCall); ok {
-			found = ic
-			return false
-		}
-		return true
-	})
-	return found
-}
-
 // containsDirectAwait reports whether node contains an await expression in the
 // current function scope (excluding awaits inside nested functions or classes).
 func containsDirectAwait(node syntax.Node) bool {

@@ -247,7 +247,7 @@ func modelResolverFromDoroConfig(doroCfg *DoroConfig) subagent.ModelResolver {
 
 func buildDefaultChildSessionFactory(cfg SubagentBridgeConfig) subagent.ChildSessionFactory {
 	return func(ctx context.Context, params subagent.ChildSessionParams) (*mode.Session, func() error, error) {
-		var reg mode.ModuleRegistry = cfg.ChildModules
+		reg := cfg.ChildModules
 		var buildRes *hostcap.BuildResult
 
 		// Mount strictly clamped read-only host capabilities when parent had FS access

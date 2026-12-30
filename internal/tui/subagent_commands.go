@@ -217,12 +217,12 @@ func FormatSubagentTranscript(snap subagent.TaskSnapshot, entries []subagent.Tra
 	b.WriteString(wrapTheme(theme, theme.SystemNotice, header))
 	if snap.ChildSessionID != "" {
 		b.WriteByte('\n')
-		b.WriteString(fmt.Sprintf("%s  session=%s steps=%d tool_calls=%d duration=%dms",
-			indent, snap.ChildSessionID, snap.Steps, snap.ToolCalls, snap.DurationMs))
+		fmt.Fprintf(&b, "%s  session=%s steps=%d tool_calls=%d duration=%dms",
+			indent, snap.ChildSessionID, snap.Steps, snap.ToolCalls, snap.DurationMs)
 	}
 	if snap.Error != nil {
 		b.WriteByte('\n')
-		b.WriteString(fmt.Sprintf("%s  error[%s]: %s", indent, snap.Error.Code, snap.Error.Message))
+		fmt.Fprintf(&b, "%s  error[%s]: %s", indent, snap.Error.Code, snap.Error.Message)
 	}
 	if len(entries) == 0 {
 		b.WriteByte('\n')
@@ -231,7 +231,7 @@ func FormatSubagentTranscript(snap subagent.TaskSnapshot, entries []subagent.Tra
 	}
 	for _, e := range entries {
 		b.WriteByte('\n')
-		b.WriteString(fmt.Sprintf("%s  #%d [%s] %s", indent, e.Seq, e.Kind, e.Text))
+		fmt.Fprintf(&b, "%s  #%d [%s] %s", indent, e.Seq, e.Kind, e.Text)
 	}
 	if total > len(entries) {
 		b.WriteByte('\n')
@@ -248,7 +248,7 @@ func FormatSubagentResult(res subagent.TaskResult, floorDepth int, theme console
 	b.WriteString(wrapTheme(theme, theme.SystemNotice, fmt.Sprintf("subagent %s result (%s · %dms):", res.ID, res.Status, res.DurationMs)))
 	if res.Error != nil {
 		b.WriteByte('\n')
-		b.WriteString(fmt.Sprintf("%s  error[%s]: %s", indent, res.Error.Code, res.Error.Message))
+		fmt.Fprintf(&b, "%s  error[%s]: %s", indent, res.Error.Code, res.Error.Message)
 		return b.String()
 	}
 	b.WriteByte('\n')
@@ -256,7 +256,7 @@ func FormatSubagentResult(res subagent.TaskResult, floorDepth int, theme console
 		b.WriteString(indent + "  (no return value)")
 		return b.String()
 	}
-	b.WriteString(fmt.Sprintf("%s  %v", indent, res.Value))
+	fmt.Fprintf(&b, "%s  %v", indent, res.Value)
 	return b.String()
 }
 

@@ -973,10 +973,11 @@ func (m *Manager) finishTaskTerminal(task *taskEntry, st TaskStatus, code ErrorC
 	task.taskErr = &TaskError{Code: code, Message: msg}
 	kind := "error"
 	evKind := "failed"
-	if st == StatusCanceled {
+	switch st {
+	case StatusCanceled:
 		kind = "cancel"
 		evKind = "canceled"
-	} else if st == StatusTimeout {
+	case StatusTimeout:
 		evKind = "timeout"
 	}
 	task.appendTranscriptLocked(kind, "subagent", msg, string(st), durMs, m.cfg.Scrubber)

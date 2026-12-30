@@ -384,9 +384,19 @@ type hiddenSubpathOverlay struct {
 func (h *hiddenSubpathOverlay) ListAvailable() []modules.ModuleInfo   { return nil }
 func (h *hiddenSubpathOverlay) UnwrapModuleSources() modules.Registry { return h.Registry }
 
+type helpDelegatingOverlay struct {
+	modules.Registry
+}
+
+func (h *helpDelegatingOverlay) ListAvailable() []modules.ModuleInfo   { return nil }
+func (h *helpDelegatingOverlay) UnwrapModuleSources() modules.Registry { return h.Registry }
+func (h *helpDelegatingOverlay) UnwrapInMemoryHelp() modules.Registry  { return h.Registry }
+
 // TestMargo441P2_283414e23055_OverlayHiddenPackageSubpathHelpNotLeaked verifies
 // that an overlay hiding a package from ListAvailable() while delegating source
-// reads via UnwrapModuleSources() does not leak subpath PackageHelp.
+// reads via UnwrapModuleSources() does not leak subpath PackageHelp, while an
+// explicit 2-layer UnwrapInMemoryHelp() overlay chain preserves opt-in subpath
+// help (and UnavailableCapabilities still takes precedence).
 func TestMargo441P2_283414e23055_OverlayHiddenPackageSubpathHelpNotLeaked(t *testing.T) {
 	base := modules.NewStaticRegistry(nil)
 	if err := base.RegisterSource("/node_modules/private/package.json", []byte(`{"exports":{"./admin":"./admin.js"}}`)); err != nil {
@@ -398,7 +408,22 @@ func TestMargo441P2_283414e23055_OverlayHiddenPackageSubpathHelpNotLeaked(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := base.RegisterSource("/node_modules/doro/package.json", []byte(`{"exports":{"./grep":"./grep.js","./edit":"./edit.js"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.RegisterSourceWithHelp("/node_modules/doro/grep.js", []byte(`exports.grep = () => 1;`), &modules.PackageHelp{
+		Summary: "DORO_GREP_OPT_IN_SUMMARY",
+		Detail:  "grep(pattern)",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.RegisterSourceWithHelp("/node_modules/doro/edit.js", []byte(`exports.edit = () => 1;`), &modules.PackageHelp{
+		Summary: "DORO_EDIT_OPT_IN_SUMMARY",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
+	// 1. Source-only overlay (UnwrapModuleSources without UnwrapInMemoryHelp) blocks hidden subpath help.
 	overlay := &hiddenSubpathOverlay{Registry: base}
 	r, err := NewRuntime(RuntimeOptions{
 		Modules: overlay,
@@ -418,6 +443,41 @@ func TestMargo441P2_283414e23055_OverlayHiddenPackageSubpathHelpNotLeaked(t *tes
 	}
 	if !strings.Contains(got, "unavailable") || !strings.Contains(got, "restricted capability") {
 		t.Fatalf("expected unavailable capability hint for hidden subpath, got:\n%s", got)
+	}
+
+	// 2. Two-layer UnwrapInMemoryHelp() chain authorizes opt-in subpath help (e.g. doro/grep)
+	// while UnavailableCapabilities still wins for disabled subpaths (e.g. doro/edit).
+	twoLayer := &helpDelegatingOverlay{Registry: &helpDelegatingOverlay{Registry: base}}
+	r2, err := NewRuntime(RuntimeOptions{
+		Modules: twoLayer,
+		UnavailableCapabilities: []UnavailableCapability{
+			{Name: "doro/edit", Reason: "enable with --cap fs"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+
+	res2 := mustEval(t, r2, `({ grep: help("doro/grep"), edit: help("doro/edit") })`, nil)
+	m2 := res2.Value.(map[string]any)
+	if g, _ := m2["grep"].(string); !strings.Contains(g, "DORO_GREP_OPT_IN_SUMMARY") {
+		t.Fatalf("2-layer UnwrapInMemoryHelp chain lost doro/grep help:\n%s", g)
+	}
+	if e, _ := m2["edit"].(string); !strings.Contains(e, "unavailable") || strings.Contains(e, "DORO_EDIT_OPT_IN_SUMMARY") {
+		t.Fatalf("UnavailableCapabilities did not win over subpath help for doro/edit:\n%s", e)
+	}
+
+	// 3. Mixed chain (outer opts in, inner only implements UnwrapModuleSources) must remain blocked.
+	mixed := &helpDelegatingOverlay{Registry: &hiddenSubpathOverlay{Registry: base}}
+	r3, err := NewRuntime(RuntimeOptions{Modules: mixed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r3.Close()
+	res3 := mustEval(t, r3, `help("private/admin")`, nil)
+	if g, _ := res3.Value.(string); strings.Contains(g, "TOP_SECRET_ADMIN") {
+		t.Fatalf("mixed overlay chain bypassed inner non-delegating wrapper:\n%s", g)
 	}
 }
 

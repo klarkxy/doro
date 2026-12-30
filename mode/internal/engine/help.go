@@ -283,6 +283,37 @@ func (r *Runtime) formatVisibleCatalogModuleHelp(vm *moejs.Runtime, displayName 
 	return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", displayName, info.Kind, displayName)
 }
 
+func subpathHelpChainAuthorized(reg modules.Registry, name, bare string) bool {
+	const maxUnwrapDepth = 64
+	var seen map[any]struct{}
+	cur := reg
+	for depth := 0; cur != nil && depth < maxUnwrapDepth; depth++ {
+		if _, ok := cur.(*modules.StaticRegistry); ok {
+			return true
+		}
+		if auth, ok := cur.(interface{ AllowSubpathHelp(string) bool }); ok {
+			if auth.AllowSubpathHelp(name) || auth.AllowSubpathHelp(bare) {
+				return true
+			}
+		}
+		u, ok := cur.(interface{ UnwrapInMemoryHelp() modules.Registry })
+		if !ok {
+			return false
+		}
+		if rv := reflect.ValueOf(cur); rv.IsValid() && rv.Comparable() && cur == cur {
+			if seen == nil {
+				seen = make(map[any]struct{}, 4)
+			}
+			if _, dup := seen[cur]; dup {
+				return false
+			}
+			seen[cur] = struct{}{}
+		}
+		cur = u.UnwrapInMemoryHelp()
+	}
+	return false
+}
+
 func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (string, bool) {
 	if name == "" || !r.publicName(name) {
 		return "", false
@@ -290,6 +321,14 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 	bare, hadNodePrefix := strings.CutPrefix(name, "node:")
 	if bare == "" || !r.publicName(bare) {
 		return "", false
+	}
+	if uc, ok := r.unavailableCaps[name]; ok && !r.isUnavailableCapShadowed(uc) {
+		return "", false
+	}
+	if hadNodePrefix {
+		if uc, ok := r.unavailableCaps[bare]; ok && !r.isUnavailableCapShadowed(uc) {
+			return "", false
+		}
 	}
 
 	// 1. Explicit "node:<builtin>" (both top-level and subpaths such as
@@ -329,18 +368,13 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 		return "", false
 	}
 	// Preserve overlay visibility: a wrapper's UnwrapModuleSources() delegates
-	// source loading, NOT public help disclosure. Only allow subpaths when:
+	// source loading, NOT public help disclosure. Allow subpaths when:
 	//  - the root package is visible in this window's catalog, OR
-	//  - the subpath itself is explicitly authorized by an overlay, OR
-	//  - the registry is a direct *modules.StaticRegistry with opt-in PackageHelp
-	//    (e.g. doro/edit, doro/grep where root "doro" has no "." export).
+	//  - pkgHelp is present AND either the registry is a direct *StaticRegistry
+	//    or every wrapper layer explicitly opts into help delegation via
+	//    UnwrapInMemoryHelp() / AllowSubpathHelp(spec).
 	_, _, rootVisible := r.modLoader.catalogModule(rootPkg)
-	_, directStatic := r.modLoader.reg.(*modules.StaticRegistry)
-	subpathAuthorized := false
-	if auth, ok := r.modLoader.reg.(interface{ AllowSubpathHelp(string) bool }); ok {
-		subpathAuthorized = auth.AllowSubpathHelp(name) || auth.AllowSubpathHelp(bare)
-	}
-	if !rootVisible && !subpathAuthorized && !(directStatic && pkgHelp != nil) {
+	if !rootVisible && !(pkgHelp != nil && subpathHelpChainAuthorized(r.modLoader.reg, name, bare)) {
 		return "", false
 	}
 

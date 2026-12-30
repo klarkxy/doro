@@ -2751,3 +2751,216 @@ func TestMargo441_P2_ESM_11_LockedESMRetainsSealedDepsAfterSnapshotEviction(t *t
 		t.Fatalf("evicted locked ESM triggered PrepareDynamicImport %d times", n)
 	}
 }
+
+// TestMargo441_R3_01_AdoptSharedModuleOriginReleasesTLAMuBeforeCallback covers b413cd8cdf35:
+// adoptSharedModuleOrigin must release e.tlaMu BEFORE invoking the caller-supplied
+// isCanceled callback (so acquiring EventLoop.mu inside isCanceled can never deadlock
+// with EventLoop.mu -> tlaMu in CancelScope / fireTimer / executeTimerEntry).
+func TestMargo441_R3_01_AdoptSharedModuleOriginReleasesTLAMuBeforeCallback(t *testing.T) {
+	rt, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	el := rt.esmLoader
+	el.tlaMu.Lock()
+	el.inFlightTLA["/shared.mjs"] = []*esmTLASub{
+		{origin: asyncScope{id: 1, hosts: &hostLifetime{}}},
+		{origin: asyncScope{id: 2, hosts: &hostLifetime{}}},
+	}
+	el.tlaMu.Unlock()
+
+	var lockAvailable atomic.Bool
+	got, ok := el.adoptSharedModuleOrigin("/shared.mjs", 1, func(scopeID int64) bool {
+		// If tlaMu were still held for reading here, TryLock() for write would fail!
+		if el.tlaMu.TryLock() {
+			lockAvailable.Store(true)
+			el.tlaMu.Unlock()
+		}
+		return false
+	})
+	if !ok || got.id != 2 || !lockAvailable.Load() {
+		t.Fatalf("adoptSharedModuleOrigin held tlaMu during isCanceled callback: ok=%v got=%+v lockAvailable=%v", ok, got, lockAvailable.Load())
+	}
+}
+
+// TestMargo441_R3_02_StaticLinkErrorUsesStaticDynamicFlag covers 05da109bdcae:
+// enrichLinkError / formatMissingExportMessage must resolve with Dynamic: false so
+// a custom ESMResolver returning ESM for Dynamic==false and CJS for Dynamic==true
+// never mislabels an ESM missing-export error as a CommonJS module.
+func TestMargo441_R3_02_StaticLinkErrorUsesStaticDynamicFlag(t *testing.T) {
+	resolver := ESMResolverFunc(func(req ESMResolveRequest) (*ESMResolvedModule, error) {
+		switch req.Specifier {
+		case "entry":
+			return &ESMResolvedModule{
+				CanonicalID: "/entry.mjs",
+				Format:      ESMFormatESM,
+				Source:      []byte(`import { missing } from "dual"; export default missing;`),
+			}, nil
+		case "dual":
+			if !req.Dynamic {
+				return &ESMResolvedModule{
+					CanonicalID: "/dual-static.mjs",
+					Format:      ESMFormatESM,
+					Source:      []byte(`export const x = 1;`),
+				}, nil
+			}
+			return &ESMResolvedModule{
+				CanonicalID: "/dual-dynamic.cjs",
+				Format:      ESMFormatCJS,
+				Source:      []byte(`exports.x = 1;`),
+			}, nil
+		default:
+			return nil, fmt.Errorf("%w: %s", modules.ErrModuleNotFound, req.Specifier)
+		}
+	})
+
+	rt, err := NewRuntime(RuntimeOptions{ESMResolver: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	_, err = rt.Eval(context.Background(), `await import("entry")`, nil)
+	if err == nil {
+		t.Fatal("expected missing export link error")
+	}
+	if strings.Contains(err.Error(), "CommonJS module") {
+		t.Fatalf("static ESM link error was misclassified as CommonJS via Dynamic:true lookup: %v", err)
+	}
+}
+
+// TestMargo441_R3_03_SyncRequireESMImportsDynamicNodeBuiltinExports covers 8485d9a96b4f:
+// sync require() of a non-TLA ESM module importing named exports dynamically assembled
+// by a node:* builtin (Object.assign(api, {...}); module.exports = api) must succeed,
+// while sync require() of a TLA ESM module still refuses without running builtin init.
+func TestMargo441_R3_03_SyncRequireESMImportsDynamicNodeBuiltinExports(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterBuiltinSource("node:path", []byte(`
+		globalThis.__dynPathInit = (globalThis.__dynPathInit || 0) + 1;
+		const api = {};
+		Object.assign(api, { sep: "/", join(...p) { return p.join("/"); } });
+		module.exports = api;
+	`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("tla-app", map[string]string{
+		"package.json": `{"name":"tla-app","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `import { join } from "node:path"; await 0; export const v = join("a", "b");`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("sync-app", map[string]string{
+		"package.json": `{"name":"sync-app","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `import { join, sep } from "node:path"; export const v = join("a", "b") + sep;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// 1. TLA module rejected with ERR_REQUIRE_ASYNC_MODULE and zero builtin side effects.
+	res1, err := rt.Eval(context.Background(), `
+		let tlaErr = "";
+		try { require("tla-app"); } catch (e) { tlaErr = e.message; }
+		({ tlaErr, inits: globalThis.__dynPathInit || 0 })
+	`, nil)
+	if err != nil {
+		t.Fatalf("tla-app test failed: %v", err)
+	}
+	out1 := res1.Value.(map[string]any)
+	if !strings.Contains(fmt.Sprint(out1["tlaErr"]), "ERR_REQUIRE_ASYNC_MODULE") || out1["inits"] != int64(0) {
+		t.Fatalf("TLA require triggered builtin init or wrong error: %#v", out1)
+	}
+
+	// 2. Non-TLA ESM module sync-required sees dynamically assembled node:path named exports.
+	res2, err := rt.Eval(context.Background(), `({ v: require("sync-app").v, inits: globalThis.__dynPathInit })`, nil)
+	if err != nil {
+		t.Fatalf("sync require(ESM) importing dynamic node:path exports failed: %v", err)
+	}
+	out2 := res2.Value.(map[string]any)
+	if out2["v"] != "a/b/" || out2["inits"] != int64(1) {
+		t.Fatalf("unexpected sync-app result: %#v", out2)
+	}
+}
+
+// TestMargo441_R3_04_CJSDirectEvalPrepareWithZeroStackTraceLimit covers 180adcd35a6c:
+// CJS direct eval('import("lazy-pkg")') must still detect the caller module referrer
+// and trigger PrepareDynamicImport even after Error.stackTraceLimit = 0.
+func TestMargo441_R3_04_CJSDirectEvalPrepareWithZeroStackTraceLimit(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	var prepared atomic.Bool
+	if err := reg.RegisterPackage("app", map[string]string{
+		"package.json": `{"name":"app","main":"./index.cjs"}`,
+		"index.cjs":    `exports.load = function() { return eval('import("lazy-eval-pkg")'); };`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{
+		Modules: reg,
+		PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+			if spec == "lazy-eval-pkg" {
+				prepared.Store(true)
+				return reg.RegisterPackage("lazy-eval-pkg", map[string]string{
+					"package.json": `{"name":"lazy-eval-pkg","type":"module","exports":"./index.mjs"}`,
+					"index.mjs":    `export const ok = 99;`,
+				})
+			}
+			return modules.ErrModuleNotFound
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const a = require("app");
+		Error.stackTraceLimit = 0;
+		const m = await a.load();
+		({ ok: m.ok, limit: Error.stackTraceLimit })
+	`, nil)
+	if err != nil {
+		t.Fatalf("CJS direct eval import with Error.stackTraceLimit=0 failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["ok"] != int64(99) || out["limit"] != int64(0) || !prepared.Load() {
+		t.Fatalf("CJS direct eval failed to prepare under stackTraceLimit=0: %#v (prepared=%v)", out, prepared.Load())
+	}
+}
+
+// TestMargo441_R3_05_HoistedBlockVarGlobalThisInESMAsyncFunc covers 2c79f305745d:
+// a hoisted `var globalThis` inside a nested block (`if (true) { var globalThis = {}; }`)
+// must trigger the module-private await guard helper so async functions still run cleanly.
+func TestMargo441_R3_05_HoistedBlockVarGlobalThisInESMAsyncFunc(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("hoist-shadow", map[string]string{
+		"package.json": `{"name":"hoist-shadow","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			if (true) { var globalThis = {}; }
+			export async function read() {
+				await 0;
+				return 42;
+			}
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `const m = await import("hoist-shadow"); await m.read()`, nil)
+	if err != nil || res.Value != int64(42) {
+		t.Fatalf("hoisted var globalThis broke rewritten ESM async function: res=%#v err=%v", res, err)
+	}
+}

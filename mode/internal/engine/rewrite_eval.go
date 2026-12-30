@@ -96,6 +96,33 @@ func moduleTopLevelBindsName(body []syntax.Stmt, target string) bool {
 				return true
 			}
 		}
+		// Hoisted `var` inside nested blocks (if/for/try/switch/labeled/etc.)
+		// still creates a module-level binding that shadows globalThis.
+		hoisted := false
+		syntax.Inspect(stmt, func(n syntax.Node) bool {
+			if hoisted || n == nil {
+				return false
+			}
+			switch node := n.(type) {
+			case *syntax.Function, *syntax.Class:
+				return false
+			case *syntax.VarDecl:
+				if node.Kind == syntax.DeclVar {
+					for _, d := range node.Decls {
+						for _, id := range syntax.BoundNames(d.Target) {
+							if id.Name == target {
+								hoisted = true
+								return false
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+		if hoisted {
+			return true
+		}
 	}
 	return false
 }

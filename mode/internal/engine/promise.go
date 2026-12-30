@@ -1218,12 +1218,7 @@ func (r *Runtime) detectCallerModuleReferrer(rm *moejs.Realm) string {
 	if rm == nil {
 		return ""
 	}
-	errObj := rm.NewError(moejsengine.KindError, "")
-	ed := errObj.ErrorData()
-	if ed == nil {
-		return ""
-	}
-	for _, f := range ed.Frames() {
+	for _, f := range captureLiveStackFrames(rm) {
 		code := f.Code()
 		if code == nil || code.Source == nil {
 			continue

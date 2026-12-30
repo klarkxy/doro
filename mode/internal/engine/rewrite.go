@@ -146,7 +146,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	rewritten, impGuardIdent := rewriteTopLevel(wrapped, fnLit, hoistedImports)
+	rewritten, impGuardIdent, impSpan := rewriteTopLevel(wrapped, fnLit, hoistedImports)
 
 	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
 	if err != nil {
@@ -185,7 +185,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 			Column:   1,
 		}
 	}
-	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit, impGuardIdent, "")
+	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit, impGuardIdent, impSpan, "")
 
 	compiled, err := compiler.CompileScript(rewrittenParsed)
 	if err != nil {
@@ -252,6 +252,7 @@ type turnRewriter struct {
 	defIdent       string
 	varIdent       string
 	impGuardIdent  string
+	impArgIdent    string
 	impPrefix      string
 	noResIdent     string
 	rhsIdent       string
@@ -274,6 +275,7 @@ func newTurnRewriter(src string) *turnRewriter {
 		defIdent:       freshIdent(src, "__doro_df"),
 		varIdent:       freshIdent(src, "__doro_vr"),
 		impGuardIdent:  freshIdent(src, "__doro_ig"),
+		impArgIdent:    freshIdent(src, "__doro_ia"),
 		impPrefix:      freshIdent(src, "__doro_im"),
 		noResIdent:     noResIdent,
 		rhsIdent:       freshIdent(src, "__doro_rhs"),
@@ -320,7 +322,7 @@ func (rw *turnRewriter) addVar(name string) {
 	}
 }
 
-func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []extractedImport) (string, string) {
+func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []extractedImport) (string, string, syntax.Span) {
 	rw := newTurnRewriter(wrapped)
 	body := fnLit.Body.Body
 
@@ -543,7 +545,9 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []ex
 	}
 	fmt.Fprintf(&prologue, "const %s=__doro_def,%s=__doro_var,%s=__doro_no_result;",
 		rw.defIdent, rw.varIdent, rw.noResIdent)
+	impRelStart := prologue.Len()
 	appendHoistedImports(&prologue, rw, hoistedImports)
+	impRelEnd := prologue.Len()
 	for _, name := range rw.varNames {
 		prologue.WriteString(rw.varIdent)
 		prologue.WriteByte('(')
@@ -572,10 +576,12 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []ex
 	})
 
 	impGuardIdent := ""
+	var impSpan syntax.Span
 	if len(hoistedImports) > 0 {
 		impGuardIdent = rw.impGuardIdent
+		impSpan = syntax.Span{Pos: prologuePos + impRelStart, End: prologuePos + impRelEnd}
 	}
-	return applyEdits(wrapped, 0, len(wrapped), edits), impGuardIdent
+	return applyEdits(wrapped, 0, len(wrapped), edits), impGuardIdent, impSpan
 }
 
 func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, isVar bool) string {

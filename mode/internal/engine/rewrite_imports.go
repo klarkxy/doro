@@ -256,8 +256,9 @@ func checkNestedVarConflicts(stmt syntax.Stmt, check func(name string, pos int) 
 }
 
 // appendHoistedImports emits the hoisted interactive import prologue:
-//  1. All static `await (<guard>.beginStaticImport(), import(spec))` calls run
-//     before any bindings are committed (and are tagged Dynamic: false).
+//  1. All static `await <guard>.impStatic(spec, s => import(s))` calls run
+//     before any bindings are committed (passing Dynamic: false strictly as a
+//     private parameter to that generated call, with no shared mutable flag).
 //  2. All namespaces, requested exports, and globalThis target configurability /
 //     extensibility are verified and committed atomically in a single private
 //     `<guard>.commitLiveImports(...)` call (unreachable from user JS / arguments).
@@ -266,10 +267,10 @@ func appendHoistedImports(b *strings.Builder, rw *turnRewriter, imports []extrac
 		return
 	}
 
-	// 1. Evaluate all imports into lexical temporaries, tagging each as static.
+	// 1. Evaluate all imports into lexical temporaries via the private static helper.
 	for i, imp := range imports {
-		fmt.Fprintf(b, "const %s_%d=await (%s.beginStaticImport(),import(%s));",
-			rw.impPrefix, i, rw.impGuardIdent, strconv.Quote(imp.decl.Source.Value))
+		fmt.Fprintf(b, "const %s_%d=await %s.impStatic(%s,%s=>import(%s));",
+			rw.impPrefix, i, rw.impGuardIdent, strconv.Quote(imp.decl.Source.Value), rw.impArgIdent, rw.impArgIdent)
 	}
 
 	// 2. Verify namespaces/exports and commit all live read-only bindings atomically.

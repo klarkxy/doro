@@ -542,21 +542,21 @@ func (r *Runtime) checkHostAuthorization(origin asyncScope, boundScope *evalScop
 	return nil
 }
 
-// resolveHostOrigin returns the effective asyncScope for a HostFunc call and
-// whether the origin was resolved from an active in-flight ESM module evaluation
-// frame on the live JS call stack.
+// resolveHostOrigin returns the effective asyncScope for a HostFunc call and,
+// when recovered from an active in-flight ESM module evaluation frame on the
+// live JS call stack, that module's canonical name.
 // Unattributed continuations (origin.id == 0 && origin.hosts == nil) stay
 // unattributed for module/native HostFuncs and for completed/canceled turn
 // inputs. Only an active in-flight ESM module top-level frame (verified on the
 // live JS call stack) or a still-live, non-aborted creating turn's own inputs.*
 // function may recover its scope when execScope is unattributed.
-func (r *Runtime) resolveHostOrigin(vm *moejs.Runtime, origin asyncScope, boundScope *evalScope) (asyncScope, bool) {
+func (r *Runtime) resolveHostOrigin(vm *moejs.Runtime, origin asyncScope, boundScope *evalScope) (asyncScope, string) {
 	if origin.id != 0 || origin.hosts != nil {
-		return origin, false
+		return origin, ""
 	}
 	if r.esmLoader != nil && vm != nil {
-		if modOrigin, ok := r.esmLoader.activeModuleEvalOrigin(vm.Realm()); ok {
-			return modOrigin, true
+		if modOrigin, modName, ok := r.esmLoader.activeModuleEvalOrigin(vm.Realm()); ok {
+			return modOrigin, modName
 		}
 	}
 	if boundScope != nil && !boundScope.outcomeSent.Load() &&
@@ -564,9 +564,9 @@ func (r *Runtime) resolveHostOrigin(vm *moejs.Runtime, origin asyncScope, boundS
 		(boundScope.hosts == nil || !boundScope.hosts.stopped.Load()) &&
 		!r.loop.IsScopeCanceled(boundScope.scopeID) &&
 		r.getScope(boundScope.scopeID) == boundScope {
-		return asyncScope{id: boundScope.scopeID, hosts: boundScope.hosts}, false
+		return asyncScope{id: boundScope.scopeID, hosts: boundScope.hosts}, ""
 	}
-	return origin, false
+	return origin, ""
 }
 
 func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope, origin asyncScope, fromModuleEval bool) (context.Context, *evalScope, func()) {
@@ -826,7 +826,8 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		// Reject clearly unauthorized or canceled calls before reading JS argument
 		// getters so dead/unattributed continuations cannot enter argument probes
 		// or the Go handler.
-		origin, fromModuleEval := r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+		origin, sharedMod := r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+		fromModuleEval := sharedMod != ""
 		if !hf.sync && origin.reload != nil && origin.reload.aborted.Load() {
 			return r.loop.pendingPromise(), nil
 		}
@@ -866,7 +867,8 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			activeReload = r.modLoader.reload
 			candidate = activeReload.owner
 		}
-		origin, fromModuleEval = r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+		origin, sharedMod = r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+		fromModuleEval = sharedMod != ""
 		if !hf.sync && origin.reload != nil && origin.reload.aborted.Load() {
 			return r.loop.pendingPromise(), nil
 		}
@@ -921,6 +923,9 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 						return moejs.Undefined(), syncAbortErr(ownerScope)
 					}
 					if exitReq.token == syncTok {
+						if ownerScope != nil && !ownerScope.outcomeSent.Load() {
+							return r.triggerExitOnLoopForScope(ownerScope, exitReq.code)
+						}
 						return r.triggerExitOnLoop(exitReq.code)
 					}
 					safeErr = fmt.Errorf("%w: RequestExit error does not belong to the active synchronous HostFunc invocation", ErrInvalidInput)
@@ -1024,46 +1029,110 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 					res, err = invokeHostHandler(callCtx, hf, args)
 				}
 			}
-			if ownerScope != nil && ownerScope.aborted.Load() {
-				finishAbortedOnce()
-				return
+			// If the initiating subscriber of a shared TLA module was canceled
+			// while another live subscriber is still awaiting the same module
+			// graph, deliver this call's outcome (or cancellation error) under
+			// the surviving peer so the shared module evaluation settles instead
+			// of hanging forever (never replaying the host handler).
+			adoptPeerOrigin := func() (asyncScope, bool) {
+				if sharedMod == "" || r.esmLoader == nil || (candidate != nil && candidate.aborted.Load()) {
+					return asyncScope{}, false
+				}
+				return r.esmLoader.adoptSharedModuleOrigin(sharedMod, origin.id, r.loop.IsScopeCanceled)
+			}
+
+			ownerAborted := ownerScope != nil && ownerScope.aborted.Load()
+			var peerOrigin asyncScope
+			hasPeer := false
+			if ownerAborted {
+				peerOrigin, hasPeer = adoptPeerOrigin()
+				if !hasPeer {
+					finishAbortedOnce()
+					return
+				}
 			}
 			var retNode preparedValue
 			var warning *SourceWarning
 			if err == nil {
 				retNode, warning, err = prepareHostResult(res, r.inputLimits, name)
 			}
-			if (ownerScope != nil && ownerScope.aborted.Load()) || (candidate != nil && candidate.aborted.Load()) {
-				if candidate == nil || !candidate.aborted.Load() || !trackedReload {
-					finishAbortedOnce()
+			if (candidate != nil && candidate.aborted.Load()) || (!hasPeer && ownerScope != nil && ownerScope.aborted.Load()) {
+				if candidate == nil || !candidate.aborted.Load() {
+					peerOrigin, hasPeer = adoptPeerOrigin()
 				}
-				return
+				if !hasPeer {
+					if candidate == nil || !candidate.aborted.Load() || !trackedReload {
+						finishAbortedOnce()
+					}
+					return
+				}
 			}
 			scheduled := r.loop.RunOnLoop(func(vm *moejs.Runtime) {
-				// Publish runningScope before the cancellation check so interrupts
-				// also reach JS getters run during Promise resolution.
-				r.loop.withAsyncScope(origin, func() {
-					if r.closed.Load() || r.loop.IsClosing() ||
-						(candidate != nil && candidate.aborted.Load()) ||
-						!ownerScope.canSettleHostCall() ||
-						r.loop.currentScopeCanceled() {
-						if !trackedReload || candidate == nil || !candidate.aborted.Load() {
-							finishAbortedOnce()
+				if r.closed.Load() || r.loop.IsClosing() || (candidate != nil && candidate.aborted.Load()) {
+					if !trackedReload || candidate == nil || !candidate.aborted.Load() {
+						finishAbortedOnce()
+					}
+					return
+				}
+				settleInScope := func(settleOrigin asyncScope, settleOwner *evalScope, adoptedPeer bool) bool {
+					settled := false
+					// Publish runningScope before the cancellation check so interrupts
+					// also reach JS getters run during Promise resolution.
+					r.loop.withAsyncScope(settleOrigin, func() {
+						if r.closed.Load() || r.loop.IsClosing() ||
+							(candidate != nil && candidate.aborted.Load()) ||
+							!settleOwner.canSettleHostCall() ||
+							r.loop.currentScopeCanceled() {
+							return
 						}
+						settled = true
+						if !finished.CompareAndSwap(false, true) {
+							return
+						}
+						var value moejs.Value
+						if err == nil {
+							value, err = r.deliverHostResult(vm, settleOwner, retNode, nil)
+						}
+						if err != nil {
+							value = objVal(hostError(err))
+						}
+						if adoptedPeer {
+							// Complete the original owner's pending host call count, then
+							// settle p.promise under the surviving peer subscriber so the
+							// shared TLA module finishes cleanly.
+							r.loop.finishHostCall(origin.id, true)
+							rlm := vm.Realm()
+							rlm.HoldJobs()
+							settleErr := rlm.SettlePromise(p.promise, value, err != nil)
+							drainErr := r.loop.releaseJobsIsolated(settleOrigin.id, settleErr)
+							if drainErr != nil && !isSoftInterrupt(drainErr) {
+								r.reportAsyncError(settleOrigin.id, drainErr)
+							}
+							return
+						}
+						r.settleHostPromise(vm, settleOwner, p, value, err != nil, warning)
+					})
+					return settled
+				}
+
+				if hasPeer {
+					if settleInScope(peerOrigin, r.getScope(peerOrigin.id), true) {
 						return
 					}
-					if !finished.CompareAndSwap(false, true) {
+					finishAbortedOnce()
+					return
+				}
+				if settleInScope(origin, ownerScope, false) {
+					return
+				}
+				if peer, ok := adoptPeerOrigin(); ok {
+					if settleInScope(peer, r.getScope(peer.id), true) {
 						return
 					}
-					var value moejs.Value
-					if err == nil {
-						value, err = r.deliverHostResult(vm, ownerScope, retNode, nil)
-					}
-					if err != nil {
-						value = objVal(hostError(err))
-					}
-					r.settleHostPromise(vm, ownerScope, p, value, err != nil, warning)
-				})
+				}
+				if !trackedReload || candidate == nil || !candidate.aborted.Load() {
+					finishAbortedOnce()
+				}
 			})
 			if !scheduled {
 				finishAbortedOnce()

@@ -1076,6 +1076,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		// moejs/node.Install preserves our Load/Link wrappers while chaining Meta.
 		r.esmLoader.installScopeWrapper(vm)
 		r.loop.activeModuleEvalOrigin = r.esmLoader.activeModuleEvalOrigin
+		r.loop.adoptSharedModuleOrigin = r.esmLoader.adoptSharedModuleOrigin
 		r.loop.onJobsEmpty = r.esmLoader.clearPendingOrigins
 		nodeAPI, nodeErr := moejsnode.Install(newNodeLoopAdapter(r.loop), moejsnode.Options{
 			FS:     nil,

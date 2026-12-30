@@ -1073,21 +1073,20 @@ func TestMargo441_15_PrepareDynamicImportOffLoopAndCancelable(t *testing.T) {
 		t.Fatalf("expected esm-caller referrer, got %q", ref)
 	}
 
-	// 3. Forged referrer via public globalThis["<doro:await>"].imp must be stripped to "".
-	lastReferrer.Store("SENTINEL")
+	// 3. Forged referrer via public globalThis["<doro:await>"].imp must NOT invoke PrepareDynamicImport.
+	beforeSpoof := prepareCalls.Load()
 	resSpoof, err := rt.Eval(context.Background(), `
 		const g = globalThis["<doro:await>"];
-		const m = await g.imp("spoofed-pkg", "/pkg/npm/locked@1.0.0/index.mjs", s => import(s));
-		m.ok
+		await g.imp("spoofed-pkg", "/pkg/npm/locked@1.0.0/index.mjs", () => Promise.resolve("no-prepare"))
 	`, nil)
 	if err != nil {
 		t.Fatalf("spoofed referrer test failed: %v", err)
 	}
-	if resSpoof.Value != true {
-		t.Fatalf("expected spoofed-pkg to resolve, got %#v", resSpoof.Value)
+	if resSpoof.Value != "no-prepare" {
+		t.Fatalf("expected direct fallback without PrepareDynamicImport, got %#v", resSpoof.Value)
 	}
-	if ref, _ := lastReferrer.Load().(string); ref != "" {
-		t.Fatalf("forged referrerID leaked to PrepareDynamicImport: got %q, want empty", ref)
+	if prepareCalls.Load() != beforeSpoof {
+		t.Fatalf("forged referrerID triggered PrepareDynamicImport (%d -> %d)", beforeSpoof, prepareCalls.Load())
 	}
 
 	// 4. Non-settling inner Promise / forever-pending TLA must NOT leak PendingHostCalls.
@@ -1237,5 +1236,539 @@ func TestMargo441_16_PackageContextProviderLiveGraphAndSingleInit(t *testing.T) 
 	out := res.Value.(map[string]any)
 	if out["sameInstance"] != true || out["initCount"] != int64(1) {
 		t.Fatalf("shared transitive dep re-initialized or mismatched: %#v", out)
+	}
+}
+
+// TestMargo441_R2_01_FailedCJSImportsBoundedInRealm covers Round-2 recheck 9d97539268eb:
+//  1. Direct failed CJS imports fail before prevLink / EvaluateGraph (never entering Realm.instances).
+//  2. Indirect failed CJS deps inside ESM graphs count toward MaxModules (failedRealmModules) so
+//     Realm.instances can never grow unboundedly outside ModuleLimits.
+func TestMargo441_R2_01_FailedCJSImportsBoundedInRealm(t *testing.T) {
+	resolver := ESMResolverFunc(func(req ESMResolveRequest) (*ESMResolvedModule, error) {
+		if strings.HasPrefix(req.Specifier, "parent-") {
+			return &ESMResolvedModule{
+				CanonicalID: "/" + req.Specifier + ".mjs",
+				Format:      ESMFormatESM,
+				Source:      []byte(`import c from "./dep-` + req.Specifier + `.cjs"; export default c;`),
+			}, nil
+		}
+		if strings.HasPrefix(req.Specifier, "./dep-") {
+			return &ESMResolvedModule{
+				CanonicalID: "/" + strings.TrimPrefix(req.Specifier, "./"),
+				Format:      ESMFormatCJS,
+				Source:      []byte(`throw new Error("dep-boom");`),
+			}, nil
+		}
+		return &ESMResolvedModule{
+			CanonicalID: "/" + req.Specifier,
+			Format:      ESMFormatCJS,
+			Source:      []byte(`throw new Error("direct-boom");`),
+		}, nil
+	})
+
+	rt, err := NewRuntime(RuntimeOptions{
+		ESMResolver:  resolver,
+		ModuleLimits: modules.Limits{MaxModules: 4, MaxDepth: 8, MaxTotalBytes: 16 * 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Part 1: 20 direct failed CJS imports never enter Importer.links / Realm.instances.
+	res, err := rt.Eval(context.Background(), `
+		let directFailed = 0;
+		for (let i = 0; i < 20; i++) {
+			try { await import("direct-" + i + ".cjs"); } catch (_) { directFailed++; }
+		}
+		// Part 2: indirect ESM parents importing failing CJS deps must hit MaxModules=4 quickly.
+		let limitHit = false;
+		for (let i = 0; i < 10; i++) {
+			try {
+				await import("parent-" + i);
+			} catch (e) {
+				if (String(e.message).includes("limit")) {
+					limitHit = true;
+					break;
+				}
+			}
+		}
+		({ directFailed, limitHit })
+	`, nil)
+	if err != nil {
+		t.Fatalf("failed CJS bounded test error: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["directFailed"] != int64(20) || out["limitHit"] != true {
+		t.Fatalf("unexpected failed CJS bounds result: %#v", out)
+	}
+}
+
+// TestMargo441_R2_02_UnicodeEscapeCannotAccessPrivateImportGuard covers Round-2 finding bf3f4de44546:
+// user code using Unicode escapes (e.g. __doro_\u0069g) must NEVER bind to the private
+// outer `<doro:await>` guard, retrieve commitLiveImports/impStatic, or spoof Dynamic: false.
+func TestMargo441_R2_02_UnicodeEscapeCannotAccessPrivateImportGuard(t *testing.T) {
+	var seenDualDynamic []bool
+	resolver := ESMResolverFunc(func(req ESMResolveRequest) (*ESMResolvedModule, error) {
+		switch req.Specifier {
+		case "entry":
+			return &ESMResolvedModule{
+				CanonicalID: "/entry.mjs",
+				Format:      ESMFormatESM,
+				Source:      []byte(`export const ok = 1;`),
+			}, nil
+		case "dual":
+			seenDualDynamic = append(seenDualDynamic, req.Dynamic)
+			return &ESMResolvedModule{
+				CanonicalID: fmt.Sprintf("/dual-%v.mjs", req.Dynamic),
+				Format:      ESMFormatESM,
+				Source:      []byte(fmt.Sprintf(`export const dyn = %v;`, req.Dynamic)),
+			}, nil
+		default:
+			return nil, fmt.Errorf("%w: %s", modules.ErrModuleNotFound, req.Specifier)
+		}
+	})
+
+	rt, err := NewRuntime(RuntimeOptions{ESMResolver: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		import "entry";
+		let escapedErr = "";
+		try {
+			const g = __doro_\u0069g;
+			escapedErr = "LEAKED:" + typeof g + ":" + typeof g.commitLiveImports;
+		} catch (e) {
+			escapedErr = e.name;
+		}
+		const m = await import("dual");
+		({ escapedErr, dyn: m.dyn })
+	`, nil)
+	if err != nil {
+		t.Fatalf("unicode escape guard test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["escapedErr"] != "ReferenceError" || out["dyn"] != true {
+		t.Fatalf("Unicode escape retrieved private import guard or spoofed Dynamic: %#v (seen=%v)", out, seenDualDynamic)
+	}
+}
+
+// TestMargo441_R2_03_SyncRequireOnPendingAsyncImportPreservesDeps covers Round-2 finding 1385b1c762af:
+// calling sync require('app') while dynamic import('app') is queued must not evict
+// synthetic dependencies referenced by MoeJS's cached link graph.
+func TestMargo441_R2_03_SyncRequireOnPendingAsyncImportPreservesDeps(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("app", map[string]string{
+		"package.json": `{"name":"app","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `import dep from "./dep.cjs"; await 0; export const value = dep;`,
+		"dep.cjs":      `module.exports = 42;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const p = import("app");
+		let reqErr = "";
+		try { require("app"); } catch (e) { reqErr = e.message; }
+		const m = await p;
+		({ reqErr, value: m.value })
+	`, nil)
+	if err != nil {
+		t.Fatalf("pending import + sync require test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["value"] != int64(42) || !strings.Contains(fmt.Sprint(out["reqErr"]), "ERR_REQUIRE_ASYNC_MODULE") {
+		t.Fatalf("sync require corrupted pending async import graph: %#v", out)
+	}
+}
+
+// TestMargo441_R2_04_LockedPackageUndeclaredDepNeverTriggersPrepare covers Round-2 finding af4f21b72bb2:
+// a locked package in PackageContext importing an undeclared dependency (even if installed
+// in RootDependencies) must NEVER invoke PrepareDynamicImport.
+func TestMargo441_R2_04_LockedPackageUndeclaredDepNeverTriggersPrepare(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	var prepareCalls atomic.Int32
+
+	rootA, err := modules.FormatMultiVersionPackageRoot("npm", "pkg-a", "1.0.0", "aaaa1111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := modules.FormatMultiVersionPackageRoot("npm", "pkg-b", "1.0.0", "bbbb2222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.RegisterVersionedPackage(modules.PackageInstance{
+		Root:    rootA,
+		Name:    "pkg-a",
+		Version: "1.0.0",
+	}, map[string]string{
+		"package.json": `{"name":"pkg-a","version":"1.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export async function tryPhantom() { return await import("pkg-b"); }`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.RegisterVersionedPackage(modules.PackageInstance{
+		Root:    rootB,
+		Name:    "pkg-b",
+		Version: "1.0.0",
+	}, map[string]string{
+		"package.json": `{"name":"pkg-b","version":"1.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const secret = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgCtx := &modules.PackageContext{
+		RootDependencies: map[string]string{"pkg-a": rootA, "pkg-b": rootB},
+		Packages: map[string]*modules.PackageInstance{
+			rootA: {Root: rootA, Name: "pkg-a", Version: "1.0.0"},
+			rootB: {Root: rootB, Name: "pkg-b", Version: "1.0.0"},
+		},
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{
+		Modules:        reg,
+		PackageContext: pkgCtx,
+		PrepareDynamicImport: func(ctx context.Context, specifier, referrer string) error {
+			prepareCalls.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const a = await import("pkg-a");
+		let msg = "";
+		try { await a.tryPhantom(); } catch (e) { msg = e.message; }
+		msg
+	`, nil)
+	if err != nil {
+		t.Fatalf("locked phantom test failed: %v", err)
+	}
+	if res.Value == "" {
+		t.Fatalf("expected phantom import to fail")
+	}
+	if prepareCalls.Load() != 0 {
+		t.Fatalf("locked package undeclared dep triggered PrepareDynamicImport %d times", prepareCalls.Load())
+	}
+}
+
+// TestMargo441_R2_05_PackageCannotSpoofWindowRootViaPublicImp covers Round-2 finding 8dce61552adf:
+// a package script calling globalThis["<doro:await>"].imp("missing-pkg", "", fn) must NOT
+// spoof window-root identity or trigger PrepareDynamicImport.
+func TestMargo441_R2_05_PackageCannotSpoofWindowRootViaPublicImp(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	var prepareCalls atomic.Int32
+	if err := reg.RegisterPackage("worker", map[string]string{
+		"package.json": `{"name":"worker","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			export function spoof() {
+				return globalThis["<doro:await>"].imp("missing-pkg", "", () => "direct-fn");
+			}
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{
+		Modules: reg,
+		PrepareDynamicImport: func(ctx context.Context, specifier, referrer string) error {
+			prepareCalls.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const w = await import("worker");
+		w.spoof()
+	`, nil)
+	if err != nil {
+		t.Fatalf("worker spoof test failed: %v", err)
+	}
+	if res.Value != "direct-fn" {
+		t.Fatalf("expected direct-fn without PrepareDynamicImport, got %#v", res.Value)
+	}
+	if prepareCalls.Load() != 0 {
+		t.Fatalf("package script spoofed window-root PrepareDynamicImport (%d calls)", prepareCalls.Load())
+	}
+}
+
+// TestMargo441_R2_06_ExpiredHostDeadlineRejectsSavedPreparePromise covers Round-2 finding 68503da0f0c3:
+// when a turn with a short deadline returns normally while PrepareDynamicImport is in flight
+// and the original deadline expires, the saved import Promise must reject cleanly in a later
+// turn instead of hanging forever.
+func TestMargo441_R2_06_ExpiredHostDeadlineRejectsSavedPreparePromise(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	rt, err := NewRuntime(RuntimeOptions{
+		Modules: reg,
+		PrepareDynamicImport: func(ctx context.Context, specifier, referrer string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	if _, err := rt.Eval(ctx1, `const saved = import("slow-pkg"); true`, nil); err != nil {
+		t.Fatalf("turn-1 failed: %v", err)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	res, err := rt.Eval(ctx2, `await saved.catch(e => e.message)`, nil)
+	if err != nil {
+		t.Fatalf("turn-2 awaiting saved promise failed/hung: %v", err)
+	}
+	msg, _ := res.Value.(string)
+	if msg == "" {
+		t.Fatalf("expected non-empty rejection message for expired PrepareDynamicImport")
+	}
+	if act := rt.Loop().BackgroundActivity(); act.PendingCalls != 0 {
+		t.Fatalf("expired PrepareDynamicImport leaked PendingCalls: %+v", act)
+	}
+}
+
+// TestMargo441_R2_07_PrepareFailureAndPanicSanitized covers Round-2 finding ff7685810e33:
+// PrepareDynamicImport errors and panics must NOT leak private host diagnostics or raw panic
+// details to JavaScript while preserving Go-side errors.Is on uncaught rejections.
+func TestMargo441_R2_07_PrepareFailureAndPanicSanitized(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	rt, err := NewRuntime(RuntimeOptions{
+		Modules: reg,
+		PrepareDynamicImport: func(ctx context.Context, specifier, referrer string) error {
+			if specifier == "panic-pkg" {
+				panic("secret panic token /internal/cred/xyz")
+			}
+			return fmt.Errorf("private registry /secret/host/path: %w", modules.ErrModuleAccessDenied)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const m1 = await import("denied-pkg").catch(e => e.message);
+		const m2 = await import("panic-pkg").catch(e => e.message);
+		({ m1, m2 })
+	`, nil)
+	if err != nil {
+		t.Fatalf("prepare error sanitization test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	m1, _ := out["m1"].(string)
+	m2, _ := out["m2"].(string)
+	if strings.Contains(m1, "private registry") || strings.Contains(m1, "/secret/host/path") {
+		t.Fatalf("PrepareDynamicImport error leaked private host details to JS: %q", m1)
+	}
+	if strings.Contains(m2, "secret panic token") || strings.Contains(m2, "/internal/cred/xyz") {
+		t.Fatalf("PrepareDynamicImport panic leaked raw panic details to JS: %q", m2)
+	}
+
+	// Uncaught: Go-side errors.Is must still match modules.ErrModuleAccessDenied.
+	_, err = rt.Eval(context.Background(), `await import("denied-pkg")`, nil)
+	if err == nil || !errors.Is(err, modules.ErrModuleAccessDenied) {
+		t.Fatalf("Go error lost ErrModuleAccessDenied sentinel: %v", err)
+	}
+}
+
+// TestMargo441_R2_08_SharedTLATimerSurvivesFirstSubscriberCancel covers Round-2 finding f574570ac9f0:
+// canceling Turn A while Turn B is also awaiting a shared TLA module whose post-TLA
+// setTimeout completes initialization must NOT cancel the shared timer or hang Turn B.
+func TestMargo441_R2_08_SharedTLATimerSurvivesFirstSubscriberCancel(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	timerArmed := make(chan struct{}, 1)
+	if err := reg.RegisterNative("sig", map[string]any{
+		"armed": NewSyncFunc("armed", func(ctx context.Context, _ []any) (any, error) {
+			select {
+			case timerArmed <- struct{}{}:
+			default:
+			}
+			return true, nil
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("slow-timer", map[string]string{
+		"package.json": `{"name":"slow-timer","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			import { armed } from "sig";
+			await 0;
+			await new Promise(resolve => {
+				setTimeout(resolve, 120);
+				armed();
+			});
+			export const ok = true;
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	doneA := make(chan error, 1)
+	go func() {
+		_, e := rt.Eval(ctxA, `const m = await import("slow-timer"); m.ok`, nil)
+		doneA <- e
+	}()
+
+	<-timerArmed
+
+	// Start Turn B subscribing to the same in-flight TLA module, then cancel Turn A before timer fires.
+	doneB := make(chan ExecResult, 1)
+	errB := make(chan error, 1)
+	go func() {
+		ctxB, cancelB := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelB()
+		r, e := rt.Eval(ctxB, `const m = await import("slow-timer"); m.ok`, nil)
+		if e != nil {
+			errB <- e
+			return
+		}
+		doneB <- r
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelA()
+	<-doneA
+
+	select {
+	case e := <-errB:
+		t.Fatalf("Turn B failed after Turn A canceled: %v", e)
+	case r := <-doneB:
+		if r.Value != true {
+			t.Fatalf("Turn B got unexpected result: %#v", r.Value)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Turn B hung waiting for shared TLA timer after Turn A canceled")
+	}
+}
+
+// TestMargo441_R2_09_SharedTLAHostCallAndPostTLARequestExit covers Round-2 finding a162f9429ce7:
+//  1. Canceling Turn A while Turn B is also awaiting a shared TLA module blocked on an
+//     async HostFunc must settle the shared module cleanly for Turn B (never hanging,
+//     never replaying the HostFunc).
+//  2. A synchronous HostFunc returning RequestExit(ctx, code) after TLA resume must
+//     terminate the foreground turn with ExitRequested == true and ExitCode == code.
+func TestMargo441_R2_09_SharedTLAHostCallAndPostTLARequestExit(t *testing.T) {
+	var hostCalls atomic.Int32
+	entered := make(chan struct{}, 1)
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("probe", map[string]any{
+		"slowHost": NewFunc("slowHost", func(ctx context.Context, _ []any) (any, error) {
+			hostCalls.Add(1)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}),
+		"exitNow": NewSyncFunc("exitNow", func(ctx context.Context, _ []any) (any, error) {
+			return nil, RequestExit(ctx, 7)
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("slow-host", map[string]string{
+		"package.json": `{"name":"slow-host","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			import { slowHost } from "probe";
+			await 0;
+			export const value = await slowHost();
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("exit-tla", map[string]string{
+		"package.json": `{"name":"exit-tla","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			import { exitNow } from "probe";
+			await 0;
+			exitNow();
+			export const unreachable = true;
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Part 1: Turn A and Turn B both await slow-host; cancel Turn A -> Turn B must get clean rejection (not hang) and slowHost runs once.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	doneA := make(chan error, 1)
+	go func() {
+		_, e := rt.Eval(ctxA, `await import("slow-host")`, nil)
+		doneA <- e
+	}()
+
+	<-entered
+
+	doneB := make(chan error, 1)
+	go func() {
+		ctxB, cancelB := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelB()
+		_, e := rt.Eval(ctxB, `await import("slow-host")`, nil)
+		doneB <- e
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelA()
+	<-doneA
+
+	select {
+	case e := <-doneB:
+		if e == nil {
+			t.Fatalf("expected Turn B to receive rejection after shared host call canceled")
+		}
+		if errors.Is(e, context.DeadlineExceeded) {
+			t.Fatalf("Turn B hung until its own timeout instead of settling promptly: %v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Turn B hung waiting for shared TLA host call after Turn A canceled")
+	}
+	if n := hostCalls.Load(); n != 1 {
+		t.Fatalf("shared TLA host call was replayed (%d calls, want 1)", n)
+	}
+
+	// Part 2: RequestExit from a sync HostFunc called after TLA resume must exit the foreground turn.
+	resExit, err := rt.Eval(context.Background(), `await import("exit-tla"); "unreachable"`, nil)
+	if err != nil {
+		t.Fatalf("post-TLA RequestExit returned error instead of clean exit: %v", err)
+	}
+	if !resExit.ExitRequested || resExit.ExitCode != 7 {
+		t.Fatalf("post-TLA RequestExit did not trigger foreground exit: %+v", resExit)
 	}
 }

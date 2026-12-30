@@ -1367,11 +1367,8 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 		}
 		return rm.CallObject(r.wrapAsyncIterFn, moejs.Undefined(), []moejs.Value{src, objVal(guard), moejs.Arg(args, 1)})
 	})
-	beginStaticImport := makeHostFunc(rlm, "beginStaticImport", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-		if r.esmLoader != nil {
-			r.esmLoader.nextLoadStatic = true
-		}
-		return moejs.Undefined(), nil
+	impStatic := makeHostFunc(rlm, "impStatic", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		return r.handleDynamicImportCall(vm, rm, moejs.Arg(args, 0), moejs.Undefined(), moejs.Arg(args, 1), true)
 	})
 	commitLiveImports := makeHostFunc(rlm, "commitLiveImports", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		itemsVal := moejs.Arg(args, 0)
@@ -1455,7 +1452,7 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
 	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
 	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
-	_ = defineDataProp(rlm, guard, "beginStaticImport", objVal(beginStaticImport), false, false, false)
+	_ = defineDataProp(rlm, guard, "impStatic", objVal(impStatic), false, false, false)
 	_ = defineDataProp(rlm, guard, "commitLiveImports", objVal(commitLiveImports), false, false, false)
 	_ = defineDataProp(rlm, guard, "imp", objVal(r.makeDynamicImportFunc(vm)), false, false, false)
 	return objVal(guard)

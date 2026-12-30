@@ -86,17 +86,18 @@ type EventLoopConfig struct {
 }
 
 type timerEntry struct {
-	id         int64
-	ownerScope int64
-	hosts      *hostLifetime
-	interval   bool
-	delay      time.Duration
-	fn         *moejs.Object
-	goFn       func(*moejs.Runtime)
-	args       []moejs.Value
-	timer      *time.Timer
-	canceled   bool
-	fired      bool // one-shot callback in progress, no longer clearable
+	id           int64
+	ownerScope   int64
+	hosts        *hostLifetime
+	sharedModule string
+	interval     bool
+	delay        time.Duration
+	fn           *moejs.Object
+	goFn         func(*moejs.Runtime)
+	args         []moejs.Value
+	timer        *time.Timer
+	canceled     bool
+	fired        bool // one-shot callback in progress, no longer clearable
 }
 
 // Reactions and timers outlive foreground registration. Carry only the
@@ -183,15 +184,16 @@ type EventLoop struct {
 	closingCh chan struct{}
 	doneCh    chan struct{}
 
-	onTimerError           func(err *EvalError)
-	onPromiseRejection     func(evt PromiseRejectionEvent)
-	onJobComplete          func()
-	onAsyncError           func(scopeID int64, err error)
-	mapError               func(err error) *EvalError
-	mapRejection           func(reason moejs.Value) *EvalError
-	checkScopeCanceled     func(scopeID int64) bool
-	activeModuleEvalOrigin func(r *moejsengine.Realm) (asyncScope, bool)
-	onJobsEmpty            func()
+	onTimerError            func(err *EvalError)
+	onPromiseRejection      func(evt PromiseRejectionEvent)
+	onJobComplete           func()
+	onAsyncError            func(scopeID int64, err error)
+	mapError                func(err error) *EvalError
+	mapRejection            func(reason moejs.Value) *EvalError
+	checkScopeCanceled      func(scopeID int64) bool
+	activeModuleEvalOrigin  func(r *moejsengine.Realm) (asyncScope, string, bool)
+	adoptSharedModuleOrigin func(modName string, excludingScope int64, isCanceled func(int64) bool) (asyncScope, bool)
+	onJobsEmpty             func()
 }
 
 // NewEventLoop creates a new EventLoop with its own moejs.Runtime (mutable intrinsics,
@@ -530,19 +532,27 @@ func (l *EventLoop) releaseJobsIsolated(ownerHint int64, callErr error) error {
 	return err
 }
 
+// effectiveOriginWithModule returns the active execution asyncScope and, when
+// recovered from an in-flight async ESM module frame on the live JS call stack,
+// that module's canonical name. Must be called on the loop goroutine.
+func (l *EventLoop) effectiveOriginWithModule(r *moejsengine.Realm) (asyncScope, string) {
+	if l.execScope.id != 0 || l.execScope.hosts != nil {
+		return l.execScope, ""
+	}
+	if l.activeModuleEvalOrigin != nil {
+		if origin, modName, ok := l.activeModuleEvalOrigin(r); ok {
+			return origin, modName
+		}
+	}
+	return asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}, ""
+}
+
 // effectiveOrigin returns the active execution asyncScope, falling back to an
 // in-flight ESM TLA module frame on the live JS call stack when execScope is
 // currently unattributed. Must be called on the loop goroutine.
 func (l *EventLoop) effectiveOrigin(r *moejsengine.Realm) asyncScope {
-	if l.execScope.id != 0 || l.execScope.hosts != nil {
-		return l.execScope
-	}
-	if l.activeModuleEvalOrigin != nil {
-		if origin, ok := l.activeModuleEvalOrigin(r); ok {
-			return origin
-		}
-	}
-	return asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin, _ := l.effectiveOriginWithModule(r)
+	return origin
 }
 
 // runBracketed executes fn under HoldJobs() and, when outermost (CallDepth()==1),
@@ -1063,6 +1073,15 @@ func (l *EventLoop) CancelScope(scope int64) {
 	}
 	for _, entry := range l.timers {
 		if entry.ownerScope == scope {
+			if entry.sharedModule != "" && l.adoptSharedModuleOrigin != nil {
+				if nextOrigin, ok := l.adoptSharedModuleOrigin(entry.sharedModule, scope, l.isScopeCanceledLocked); ok {
+					l.activityLocked(entry.ownerScope).timers--
+					entry.ownerScope = nextOrigin.id
+					entry.hosts = nextOrigin.hosts
+					l.activityLocked(entry.ownerScope).timers++
+					continue
+				}
+			}
 			l.cancelTimerLocked(entry)
 		}
 	}
@@ -1491,7 +1510,7 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 		cbArgs = make([]moejs.Value, len(args)-2)
 		copy(cbArgs, args[2:])
 	}
-	origin := l.effectiveOrigin(r)
+	origin, sharedMod := l.effectiveOriginWithModule(r)
 	ownerScope := origin.id
 	hosts := origin.hosts
 
@@ -1503,13 +1522,14 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 		return moejs.Int(id), nil
 	}
 	entry := &timerEntry{
-		id:         id,
-		ownerScope: ownerScope,
-		hosts:      hosts,
-		interval:   interval,
-		delay:      delay,
-		fn:         cb,
-		args:       cbArgs,
+		id:           id,
+		ownerScope:   ownerScope,
+		hosts:        hosts,
+		sharedModule: sharedMod,
+		interval:     interval,
+		delay:        delay,
+		fn:           cb,
+		args:         cbArgs,
 	}
 	l.registerTimerLocked(entry)
 	entry.timer = time.AfterFunc(delay, func() {
@@ -1532,7 +1552,7 @@ func (l *EventLoop) jsSetImmediate(r *moejs.Realm, _ moejs.Value, args []moejs.V
 		cbArgs = make([]moejs.Value, len(args)-1)
 		copy(cbArgs, args[1:])
 	}
-	origin := l.effectiveOrigin(r)
+	origin, sharedMod := l.effectiveOriginWithModule(r)
 	ownerScope := origin.id
 	hosts := origin.hosts
 
@@ -1544,11 +1564,12 @@ func (l *EventLoop) jsSetImmediate(r *moejs.Realm, _ moejs.Value, args []moejs.V
 		return moejs.Int(id), nil
 	}
 	entry := &timerEntry{
-		id:         id,
-		ownerScope: ownerScope,
-		hosts:      hosts,
-		fn:         cb,
-		args:       cbArgs,
+		id:           id,
+		ownerScope:   ownerScope,
+		hosts:        hosts,
+		sharedModule: sharedMod,
+		fn:           cb,
+		args:         cbArgs,
 	}
 	l.registerTimerLocked(entry)
 	l.jobs = append(l.jobs, func(*moejs.Runtime) {
@@ -1609,10 +1630,28 @@ func (l *EventLoop) jsClearTimer(r *moejs.Realm, _ moejs.Value, args []moejs.Val
 
 func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
+	if l.closing || l.closed || entry.canceled {
 		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
+	}
+	if l.isScopeCanceledLocked(entry.ownerScope) {
+		if entry.sharedModule != "" && l.adoptSharedModuleOrigin != nil {
+			if nextOrigin, ok := l.adoptSharedModuleOrigin(entry.sharedModule, entry.ownerScope, l.isScopeCanceledLocked); ok {
+				l.activityLocked(entry.ownerScope).timers--
+				entry.ownerScope = nextOrigin.id
+				entry.hosts = nextOrigin.hosts
+				l.activityLocked(entry.ownerScope).timers++
+			} else {
+				l.removeTimerLocked(id)
+				l.mu.Unlock()
+				return
+			}
+		} else {
+			l.removeTimerLocked(id)
+			l.mu.Unlock()
+			return
+		}
 	}
 	l.jobs = append(l.jobs, func(*moejs.Runtime) {
 		l.executeTimerEntry(id, entry)
@@ -1623,10 +1662,28 @@ func (l *EventLoop) fireTimer(id int64, entry *timerEntry) {
 
 func (l *EventLoop) executeTimerEntry(id int64, entry *timerEntry) {
 	l.mu.Lock()
-	if l.closing || l.closed || entry.canceled || l.isScopeCanceledLocked(entry.ownerScope) {
+	if l.closing || l.closed || entry.canceled {
 		l.removeTimerLocked(id)
 		l.mu.Unlock()
 		return
+	}
+	if l.isScopeCanceledLocked(entry.ownerScope) {
+		if entry.sharedModule != "" && l.adoptSharedModuleOrigin != nil {
+			if nextOrigin, ok := l.adoptSharedModuleOrigin(entry.sharedModule, entry.ownerScope, l.isScopeCanceledLocked); ok {
+				l.activityLocked(entry.ownerScope).timers--
+				entry.ownerScope = nextOrigin.id
+				entry.hosts = nextOrigin.hosts
+				l.activityLocked(entry.ownerScope).timers++
+			} else {
+				l.removeTimerLocked(id)
+				l.mu.Unlock()
+				return
+			}
+		} else {
+			l.removeTimerLocked(id)
+			l.mu.Unlock()
+			return
+		}
 	}
 	entry.fired = !entry.interval
 	l.mu.Unlock()

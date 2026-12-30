@@ -1,0 +1,1091 @@
+{
+  "schema_version": 1,
+  "reference_node_version": "v26.10.0",
+  "reference_npm_version": "11.10.0",
+  "generated_at": "2026-12-29T00:00:00Z",
+  "fixtures": {
+    "cjs-small": {
+      "id": "cjs-small",
+      "category": "small-pure-cjs",
+      "description": "Small pure-CJS packages (ms, picocolors, semver)",
+      "archive": "fixtures/cjs-small.tar.gz",
+      "archive_sri": "sha512-uV5m90bnrmNyJGA6Gt9W4wAtDiBH8fQ3poryLtXM6zrWmoAOuHiNsuwVQ64JYn+OKWWTo4g90XAVZlg9ni+E6Q==",
+      "archive_bytes": 38264,
+      "file_count": 65,
+      "package_count": 3,
+      "root_packages": [
+        "ms@2.1.3",
+        "picocolors@1.1.1",
+        "semver@7.8.6"
+      ],
+      "packages": [
+        {
+          "path": "node_modules/ms",
+          "name": "ms",
+          "version": "2.1.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/ms/-/ms-2.1.3.tgz",
+          "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/picocolors",
+          "name": "picocolors",
+          "version": "1.1.1",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "ISC",
+          "resolved": "https://registry.npmmirror.com/picocolors/-/picocolors-1.1.1.tgz",
+          "integrity": "sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/semver",
+          "name": "semver",
+          "version": "7.8.6",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "ISC",
+          "resolved": "https://registry.npmmirror.com/semver/-/semver-7.8.6.tgz",
+          "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
+          "dependencies": {}
+        }
+      ]
+    },
+    "zod-v3": {
+      "id": "zod-v3",
+      "category": "dual-entry-schema",
+      "description": "Dual-entry CJS+ESM schema validator (zod@3.25.76)",
+      "archive": "fixtures/zod-v3.tar.gz",
+      "archive_sri": "sha512-mNZz0hySsPX/Zp2VJVvfMnptwk4NsSfyPfWzcLypci0etYp3HYGFEsOzi4WB9g0xWKIg9YVUmMaGLTh6qTf8uw==",
+      "archive_bytes": 529513,
+      "file_count": 596,
+      "package_count": 1,
+      "root_packages": [
+        "zod@3.25.76"
+      ],
+      "packages": [
+        {
+          "path": "node_modules/zod",
+          "name": "zod",
+          "version": "3.25.76",
+          "format": "dual",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/zod/-/zod-3.25.76.tgz",
+          "integrity": "sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==",
+          "dependencies": {}
+        }
+      ]
+    },
+    "unified-remark": {
+      "id": "unified-remark",
+      "category": "esm-markdown-ast",
+      "description": "Pure-ESM Markdown AST pipeline (unified + remark-parse, 43 packages, #imports)",
+      "archive": "fixtures/unified-remark.tar.gz",
+      "archive_sri": "sha512-U94wUvsukptwKo7bqL+XCiJaG6sHzwSNnp8PoXxx+l3mKhEmXHZgnyj6XaiWTtMxz3dJVzCc1cthapQr8LWsGQ==",
+      "archive_bytes": 315940,
+      "file_count": 575,
+      "package_count": 43,
+      "root_packages": [
+        "remark-parse@11.0.0",
+        "unified@11.0.5"
+      ],
+      "packages": [
+        {
+          "path": "node_modules/@types/debug",
+          "name": "@types/debug",
+          "version": "4.1.13",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@types/debug/-/debug-4.1.13.tgz",
+          "integrity": "sha512-KSVgmQmzMwPlmtljOomayoR89W4FynCAi3E8PPs7vmDVPe84hT+vGPKkJfThkmXs0x0jAaa9U8uW8bbfyS2fWw==",
+          "dependencies": {
+            "@types/ms": "*"
+          }
+        },
+        {
+          "path": "node_modules/@types/mdast",
+          "name": "@types/mdast",
+          "version": "4.0.4",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@types/mdast/-/mdast-4.0.4.tgz",
+          "integrity": "sha512-kGaNbPh1k7AFzgpud/gMdvIm5xuECykRR+JnWKQno9TAXVa6WIVCGTPvYGekIDL4uwCZQSYbUxNBSb1aUo79oA==",
+          "dependencies": {
+            "@types/unist": "*"
+          }
+        },
+        {
+          "path": "node_modules/@types/ms",
+          "name": "@types/ms",
+          "version": "2.1.0",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@types/ms/-/ms-2.1.0.tgz",
+          "integrity": "sha512-GsCCIZDE/p3i96vtEqx+7dBUGXrc7zeSK3wwPHIaRThS+9OhWIXRqzs4d6k1SVU8g91DrNRWxWUGhp5KXQb2VA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/@types/unist",
+          "name": "@types/unist",
+          "version": "3.0.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@types/unist/-/unist-3.0.3.tgz",
+          "integrity": "sha512-ko/gIFJRv177XgZsZcBwnqJN5x/Gien8qNOn0D5bQU/zAzVf9Zt3BlcUiLqhV9y4ARk0GbT3tnUiPNgnTXzc/Q==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/bail",
+          "name": "bail",
+          "version": "2.0.2",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/bail/-/bail-2.0.2.tgz",
+          "integrity": "sha512-0xO6mYd7JB2YesxDKplafRpsiOzPt9V02ddPCLbY1xYGPOX24NTyN50qnUxgCPcSoYMhKpAuBTjQoRZCAkUDRw==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/character-entities",
+          "name": "character-entities",
+          "version": "2.0.2",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/character-entities/-/character-entities-2.0.2.tgz",
+          "integrity": "sha512-shx7oQ0Awen/BRIdkjkvz54PnEEI/EjwXDSIZp86/KKdbafHh1Df/RYGBhn4hbe2+uKC9FnT5UCEdyPz3ai9hQ==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/debug",
+          "name": "debug",
+          "version": "4.4.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/debug/-/debug-4.4.3.tgz",
+          "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+          "dependencies": {
+            "ms": "^2.1.3"
+          }
+        },
+        {
+          "path": "node_modules/decode-named-character-reference",
+          "name": "decode-named-character-reference",
+          "version": "1.3.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/decode-named-character-reference/-/decode-named-character-reference-1.3.0.tgz",
+          "integrity": "sha512-GtpQYB283KrPp6nRw50q3U9/VfOutZOe103qlN7BPP6Ad27xYnOIWv4lPzo8HCAL+mMZofJ9KEy30fq6MfaK6Q==",
+          "dependencies": {
+            "character-entities": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/dequal",
+          "name": "dequal",
+          "version": "2.0.3",
+          "format": "dual",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/dequal/-/dequal-2.0.3.tgz",
+          "integrity": "sha512-0je+qPKHEMohvfRTCEo3CrPG6cAzAYgmzKyxRiYSSDkS6eGJdyVJm7WaYA5ECaAD9wLB2T4EEeymA5aFVcYXCA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/devlop",
+          "name": "devlop",
+          "version": "1.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/devlop/-/devlop-1.1.0.tgz",
+          "integrity": "sha512-RWmIqhcFf1lRYBvNmr7qTNuyCt/7/ns2jbpp1+PalgE/rDQcBT0fioSMUpJ93irlUhC5hrg4cYqe6U+0ImW0rA==",
+          "dependencies": {
+            "dequal": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/extend",
+          "name": "extend",
+          "version": "3.0.2",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/extend/-/extend-3.0.2.tgz",
+          "integrity": "sha512-fjquC59cD7CyW6urNXK0FBufkZcoiGG80wTuPujX590cB5Ttln20E2UB4S/WARVqhXffZl2LNgS+gQdPIIim/g==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/is-plain-obj",
+          "name": "is-plain-obj",
+          "version": "4.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/is-plain-obj/-/is-plain-obj-4.1.0.tgz",
+          "integrity": "sha512-+Pgi+vMuUNkJyExiMBt5IlFoMyKnr5zhJ4Uspz58WOhBF5QoIZkFyNHIbBAtHwzVAgk5RtndVNsDRN61/mmDqg==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/mdast-util-from-markdown",
+          "name": "mdast-util-from-markdown",
+          "version": "2.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/mdast-util-from-markdown/-/mdast-util-from-markdown-2.1.0.tgz",
+          "integrity": "sha512-KRLgmPaP2H1ul2bpoJkOS+9pAcDAAj9Nu1mqLnh8NLeJG5tlvj42TH80PIGBpROWlRXLk0lDrWNuZCFy/tsB4A==",
+          "dependencies": {
+            "@types/mdast": "^4.0.0",
+            "@types/unist": "^3.0.0",
+            "decode-named-character-reference": "^1.0.0",
+            "devlop": "^1.0.0",
+            "mdast-util-to-string": "^4.0.0",
+            "micromark": "^4.0.0",
+            "micromark-util-decode-numeric-character-reference": "^2.0.0",
+            "micromark-util-decode-string": "^2.0.0",
+            "micromark-util-normalize-identifier": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0",
+            "unist-util-stringify-position": "^4.0.0"
+          }
+        },
+        {
+          "path": "node_modules/mdast-util-to-string",
+          "name": "mdast-util-to-string",
+          "version": "4.0.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/mdast-util-to-string/-/mdast-util-to-string-4.0.0.tgz",
+          "integrity": "sha512-0H44vDimn51F0YwvxSJSm0eCDOJTRlmN0R1yBh4HLj9wiV1Dn0QoXGbvFAWj2hSItVTlCmBF1hqKlIyUBVFLPg==",
+          "dependencies": {
+            "@types/mdast": "^4.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark",
+          "name": "micromark",
+          "version": "4.0.3",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark/-/micromark-4.0.3.tgz",
+          "integrity": "sha512-oGYfQzHSG5dOMovQcJ3fyTmZlWAWpi0XA0sJwJs+i6OT88o1+Jtw/8z0CmdowSLxGhhFK89rQ/oXph/wN02PNw==",
+          "dependencies": {
+            "@types/debug": "^4.0.0",
+            "debug": "^4.0.0",
+            "decode-named-character-reference": "^1.0.0",
+            "devlop": "^1.0.0",
+            "micromark-core-commonmark": "^2.0.0",
+            "micromark-factory-space": "^2.0.0",
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-chunked": "^2.0.0",
+            "micromark-util-combine-extensions": "^2.0.0",
+            "micromark-util-decode-numeric-character-reference": "^2.0.0",
+            "micromark-util-edit-map": "^1.0.0",
+            "micromark-util-encode": "^2.0.0",
+            "micromark-util-normalize-identifier": "^2.0.0",
+            "micromark-util-resolve-all": "^2.0.0",
+            "micromark-util-sanitize-uri": "^2.0.0",
+            "micromark-util-subtokenize": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-core-commonmark",
+          "name": "micromark-core-commonmark",
+          "version": "2.0.4",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-core-commonmark/-/micromark-core-commonmark-2.0.4.tgz",
+          "integrity": "sha512-wxEeE8v8XVvOrxn1TZj74qYhAtTQsSqufHVS3uNVyT1MupXxhyaHk8/9xDNPh9BmL77QNDgWTkZ3RsYHB2ry7w==",
+          "dependencies": {
+            "decode-named-character-reference": "^1.0.0",
+            "devlop": "^1.0.0",
+            "micromark-factory-destination": "^2.0.0",
+            "micromark-factory-label": "^2.0.0",
+            "micromark-factory-space": "^2.1.0",
+            "micromark-factory-title": "^2.0.0",
+            "micromark-factory-whitespace": "^2.0.0",
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-chunked": "^2.0.0",
+            "micromark-util-classify-character": "^2.0.0",
+            "micromark-util-edit-map": "^1.0.0",
+            "micromark-util-html-tag-name": "^2.0.0",
+            "micromark-util-normalize-identifier": "^2.0.0",
+            "micromark-util-resolve-all": "^2.0.0",
+            "micromark-util-subtokenize": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.3"
+          }
+        },
+        {
+          "path": "node_modules/micromark-factory-destination",
+          "name": "micromark-factory-destination",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-factory-destination/-/micromark-factory-destination-2.0.1.tgz",
+          "integrity": "sha512-Xe6rDdJlkmbFRExpTOmRj9N3MaWmbAgdpSrBQvCFqhezUn4AHqJHbaEnfbVYYiexVSs//tqOdY/DxhjdCiJnIA==",
+          "dependencies": {
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-factory-label",
+          "name": "micromark-factory-label",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-factory-label/-/micromark-factory-label-2.0.1.tgz",
+          "integrity": "sha512-VFMekyQExqIW7xIChcXn4ok29YE3rnuyveW3wZQWWqF4Nv9Wk5rgJ99KzPvHjkmPXF93FXIbBp6YdW3t71/7Vg==",
+          "dependencies": {
+            "devlop": "^1.0.0",
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-factory-space",
+          "name": "micromark-factory-space",
+          "version": "2.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-factory-space/-/micromark-factory-space-2.1.0.tgz",
+          "integrity": "sha512-fS8hnLIjnjvdQIj39Geug8wWsR0HrYZ43KShKxNfwT7t2LOHo/LbWZEzEaSOjwtjdCsjoE6syHhonEzW0zv0+Q==",
+          "dependencies": {
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-factory-title",
+          "name": "micromark-factory-title",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-factory-title/-/micromark-factory-title-2.0.1.tgz",
+          "integrity": "sha512-5bZ+3CjhAd9eChYTHsjy6TGxpOFSKgKKJPJxr293jTbfry2KDoWkhBb6TcPVB4NmzaPhMs1Frm9AZH7OD4Cjzw==",
+          "dependencies": {
+            "micromark-factory-space": "^2.0.0",
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-factory-whitespace",
+          "name": "micromark-factory-whitespace",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-factory-whitespace/-/micromark-factory-whitespace-2.0.1.tgz",
+          "integrity": "sha512-Ob0nuZ3PKt/n0hORHyvoD9uZhr+Za8sFoP+OnMcnWK5lngSzALgQYKMr9RJVOWLqQYuyn6ulqGWSXdwf6F80lQ==",
+          "dependencies": {
+            "micromark-factory-space": "^2.0.0",
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-character",
+          "name": "micromark-util-character",
+          "version": "2.1.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-character/-/micromark-util-character-2.1.1.tgz",
+          "integrity": "sha512-wv8tdUTJ3thSFFFJKtpYKOYiGP2+v96Hvk4Tu8KpCAsTMs6yi+nVmGh1syvSCsaxz45J6Jbw+9DD6g97+NV67Q==",
+          "dependencies": {
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-chunked",
+          "name": "micromark-util-chunked",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-chunked/-/micromark-util-chunked-2.0.1.tgz",
+          "integrity": "sha512-QUNFEOPELfmvv+4xiNg2sRYeS/P84pTW0TCgP5zc9FpXetHY0ab7SxKyAQCNCc1eK0459uoLI1y5oO5Vc1dbhA==",
+          "dependencies": {
+            "micromark-util-symbol": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-classify-character",
+          "name": "micromark-util-classify-character",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-classify-character/-/micromark-util-classify-character-2.0.1.tgz",
+          "integrity": "sha512-K0kHzM6afW/MbeWYWLjoHQv1sgg2Q9EccHEDzSkxiP/EaagNzCm7T/WMKZ3rjMbvIpvBiZgwR3dKMygtA4mG1Q==",
+          "dependencies": {
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-combine-extensions",
+          "name": "micromark-util-combine-extensions",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-combine-extensions/-/micromark-util-combine-extensions-2.0.1.tgz",
+          "integrity": "sha512-OnAnH8Ujmy59JcyZw8JSbK9cGpdVY44NKgSM7E9Eh7DiLS2E9RNQf0dONaGDzEG9yjEl5hcqeIsj4hfRkLH/Bg==",
+          "dependencies": {
+            "micromark-util-chunked": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-decode-numeric-character-reference",
+          "name": "micromark-util-decode-numeric-character-reference",
+          "version": "2.0.2",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-decode-numeric-character-reference/-/micromark-util-decode-numeric-character-reference-2.0.2.tgz",
+          "integrity": "sha512-ccUbYk6CwVdkmCQMyr64dXz42EfHGkPQlBj5p7YVGzq8I7CtjXZJrubAYezf7Rp+bjPseiROqe7G6foFd+lEuw==",
+          "dependencies": {
+            "micromark-util-symbol": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-decode-string",
+          "name": "micromark-util-decode-string",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-decode-string/-/micromark-util-decode-string-2.0.1.tgz",
+          "integrity": "sha512-nDV/77Fj6eH1ynwscYTOsbK7rR//Uj0bZXBwJZRfaLEJ1iGBR6kIfNmlNqaqJf649EP0F3NWNdeJi03elllNUQ==",
+          "dependencies": {
+            "decode-named-character-reference": "^1.0.0",
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-decode-numeric-character-reference": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-edit-map",
+          "name": "micromark-util-edit-map",
+          "version": "1.0.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-edit-map/-/micromark-util-edit-map-1.0.0.tgz",
+          "integrity": "sha512-Pa2ljlsEL6sVwFaYeyrOLSYbQt73JvGbPOYFq+9AElXiSnfI5Q4465RRZ1sHv7lDjDOnGRDDaqPXqClqWK/q1Q==",
+          "dependencies": {
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-encode",
+          "name": "micromark-util-encode",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-encode/-/micromark-util-encode-2.0.1.tgz",
+          "integrity": "sha512-c3cVx2y4KqUnwopcO9b/SCdo2O67LwJJ/UyqGfbigahfegL9myoEFoDYZgkT7f36T0bLrM9hZTAaAyH+PCAXjw==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/micromark-util-html-tag-name",
+          "name": "micromark-util-html-tag-name",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-html-tag-name/-/micromark-util-html-tag-name-2.0.1.tgz",
+          "integrity": "sha512-2cNEiYDhCWKI+Gs9T0Tiysk136SnR13hhO8yW6BGNyhOC4qYFnwF1nKfD3HFAIXA5c45RrIG1ub11GiXeYd1xA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/micromark-util-normalize-identifier",
+          "name": "micromark-util-normalize-identifier",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-normalize-identifier/-/micromark-util-normalize-identifier-2.0.1.tgz",
+          "integrity": "sha512-sxPqmo70LyARJs0w2UclACPUUEqltCkJ6PhKdMIDuJ3gSf/Q+/GIe3WKl0Ijb/GyH9lOpUkRAO2wp0GVkLvS9Q==",
+          "dependencies": {
+            "micromark-util-symbol": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-resolve-all",
+          "name": "micromark-util-resolve-all",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-resolve-all/-/micromark-util-resolve-all-2.0.1.tgz",
+          "integrity": "sha512-VdQyxFWFT2/FGJgwQnJYbe1jjQoNTS4RjglmSjTUlpUMa95Htx9NHeYW4rGDJzbjvCsl9eLjMQwGeElsqmzcHg==",
+          "dependencies": {
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-sanitize-uri",
+          "name": "micromark-util-sanitize-uri",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-sanitize-uri/-/micromark-util-sanitize-uri-2.0.1.tgz",
+          "integrity": "sha512-9N9IomZ/YuGGZZmQec1MbgxtlgougxTodVwDzzEouPKo3qFWvymFHWcnDi2vzV1ff6kas9ucW+o3yzJK9YB1AQ==",
+          "dependencies": {
+            "micromark-util-character": "^2.0.0",
+            "micromark-util-encode": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-subtokenize",
+          "name": "micromark-util-subtokenize",
+          "version": "2.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-subtokenize/-/micromark-util-subtokenize-2.1.0.tgz",
+          "integrity": "sha512-XQLu552iSctvnEcgXw6+Sx75GflAPNED1qx7eBJ+wydBb2KCbRZe+NwvIEEMM83uml1+2WSXpBAcp9IUCgCYWA==",
+          "dependencies": {
+            "devlop": "^1.0.0",
+            "micromark-util-chunked": "^2.0.0",
+            "micromark-util-symbol": "^2.0.0",
+            "micromark-util-types": "^2.0.0"
+          }
+        },
+        {
+          "path": "node_modules/micromark-util-symbol",
+          "name": "micromark-util-symbol",
+          "version": "2.0.1",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-symbol/-/micromark-util-symbol-2.0.1.tgz",
+          "integrity": "sha512-vs5t8Apaud9N28kgCrRUdEed4UJ+wWNvicHLPxCa9ENlYuAY31M0ETy5y1vA33YoNPDFTghEbnh6efaE8h4x0Q==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/micromark-util-types",
+          "name": "micromark-util-types",
+          "version": "2.0.3",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromark-util-types/-/micromark-util-types-2.0.3.tgz",
+          "integrity": "sha512-oxB2Ik03hI0gv+VNn9tnh1t1YEe9MDPptViAEgfdf3YQHsn0pzGTgCdlSCJXcwhqm8phaEuM7zeEu3QQzVBrPg==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/ms",
+          "name": "ms",
+          "version": "2.1.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/ms/-/ms-2.1.3.tgz",
+          "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/remark-parse",
+          "name": "remark-parse",
+          "version": "11.0.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/remark-parse/-/remark-parse-11.0.0.tgz",
+          "integrity": "sha512-FCxlKLNGknS5ba/1lmpYijMUzX2esxW5xQqjWxw2eHFfS2MSdaHVINFmhjo+qN1WhZhNimq0dZATN9pH0IDrpA==",
+          "dependencies": {
+            "@types/mdast": "^4.0.0",
+            "mdast-util-from-markdown": "^2.0.0",
+            "micromark-util-types": "^2.0.0",
+            "unified": "^11.0.0"
+          }
+        },
+        {
+          "path": "node_modules/trough",
+          "name": "trough",
+          "version": "2.2.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/trough/-/trough-2.2.0.tgz",
+          "integrity": "sha512-tmMpK00BjZiUyVyvrBK7knerNgmgvcV/KLVyuma/SC+TQN167GrMRciANTz09+k3zW8L8t60jWO1GpfkZdjTaw==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/unified",
+          "name": "unified",
+          "version": "11.0.5",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/unified/-/unified-11.0.5.tgz",
+          "integrity": "sha512-xKvGhPWw3k84Qjh8bI3ZeJjqnyadK+GEFtazSfZv/rKeTkTjOJho6mFqh2SM96iIcZokxiOpg78GazTSg8+KHA==",
+          "dependencies": {
+            "@types/unist": "^3.0.0",
+            "bail": "^2.0.0",
+            "devlop": "^1.0.0",
+            "extend": "^3.0.0",
+            "is-plain-obj": "^4.0.0",
+            "trough": "^2.0.0",
+            "vfile": "^6.0.0"
+          }
+        },
+        {
+          "path": "node_modules/unist-util-stringify-position",
+          "name": "unist-util-stringify-position",
+          "version": "4.0.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/unist-util-stringify-position/-/unist-util-stringify-position-4.0.0.tgz",
+          "integrity": "sha512-0ASV06AAoKCDkS2+xw5RXJywruurpbC4JZSm7nr7MOt1ojAzvyyaO+UxZf18j8FCF6kmzCZKcAgN/yu2gm2XgQ==",
+          "dependencies": {
+            "@types/unist": "^3.0.0"
+          }
+        },
+        {
+          "path": "node_modules/vfile",
+          "name": "vfile",
+          "version": "6.0.3",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/vfile/-/vfile-6.0.3.tgz",
+          "integrity": "sha512-KzIbH/9tXat2u30jf+smMwFCsno4wHVdNmzFyL+T/L3UGqqk6JKfVqOFOZEpZSHADH1k40ab6NUIXZq422ov3Q==",
+          "dependencies": {
+            "@types/unist": "^3.0.0",
+            "vfile-message": "^4.0.0"
+          }
+        },
+        {
+          "path": "node_modules/vfile-message",
+          "name": "vfile-message",
+          "version": "4.0.4",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/vfile-message/-/vfile-message-4.0.4.tgz",
+          "integrity": "sha512-66ycRswIkNmHH9PHku7ADtv5RVwgIrOcuv3J8Svz6h4qgGRrKVa+9/neuKyJZUXyOpYwLTvS+whZ4R2urHHgQg==",
+          "dependencies": {
+            "@types/unist": "^3.0.0",
+            "unist-util-stringify-position": "^4.0.0"
+          }
+        }
+      ]
+    },
+    "globby-14": {
+      "id": "globby-14",
+      "category": "mixed-esm-cjs-fs-async",
+      "description": "Mixed ESM+CJS+fs+path+async file globbing (globby@14.1.0, 24 packages)",
+      "archive": "fixtures/globby-14.tar.gz",
+      "archive_sri": "sha512-ZxngFXKUxxMG0vT2u4cL6dQvvploTWr6KAl1pYEv8OIzEro6bJJ9Qrx7DwRtCDuQDVSKpIK010l/UTgmtzUWTg==",
+      "archive_bytes": 185237,
+      "file_count": 234,
+      "package_count": 24,
+      "root_packages": [
+        "globby@14.1.0"
+      ],
+      "packages": [
+        {
+          "path": "node_modules/@nodelib/fs.scandir",
+          "name": "@nodelib/fs.scandir",
+          "version": "2.1.5",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@nodelib/fs.scandir/-/fs.scandir-2.1.5.tgz",
+          "integrity": "sha512-vq24Bq3ym5HEQm2NKCr3yXDwjc7vTsEThRDnkp2DK9p1uqLR+DHurm/NOTo0KG7HYHU7eppKZj3MyqYuMBf62g==",
+          "dependencies": {
+            "@nodelib/fs.stat": "2.0.5",
+            "run-parallel": "^1.1.9"
+          }
+        },
+        {
+          "path": "node_modules/@nodelib/fs.stat",
+          "name": "@nodelib/fs.stat",
+          "version": "2.0.5",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@nodelib/fs.stat/-/fs.stat-2.0.5.tgz",
+          "integrity": "sha512-RkhPPp2zrqDAQA/2jNhnztcPAlv64XdhIp7a7454A5ovI7Bukxgt7MX7udwAu3zg1DcpPU0rz3VV1SeaqvY4+A==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/@nodelib/fs.walk",
+          "name": "@nodelib/fs.walk",
+          "version": "1.2.8",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@nodelib/fs.walk/-/fs.walk-1.2.8.tgz",
+          "integrity": "sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==",
+          "dependencies": {
+            "@nodelib/fs.scandir": "2.1.5",
+            "fastq": "^1.6.0"
+          }
+        },
+        {
+          "path": "node_modules/@sindresorhus/merge-streams",
+          "name": "@sindresorhus/merge-streams",
+          "version": "2.3.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/@sindresorhus/merge-streams/-/merge-streams-2.3.0.tgz",
+          "integrity": "sha512-LtoMMhxAlorcGhmFYI+LhPgbPZCkgP6ra1YL604EeF6U98pLlQ3iWIGMdWSC+vWmPBWBNgmDBAhnAobLROJmwg==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/braces",
+          "name": "braces",
+          "version": "3.0.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/braces/-/braces-3.0.3.tgz",
+          "integrity": "sha512-yQbXgO/OSZVD2IsiLlro+7Hf6Q18EJrKSEsdoMzKePKXct3gvD8oLcOQdIzGupr5Fj+EDe8gO/lxc1BzfMpxvA==",
+          "dependencies": {
+            "fill-range": "^7.1.1"
+          }
+        },
+        {
+          "path": "node_modules/fast-glob",
+          "name": "fast-glob",
+          "version": "3.3.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/fast-glob/-/fast-glob-3.3.3.tgz",
+          "integrity": "sha512-7MptL8U0cqcFdzIzwOTHoilX9x5BrNqye7Z/LuC7kCMRio1EMSyqRK3BEAUD7sXRq4iT4AzTVuZdhgQ2TCvYLg==",
+          "dependencies": {
+            "@nodelib/fs.stat": "^2.0.2",
+            "@nodelib/fs.walk": "^1.2.3",
+            "glob-parent": "^5.1.2",
+            "merge2": "^1.3.0",
+            "micromatch": "^4.0.8"
+          }
+        },
+        {
+          "path": "node_modules/fastq",
+          "name": "fastq",
+          "version": "1.20.5",
+          "format": "cjs",
+          "type": "commonjs",
+          "license": "ISC",
+          "resolved": "https://registry.npmmirror.com/fastq/-/fastq-1.20.5.tgz",
+          "integrity": "sha512-+dv5giXJKX0KDuv811PTv40wzmuwvan6gane0VJdtiThfHRFUzPIKp+Q9e1kT/oanUDCgj7ppIp8X2E2JWt8KQ==",
+          "dependencies": {
+            "reusify": "^1.0.4"
+          }
+        },
+        {
+          "path": "node_modules/fill-range",
+          "name": "fill-range",
+          "version": "7.1.1",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/fill-range/-/fill-range-7.1.1.tgz",
+          "integrity": "sha512-YsGpe3WHLK8ZYi4tWDg2Jy3ebRz2rXowDxnld4bkQB00cc/1Zw9AWnC0i9ztDJitivtQvaI9KaLyKrc+hBW0yg==",
+          "dependencies": {
+            "to-regex-range": "^5.0.1"
+          }
+        },
+        {
+          "path": "node_modules/glob-parent",
+          "name": "glob-parent",
+          "version": "5.1.2",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "ISC",
+          "resolved": "https://registry.npmmirror.com/glob-parent/-/glob-parent-5.1.2.tgz",
+          "integrity": "sha512-AOIgSQCepiJYwP3ARnGx+5VnTu2HBYdzbGP45eLw1vr3zB3vZLeyed1sC9hnbcOc9/SrMyM5RPQrkGz4aS9Zow==",
+          "dependencies": {
+            "is-glob": "^4.0.1"
+          }
+        },
+        {
+          "path": "node_modules/globby",
+          "name": "globby",
+          "version": "14.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/globby/-/globby-14.1.0.tgz",
+          "integrity": "sha512-0Ia46fDOaT7k4og1PDW4YbodWWr3scS2vAr2lTbsplOt2WkKp0vQbkI9wKis/T5LV/dqPjO3bpS/z6GTJB82LA==",
+          "dependencies": {
+            "@sindresorhus/merge-streams": "^2.1.0",
+            "fast-glob": "^3.3.3",
+            "ignore": "^7.0.3",
+            "path-type": "^6.0.0",
+            "slash": "^5.1.0",
+            "unicorn-magic": "^0.3.0"
+          }
+        },
+        {
+          "path": "node_modules/ignore",
+          "name": "ignore",
+          "version": "7.0.18",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/ignore/-/ignore-7.0.18.tgz",
+          "integrity": "sha512-bI/oTzsM5+A0ZoAToYlhqkGAsbmxf8P2umUxhZXW12h2OzBYmy5BqRITFzd7FIzbS7fK15X4t6JmyzXgzdel+g==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/is-extglob",
+          "name": "is-extglob",
+          "version": "2.1.1",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/is-extglob/-/is-extglob-2.1.1.tgz",
+          "integrity": "sha512-SbKbANkN603Vi4jEZv49LeVJMn4yGwsbzZworEoyEiutsN3nJYdbO36zfhGJ6QEDpOZIFkDtnq5JRxmvl3jsoQ==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/is-glob",
+          "name": "is-glob",
+          "version": "4.0.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/is-glob/-/is-glob-4.0.3.tgz",
+          "integrity": "sha512-xelSayHH36ZgE7ZWhli7pW34hNbNl8Ojv5KVmkJD4hBdD3th8Tfk9vYasLM+mXWOZhFkgZfxhLSnrwRr4elSSg==",
+          "dependencies": {
+            "is-extglob": "^2.1.1"
+          }
+        },
+        {
+          "path": "node_modules/is-number",
+          "name": "is-number",
+          "version": "7.0.0",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/is-number/-/is-number-7.0.0.tgz",
+          "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/merge2",
+          "name": "merge2",
+          "version": "1.4.1",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/merge2/-/merge2-1.4.1.tgz",
+          "integrity": "sha512-8q7VEgMJW4J8tcfVPy8g09NcQwZdbwFEqhe/WZkoIzjn/3TGDwtOCYtXGxA3O8tPzpczCCDgv+P2P5y00ZJOOg==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/micromatch",
+          "name": "micromatch",
+          "version": "4.0.8",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/micromatch/-/micromatch-4.0.8.tgz",
+          "integrity": "sha512-PXwfBhYu0hBCPw8Dn0E+WDYb7af3dSLVWKi3HGv84IdF4TyFoC0ysxFd0Goxw7nSv4T/PzEJQxsYsEiFCKo2BA==",
+          "dependencies": {
+            "braces": "^3.0.3",
+            "picomatch": "^2.3.1"
+          }
+        },
+        {
+          "path": "node_modules/path-type",
+          "name": "path-type",
+          "version": "6.0.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/path-type/-/path-type-6.0.0.tgz",
+          "integrity": "sha512-Vj7sf++t5pBD637NSfkxpHSMfWaeig5+DKWLhcqIYx6mWQz5hdJTGDVMQiJcw1ZYkhs7AazKDGpRVji1LJCZUQ==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/picomatch",
+          "name": "picomatch",
+          "version": "2.3.2",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/picomatch/-/picomatch-2.3.2.tgz",
+          "integrity": "sha512-V7+vQEJ06Z+c5tSye8S+nHUfI51xoXIXjHQ99cQtKUkQqqO1kO/KCJUfZXuB47h/YBlDhah2H3hdUGXn8ie0oA==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/queue-microtask",
+          "name": "queue-microtask",
+          "version": "1.2.3",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/queue-microtask/-/queue-microtask-1.2.3.tgz",
+          "integrity": "sha512-NuaNSa6flKT5JaSYQzJok04JzTL1CA6aGhv5rfLW3PgqA+M2ChpZQnAC8h8i4ZFkBS8X5RqkDBHA7r4hej3K9A==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/reusify",
+          "name": "reusify",
+          "version": "1.1.0",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/reusify/-/reusify-1.1.0.tgz",
+          "integrity": "sha512-g6QUff04oZpHs0eG5p83rFLhHeV00ug/Yf9nZM6fLeUrPguBTkTQOdpAWWspMh55TZfVQDPaN3NQJfbVRAxdIw==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/run-parallel",
+          "name": "run-parallel",
+          "version": "1.2.0",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/run-parallel/-/run-parallel-1.2.0.tgz",
+          "integrity": "sha512-5l4VyZR86LZ/lDxZTR6jqL8AFE2S0IFLMP26AbjsLVADxHdhB/c0GUsH+y39UfCi3dzz8OlQuPmnaJOMoDHQBA==",
+          "dependencies": {
+            "queue-microtask": "^1.2.2"
+          }
+        },
+        {
+          "path": "node_modules/slash",
+          "name": "slash",
+          "version": "5.1.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/slash/-/slash-5.1.0.tgz",
+          "integrity": "sha512-ZA6oR3T/pEyuqwMgAKT0/hAv8oAXckzbkmR0UkUosQ+Mc4RxGoJkRmwHgHufaenlyAgE1Mxgpdcrf75y6XcnDg==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/to-regex-range",
+          "name": "to-regex-range",
+          "version": "5.0.1",
+          "format": "cjs",
+          "type": "commonjs-default",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/to-regex-range/-/to-regex-range-5.0.1.tgz",
+          "integrity": "sha512-65P7iz6X5yEr1cwcgvQxbbIw7Uk3gOy5dIdtZ4rDveLqhrdJP+Li/Hx6tyK0NEb+2GCyneCMJiGqrADCSNk8sQ==",
+          "dependencies": {
+            "is-number": "^7.0.0"
+          }
+        },
+        {
+          "path": "node_modules/unicorn-magic",
+          "name": "unicorn-magic",
+          "version": "0.3.0",
+          "format": "esm",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/unicorn-magic/-/unicorn-magic-0.3.0.tgz",
+          "integrity": "sha512-+QBBXBCvifc56fsbuxZQ6Sic3wqqc3WWaqxs58gvJrcOuN83HGTCwz3oS5phzU9LthRNE9VrJCFCLUgHeeFnfA==",
+          "dependencies": {}
+        }
+      ]
+    },
+    "csv-parse": {
+      "id": "csv-parse",
+      "category": "dual-sync-and-stream",
+      "description": "Dual-entry sync + Node stream CSV parser (csv-parse@7.0.3)",
+      "archive": "fixtures/csv-parse.tar.gz",
+      "archive_sri": "sha512-F5t11UhWcpCE++XLSNd9tshnWRLZbsWyiE7rlzeniMqGsZ77tWOUvhM5fY3B9CwcyHV4s43q8rapYtOAP9Mq1w==",
+      "archive_bytes": 308568,
+      "file_count": 33,
+      "package_count": 1,
+      "root_packages": [
+        "csv-parse@7.0.3"
+      ],
+      "packages": [
+        {
+          "path": "node_modules/csv-parse",
+          "name": "csv-parse",
+          "version": "7.0.3",
+          "format": "dual",
+          "type": "module",
+          "license": "MIT",
+          "resolved": "https://registry.npmmirror.com/csv-parse/-/csv-parse-7.0.3.tgz",
+          "integrity": "sha512-YFd3QM/yo17vH91L1IOZuvl09zM0zEEtdfTcOCKWcMdM++MNaQSyp09slXyFCLaPXvHstQFx/xC8myiFHSMUvw==",
+          "dependencies": {}
+        }
+      ]
+    },
+    "data-dev": {
+      "id": "data-dev",
+      "category": "dual-data-and-diff",
+      "description": "Practical dual-entry YAML & unified diff libraries (yaml@2.9.1, diff@10.0.1)",
+      "archive": "fixtures/data-dev.tar.gz",
+      "archive_sri": "sha512-c/aBjpH3Q6i9EFXVvO1Xz6VFtM8FqWBB1V3Bre2N1iEQnvtt+QDWlbOsSZOdXkI/YKYWMkPiW9KnNELIePI0PA==",
+      "archive_bytes": 356129,
+      "file_count": 397,
+      "package_count": 2,
+      "root_packages": [
+        "diff@10.0.1",
+        "yaml@2.9.1"
+      ],
+      "packages": [
+        {
+          "path": "node_modules/diff",
+          "name": "diff",
+          "version": "10.0.1",
+          "format": "dual",
+          "type": "module",
+          "license": "BSD-3-Clause",
+          "resolved": "https://registry.npmmirror.com/diff/-/diff-10.0.1.tgz",
+          "integrity": "sha512-fWUzbsVHDNoW/++dd0s3nrRiidk2uU12VJYV+km5D1KrDmYeBytG2aNcdHQqB/M2dHGBtrKAV2/sFVCvk1392w==",
+          "dependencies": {}
+        },
+        {
+          "path": "node_modules/yaml",
+          "name": "yaml",
+          "version": "2.9.1",
+          "format": "dual",
+          "type": "commonjs",
+          "license": "ISC",
+          "resolved": "https://registry.npmmirror.com/yaml/-/yaml-2.9.1.tgz",
+          "integrity": "sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==",
+          "dependencies": {}
+        }
+      ]
+    }
+  }
+}

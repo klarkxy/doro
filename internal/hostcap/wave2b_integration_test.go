@@ -926,8 +926,8 @@ func TestWave2B_AuditRegressions(t *testing.T) {
 		sessA, err := mode.New(buildRes.ApplyModeOptions(mode.Options{
 			WithHostContext: func(ctx context.Context) context.Context {
 				c := bindA(ctx)
-				if b, ok := c.Value(windowStateCtxKey{}).(*windowBinding); ok && b.state != nil {
-					stateA = b.state
+				if st := WindowStateFromContext(c); st != nil {
+					stateA = st
 				}
 				return c
 			},
@@ -941,8 +941,8 @@ func TestWave2B_AuditRegressions(t *testing.T) {
 		sessB, err := mode.New(buildRes.ApplyModeOptions(mode.Options{
 			WithHostContext: func(ctx context.Context) context.Context {
 				c := bindB(ctx)
-				if b, ok := c.Value(windowStateCtxKey{}).(*windowBinding); ok && b.state != nil {
-					stateB = b.state
+				if st := WindowStateFromContext(c); st != nil {
+					stateB = st
 				}
 				return c
 			},

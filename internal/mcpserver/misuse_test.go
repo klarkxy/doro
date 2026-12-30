@@ -70,7 +70,7 @@ func TestMCPMisuseAfterArchive(t *testing.T) {
 }
 
 func TestMCPWrappedNativeArgumentHelp(t *testing.T) {
-	c := openWindowClient(t, t.TempDir(), "", "readonly")
+	c := openLegacyWindowClient(t, t.TempDir(), "", "readonly")
 	defer c.close()
 	msg := runtimeFailure(t, c, "wrapped", `
 		const mod = require("fs")

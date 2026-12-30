@@ -283,7 +283,7 @@ func BuildCountingProbeAt(dir string) (string, string, error) {
 
 	cmd := exec.Command("go", "build", "-o", exePath, ".")
 	cmd.Dir = srcDir
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	cmd.Env = goFixtureEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", "", fmt.Errorf("build probe_counter: %w\n%s", err, string(out))
@@ -304,7 +304,7 @@ func BuildDevSrv(repoDir, outDir string) (string, error) {
 	exePath := filepath.Join(outDir, "devsrv"+ext)
 	cmd := exec.Command("go", "build", "-o", exePath, "./cmd/devsrv")
 	cmd.Dir = repoDir
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	cmd.Env = goFixtureEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("build devsrv: %w\n%s", err, string(out))
@@ -359,6 +359,24 @@ func initDeterministicGitRepo(dir, commitMsg string) (string, error) {
 		return "", fmt.Errorf("git rev-parse HEAD: %w", err)
 	}
 	return strings.TrimSpace(sha), nil
+}
+
+// GitIsolatedEnv returns a deterministic git environment stripped of host GIT_*
+// overrides so fixture git commands cannot read or mutate a developer's repo state.
+func GitIsolatedEnv() []string {
+	return gitIsolatedEnv()
+}
+
+func goFixtureEnv() []string {
+	base := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "CGO_ENABLED=") || strings.HasPrefix(upper, "GOWORK=") {
+			continue
+		}
+		base = append(base, kv)
+	}
+	return append(base, "CGO_ENABLED=0", "GOWORK=off")
 }
 
 func gitIsolatedEnv() []string {

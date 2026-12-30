@@ -231,7 +231,7 @@ func TestExamplesMCP(t *testing.T) {
 		t.Fatalf("readonly advertised command execution: %+v", out)
 	}
 	denied := m.call("", `require("exec")`, nil)
-	if denied.Status != "runtime_error" || denied.Error == nil || !strings.Contains(denied.Error.Message, "module not found") || strings.Contains(denied.Error.Message, "exec") {
+	if denied.Status != "runtime_error" || denied.Error == nil || !strings.Contains(denied.Error.Message, "module not found") || !strings.Contains(denied.Error.Message, "requires command execution capability") {
 		t.Fatalf("readonly unexpectedly exposed exec: %+v", denied)
 	}
 	checkCalls(0)

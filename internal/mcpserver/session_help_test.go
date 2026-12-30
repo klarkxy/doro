@@ -17,7 +17,7 @@ func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
 	c.want(t, "docs", `
 		const markers = {
 			status: "turn_count", history: "result_summary", archive: "restorable",
-			restore: "skipped", reset: "Live bindings", close: "deletes"
+			restore: "skipped", reset: "Live bindings", close: "deletes", diff: "unified"
 		};
 		const matches = Object.entries(markers).every(([key, marker]) => {
 			const hit = help.search("session." + key).matches[0];
@@ -28,7 +28,7 @@ func TestSessionHelpDoesNotResolveLazyFacade(t *testing.T) {
 		});
 		const id = require.resolve("session");
 		String(matches && id === "module:session:session" && help(id).includes('require("session")') &&
-			dir().includes("session") && dir(session).length === 6 &&
+			dir().includes("session") && dir(session).length === 7 &&
 			help(session).includes("session.status()") && !help("session").includes("Example:") &&
 			!help("session").includes("session.save") && !require.list().includes("session"))
 	`, "true")

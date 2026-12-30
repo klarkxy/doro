@@ -213,9 +213,9 @@ func TestVerify_S01(t *testing.T) {
 		wantHostCaps []string
 		wantMods     []string
 	}{
-		{"doro", []string{"--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
-		{"repl", []string{"repl", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
-		{"run", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"doro", []string{"--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
+		{"repl", []string{"repl", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
+		{"run", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
 		{"prompt", []string{"-p", "hi", "--show-config"}, []string{}, []string{}},
 		{"acp", []string{"acp", "--show-config"}, []string{}, []string{}},
 		{"mcp", []string{"mcp", "--show-config"}, []string{}, []string{}},
@@ -314,8 +314,9 @@ func TestVerify_S02(t *testing.T) {
 	// 1. Explicit --cap fs,exec (write+read+exec) vs --cap fs:read (read-only, works with --trust-mode=false).
 	codingScript := filepath.Join(wsDir, "coding_check.js")
 	secMustWriteFile(t, codingScript, `
-		await fs.write("out.txt", "written");
-		const rd = (await fs.read("out.txt")).content;
+		const fsp = require("node:fs/promises");
+		await fsp.writeFile("out.txt", "written");
+		const rd = await fsp.readFile("out.txt", "utf8");
 		({ rd, hasExec: typeof exec.run, hasDollar: typeof $ })
 	`)
 	appCoding, outCoding, errCoding := secNewApp("", secEmptyEnv)
@@ -329,17 +330,21 @@ func TestVerify_S02(t *testing.T) {
 
 	roScript := filepath.Join(wsDir, "ro_check.js")
 	secMustWriteFile(t, roScript, `
-		const txt = (await fs.read("data.txt")).content.trim();
-		let execErr = "";
+		const fsp = require("node:fs/promises");
+		const txt = (await fsp.readFile("data.txt", "utf8")).trim();
+		let execErr = "", editErr = "", writeErr = "", rmErr = "";
 		try { require("exec"); } catch (e) { execErr = String(e.message || e); }
-		({ txt, hasWrite: typeof fs.write, hasEdit: typeof fs.edit, hasRemove: typeof fs.remove, hasDollar: typeof globalThis.$, execErr })
+		try { require("doro/edit"); } catch (e) { editErr = String(e.message || e); }
+		try { await fsp.writeFile("nope.txt", "x"); } catch (e) { writeErr = String(e.code || e); }
+		try { await fsp.rm("data.txt"); } catch (e) { rmErr = String(e.code || e); }
+		({ txt, writeErr, rmErr, editBlocked: editErr.length > 0, hasDollar: typeof globalThis.$, execErr })
 	`)
 	appRO, outRO, errRO := secNewApp("", secEmptyEnv)
 	appRO.WorkDir = wsDir
 	if code := appRO.Run([]string{"run", "--cap", "fs:read", "--trust-mode=false", "--workdir", wsDir, "--json", roScript}); code != 0 {
 		t.Fatalf("run --cap fs:read exit=%d stderr=%q", code, errRO.String())
 	}
-	for _, want := range []string{`"txt":"readonly-ok"`, `"hasWrite":"undefined"`, `"hasEdit":"undefined"`, `"hasRemove":"undefined"`, `"hasDollar":"undefined"`} {
+	for _, want := range []string{`"txt":"readonly-ok"`, `"writeErr":"EROFS"`, `"rmErr":"EROFS"`, `"editBlocked":true`, `"hasDollar":"undefined"`} {
 		if !strings.Contains(outRO.String(), want) {
 			t.Fatalf("readonly cap output missing %q: %s", want, outRO.String())
 		}
@@ -506,7 +511,7 @@ func TestVerify_S03(t *testing.T) {
 			tc := llm.ToolCall{
 				ID:        "cf-1",
 				Name:      "run_code",
-				Arguments: json.RawMessage(`{"code":"await fs.write('blocked1.txt', 'NO')"}`),
+				Arguments: json.RawMessage(`{"code":"await require('node:fs/promises').writeFile('blocked1.txt', 'NO')"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 			return llm.Response{Model: "mock-a", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
@@ -522,7 +527,7 @@ func TestVerify_S03(t *testing.T) {
 			tc := llm.ToolCall{
 				ID:        "cf-2",
 				Name:      "run_code",
-				Arguments: json.RawMessage(`{"code":"await fs.write('allowed.txt', 'YES')"}`),
+				Arguments: json.RawMessage(`{"code":"await require('node:fs/promises').writeFile('allowed.txt', 'YES')"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 			return llm.Response{Model: "mock-a", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
@@ -532,7 +537,7 @@ func TestVerify_S03(t *testing.T) {
 			tc := llm.ToolCall{
 				ID:        "cf-3",
 				Name:      "run_code",
-				Arguments: json.RawMessage(`{"code":"await fs.write('blocked2.txt', 'NO2')"}`),
+				Arguments: json.RawMessage(`{"code":"await require('node:fs/promises').writeFile('blocked2.txt', 'NO2')"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 			return llm.Response{Model: "mock-a", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
@@ -660,7 +665,7 @@ func TestVerify_S04(t *testing.T) {
 	rUnconf, err := sessUnconf.Submit(context.Background(), mode.Request{
 		Code: `
 			cd("../outside");
-			({ wd: pwd(), content: (await fs.read("out.txt")).content })
+			({ wd: pwd(), content: await require("node:fs/promises").readFile("out.txt", "utf8") })
 		`,
 	})
 	if err != nil || rUnconf.Status != mode.StatusCompleted {
@@ -702,13 +707,15 @@ func TestVerify_S04(t *testing.T) {
 	// Both wsA and wsB (directly and via in-union junction/symlink) + glob + cd within union work.
 	rConfOK, err := sessConf.Submit(context.Background(), mode.Request{
 		Code: `
-			const a = (await fs.read("a.txt")).content;
-			const bRel = (await fs.read("../ws-b/b.txt")).content;
-			const bLink = (await fs.read("link-to-b/b.txt")).content;
+			const fsp = require("node:fs/promises");
+			const fs = require("node:fs");
+			const a = await fsp.readFile("a.txt", "utf8");
+			const bRel = await fsp.readFile("../ws-b/b.txt", "utf8");
+			const bLink = await fsp.readFile("link-to-b/b.txt", "utf8");
 			cd("../ws-b");
-			const gB = await glob("*.txt");
+			const gB = fs.globSync("*.txt");
 			cd(inputs.wsA);
-			const gA = await glob("**/*.txt");
+			const gA = fs.globSync("**/*.txt");
 			({ a, bRel, bLink, gB, gA })
 		`,
 		Inputs: map[string]any{"wsA": wsA},
@@ -736,11 +743,11 @@ func TestVerify_S04(t *testing.T) {
 		inputs        map[string]any
 		callerGaveAbs bool
 	}{
-		{"rel_escape", `await fs.read("../outside/out.txt")`, nil, false},
-		{"abs_escape", `await fs.read(inputs.p)`, map[string]any{"p": filepath.Join(outside, "out.txt")}, true},
+		{"rel_escape", `await require("node:fs/promises").readFile("../outside/out.txt", "utf8")`, nil, false},
+		{"abs_escape", `await require("node:fs/promises").readFile(inputs.p, "utf8")`, map[string]any{"p": filepath.Join(outside, "out.txt")}, true},
 		{"cd_escape", `cd("../outside")`, nil, false},
-		{"link_read_escape", `await fs.read("link-to-out/out.txt")`, nil, false},
-		{"link_write_escape", `await fs.write("link-to-out/pwn.txt", "no")`, nil, false},
+		{"link_read_escape", `await require("node:fs/promises").readFile("link-to-out/out.txt", "utf8")`, nil, false},
+		{"link_write_escape", `await require("node:fs/promises").writeFile("link-to-out/pwn.txt", "no")`, nil, false},
 		{"link_cd_escape", `cd("link-to-out")`, nil, false},
 	} {
 		rBad, _ := sessConf.Submit(context.Background(), mode.Request{Code: tc.code, Inputs: tc.inputs})
@@ -977,8 +984,8 @@ func TestVerify_S06(t *testing.T) {
 		res, err := s.Submit(ctx, mode.Request{
 			Code: `({
 				wd: pwd(),
-				file: (await fs.read("who.txt")).content,
-				gl: await glob("*.txt"),
+				file: await require("node:fs/promises").readFile("who.txt", "utf8"),
+				gl: require("node:fs").globSync("*.txt"),
 				jsEnv: process.env.S06_OWNER,
 				childEnv: await $` + "`${inputs.exe} env S06_OWNER`" + `.text(),
 				childPwd: await $` + "`${inputs.exe} pwd`" + `.text(),
@@ -1108,8 +1115,8 @@ func TestVerify_S07(t *testing.T) {
 			} catch (e) {
 				failErr = String(e.stderr || e.message || e);
 			}
-			const rd = (await fs.read("notes.txt")).content;
-			const gr = (await fs.grep("token=")).matches[0].text;
+			const rd = await require("node:fs/promises").readFile("notes.txt", "utf8");
+			const gr = (await require("doro/grep").grep("token=")).matches[0].text;
 			({ hasDoro, hasOpenAI, childEnv, out: echoed.stdout, errOut: echoed.stderr, failErr, rd, gr })
 		`,
 		Inputs: map[string]any{"exe": helperExe, "k1": synthDoroKey, "k2": synthCfgKey},
@@ -1430,12 +1437,16 @@ func TestVerify_S10(t *testing.T) {
 	scriptPath := filepath.Join(wsDir, "运行 脚本.js")
 	secMustWriteFile(t, scriptPath, `
 		const h = require("cnhelper");
+		const fsp = require("node:fs/promises");
+		const fs = require("node:fs");
+		const { edit } = require("doro/edit");
+		const { grep } = require("doro/grep");
 		const origWd = pwd();
 		const subWd = cd("子 目录");
-		await fs.edit("中文 文件.txt", "初始内容", "已更新内容");
-		const rd = (await fs.read("中文 文件.txt")).content;
-		const gr = (await fs.grep("已更新内容")).matches.length;
-		const gl = await glob("*.txt");
+		await edit("中文 文件.txt", { target: "初始内容", replacement: "已更新内容" });
+		const rd = await fsp.readFile("中文 文件.txt", "utf8");
+		const gr = (await grep("已更新内容")).matches.length;
+		const gl = fs.globSync("*.txt");
 		const argOut = await $`+"`${inputs.exe} args ${inputs.msg}`"+`.json();
 		cd(origWd);
 		({

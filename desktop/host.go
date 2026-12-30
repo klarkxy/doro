@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,6 +130,25 @@ var (
 	errBoundaryMismatch  = errors.New("能力边界已变更，无法恢复旧归档；请在当前能力边界新建窗口")
 )
 
+func combineDesktopBoundaryDigest(mcpDigest, npmDigest string, compatLegacyFS bool) string {
+	mcpDigest = strings.TrimSpace(mcpDigest)
+	npmDigest = strings.TrimSpace(npmDigest)
+	if npmDigest == "" && !compatLegacyFS {
+		return mcpDigest
+	}
+	raw, _ := json.Marshal(struct {
+		MCP            string `json:"mcp,omitempty"`
+		NPM            string `json:"npm,omitempty"`
+		CompatLegacyFS bool   `json:"compat_legacy_fs,omitempty"`
+	}{
+		MCP:            mcpDigest,
+		NPM:            npmDigest,
+		CompatLegacyFS: compatLegacyFS,
+	})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:12])
+}
+
 func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 	return capabilityBoundary{
 		Version:        archiveScopeVersion,
@@ -139,7 +160,7 @@ func fromCLIBoundary(wb cli.WindowBoundary) capabilityBoundary {
 		ConfineWorkDir: wb.ConfineWorkDir,
 		GuardrailsHash: wb.GuardrailsHash,
 		ModulesDir:     wb.ModulesDir,
-		MCPDigest:      wb.MCPDigest,
+		MCPDigest:      combineDesktopBoundaryDigest(wb.MCPDigest, wb.NPMDigest, wb.CompatLegacyFS),
 	}.normalize()
 }
 
@@ -594,7 +615,9 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		}
 		go func() {
 			defer close(done)
-			app.Run(append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, args...))
+			runArgs := append([]string{"--no-setup", "--confirm", "--append-system-prompt", viewPrompt}, a.extraCLIArgs...)
+			runArgs = append(runArgs, args...)
+			app.Run(runArgs)
 		}()
 		select {
 		case <-done:

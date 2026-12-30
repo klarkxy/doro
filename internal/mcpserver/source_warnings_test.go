@@ -35,7 +35,7 @@ func TestMCPEnumerationFiveThousand(t *testing.T) {
 		t.Fatal("fixture incomplete")
 	}
 
-	c := openWindowClient(t, root, "", "coding")
+	c := openLegacyWindowClient(t, root, "", "coding")
 	defer c.close()
 	// The generic window test helper imposes a ten-second timeout. Use the
 	// normal MCP deadline for these real, individually confined directories.
@@ -116,7 +116,7 @@ func TestMCPSourceWarningsAndOutputBudgets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := openWindowClient(t, root, "", "readonly")
+	c := openLegacyWindowClient(t, root, "", "readonly")
 	defer c.close()
 	both := c.run(t, "both", `
         const partial=await fs.list(".",{maxEntries:1});
@@ -172,7 +172,7 @@ func TestMCPSourceWarningSurvivesScriptError(t *testing.T) {
 	if err := writeFileForTest(root, "a", "abc"); err != nil {
 		t.Fatal(err)
 	}
-	c := openWindowClient(t, root, "", "readonly")
+	c := openLegacyWindowClient(t, root, "", "readonly")
 	defer c.close()
 	for name, advice := range map[string]string{"": "One-shot", "named": "session.history()"} {
 		res, err := c.cs.CallTool(t.Context(), &mcp.CallToolParams{Name: RunCodeToolName, Arguments: map[string]any{

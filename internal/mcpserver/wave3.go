@@ -32,7 +32,7 @@ const (
 // When a file is written, edited, or deleted multiple times within the same
 // turn, Additions, Deletions, Binary, ChangeType, and Version reflect the
 // latest cumulative tracker snapshot against the pre-task baseline (matching
-// `await fs.diff(path)` without double-counting).
+// `await session.diff(path)` without double-counting).
 type DiffFileSummary struct {
 	Path       string `json:"path"`
 	ChangeType string `json:"change_type"` // "created" | "modified" | "deleted"
@@ -44,7 +44,7 @@ type DiffFileSummary struct {
 }
 
 // DiffSummary provides a compact, bounded overview of files mutated during a
-// run_code turn and directs callers to `await fs.diff(path)` for unified diffs.
+// run_code turn and directs callers to `await session.diff(path)` for unified diffs.
 type DiffSummary struct {
 	Files         []DiffFileSummary `json:"files,omitempty"`
 	TotalFiles    int               `json:"total_files"`
@@ -114,6 +114,8 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 	}
 
 	idxByKey := make(map[string]int)
+	revertedByPath := make(map[string]int)
+	revertedKeyByPath := make(map[string]string)
 	seenMutatedPaths := make(map[string]struct{})
 	seenNoOpMutationPaths := make(map[string]struct{})
 	files := make([]DiffFileSummary, 0, len(summary.MutatedPaths))
@@ -133,8 +135,18 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			continue
 		}
 		changeType := "modified"
+		isUndoReceipt := false
 		if item.Diff != nil && item.Diff.ChangeType != "" {
-			changeType = item.Diff.ChangeType
+			switch item.Diff.ChangeType {
+			case "removed_created_file":
+				changeType = "deleted"
+				isUndoReceipt = true
+			case "restored":
+				changeType = "modified"
+				isUndoReceipt = true
+			default:
+				changeType = item.Diff.ChangeType
+			}
 		} else if item.Kind == receipts.KindFSRemove {
 			changeType = "deleted"
 		}
@@ -159,6 +171,7 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			key = "id:" + entry.DiffID
 		}
 		seenMutatedPaths[path] = struct{}{}
+		isRevertedEntry := isUndoReceipt || (item.Diff != nil && item.Diff.Reverted)
 
 		if existingIdx, ok := idxByKey[key]; ok {
 			cur := files[existingIdx]
@@ -175,10 +188,39 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 				cur.ChangeType = entry.ChangeType
 			}
 			files[existingIdx] = cur
+			if isRevertedEntry {
+				revertedByPath[path] = existingIdx
+				revertedKeyByPath[path] = key
+			} else {
+				delete(revertedByPath, path)
+				delete(revertedKeyByPath, path)
+			}
 			continue
 		}
-		idxByKey[key] = len(files)
+		// When a file was undone/reverted earlier in the turn and then re-written
+		// with a fresh DiffID, replace the reverted slot in place so the same file
+		// is never double-counted or left with stale stats.
+		if revIdx, ok := revertedByPath[path]; ok {
+			if oldKey, hasOld := revertedKeyByPath[path]; hasOld && oldKey != key {
+				delete(idxByKey, oldKey)
+			}
+			files[revIdx] = entry
+			idxByKey[key] = revIdx
+			if isRevertedEntry {
+				revertedKeyByPath[path] = key
+			} else {
+				delete(revertedByPath, path)
+				delete(revertedKeyByPath, path)
+			}
+			continue
+		}
+		idx := len(files)
+		idxByKey[key] = idx
 		files = append(files, entry)
+		if isRevertedEntry {
+			revertedByPath[path] = idx
+			revertedKeyByPath[path] = key
+		}
 	}
 
 	// Include any overflow paths captured in MutatedPaths ONLY when item retention
@@ -214,9 +256,9 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 		truncated = true
 	}
 
-	hint := "Use await fs.diff(path) inside run_code for bounded unified diffs and pre_task_git / external_drift details."
+	hint := "Call await session.diff(path) inside run_code for bounded unified diffs and pre_task_git / external_drift details."
 	if ephemeral {
-		hint = "Ephemeral window closed; use a named session and await fs.diff(path) inside run_code for unified diffs."
+		hint = "Ephemeral window closed; use a named session and call await session.diff(path) inside run_code for unified diffs."
 	}
 
 	ds := &DiffSummary{

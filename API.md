@@ -1,10 +1,10 @@
 # doro mode API 参考草案
 
-[首页](README.md) · [命令行设计](CLI.md) · [故障排查](DOCTOR.md) · [快速开始（MCP](docs/quickstart-mcp.md) / [ACP](docs/quickstart-acp.md) / [TUI](docs/quickstart-tui.md) / [GUI](docs/quickstart-gui.md)）· [升级与回退](docs/upgrade-and-rollback.md) · [讨论记录](history/README.md)
+[首页](README.md) · [命令行设计](CLI.md) · [讨论记录](history/README.md) · [窗口优先总单](https://github.com/klarkxy/doro/issues/72) · [交付计划](https://github.com/klarkxy/doro/issues/1)
 
 本文描述 `doro mode` 运行时与 Host 窗口层的 v0.1 现行契约（CLI 入口与前端策略见 [README.md](README.md) 与 [CLI.md](CLI.md)）。字段名和错误码用于对齐样例，随实现验证；0.x 阶段不承诺公开 Go SDK 稳定性。以下 `exec`、`read` 等表示宿主操作，代码块里的 JS 在窗口内运行。宿主可把执行操作映射为单一 `run_code` 工具入口，`doro mcp` 即如此。
 
-> **v0.1 契约范围。** v0.1 涵盖五层模型与 `Session ≠ VM`、Host 热 VM 池与按边界指纹隔离的冷归档两拍唤醒（含磁盘对账 `ReconcileReport`）、同步 `exec`（含调用方期限与软中断）、发言权栈与 `ask`、第 3 节求值规则与窗口内置（`_`、`_n`、`_error`、`help`、`dir`、`sleep`、`exit`）、`session`/`doro`/`user` 窗口对象（含 `session.undo` 与 `doro.compact()`）、版本化原子文件编辑与变更追踪（`fs.write`/`fs.edit`/`fs.diff`）、后台进程管理（`exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`）、派发期按操作审批（`--approval`）、每窗口 Secret Vault 与不透明 `SecretHandle`（`--secret-env`、`user.ask(..., {secret:true})`）、行动回执（`receipts`）、`console` 与 `background_logs`、宿主登记的 CommonJS `require(name)`，以及机制层物理安全阀与多工作区敏感路径护栏。结果能转 JSON 的直接返回，否则返回有界预览并标明 `preview: true`；提交结束后残留定时器的日志和未处理 Promise 拒绝随下一次提交以 `background_logs` 返回。异步观察（`yield_time_ms`、`read`、`write`、`wait`、游标）、OS 级进程隔离与 `npm` 包按需安装留待后续版本规划。
+> **v0.1 契约范围。** v0.1 涵盖五层模型与 `Session ≠ VM`、Host 热 VM 池与两拍归档唤醒、同步 `exec`（含调用方期限与软中断）、发言权栈与 `ask`、第 3 节求值规则与窗口内置（`_`、`_n`、`_error`、`help`、`dir`、`sleep`、`exit`）、`session`/`doro`/`user` 窗口对象、`console` 与 `background_logs`、宿主登记的 CommonJS `require(name)`，以及机制层物理安全阀、多工作区与敏感路径护栏和 secrets v0.1。结果能转 JSON 的直接返回，否则返回有界预览并标明 `preview: true`；提交结束后残留定时器的日志和未处理 Promise 拒绝随下一次提交以 `background_logs` 返回。异步观察（`yield_time_ms`、`read`、`write`、`wait`、游标）、`npm` 包按需安装、完整 secrets 句柄与细粒度原位审批在 v0.1 稳定后再规划。
 
 ## 1. 五层模型、Session ≠ VM 与生命周期
 
@@ -38,7 +38,7 @@ Host 不限制逻辑 Session 总数，通过内存中的**热 VM 池**调度活�
 
 - **冷归档落盘**：默认保存在 `~/.doro/sessions/`（当前用户私有权限，如目录 `0700`、文件 `0600`，且解析后的归档根目录纳入默认 `fs` 读写保护；默认保留 **7 天**，支持配置目录、保留期或关闭落盘），按「逻辑 `namespace` + 能力与资源边界指纹（规范化工作区集合、`HostCaps`、`confine_workdir`、护栏规则、`modules_dir`、下游 MCP 完整目标摘要等）+ 会话名」隔离物理索引（会话创建时绑定作用域，不随 `cd()` 漂移），避免不同项目或不同能力配置的同名会话串台，且不自动回退读取缺少边界信息的旧版归档。归档必存元数据（`session_id`、名称、归档时间与原因、`vm_generation`）、当前目录 `cwd`、与其不同时的初始目录 `initial_cwd`、过滤敏感键后的显式环境覆盖项 `env` 和显式删除的变量名 `unset_env`（当当前窗口未启用 `env` 能力时唤醒会自动丢弃归档中的环境覆写）、公共历史记录以及顶层绑定清单（变量名、`isConst`、类型/大小摘要）；对纯 JSON 可序列化且未超体积阈值（如单变量 `<= 1 MiB`、整会话 `<= 8 MiB`）的顶层绑定可附带轻量快照供 `session.restore()` 按需取回（绝不覆写已挂载模块、窗口控制对象或全局快捷方式），闭包/Promise/宿主句柄/超大值明确标注未归档原因。进程优雅退出时自动归档活跃命名会话。
 - 归档不复制宿主的完整环境。新 VM 在宿主提供的基础环境上重放删除和覆盖操作。新写入的 v1 归档采用紧凑 JSON 并以换行结尾，仍可读取旧的缩进格式。旧档缺少 `initial_cwd` 时以原 `cwd` 为初始目录。
-- **两拍唤醒与磁盘对账（面向无时间感的模型 `run_code` 提交，如 `doro mcp`、ACP 或接入已归档命名会话的 Agent）**：模型没有墙钟时间概念，首次调用命中 `Archived` Session 时，Host **不执行本次提交的 `code`**（避免基于已失效变量产生半截副作用），而是在**同一个旧 Session 下**挂好新空 VM（`vm_generation + 1`，延续原 `session_id`、`cwd`/`env`、轮次序号与 `session.history()`），返回轻量 `status: "session_archived"` 提示与有界脱敏的磁盘对账报告 `reconcile`（`ReconcileReport`：报告自归档以来的 `externally_modified`、`missing`、`out_of_bounds`、`stopped_bg_procs`、`unrecovered_bindings`、`had_unknown_receipts`），告知旧 VM 已归档、本次代码未执行、新 VM 已就绪以及旧绑定清单与历史入口。下一次调用无需额外参数，直接在新 VM 上续跑。宿主级 `close` 操作或管理通道关闭 `Archived` Session 时直接由 `Archived → Closed`（不分配新 VM，并清理/墓碑化对应归档索引以免后续同名提交误命中）。
+- **两拍唤醒（面向无时间感的模型 `run_code` 提交，如 `doro mcp`、ACP 或接入已归档命名会话的 Agent）**：模型没有墙钟时间概念，首次调用命中 `Archived` Session 时，Host **不执行本次提交的 `code`**（避免基于已失效变量产生半截副作用），而是在**同一个旧 Session 下**挂好新空 VM（`vm_generation + 1`，延续原 `session_id`、`cwd`/`env`、轮次序号与 `session.history()`），返回轻量 `status: "session_archived"` 提示，告知旧 VM 已归档、本次代码未执行、新 VM 已就绪以及旧绑定清单与历史入口。下一次调用无需额外参数，直接在新 VM 上续跑。宿主级 `close` 操作或管理通道关闭 `Archived` Session 时直接由 `Archived → Closed`（不分配新 VM，并清理/墓碑化对应归档索引以免后续同名提交误命中）。
 - **人类交互客户端（TUI）**：打开或 attach 到 `Archived` Session 时直接挂好新 VM 并展示归档横幅，不拦截第一行输入。
 - 在 `doro mcp` 中传 `session: "new"` 会分配唯一名称，适合多个调用方并行工作。后续可传回收据中的 `session` 或 `session_id`，省略则创建一次性窗口。
 
@@ -148,9 +148,9 @@ function nextSearchPage(query, page) {
   }
   return null
 }
-const query = "fs.read"
+const query = "exec.run"
 const page = help.search(query)
-const match = page.matches.find(row => row.id === "function:fs:read")
+const match = page.matches.find(row => row.id === "function:exec:run")
 return match ? help(match.id) : page
 ```
 
@@ -197,33 +197,28 @@ return match ? help(match.id) : page
 | `session.history()`、`session.show(n)` | 跨客户端统一提供 | 查看公共执行历史，或展开第 n 轮完整记录 |
 | `session.save(file)` | TUI / 交互宿主（须具备写文件能力并受工作区与敏感路径护栏约束） | 按发起调用时的目录解析相对路径，将整个会话导出为带注释的合法 JS 文件；零模块 `doro mcp` 不提供隐式宿主写盘 |
 | `session.set({...})` | TUI / 交互宿主 | 调整显示折叠等非提权设置 |
-| `session.archive()` | 跨客户端统一提供 | 只读返回最近一次归档的元数据、顶层绑定清单与旧历史入口 |
+| `session.diff(path?)`、`session.undo(path?)` | 跨客户端统一提供（需具备写能力并由 `filediff.Tracker` 追踪） | 查看当前窗口已追踪文件变更的统一 diff，或按 Git 感知的基线安全撤销修改（取代旧版 `fs.diff()`；写前自动核验外部修改漂移，冲突时返回 `ERR_DORO_CONFLICT`） |
+| `session.archive()` | 跨客户端统一提供 | 只读返回最近一次归档的元数据、顶层绑定清单（含标注为 `live_import_binding` 的静态 `import` 绑定）与旧历史入口 |
 | `session.restore(names?)` | 跨客户端统一提供 | 按需从冷归档轻量快照恢复可序列化顶层变量，并报告不可恢复项 |
-| `session.undo(path?)` | 具备写文件能力时 | 冲突安全撤销本会话追踪的文件改动（缺省撤销全部已追踪改动或指定单文件）；写回前校验磁盘内容哈希，存在外部漂移（`external_drift`）时拒绝覆写并报错，受 `PathGuard` 与派发审批约束 |
-| `session.reset()` | 跨客户端统一提供 | 本轮结束后重建 VM（`vm_generation + 1`），保留逻辑 Session 身份、当前目录、环境变更与历史，清空旧 VM 中的变量和结果，并确定性回收旧代全部后台进程树与临时 Vault |
-| `session.close()` | 跨客户端统一提供 | 显式关闭当前 `Hot` Session、回收全部后台进程树并释放 VM（对已 `Archived` Session 的关闭通过宿主级 `close` 操作直接由 `Archived → Closed`，不唤醒新 VM） |
+| `session.reset()` | 跨客户端统一提供 | 本轮结束后重建 VM（`vm_generation + 1`），保留逻辑 Session 身份、当前目录、环境变更与历史，清空旧 VM 中的变量和结果 |
+| `session.close()` | 跨客户端统一提供 | 显式关闭当前 `Hot` Session 并释放 VM（对已 `Archived` Session 的关闭通过宿主级 `close` 操作直接由 `Archived → Closed`，不唤醒新 VM） |
 | `doro.ask(msg)` | 接入内置 Agent 时 | 将发言权借给 `doro` 并等待答复（TUI 中纯注释 `// ...` / `/* ... */` 即其语法糖） |
 | `doro.set({ model })` | 接入内置 Agent 时 | 仅允许在已配置的模型列表中切换，不接受 `api_key`、`endpoint` 或信任提权 |
-| `doro.status()`、`doro.compact()`、`doro.forget()` | 接入内置 Agent 时 | 查看 Agent 状态；`doro.compact()` 触发面向开发的任务检查点压缩（`DevCompactor`，保留已修改文件、命令摘要与工作进度）；`doro.forget()` 清空 Agent 私有上下文 |
-| `user.name`、`user.status()`、`user.ask(prompt, opts?)` | 参与者接口 | 向人提问并借出发言权：普通问答在 TUI 嵌套位置出现提示符（注释返回字符串，表达式返回值），在 ACP 映射为客户端提问，在无人值守入口（`-p`、`run`）抛出可捕获异常；传入 `{ secret: true }` 时返回不透明 `SecretHandle`（TUI TTY 无回显且不入历史、GUI 掩码密码框、ACP/非 TTY 明确安全失败 `ErrSecretInputUnavailable`），仅可传给子进程 `secretEnv`。无 `set`/`compact`/`forget` |
+| `doro.status()`、`doro.compact()`、`doro.forget()` | 接入内置 Agent 时 | 查看 Agent 状态，压缩或清空 Agent 私有上下文 |
+| `user.name`、`user.status()`、`user.ask(prompt)` | 参与者接口 | 向人提问并借出发言权：TUI 在嵌套位置出现提示符（注释返回字符串，表达式返回值），ACP 映射为客户端提问（见 [#54](https://github.com/klarkxy/doro/issues/54)），无人值守入口（`-p`、`run`，含无回答通道的 `-p --json`）抛出可捕获异常（`--json` 同步发出提问事件）。无 `set`/`compact`/`forget` |
 
-### 能力层中性模块与全局快捷方式（按 `HostCaps` 按需挂载）
+### 能力层中性模块与 Node-first 内置模块（按 `HostCaps` 按需挂载）
 
-宿主按规范化 `HostCaps`（`none`、`fs:read`、`fs`、`exec`、`env`；其中 `exec` 自动包含 `env`，`fs` 覆盖 `fs:read`）构建中性模块，并自动为已挂载模块生成同名全局快捷方式（均与对应 `require(...)` 导出严格同一引用）：
+宿主按规范化 `HostCaps`（`none`、`fs:read`、`fs`、`exec`、`env`；其中 `exec` 自动包含 `env`，`fs` 覆盖 `fs:read`）挂载标准 Node.js 内置模块与高杠杆 doro 辅助模块（完整矩阵见 [docs/node-npm-compatibility.md](docs/node-npm-compatibility.md)）：
 
-- **`fs`**（启用 `fs:read` 或 `fs` 时挂载；同时导出全局 `fs` 与 `glob = fs.glob`）：
-  - `fs:read` 暴露只读方法：`read`（返回 `content`、`bytes`、`truncated` 及乐观锁 `version`）、`list`、`grep`、`glob`、`stat`、`diff(path?)`（返回本会话变更追踪信息，含 `pre_task_git`、`additions`、`deletions`、`unified`、`can_undo`、`external_drift`）。
-  - `fs` 在此基础上额外暴露写删方法：`write`（支持 `expectedVersion` 乐观锁、`dryRun` 预览、同目录临时文件原子写入并保留原文件换行符/BOM/权限）、`edit`（支持单处替换或多处原子替换 `{ edits: [{ target, replacement, replaceAll? }] }`、`expectedVersion`、`dryRun`）、`remove`。同一份只读 `require("fs")` + `require("workspace")` 脚本可在 `fs:read`、`fs`、`fs,exec` 下零修改复用。
-- **`workspace`**（启用任意 `fs` 或 `exec` 能力时挂载；同时导出全局 `cd = workspace.cd`、`pwd = workspace.pwd`；不导出全局 `workspace` 对象）：仅提供 `{ cd, pwd }`。`cd(dir)` 同步改变当前窗口目录，`pwd()` 查询当前位置，不改变宿主进程工作目录或工作区边界。`fs.*`、`glob`、`exec.run` 与 `exec.start` 在派发时确定目录，之后的 `cd()` 不影响在途调用。
+- **`node:fs` / `node:fs/promises`（及 bare `fs` / `fs/promises`）**：始终可静态链接，调用时统一走 8 步 Go 安全管线（`HostCaps.FS` → `PathGuard` 含符号链接/多根/敏感路径 → `receipts` → `approval.Engine` → 审批后规范路径 TOCTOU 复核 → `filediff.Tracker` 隐式并发冲突检测与基线捕获 → 原子写入与 BOM/CRLF 保留 → 回执与 diff 记录）。`*Sync` 同步调用绝不阻塞 JS 事件循环，在需要交互审批时立即以 `ERR_DORO_SYNC_APPROVAL_REQUIRED` 拒绝；未实现操作（`open`/`FileHandle`/`symlink`/`chmod`/`watch` 等）显式抛出 `ERR_METHOD_NOT_IMPLEMENTED`；单文件硬上限 `32 MiB`（`EFBIG`）。旧式 `fs.read("path")` / `fs.write("path", ...)` 触发 `TypeError`（`ERR_INVALID_ARG_TYPE`）迁移提示；如需临时兼容旧脚本，可显式开启 `--compat-legacy-fs`（见 [docs/upgrade-and-rollback.md](docs/upgrade-and-rollback.md)）。
+- **`doro/edit` 与 `doro/grep`**（独立于 `node:fs`，共享同一 8 步安全管线）：`doro/edit` 仅在 `--cap fs`（写能力）挂载，提供拒绝 0 命中与歧义多命中的精准多块编辑；`doro/grep` 在 `--cap fs:read`+ 挂载，提供流式 `.gitignore` 与敏感路径跳过的有界检索。
+- **Node.js 标准内置与全局（`internal/nodestdlib` + `node:buffer`）**：`node:buffer`（全局 `Buffer`）、`node:path`（`posix`/`win32`）、`node:url`（共享全局 `URL`/`URLSearchParams`）、`node:events`（含 `on`/`once` + `AbortSignal`）、`node:stream`（`Readable`/`Writable`/`Duplex`/`Transform`/`PassThrough` 含无 `new` 调用 + `stream/promises` + `stream/web`）、`node:string_decoder`、`node:util`（`promisify`/`types`）、`node:os`（受限目录策略感知）、`node:process`（始终存在、`versions.node = "22.0.0"`、`cwd()`/`chdir()`、未开 `--cap env` 时 `process.env` 为空 `{}` 零泄露）、`node:assert`（含 `strict`）、`node:timers`（含 `promises`）、`node:child_process`（始终可链接，未开 `--cap exec` 时调用即抛 `ERR_DORO_CAPABILITY_DENIED`，开启后走 `PathGuard` CWD + 审批后 TOCTOU 复核 + `approval.Engine` + `receipts` + `Vault` 密钥脱敏）与 `node:tty`（`isatty() === false`）。绝不定义 `window` 或 `self`。
+- **`workspace`（`cd`/`pwd` 快捷方式）**：`cd(dir)` 与 `process.chdir(dir)` 同步改变当前窗口目录，受 `PathGuard` 与 `--confine-workdir` 约束，永不修改宿主 OS 进程工作目录。
 - **`exec` 与 `$`**（启用 `exec` 时挂载，并自动包含 `env` 能力；同时导出全局 `exec` 与 `$`）：
-  - `exec.run(command, args, options)` 提供结构化同步子进程执行，发起时捕获该窗口的当前工作目录与子进程环境，支持单次 `options.cwd`、`options.env`、`options.secretEnv`（接收不透明 `SecretHandle`，禁止注入模型 key）与 `options.timeoutMs`，并发互不串扰、不修改窗口 `cwd` 或 `process.env`。
-  - **后台进程管理（[#413](https://github.com/klarkxy/doro/issues/413)）**：`exec.start(command, args, options)` 启动受管后台进程（支持 `cwd`、`env`、`secretEnv`）；配套 `exec.status(id)`、`exec.logs(id, opts?)`、`exec.waitReady(id, opts)`（等待输出/端口就绪，**超时不会终止进程**）、`exec.waitExit(id, opts?)`、`exec.stop(id)`、`exec.restart(id)` 与 `exec.list()`。在 `session.reset()`、`session.close()`、归档驱逐、ACP 断连或 MCP 服务退出时，宿主自动终止全部受管后台进程树（0 孤儿进程）。
-  - `` $`...` `` 是 `exec.run` 之上的模板语法糖，**不经过 shell**（基于 `strings.raw` 保留反斜杠、按空白与单双引号拆分、数组插值展开为多参数、不做 glob/`$VAR`/`~` 展开，插值不注入，打断时终止整棵进程树），返回可链式调用的 thenable（支持 `.env(map)`、`.secretEnv(map)`、`.stdin(str)`、`.timeout(ms)`、`.quiet()`、`.nothrow()`；需要单次覆盖工作目录时请使用 `exec.run(command, args, { cwd })` 或先调用 `cd(dir)`），结算结果为 `{stdout, stderr, exitCode}` 并提供 `.text()` / `.json()` / `.lines()` / `.bytes()`；非零退出默认 reject，`.nothrow()` 关闭默认拒绝。
-- **`process`**（`doro run` 始终挂载；其他入口仅在启用 `env` 或 `exec` 时挂载；同时导出全局 `process`）：
-  - 所有已挂载的 `process` 模块均提供 `cwd()` 与 `platform`；在启用 `env`（含 `exec`）时额外提供每窗口独立可写的 `process.env`（已剔除模型 API key）。
-  - 在 `doro run` 中额外提供 `argv`、`stdin`、`exit(code)`；执行 `doro run --cap none` 时仍挂载 `process`（含 `argv`、`stdin`、`cwd()`、`platform`、`exit(code)`），但 `process.env === undefined` 且 `"env" in process === false`。
-  - 在非 `run` 入口且未启用 `env`/`exec` 时不挂载 `process`，访问或查询 `help("process")` / `help("process.env")` 会明确提示启用 `--cap env` 或 `--cap exec`。
-- 旧 `require("coding")`、`require("readonly")` 已移除并直接返回迁移提示，引导改用 `fs`、`workspace`、`exec` 与 `$`。
+  - `exec.run(command, args, options)` 与后台进程控制（`exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`）提供结构化子进程执行，发起时捕获该窗口的当前工作目录与子进程环境，支持单次 `options.cwd`、`options.env` 与显式 `secretEnv` 注入。
+  - `` $`...` `` 是 `exec.run` 之上的模板语法糖，**不经过 shell**（基于 `strings.raw` 保留反斜杠、按空白与单双引号拆分、数组插值展开为多参数、插值不注入，打断时终止整棵进程树），返回可链式调用的 thenable（支持 `.env(map)`、`.stdin(str)`、`.timeout(ms)`、`.quiet()`、`.nothrow()`）。
+- 旧 `require("coding")`、`require("readonly")` 已移除并直接返回迁移提示。
 
 ## 5. 机制安全阀与客户端出口预算
 
@@ -270,23 +265,26 @@ return match ? help(match.id) : page
 
 `read`、`wait`、`write` 不排在前台代码之后。只从指定游标之后匹配，允许文本跨输出块；等待到期只结束观察，不打断窗口执行。缓冲淘汰时明确报告缺口和可读起点，各调用者独立维护游标。
 
-## 7. CommonJS 与 npm
+## 7. CommonJS、原生 ESM、交互式静态 `import` 与受控 `npm`
 
 ~~~js
-const rules = require("review-rules") // 由宿主提供
-const report = await rules.check(inputs.text)
-return report.slice(0, 5)
+import fs from "node:fs/promises";
+import { z } from "zod"; // 经受控 npm.install() 或离线锁文件挂载
+const schema = z.object({ ok: z.boolean() });
+return schema.parse(JSON.parse(await fs.readFile("status.json", "utf8")));
 ~~~
 
-| 接口 | 阶段 | 语义 |
-| --- | --- | --- |
-| `require(name)` | v0.1 | 按宿主登记模块同步取得模块，加载成功后在本活 VM 内复用实例 |
-| `require.resolve(name)` | v0.1 | 同步定向查询当前窗口可见的顶层模块，返回可交给 `help(id)` 的目录 ID，或 `null`。不初始化模块，不探测文件，不返回宿主路径 |
-| `require.available()` | v0.1 | 列出当前可见的模块名。虚拟包以本代 VM 的启动清单为准 |
-| `require.list()` | v0.1 | 列出已加载的公开原生模块名和虚拟 CommonJS 文件 ID。已加载的子文件即使没有顶层入口，也可能出现在这里 |
-| `require.reload(name)` | v0.1 本地模块 | 同步重载已从 `--modules-dir` 加载的单个目标，返回新导出。成功只替换当前窗口的缓存，旧引用和已缓存的依赖继续可用。失败抛错并保留旧实例，不自动重试。外部副作用无法回滚。见[重载说明与可运行示例](examples/reload.md) |
-| `require.dependencies()` | 后续扩展 | 读取已解析版本摘要。完整依赖锁的持久化由宿主负责 |
-| `require("npm")` | 后续扩展 | 提供异步的 `search`、`info`、`versions`、`readme`、`install`，来源为配置的 Registry |
+| 接口 | 语义 |
+| --- | --- |
+| 顶层静态 `import`（`#438`） | 交互式轮次直接支持 `import d from "m"`、`import { a, b as c } from "m"`、`import * as ns from "m"` 与 `import "m"`；整轮全部解析成功后原子提交，绑定为**真实只读 live binding**（直接赋值抛 `TypeError`，归档清单标为 `live_import_binding`） |
+| `await import(spec)` | 动态加载原生 ESM、CommonJS、JSON、可擦除 `.ts`/`.mts` 与内置 `node:<name>`，遵循统一解析器（`package.json` `exports` 条件/通配、`#imports`、多版本 `/pkg/...` 隔离与幽灵依赖拒绝） |
+| `require(name)` | 同步加载 CJS、JSON、内置模块或同步 ESM（返回实时命名空间）；遇到含顶层 `await` 的异步 ESM 在求值前即拒绝并抛 `ERR_REQUIRE_ASYNC_MODULE` 提示改用 `await import(...)`。同 VM 内 CJS 在 `require()` 与 `import()` 间严格只初始化一次 |
+| `require.resolve(name)` | 同步定向查询当前窗口可见的顶层模块，返回可交给 `help(id)` 的目录 ID，或 `null`。不初始化模块，不探测宿主路径 |
+| `require.available()` / `require.list()` | 列出当前可见或已加载的模块标识 |
+| `require.reload(name)` | 同步重载已从 `--modules-dir` 加载的本地 CJS 模块（ESM 与原生内置不支持热重载并显式报错）；见[重载说明与可运行示例](examples/reload.md) |
+| `npm` 模块（`#40`/`#41`/`#437`） | 提供受控异步 `npm.search`、`npm.info`、`npm.versions`、`npm.readme`、`npm.install`、`npm.lock`、`npm.list`。元数据查询零下载；安装强制 SRI `sha512` 解包前校验、拒绝生命周期脚本与 `.node` 原生插件、隔离私有 Registry（零公网回退与零凭据落盘），支持 `doro-lock.json` 多版本共存与纯离线重放。批准安装包**绝不**自动授予 `fs`/`exec`/`env` 运行时能力 |
+
+完整兼容性实测矩阵与边界见 [docs/node-npm-compatibility.md](docs/node-npm-compatibility.md)。
 
 已知模块名时，可以直接查询其来源。下面的示例在未挂载 `fs` 时返回 `null`。
 
@@ -297,17 +295,15 @@ return id === null ? null : help(id)
 
 `require.resolve` 接受最多 512 个 UTF-8 字节的字符串，去除首尾空白后精确匹配。可以查询带作用域的包和独立注册的完整原生名称，例如 `mcp/<name>`。非字符串、空名、路径、未公开的依赖、普通包子路径、超出预算或被脱敏的标识都返回 `null`。包内的 `require.resolve` 也只看窗口顶层目录。查询不会读取工具清单或调用业务。
 
-把 ID 原样传给同一窗口的 `help(id)`，加载仍用原名 `require(name)`。ID 标识来源与名称，不保证特定版本或加载成功。换窗口或目录改变后重新核对。交互窗口的全局 `session` 可以单独存在，命名 MCP 窗口另有可查询的 `session` 模块。
-
-使用 `module.exports` 或 `exports` 导出。无静态或动态 `import`、ESM 转译或原生扩展。双入口包只选 CommonJS。宿主私有名称解析失败不能自动查询公网。
+把 ID 原样传给同一窗口的 `help(id)`，加载仍用原名 `require(name)`。ID 标识来源与名称，不保证特定版本或加载成功。换窗口或目录改变后重新核对。交互窗口的全局 `session` 可以单独存在，命名 MCP 窗口另有可查询的 `session` 模块。宿主私有名称解析失败绝不自动查询公网。
 
 ## 8. Secrets 原则、敏感护栏、审批与错误
 
-### Secrets 原则与每窗口 Vault
+### Secrets 原则
 
-- **API key 永不进入窗口（[#81](https://github.com/klarkxy/doro/issues/81)）**：模型网关与 API key 只能由用户级配置文件或环境变量提供；在读取模型配置的入口中，工作区 `.doro.json` 含 `api_key` 或 `base_url`（含空字符串）时启动报错并指路（`doro mcp` 等不读取模型配置的入口不受影响），`doro.set()` 拒绝 key 与 endpoint。doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）始终从 `process.env` 与 `$`/`exec` 子进程环境中剔除（下游 stdio MCP 服务如需独立凭据由其显式配置传入，不隐式继承 doro 自身模型 key），并在宿主返回给窗口及出口结果、日志、错误、归档与确认卡片前将原值打码为 `***`。
-- **每窗口 Secret Vault 与不透明句柄（[#412](https://github.com/klarkxy/doro/issues/412)）**：用户可通过 `--secret-env <VAR>`、用户级配置 `extra_secret_env_vars`（严禁写在工作区 `.doro.json`）隐藏额外敏感环境变量，或在交互窗口通过 `await user.ask(prompt, { secret: true })` 采集秘密（TUI TTY 无回显且不入历史、GUI 掩码密码框、ACP/非 TTY 明确安全失败 `ErrSecretInputUnavailable`）。秘密存入当前窗口私有 `Vault`，向 JS 仅返回不可序列化的冻结不透明 `SecretHandle`，仅能经 `exec.run` / `exec.start` / `` $ `` 的 `secretEnv` 定向注入子进程（拒绝注入模型 API key），并在 VM 重置/关闭时清零。
-- **内容过滤归个人网关**：会话文本与工具结果中的业务敏感内容过滤交给个人网关处理，doro 不做内容审查。在 OS 级进程隔离落地前，仍建议通过个人网关接入并仅向 doro 提供低价值本地令牌。
+- **API key 不经过窗口（v0.1 见 [#81](https://github.com/klarkxy/doro/issues/81)）**：模型网关与 API key 只能由用户级配置文件或环境变量提供；在读取模型配置的入口中，工作区 `.doro.json` 含 `api_key` 或 `base_url`（含空字符串）时启动报错并指路（`doro mcp` 等不读取模型配置的入口不受影响），`doro.set()` 拒绝 key 与 endpoint。v0.1 将 doro 自身模型 key（`DORO_API_KEY`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`OPENAI_API_KEY`、`GEMINI_API_KEY` 及当前生效配置的模型 key）从 `process.env` 与 `$`/`exec` 子进程环境中剔除（下游 stdio MCP 服务如需独立凭据由其显式配置传入，不隐式继承 doro 自身模型 key），并在宿主返回给窗口及出口结果、日志、错误、归档前将原值打码为 `***`（其他无关环境变量在 v0.1 保持原样）。在进程隔离（[#5](https://github.com/klarkxy/doro/issues/5)/[#7](https://github.com/klarkxy/doro/issues/7)）落地前，`exec`/`$` 不受 OS 沙箱约束，建议通过个人网关接入、让 doro 仅持有低价值本地令牌。
+- **完整 secrets（后续版本）**：规划只进不出的 `secrets` 对象与不透明句柄，以及通用敏感环境变量脱敏（[#82](https://github.com/klarkxy/doro/issues/82)）。
+- **内容过滤归个人网关**：会话文本与工具结果中的业务敏感内容过滤交给个人网关处理，doro 不做内容审查。
 
 ### 多工作区与敏感目标护栏
 
@@ -315,11 +311,11 @@ return id === null ? null : help(id)
 - Host / `fs` 能力层默认启用可扩展的敏感目标护栏：
   - **禁写 / 禁删**：`.git/` 内部文件与目录、关键系统目录；
   - **默认读写保护**：`.env` 与 `.env.*`（放行 `.env.example` / `.env.sample` / `.env.template` 等明确模板）、`.doro.json`（模板除外）、所有解析后的用户级 doro 配置文件（含 `~/.doro/config.json`、`<UserConfigDir>/doro/config.json` 与显式 `--config`/`DORO_CONFIG` 路径）、解析后的冷归档目录（默认 `~/.doro/sessions/`）以及常见凭据与密钥路径（`~/.ssh/`、`~/.aws/`、`~/.gnupg/`、`*.pem`、`*.key`、`.netrc` 等）；
-  - 拦截报错明确指出触发规则且不泄露敏感内容，支持通过用户级配置或显式 CLI 参数追加自定义受保护路径或放行规则（工作区 `.doro.json` 严禁声明 `host_caps`、`presets`、`trust_mode`、`approval`、`extra_secret_env_vars`、`mcp_servers`、`modules_dir`、`cli`、`mcp_hints`、`workdirs`、`confine_workdir`、`guardrails.allowed_paths`，不可放宽默认护栏或扩大工作区集合）。`PathGuard` 是宿主进程内路径护栏而非操作系统沙箱：在 OS 级进程隔离（#5/#7）落地前，启用 `exec`（包括 `fs:read,exec`）后窗口绝非只读模式，`exec`/`$` 子进程内部的文件与网络访问不受 OS 沙箱约束。
+  - 拦截报错明确指出触发规则且不泄露敏感内容，支持通过用户级配置或显式 CLI 参数追加自定义受保护路径或放行规则（工作区 `.doro.json` 严禁声明 `host_caps`、`presets`、`trust_mode`、`mcp_servers`、`modules_dir`、`cli`、`mcp_hints`、`workdirs`、`confine_workdir`、`guardrails.allowed_paths`，不可放宽默认护栏或扩大工作区集合）。`PathGuard` 是宿主进程内路径护栏而非操作系统沙箱：在进程隔离（#5/#7）与命令级审批（#17）落地前，启用 `exec`（包括 `fs:read,exec`）后窗口绝非只读模式，`exec`/`$` 子进程内部的文件访问不受 OS 沙箱约束。
 
-### 派发期审批、行动回执与错误处理
+### 审批与错误处理
 
-已开放的函数可以正常导入和引用。实际操作发生时，宿主按动作类型、目标、引用的秘密变量名与护栏边界执行派发期审批（`--approval <yolo|mutating|all|readonly>`，CLI 默认 `yolo`、Desktop GUI 默认 `mutating`、无交互审批通道的 `doro mcp` 在 `mutating`/`all` 下返回结构化 `approval_required` / `ErrNoChannel`）；通过后原位继续，拒绝/取消/超时均抛出可捕获异常并保证 **0 副作用**。每次有副作用或宿主调用的轮次都会生成受控脱敏的行动回执 `receipts`（`total`/`completed`/`failed`/`denied`/`unknown`/`has_unknown_write`/`mutated_paths`），安装包不等于同意包内的外部操作。
+已开放的函数可以正常导入和引用。实际操作发生时，运行时按 API 和参数预分类向宿主请求决策（v0.1 CLI 默认 YOLO，细粒度原位审批在后续版本 #17 落地）；通过后原位继续，拒绝时抛出可捕获异常。安装包不等于同意包内的外部操作。
 
 | 典型情况 | 调用者应如何处理 |
 | --- | --- |

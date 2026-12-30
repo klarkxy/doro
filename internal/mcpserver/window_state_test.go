@@ -23,13 +23,24 @@ type windowClient struct {
 
 func openWindowClient(t *testing.T, root, archive, name string) windowClient {
 	t.Helper()
+	return openWindowClientWithCompat(t, root, archive, name, false)
+}
+
+func openLegacyWindowClient(t *testing.T, root, archive, name string) windowClient {
+	t.Helper()
+	return openWindowClientWithCompat(t, root, archive, name, true)
+}
+
+func openWindowClientWithCompat(t *testing.T, root, archive, name string, compatLegacyFS bool) windowClient {
+	t.Helper()
 	caps := hostcap.FullLocal()
 	if name == "readonly" {
 		caps = hostcap.ReadOnly()
 	}
 	res, err := hostcap.Build(t.Context(), caps, hostcap.ApplyOptions{
 		WorkDir: root, ConfineWorkDir: true, TrustMode: true,
-		InitialEnv: []string{"DORO_FIXTURE_BASE=original"},
+		InitialEnv:     []string{"DORO_FIXTURE_BASE=original"},
+		CompatLegacyFS: compatLegacyFS,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -90,10 +101,11 @@ func TestMCPWindowDirectory(t *testing.T) {
 			}
 			c := openWindowClient(t, root, "", presetName)
 			defer c.close()
-			const read = "(await fs.read('mark.txt')).content"
+			const read = `await require("node:fs/promises").readFile('mark.txt', 'utf8')`
 			c.want(t, "alice", `const path = cd("sub");
+                const fsp = require("node:fs/promises");
                 [pwd() === path, (await session.status()).cwd.replace(/\\/g, "/") === path,
-                 (await glob("*.txt")).join(","), (await fs.read("mark.txt")).content].join("|")`,
+                 (await Array.fromAsync(fsp.glob("*.txt"))).join(","), await fsp.readFile("mark.txt", "utf8")].join("|")`,
 				"true|true|mark.txt|child")
 			c.want(t, "alice", read, "child")
 			c.want(t, "bob", read, "root")
@@ -101,7 +113,7 @@ func TestMCPWindowDirectory(t *testing.T) {
 			c.want(t, "", read, "root")
 			c.want(t, "alice", `try { cd("../..") } catch(e) {} ; `+read, "child")
 			if presetName == "coding" {
-				c.want(t, "alice", "String(process.cwd() === pwd() && pwd() === path)", "true")
+				c.want(t, "alice", `String(process.cwd().replace(/\\/g, "/") === pwd() && pwd() === path)`, "true")
 			}
 			c.run(t, "alice", "await session.reset()")
 			c.want(t, "alice", read, "child")
@@ -201,7 +213,7 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 		scripts []string
 		want    string
 	}{
-		{"inferred", hostcap.ReadOnly(), nil, "fs,cd,pwd,glob"},
+		{"inferred", hostcap.ReadOnly(), nil, "cd,pwd,process"},
 		{"explicit", hostcap.ReadOnly(), []string{`globalThis.fromHost = "ok"`}, ""},
 		{"no caps", hostcap.None(), nil, ""},
 	} {
@@ -219,13 +231,13 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 			for _, name := range []string{"", "task"} {
 				c.want(t, name, `["readonly","fs","cd","pwd","glob","process","exec","$","coding"]
 					.filter(k => typeof globalThis[k] !== "undefined").join(",")`, tc.want)
-				c.want(t, name, `String(["write","edit","remove"].every(k => !(k in require("fs"))))`, "true")
+				c.want(t, name, `String(typeof require("node:fs/promises").readFile === "function")`, "true")
 			}
 			switch tc.name {
 			case "inferred":
-				c.want(t, "task", `String(_2===_ && fs===require("fs") && pwd()===require("workspace").pwd() && help(fs.grep).includes("maxMatches"))`, "true")
+				c.want(t, "task", `String(_2===_ && pwd()===require("workspace").pwd() && typeof require("doro/grep").grep === "function")`, "true")
 				c.run(t, "task", `await session.reset()`)
-				c.want(t, "task", `[typeof _1,typeof _2,typeof fs.read,typeof fs.edit].join("|")`, "undefined|undefined|function|undefined")
+				c.want(t, "task", `[typeof _1,typeof _2,typeof globalThis.fs,typeof pwd].join("|")`, "undefined|undefined|undefined|function")
 			case "explicit":
 				c.want(t, "task", `fromHost`, "ok")
 			}
@@ -239,16 +251,15 @@ func TestMCPWindowHelp(t *testing.T) {
 			c := openWindowClient(t, t.TempDir(), "", name)
 			defer c.close()
 			c.want(t, "docs", `[
-				help("fs").includes("startLine"),
-				help(fs.grep).includes("maxMatches"),
-				help(fs).includes("fs.glob("),
+				typeof require("node:fs/promises").readFile === "function",
+				typeof require("doro/grep").grep === "function",
 				help(cd).includes("cd(dir)"),
 				help(pwd).includes("pwd()")
 			].every(Boolean).toString()`, "true")
 			if name == "readonly" {
-				c.want(t, "docs", `String(!help("fs").includes("fs.write") && !require.available().includes("exec"))`, "true")
+				c.want(t, "docs", `String(!require.available().includes("exec"))`, "true")
 			} else {
-				c.want(t, "docs", `String(help(fs.edit).includes("replaceAll") && help("exec").includes("timeoutMs"))`, "true")
+				c.want(t, "docs", `String(typeof require("doro/edit").edit === "function" && help("exec").includes("timeoutMs"))`, "true")
 				c.want(t, "docs", `String(help(require("$").parse).includes("without starting") && help("$").includes("package, loaded"))`, "true")
 			}
 		})
@@ -266,14 +277,15 @@ func TestMCPWindowInFlightPaths(t *testing.T) {
 			}
 			c := openWindowClient(t, root, "", p)
 			defer c.close()
-			c.want(t, "window", `cd("sub");
-				const reads = Array.from({length: 16},()=>fs.read("mark.txt"));
-				const listing = fs.list(".");
-				const names = glob("*.txt");
+			c.want(t, "window", `const fsp = require("node:fs/promises");
+				cd("sub");
+				const reads = Array.from({length: 16},()=>fsp.readFile("mark.txt", "utf8"));
+				const listing = fsp.readdir(".");
+				const names = Array.fromAsync(fsp.glob("*.txt"));
 				cd("..");
-				[(await Promise.all(reads)).every(r=>r.content==="child"),
-				 (await listing).map(e=>e.path).sort().join(","),
-				 (await names).join(","),(await fs.read("mark.txt")).content].join("|")`,
+				[(await Promise.all(reads)).every(r=>r==="child"),
+				 (await listing).sort().join(","),
+				 (await names).sort().join(","), await fsp.readFile("mark.txt", "utf8")].join("|")`,
 				"true|mark.txt,second.txt|mark.txt,second.txt|top")
 		})
 	}
@@ -328,5 +340,7 @@ func TestMCPReadOnlyDoesNotEagerlyLoadLocalProcessOrDollar(t *testing.T) {
 	if out.Status != "completed" || out.Result != float64(2) {
 		t.Fatalf("1 + 1 = %+v, want 2", out)
 	}
-	c.want(t, "readonly-local", `String(typeof globalThis.process === "undefined" && typeof globalThis.$ === "undefined" && typeof globalThis.fs === "object")`, "true")
+	// Untrusted local process/$ packages must NOT execute during bootstrap; built-in
+	// Node process is mounted with empty env and globalThis.fs / globalThis.$ stay undefined.
+	c.want(t, "readonly-local", `String(typeof globalThis.process === "object" && Object.keys(process.env).length === 0 && typeof globalThis.$ === "undefined" && typeof globalThis.fs === "undefined")`, "true")
 }

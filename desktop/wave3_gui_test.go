@@ -341,7 +341,7 @@ func TestWave3_DiffViewerPerFileUndoAndConflictProtection(t *testing.T) {
 	}
 
 	// Execute two file edits via JS; approve each dispatch-time action confirmation card.
-	p.draft.Set(`const fs = require("fs"); await fs.write("a.txt", "changed-a\n"); await fs.write("b.txt", "changed-b\n"); "done"`)
+	p.draft.Set(`const fsp = require("node:fs/promises"); await fsp.writeFile("a.txt", "changed-a\n"); await fsp.writeFile("b.txt", "changed-b\n"); "done"`)
 	tt.Frame()
 	a.submit(p)
 
@@ -439,7 +439,7 @@ func TestWave3_DispatchTimePerActionApprovalDenyAndAllowOnce(t *testing.T) {
 	p := a.active()
 
 	// 1. Deny fs.write -> 0 disk writes, single-use settlement, and 1 denied receipt!
-	p.draft.Set(`let err = ""; try { await require("fs").write("blocked.txt", "nope"); } catch (e) { err = String(e.message || e); } err`)
+	p.draft.Set(`let err = ""; try { await require("node:fs/promises").writeFile("blocked.txt", "nope"); } catch (e) { err = String(e.message || e); } err`)
 	tt.Frame()
 	a.submit(p)
 	awaitUI(t, tt, p, func() bool {
@@ -465,7 +465,7 @@ func TestWave3_DispatchTimePerActionApprovalDenyAndAllowOnce(t *testing.T) {
 	}
 
 	// 2. Allow Once succeeds for one action, and next mutating action MUST prompt again!
-	p.draft.Set(`await require("fs").write("allowed.txt", "ok"); "wrote"`)
+	p.draft.Set(`await require("node:fs/promises").writeFile("allowed.txt", "ok"); "wrote"`)
 	tt.Frame()
 	a.submit(p)
 	awaitUI(t, tt, p, func() bool {
@@ -479,7 +479,7 @@ func TestWave3_DispatchTimePerActionApprovalDenyAndAllowOnce(t *testing.T) {
 		t.Fatalf("allowed.txt = (%q, %v), want ok", string(got), err)
 	}
 
-	p.draft.Set(`try { await require("fs").write("second.txt", "two"); } catch (e) { "blocked-again" }`)
+	p.draft.Set(`try { await require("node:fs/promises").writeFile("second.txt", "two"); } catch (e) { "blocked-again" }`)
 	tt.Frame()
 	a.submit(p)
 	awaitUI(t, tt, p, func() bool {
@@ -697,7 +697,7 @@ func TestWave3_ArchiveReopenReconcileNotice(t *testing.T) {
 
 	p := a.active()
 	wID := p.id
-	p.draft.Set(`await require("fs").write("tracked.txt", "v1\n"); "saved"`)
+	p.draft.Set(`await require("node:fs/promises").writeFile("tracked.txt", "v1\n"); "saved"`)
 	tt.Frame()
 	a.submit(p)
 	awaitUI(t, tt, p, func() bool {
@@ -860,7 +860,7 @@ func TestWave3_UnicodeSupplementaryFilenameUndo(t *testing.T) {
 
 	p := a.active()
 	encoded, _ := json.Marshal(emojiName)
-	p.draft.Set(`await require("fs").write(` + string(encoded) + `, "after\n"); "ok"`)
+	p.draft.Set(`await require("node:fs/promises").writeFile(` + string(encoded) + `, "after\n"); "ok"`)
 	tt.Frame()
 	a.submit(p)
 	awaitUI(t, tt, p, func() bool {

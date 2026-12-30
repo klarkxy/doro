@@ -79,10 +79,10 @@ func TestFix425_DefaultModeVMArchivePopulatesResumeMetadata(t *testing.T) {
 	subRes, err := mgr.Submit(context.Background(), key, mode.Request{
 		Code: `
 			const ws = require("workspace");
-			const fs = require("fs");
+			const fsp = require("node:fs/promises");
 			const ex = require("exec");
 			ws.cd("sub");
-			await fs.write("a.go", "package sub\n// session write\n");
+			await fsp.writeFile("a.go", "package sub\n// session write\n");
 			` + startCall + `
 			"started"
 		`,
@@ -246,7 +246,7 @@ func TestArchiveAlreadyClosedVM_PreservesTrackedFilesAndUnknownReceipt(t *testin
 	}
 	// Write a.go and record an unknown receipt on the hot generation.
 	res, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `await require("fs").write("a.go", "package p\nconst v = 2\n"); "ok"`,
+		Code: `await require("node:fs/promises").writeFile("a.go", "package p\nconst v = 2\n"); "ok"`,
 	}, host.SubmitOptions{})
 	if err != nil || res.Result.Status != mode.StatusCompleted {
 		t.Fatalf("write a.go failed: err=%v res=%+v", err, res)

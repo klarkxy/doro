@@ -240,14 +240,14 @@ const hasDollar = avail.includes("$");
 const hasProc = avail.includes("process");
 
 const shortcuts = {
-  fs: hasFS ? (globalThis.fs === require("fs")) : (typeof globalThis.fs === "undefined"),
-  glob: hasFS ? (globalThis.glob === require("fs").glob) : (typeof globalThis.glob === "undefined"),
+  noFSGlobal: typeof globalThis.fs === "undefined",
+  noGlobGlobal: typeof globalThis.glob === "undefined",
   noWorkspaceGlobal: typeof globalThis.workspace === "undefined",
   cd: hasWS ? (globalThis.cd === require("workspace").cd) : (typeof globalThis.cd === "undefined"),
   pwd: hasWS ? (globalThis.pwd === require("workspace").pwd) : (typeof globalThis.pwd === "undefined"),
   exec: hasExec ? (globalThis.exec === require("exec")) : (typeof globalThis.exec === "undefined"),
   dollar: hasDollar ? (globalThis.$ === require("$")) : (typeof globalThis.$ === "undefined"),
-  process: hasProc ? (globalThis.process === require("process")) : (typeof globalThis.process === "undefined"),
+  process: hasProc && (globalThis.process === require("process")),
 };
 
 const fsKeys = hasFS ? Object.keys(require("fs")).sort() : [];
@@ -255,13 +255,18 @@ const wsKeys = hasWS ? Object.keys(require("workspace")).sort() : [];
 
 let readOK = false;
 if (hasFS) {
-  const r = await fs.read("hello.txt");
-  readOK = r.content.trim() === "hello-matrix";
+  const txt = await require("node:fs/promises").readFile("hello.txt", "utf8");
+  readOK = txt.trim() === "hello-matrix";
 }
 let writeOK = false;
-if (hasFS && typeof fs.write === "function") {
-  await fs.write("written.txt", "ok");
-  writeOK = (await fs.read("written.txt")).content === "ok";
+let writeErr = "";
+if (hasFS) {
+  try {
+    await require("node:fs/promises").writeFile("written.txt", "ok");
+    writeOK = (await require("node:fs/promises").readFile("written.txt", "utf8")) === "ok";
+  } catch (e) {
+    writeErr = String(e && (e.code || e.message) || e);
+  }
 }
 let execOK = false;
 if (hasExec) {
@@ -269,6 +274,7 @@ if (hasExec) {
   execOK = r.exitCode === 0 && r.stdout.includes("doro");
 }
 let envOK = false;
+const initialEnvCount = Object.keys(process.env || {}).length;
 if (hasProc) {
   process.env.MATRIX_PROBE = "yes";
   envOK = process.env.MATRIX_PROBE === "yes";
@@ -281,12 +287,13 @@ return {
   wsKeys,
   readOK,
   writeOK,
+  writeErr,
   execOK,
   envOK,
+  initialEnvCount,
   helpText: help(),
   helpFS: hasFS ? help("fs") : "",
-  helpProcess: help("process"),
-  reqProcessErr: hasProc ? "" : safeErr(() => require("process")),
+  helpProcessEnv: help("process.env"),
   reqCodingErr: safeErr(() => require("coding")),
   reqReadOnlyErr: safeErr(() => require("readonly")),
 };
@@ -312,14 +319,22 @@ return {
 			}
 
 			gotAvail := toStringSlice(t, res["avail"])
-			if !slices.Equal(gotAvail, tc.wantModules) {
-				t.Fatalf("require.available() = %v, want %v", gotAvail, tc.wantModules)
+			for _, wantMod := range tc.wantModules {
+				if !slices.Contains(gotAvail, wantMod) {
+					t.Fatalf("require.available() = %v, missing expected host module %q", gotAvail, wantMod)
+				}
+			}
+			for _, hostMod := range []string{"$", "exec", "fs", "workspace"} {
+				wantPresent := slices.Contains(tc.wantModules, hostMod)
+				if slices.Contains(gotAvail, hostMod) != wantPresent {
+					t.Fatalf("require.available() host module %q presence = %v, want %v (avail=%v)", hostMod, slices.Contains(gotAvail, hostMod), wantPresent, gotAvail)
+				}
 			}
 			shortcuts, ok := res["shortcuts"].(map[string]any)
 			if !ok {
 				t.Fatalf("shortcuts missing or wrong type for %s: %#v", tc.capArg, res["shortcuts"])
 			}
-			wantShortcutKeys := []string{"fs", "glob", "noWorkspaceGlobal", "cd", "pwd", "exec", "dollar", "process"}
+			wantShortcutKeys := []string{"noFSGlobal", "noGlobGlobal", "noWorkspaceGlobal", "cd", "pwd", "exec", "dollar", "process"}
 			if len(shortcuts) != len(wantShortcutKeys) {
 				t.Fatalf("shortcuts key count = %d, want %d (%v): %v", len(shortcuts), len(wantShortcutKeys), wantShortcutKeys, shortcuts)
 			}
@@ -331,14 +346,14 @@ return {
 			}
 
 			gotFSKeys := toStringSlice(t, res["fsKeys"])
-			var wantFSKeys []string
-			if tc.hasFSWrite {
-				wantFSKeys = []string{"diff", "edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
-			} else if tc.hasFS {
-				wantFSKeys = []string{"diff", "glob", "grep", "list", "read", "stat"}
-			}
-			if !slices.Equal(gotFSKeys, wantFSKeys) {
-				t.Fatalf("fs exports = %v, want %v", gotFSKeys, wantFSKeys)
+			if tc.hasFS {
+				for _, wantKey := range []string{"promises", "readFileSync", "statSync", "globSync"} {
+					if !slices.Contains(gotFSKeys, wantKey) {
+						t.Fatalf("node:fs exports missing %q: %v", wantKey, gotFSKeys)
+					}
+				}
+			} else if len(gotFSKeys) != 0 {
+				t.Fatalf("fs exports should be empty when !hasFS, got %v", gotFSKeys)
 			}
 
 			gotWSKeys := toStringSlice(t, res["wsKeys"])
@@ -354,19 +369,28 @@ return {
 				t.Fatalf("readOK=%v want %v", res["readOK"], tc.hasFS)
 			}
 			if res["writeOK"] != tc.hasFSWrite {
-				t.Fatalf("writeOK=%v want %v", res["writeOK"], tc.hasFSWrite)
+				t.Fatalf("writeOK=%v want %v (writeErr=%v)", res["writeOK"], tc.hasFSWrite, res["writeErr"])
+			}
+			if tc.hasFS && !tc.hasFSWrite && res["writeErr"] != "EROFS" {
+				t.Fatalf("readonly writeFile expected EROFS, got %v", res["writeErr"])
 			}
 			if res["execOK"] != tc.hasExec {
 				t.Fatalf("execOK=%v want %v", res["execOK"], tc.hasExec)
 			}
-			if res["envOK"] != tc.hasEnv {
-				t.Fatalf("envOK=%v want %v", res["envOK"], tc.hasEnv)
+			if tc.hasEnv && res["envOK"] != true {
+				t.Fatalf("envOK=%v want true", res["envOK"])
+			}
+			if !tc.hasEnv && res["initialEnvCount"] != float64(0) {
+				t.Fatalf("initialEnvCount=%v want 0 when !hasEnv", res["initialEnvCount"])
 			}
 
 			helpText, _ := res["helpText"].(string)
 			gotHelpModules := extractHelpModuleNames(t, helpText)
-			if !slices.Equal(gotHelpModules, tc.wantModules) {
-				t.Fatalf("help() Modules section for %s = %v, want %v\nfull help():\n%s", tc.capArg, gotHelpModules, tc.wantModules, helpText)
+			for _, hostMod := range []string{"$", "exec", "fs", "workspace"} {
+				wantPresent := slices.Contains(tc.wantModules, hostMod)
+				if slices.Contains(gotHelpModules, hostMod) != wantPresent {
+					t.Fatalf("help() Modules host module %q presence = %v, want %v\nfull help():\n%s", hostMod, slices.Contains(gotHelpModules, hostMod), wantPresent, helpText)
+				}
 			}
 			if tc.forbidReadOnly {
 				helpFS, _ := res["helpFS"].(string)
@@ -377,19 +401,12 @@ return {
 						t.Fatalf("help output for %s wrongly claims read-only:\n%s", tc.capArg, text)
 					}
 				}
-				if tc.capArg == "fs:read,exec" && !strings.Contains(strings.ToLower(helpFS), "no os sandbox") {
-					t.Fatalf("help(\"fs\") for fs:read,exec should state the honest non-OS-sandbox boundary:\n%s", helpFS)
-				}
 			}
 
 			if !tc.hasEnv {
-				helpProc, _ := res["helpProcess"].(string)
-				reqProcErr, _ := res["reqProcessErr"].(string)
-				if !strings.Contains(helpProc, "--cap env") {
-					t.Fatalf("help(\"process\") for %s missing --cap env hint: %q", tc.capArg, helpProc)
-				}
-				if !strings.Contains(reqProcErr, "--cap env") {
-					t.Fatalf("require(\"process\") for %s missing --cap env hint: %q", tc.capArg, reqProcErr)
+				helpProcEnv, _ := res["helpProcessEnv"].(string)
+				if !strings.Contains(helpProcEnv, "--cap env") {
+					t.Fatalf("help(\"process.env\") for %s missing --cap env hint: %q", tc.capArg, helpProcEnv)
 				}
 			}
 
@@ -398,7 +415,7 @@ return {
 				{"reqReadOnlyErr", "readonly"},
 			} {
 				msg, _ := res[legacy.key].(string)
-				if !strings.Contains(msg, `require("fs")`) || !strings.Contains(msg, `require("workspace")`) {
+				if !strings.Contains(msg, `require("node:fs/promises")`) || !strings.Contains(msg, `require("workspace")`) {
 					t.Fatalf("require(%q) for %s missing migration guidance: %q", legacy.name, tc.capArg, msg)
 				}
 			}
@@ -417,17 +434,19 @@ func TestHostCapsE2E_CrossModeReadOnlyScriptReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Single unmodified script using neutral require("fs") + require("workspace").
+	// Single unmodified script using standard Node FS + doro/grep + workspace.
 	scriptSrc := `
-const fs = require("fs");
+const fsp = require("node:fs/promises");
+const fs = require("node:fs");
+const { grep } = require("doro/grep");
 const workspace = require("workspace");
 const orig = workspace.pwd();
 workspace.cd("sub");
-const text = (await fs.read("items.txt")).content.trim();
-const listed = (await fs.list(".")).map(e => e.name).sort();
-const hits = (await fs.grep("alpha")).matches.map(m => m.line).sort((a, b) => a - b);
-const globbed = (await fs.glob("*.txt")).sort();
-const info = await fs.stat("items.txt");
+const text = (await fsp.readFile("items.txt", "utf8")).trim();
+const listed = (await fsp.readdir(".")).sort();
+const hits = (await grep("alpha")).matches.map(m => m.line).sort((a, b) => a - b);
+const globbed = fs.globSync("*.txt").sort();
+const info = await fsp.stat("items.txt");
 workspace.cd("..");
 return {
   lines: text.split(/\r?\n/),
@@ -508,7 +527,7 @@ func TestHostCapsE2E_RunCapNoneEnvConcurrencyAndSessionSave(t *testing.T) {
 		defer cancel()
 		ws := t.TempDir()
 
-		// 1. argv + stdin + process.env absent + --json
+		// 1. argv + stdin + process.env empty + --json
 		scriptJSON := filepath.Join(ws, "check_json.js")
 		if err := os.WriteFile(scriptJSON, []byte(`
 console.log("stream-json-log");
@@ -516,8 +535,7 @@ const text = await process.stdin.text();
 return {
   argv: process.argv.slice(2),
   stdin: text.trim(),
-  envUndefined: process.env === undefined,
-  envInProcess: ("env" in process),
+  envCount: Object.keys(process.env || {}).length,
   hasFS: typeof globalThis.fs,
   hasExec: typeof globalThis.exec,
 };
@@ -542,8 +560,7 @@ return {
 		if receipt.Status != "completed" ||
 			!reflect.DeepEqual(receipt.Result["argv"], []any{"argA", "argB"}) ||
 			receipt.Result["stdin"] != "piped-stdin-body" ||
-			receipt.Result["envUndefined"] != true ||
-			receipt.Result["envInProcess"] != false ||
+			receipt.Result["envCount"] != float64(0) ||
 			receipt.Result["hasFS"] != "undefined" ||
 			receipt.Result["hasExec"] != "undefined" {
 			t.Fatalf("unexpected run --cap none --json result: %+v", receipt)
@@ -907,8 +924,9 @@ func TestHostCapsE2E_OfficialPluginAndMCPExampleSmoke(t *testing.T) {
 				"session": "plugin-smoke",
 				"inputs":  map[string]any{"bin": bin},
 				"code": `
-await fs.write("smoke.txt", "plugin-ok");
-const content = (await fs.read("smoke.txt")).content;
+const fsp = require("node:fs/promises");
+await fsp.writeFile("smoke.txt", "plugin-ok");
+const content = await fsp.readFile("smoke.txt", "utf8");
 const ver = (await exec.run(inputs.bin, ["version"])).stdout.trim();
 process.env.PLUGIN_SMOKE = "1";
 return { content, wd: pwd(), hasDoro: ver.includes("doro"), env: process.env.PLUGIN_SMOKE };
@@ -1019,12 +1037,13 @@ return { content, wd: pwd(), hasDoro: ver.includes("doro"), env: process.env.PLU
 				"session": "example-smoke",
 				"inputs":  map[string]any{"bin": bin},
 				"code": `
+const fsp = require("node:fs/promises");
 const tryErr = async fn => { try { await fn(); return ""; } catch (e) { return String(e && e.message || e); } };
-await fs.write("ok.txt", "example-ok");
-const okText = (await fs.read("ok.txt")).content;
-const prodRead = (await fs.read("deploy/prod/cfg.yaml")).content.trim();
-const secretReadErr = await tryErr(() => fs.read("secrets/token.txt"));
-const prodWriteErr = await tryErr(() => fs.write("deploy/prod/cfg.yaml", "mutated"));
+await fsp.writeFile("ok.txt", "example-ok");
+const okText = await fsp.readFile("ok.txt", "utf8");
+const prodRead = (await fsp.readFile("deploy/prod/cfg.yaml", "utf8")).trim();
+const secretReadErr = await tryErr(() => fsp.readFile("secrets/token.txt", "utf8"));
+const prodWriteErr = await tryErr(() => fsp.writeFile("deploy/prod/cfg.yaml", "mutated"));
 const ver = (await exec.run(inputs.bin, ["version"])).stdout.trim();
 return { okText, prodRead, secretReadErr, prodWriteErr, hasDoro: ver.includes("doro") };
 `,

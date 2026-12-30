@@ -267,7 +267,7 @@ func TestWindowExternalStateAcrossFactories(t *testing.T) {
 				t.Fatal(err)
 			}
 			for range 2 {
-				if got := submit(`(await require("fs").read("tag.txt")).content`); got != filepath.Base(root) {
+				if got := submit(`await require("node:fs/promises").readFile("tag.txt", "utf8")`); got != filepath.Base(root) {
 					t.Errorf("first async read used stale cwd: %v", got)
 				}
 				if got := submit(`require("process").env.EXTERNAL + "|" + require("workspace").pwd()`); got != "host|"+filepath.ToSlash(root) {

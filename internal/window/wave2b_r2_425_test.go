@@ -127,7 +127,7 @@ func TestR2Fix425_PerTurnDiffsUndoDiffAndNestedDoroNoDuplicate(t *testing.T) {
 			tc := llm.ToolCall{
 				ID:        "call-doro-edit-1",
 				Name:      "run_code",
-				Arguments: json.RawMessage(`{"code":"const fs = require(\"fs\"); await fs.write(\"agent.txt\", \"from-agent\\n\"); \"done\""}`),
+				Arguments: json.RawMessage(`{"code":"const fsp = require(\"node:fs/promises\"); await fsp.writeFile(\"agent.txt\", \"from-agent\\n\", \"utf8\"); \"done\""}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
@@ -177,13 +177,13 @@ func TestR2Fix425_PerTurnDiffsUndoDiffAndNestedDoroNoDuplicate(t *testing.T) {
 	}
 
 	// Turn 1: A -> B
-	d1, _ := collectDiffs(`const fs = require("fs"); await fs.write("a.txt", "lineB\n");`)
+	d1, _ := collectDiffs(`const fsp = require("node:fs/promises"); await fsp.writeFile("a.txt", "lineB\n", "utf8");`)
 	if len(d1) != 1 || !strings.Contains(d1[0].Unified, "-lineA") || !strings.Contains(d1[0].Unified, "+lineB") {
 		t.Fatalf("turn 1 expected A->B diff, got %+v", d1)
 	}
 
 	// Turn 2: B -> C (event MUST show per-turn B->C, NOT cumulative A->C!)
-	d2, _ := collectDiffs(`const fs = require("fs"); await fs.write("a.txt", "lineC\n");`)
+	d2, _ := collectDiffs(`const fsp = require("node:fs/promises"); await fsp.writeFile("a.txt", "lineC\n", "utf8");`)
 	if len(d2) != 1 {
 		t.Fatalf("turn 2 expected 1 diff, got %+v", d2)
 	}
@@ -194,12 +194,12 @@ func TestR2Fix425_PerTurnDiffsUndoDiffAndNestedDoroNoDuplicate(t *testing.T) {
 		t.Fatalf("turn 2 leaked cumulative task baseline (-lineA) instead of per-turn B->C:\n%s", d2[0].Unified)
 	}
 
-	// Verify fs.diff("a.txt") STILL preserves the cumulative task baseline A -> C!
-	_, cumRaw := collectDiffs(`const fs = require("fs"); await fs.diff("a.txt")`)
+	// Verify session.diff("a.txt") STILL preserves the cumulative task baseline A -> C!
+	_, cumRaw := collectDiffs(`await session.diff("a.txt")`)
 	cumMap, _ := cumRaw.(map[string]any)
 	cumUnified, _ := cumMap["unified"].(string)
 	if !strings.Contains(cumUnified, "-lineA") || !strings.Contains(cumUnified, "+lineC") {
-		t.Fatalf("fs.diff() lost cumulative task baseline A->C, got: %#v", cumRaw)
+		t.Fatalf("session.diff() lost cumulative task baseline A->C, got: %#v", cumRaw)
 	}
 
 	// Turn 3: session.undo("a.txt") restores C -> A and MUST emit a turn diff C->A!
@@ -212,7 +212,7 @@ func TestR2Fix425_PerTurnDiffsUndoDiffAndNestedDoroNoDuplicate(t *testing.T) {
 	}
 
 	// Turn 4 & 5: create fresh.txt, then undo fresh.txt -> Turn 5 MUST emit a "deleted" diff!
-	_, _ = collectDiffs(`const fs = require("fs"); await fs.write("fresh.txt", "brand-new\n");`)
+	_, _ = collectDiffs(`const fsp = require("node:fs/promises"); await fsp.writeFile("fresh.txt", "brand-new\n", "utf8");`)
 	d5, _ := collectDiffs(`await session.undo("fresh.txt")`)
 	if len(d5) != 1 || d5[0].ChangeType != "deleted" || !strings.Contains(d5[0].Unified, "-brand-new") {
 		t.Fatalf("turn 5 undo of created file expected deleted diff with -brand-new, got %+v", d5)
@@ -304,12 +304,12 @@ func TestR2Fix425_SessionUndoPerFileApprovalAndActionKind(t *testing.T) {
 	// Seed mutations (decider allows writes during setup).
 	outsideFile := filepath.Join(outsideDir, "outside_"+synthSecret+".txt")
 	setupCode := `
-		const fs = require("fs");
-		await fs.write("single_new.txt", "new-1");
-		await fs.write("single_exist.txt", "mod-1");
-		await fs.write("existing.txt", "mod-batch");
-		await fs.write("generated.txt", "gen-batch");
-		await fs.write(` + mustJSONString(t, outsideFile) + `, "out-batch");
+		const fsp = require("node:fs/promises");
+		await fsp.writeFile("single_new.txt", "new-1", "utf8");
+		await fsp.writeFile("single_exist.txt", "mod-1", "utf8");
+		await fsp.writeFile("existing.txt", "mod-batch", "utf8");
+		await fsp.writeFile("generated.txt", "gen-batch", "utf8");
+		await fsp.writeFile(` + mustJSONString(t, outsideFile) + `, "out-batch", "utf8");
 	`
 	if _, err := win.Submit(context.Background(), console.SubmitRequest{Actor: "user", Code: setupCode}, nil); err != nil {
 		t.Fatalf("setup writes: %v", err)

@@ -19,7 +19,7 @@ func TestMCPTextPreviewReadOnce(t *testing.T) {
 	}
 	c := openWindowClient(t, root, "", "readonly")
 	defer c.close()
-	out := c.run(t, "text", `const file = await fs.read("article.txt"); if(file.truncated) throw Error("partial"); file.content`)
+	out := c.run(t, "text", `await require("node:fs/promises").readFile("article.txt", "utf8")`)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}

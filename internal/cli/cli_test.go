@@ -282,7 +282,7 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 		t.Fatalf("write note.txt: %v", err)
 	}
 	scriptPath := filepath.Join(wsDir, "use_fs.js")
-	if err := os.WriteFile(scriptPath, []byte(`(await require("fs").read("note.txt")).content`), 0o600); err != nil {
+	if err := os.WriteFile(scriptPath, []byte(`await require("node:fs/promises").readFile("note.txt", "utf8")`), 0o600); err != nil {
 		t.Fatalf("write script: %v", err)
 	}
 
@@ -314,7 +314,7 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 		t.Fatalf("run --cap fs:read stdout = %q, want \"42\"", stdout.String())
 	}
 
-	app, stdout, stderr = newTestApp(`(await require("fs").read("note.txt")).content`+"\n", emptyEnv)
+	app, stdout, stderr = newTestApp(`await require("node:fs/promises").readFile("note.txt", "utf8")`+"\n", emptyEnv)
 	app.WorkDir = wsDir
 	if code := app.Run([]string{"repl", "--cap", "fs:read", "--trust-mode=false"}); code != 0 {
 		t.Fatalf("repl --cap fs:read failed: code=%d stderr=%q", code, stderr.String())
@@ -347,8 +347,8 @@ func TestZeroModulesByDefaultAndPresetConsistencyAcrossAllModes(t *testing.T) {
 			if !reflect.DeepEqual(eff.HostCaps, []string{"fs", "exec", "env"}) {
 				t.Fatalf("baseline host_caps = %v, want [fs exec env]", eff.HostCaps)
 			}
-			if !reflect.DeepEqual(eff.RegisteredModules, []string{"exec", "fs", "workspace"}) {
-				t.Fatalf("baseline modules = %v, want [exec fs workspace]", eff.RegisteredModules)
+			if !reflect.DeepEqual(eff.RegisteredModules, []string{"exec", "workspace"}) {
+				t.Fatalf("baseline modules = %v, want [exec workspace]", eff.RegisteredModules)
 			}
 			continue
 		}
@@ -497,7 +497,7 @@ func TestPresetApplyRunsOnceAndComposesWithModulesDir(t *testing.T) {
 	scriptPath := filepath.Join(wsDir, "compose.js")
 	if err := os.WriteFile(scriptPath, []byte(`
 		const h = require("helper");
-		const raw = (await require("fs").read("num.txt")).content.trim();
+		const raw = (await require("node:fs/promises").readFile("num.txt", "utf8")).trim();
 		h.addOne(Number(raw))
 	`), 0o600); err != nil {
 		t.Fatalf("write script: %v", err)
@@ -557,7 +557,7 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 		t.Fatalf("write hello.txt: %v", err)
 	}
 	scriptPath := filepath.Join(wsDir, "read.js")
-	if err := os.WriteFile(scriptPath, []byte(`(await require("fs").read("hello.txt")).content.trim()`), 0o600); err != nil {
+	if err := os.WriteFile(scriptPath, []byte(`(await require("node:fs/promises").readFile("hello.txt", "utf8")).trim()`), 0o600); err != nil {
 		t.Fatalf("write read.js: %v", err)
 	}
 
@@ -625,7 +625,7 @@ func TestCLICodingPresetAndMCPServerFlags(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
 		t.Fatalf("unmarshal EffectiveConfig: %v", err)
 	}
-	wantMods := []string{"exec", "fs", "mcp", "mcp/mock", "workspace"}
+	wantMods := []string{"exec", "mcp", "mcp/mock", "workspace"}
 	if !reflect.DeepEqual(eff.RegisteredModules, wantMods) {
 		t.Fatalf("RegisteredModules = %v, want %v", eff.RegisteredModules, wantMods)
 	}
@@ -1006,7 +1006,7 @@ func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
 		t.Fatalf("write big.log: %v", err)
 	}
 	scriptPath := filepath.Join(wsDir, "read_big.js")
-	if err := os.WriteFile(scriptPath, []byte(`const r = await require("fs").read("big.log"); ({ bytes: r.bytes, truncated: r.truncated })`), 0o600); err != nil {
+	if err := os.WriteFile(scriptPath, []byte(`const r = await require("node:fs/promises").readFile("big.log", "utf8"); ({ bytes: r.length, truncated: false })`), 0o600); err != nil {
 		t.Fatalf("write read_big.js: %v", err)
 	}
 
@@ -1086,7 +1086,7 @@ func TestCLIDefaultSessionHandlesMultiMBFileAndMCPPayload(t *testing.T) {
 	toolRes, err := cs.CallTool(mcpCtx, &mcp.CallToolParams{
 		Name: "run_code",
 		Arguments: map[string]any{
-			"code": `const r = await require("fs").read("big.log"); ({ bytes: r.bytes, truncated: r.truncated })`,
+			"code": `const r = await require("node:fs/promises").readFile("big.log", "utf8"); ({ bytes: r.length, truncated: false })`,
 		},
 	})
 	if err != nil || toolRes.IsError {
@@ -1140,7 +1140,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 	// 2. End-to-end `doro run --preset coding --workdir wsA --workdir wsB --confine-workdir`
 	// allows reading both wsA and wsB, and rejects outside.
 	scriptOK := filepath.Join(wsA, "multi.js")
-	if err := os.WriteFile(scriptOK, []byte(`(await require("fs").read("a.txt")).content + (await require("fs").read(inputs.b)).content`), 0o600); err != nil {
+	if err := os.WriteFile(scriptOK, []byte(`(await require("node:fs/promises").readFile("a.txt", "utf8")) + (await require("node:fs/promises").readFile(inputs.b, "utf8"))`), 0o600); err != nil {
 		t.Fatalf("write multi.js: %v", err)
 	}
 	inputsJSON, _ := json.Marshal(map[string]any{"b": filepath.Join(wsB, "b.txt")})
@@ -1153,7 +1153,7 @@ func TestMultiWorkDirConfineFlagConfigAndMaxStepsZero(t *testing.T) {
 	}
 
 	scriptOut := filepath.Join(wsA, "escape.js")
-	if err := os.WriteFile(scriptOut, []byte(`await require("fs").read(inputs.out)`), 0o600); err != nil {
+	if err := os.WriteFile(scriptOut, []byte(`await require("node:fs/promises").readFile(inputs.out, "utf8")`), 0o600); err != nil {
 		t.Fatalf("write escape.js: %v", err)
 	}
 	outInputs, _ := json.Marshal(map[string]any{"out": filepath.Join(outside, "out.txt")})

@@ -265,6 +265,6 @@ func TestDirectReadControl(t *testing.T) {
 	equal(t, string(data), "ReadJob( WriteJob(\n")
 	equal(t, turn(t, s, `
 		if (help.search("shopctl").total || help.search("refund").total) throw Error("unmounted capability");
-		(await require("fs").read("notes.md")).content
+		await require("node:fs/promises").readFile("notes.md", "utf8")
 	`, nil), string(data))
 }

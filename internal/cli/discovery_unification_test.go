@@ -169,8 +169,10 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 				t.Fatalf("%s for fs:read,exec must not claim read-only or preset names:\n%s", label, text)
 			}
 			for _, want := range []string{
-				"mounted modules (exec, fs, workspace)",
-				"mounted packages ($, process)",
+				"mounted modules (exec, workspace)",
+				"mounted packages (",
+				"fs",
+				"process",
 				"PathGuard",
 				"OS sandbox",
 				"modify host files",
@@ -197,10 +199,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		if strings.Contains(strings.ToLower(fsHelp), "read-only") || strings.Contains(strings.ToLower(topHelp), "read-only") {
 			t.Fatalf("help() / help(\"fs\") under fs:read,exec must not say read-only:\ntop=%s\nfs=%s", topHelp, fsHelp)
 		}
-		for _, want := range []string{"PathGuard", "exec cwd checks", "OS sandbox"} {
-			if !strings.Contains(fsHelp, want) {
-				t.Fatalf("help(\"fs\") under fs:read,exec missing %q:\n%s", want, fsHelp)
-			}
+		if !strings.Contains(fsHelp, "node:fs") {
+			t.Fatalf("help(\"fs\") under fs:read,exec missing node:fs summary:\n%s", fsHelp)
 		}
 	})
 
@@ -255,7 +255,7 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 			"tool.description":    list.Tools[0].Description,
 			"server.instructions": cs.InitializeResult().Instructions,
 		} {
-			if !strings.Contains(text, "mounted modules (fs, workspace)") || !strings.Contains(text, "mounted packages (process)") {
+			if !strings.Contains(text, "mounted modules (workspace)") || !strings.Contains(text, "mounted packages (") || !strings.Contains(text, "fs") || !strings.Contains(text, "process") {
 				t.Fatalf("%s dropped mounted modules or packages:\n%s", label, text)
 			}
 		}
@@ -313,7 +313,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		} {
 			for _, want := range []string{
 				"mounted modules (exec, workspace)",
-				"mounted packages ($, process)",
+				"mounted packages ($,",
+				"process",
 				"PathGuard restricts exec cwd checks",
 				"OS sandbox",
 				"read or modify host files",
@@ -498,7 +499,7 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 			t.Fatalf("ListTools: %v, %v", list, err)
 		}
 		desc := list.Tools[0].Description
-		if !strings.Contains(desc, "mounted packages (process)") || strings.Contains(desc, "fs") || strings.Contains(desc, "exec") {
+		if !strings.Contains(desc, "mounted packages (") || !strings.Contains(desc, "process") || strings.Contains(desc, "node:fs") || strings.Contains(desc, "exec.run") {
 			t.Fatalf("unexpected env-only MCP description:\n%s", desc)
 		}
 	})
@@ -518,10 +519,10 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 			t.Fatalf("Agent system prompt for fs:read,exec must not say read-only:\n%s", sp)
 		}
 		for _, want := range []string{
-			"Host capabilities [fs:read, exec, env]",
+			"Host profile [fs:read,exec,env]",
 			"PathGuard",
-			"OS sandbox",
-			"Promise.all",
+			"NOT OS-sandboxed",
+			"FS (inspection-only):",
 			".nothrow()",
 			"Workspace hygiene:",
 			"Reporting discipline:",
@@ -530,7 +531,7 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 				t.Errorf("fs:read,exec prompt missing %q:\n%s", want, sp)
 			}
 		}
-		for _, forbidden := range []string{"fs.write", "fs.edit", "fs.remove"} {
+		for _, forbidden := range []string{"writeFile", "doro/edit", "fs.write", "fs.edit", "fs.remove"} {
 			if strings.Contains(sp, forbidden) {
 				t.Errorf("fs:read,exec prompt leaked write method %q:\n%s", forbidden, sp)
 			}
@@ -542,7 +543,7 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 			HostCaps:          []string{},
 			RegisteredModules: []string{"fs", "exec"},
 		}, "")
-		if strings.Contains(spNoInfer, "Host capabilities [") || strings.Contains(spNoInfer, "fs.write") {
+		if strings.Contains(spNoInfer, "Host profile [fs") || strings.Contains(spNoInfer, "writeFile") {
 			t.Fatalf("buildAgentSystemPrompt must not infer HostCaps from RegisteredModules:\n%s", spNoInfer)
 		}
 	})
@@ -600,9 +601,8 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 			Name: mcpserver.RunCodeToolName,
 			Arguments: map[string]any{
 				"code": `(() => {
-					let reqErr = "";
-					try { require("process"); } catch (e) { reqErr = String(e.message || e); }
-					return { p: help("process"), env: help("process.env"), reqErr };
+					const p = require("process");
+					return { envKeys: Object.keys(p.env || {}).length, envHelp: help("process.env") };
 				})()`,
 			},
 		})
@@ -611,17 +611,12 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		}
 		raw, _ := res.StructuredContent.(map[string]any)
 		m, _ := raw["result"].(map[string]any)
-		for _, want := range []string{"--cap env", "--cap exec", "pwd()"} {
-			if !strings.Contains(m["p"].(string), want) {
-				t.Errorf("help(\"process\") in fs:read missing %q: %q", want, m["p"])
-			}
-			if !strings.Contains(m["reqErr"].(string), want) {
-				t.Errorf("require(\"process\") in fs:read missing %q: %q", want, m["reqErr"])
-			}
+		if m["envKeys"] != float64(0) && m["envKeys"] != int64(0) && m["envKeys"] != 0 && m["envKeys"] != json.Number("0") {
+			t.Errorf("process.env in fs:read must be empty, got %T(%v) keys", m["envKeys"], m["envKeys"])
 		}
 		for _, want := range []string{"--cap env", "--cap exec"} {
-			if !strings.Contains(m["env"].(string), want) {
-				t.Errorf("help(\"process.env\") in fs:read missing %q: %q", want, m["env"])
+			if !strings.Contains(m["envHelp"].(string), want) {
+				t.Errorf("help(\"process.env\") in fs:read missing %q: %q", want, m["envHelp"])
 			}
 		}
 	})
@@ -669,9 +664,8 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 			Name: mcpserver.RunCodeToolName,
 			Arguments: map[string]any{
 				"code": `(() => {
-					let reqErr = "";
-					try { require("process"); } catch (e) { reqErr = String(e.message || e); }
-					return { p: help("process"), env: help("process.env"), reqErr };
+					const p = require("process");
+					return { envKeys: Object.keys(p.env || {}).length, envHelp: help("process.env") };
 				})()`,
 			},
 		})
@@ -680,11 +674,12 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		}
 		raw, _ := res.StructuredContent.(map[string]any)
 		m, _ := raw["result"].(map[string]any)
-		for _, field := range []string{"p", "env", "reqErr"} {
-			got := m[field].(string)
-			if !strings.Contains(got, "--cap env") || !strings.Contains(got, "--cap exec") {
-				t.Errorf("zero-cap %s missing --cap env/--cap exec guidance: %q", field, got)
-			}
+		if m["envKeys"] != float64(0) && m["envKeys"] != int64(0) && m["envKeys"] != 0 && m["envKeys"] != json.Number("0") {
+			t.Errorf("process.env in --cap none must be empty, got %T(%v) keys", m["envKeys"], m["envKeys"])
+		}
+		got := m["envHelp"].(string)
+		if !strings.Contains(got, "--cap env") || !strings.Contains(got, "--cap exec") {
+			t.Errorf("zero-cap help(\"process.env\") missing --cap env/--cap exec guidance: %q", got)
 		}
 	})
 
@@ -806,46 +801,46 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		}
 	})
 
-	// 4. External/local `process` module via --modules-dir or ExtraNativeModules MUST NOT be hidden by unavailableCaps.
-	t.Run("local_modules_dir_process_not_hidden_by_unavailable_caps", func(t *testing.T) {
+	// 4. External/local module (e.g. `exec`) via --modules-dir or ExtraNativeModules MUST NOT be hidden by unavailableCaps.
+	t.Run("local_modules_dir_exec_not_hidden_by_unavailable_caps", func(t *testing.T) {
 		modsDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(modsDir, "process.js"), []byte(`exports.ping = () => "local-process-ok";`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(modsDir, "exec.js"), []byte(`exports.ping = () => "local-exec-ok";`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		app, stdout, stderr := newTestApp("JSON.stringify({ top: help(), proc: help('process'), res: require('process').ping() })\nexit(0)\n", emptyEnv)
+		app, stdout, stderr := newTestApp("JSON.stringify({ top: help(), ex: help('exec'), res: require('exec').ping() })\nexit(0)\n", emptyEnv)
 		app.WorkDir = wsDir
 		if code := app.Run([]string{"--no-setup", "--cap", "none", "--modules-dir", modsDir}); code != ExitOK {
 			t.Fatalf("doro --cap none --modules-dir exit=%d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "local-process-ok") {
-			t.Fatalf("local process.js did not execute: %s", out)
+		if !strings.Contains(out, "local-exec-ok") {
+			t.Fatalf("local exec.js did not execute: %s", out)
 		}
-		if strings.Contains(out, "Unavailable capabilities:") || strings.Contains(out, "process: unavailable") {
-			t.Fatalf("unavailableCaps shadowed mounted local process.js:\n%s", out)
+		if strings.Contains(out, "exec: unavailable") {
+			t.Fatalf("unavailableCaps shadowed mounted local exec.js:\n%s", out)
 		}
-		if !strings.Contains(out, "(package, not yet loaded)") || !strings.Contains(out, "- process (package)") {
-			t.Fatalf("help(\"process\") did not describe local module:\n%s", out)
+		if !strings.Contains(out, "(package, not yet loaded)") || !strings.Contains(out, "- exec (package)") {
+			t.Fatalf("help(\"exec\") did not describe local module:\n%s", out)
 		}
 	})
 
-	t.Run("extra_native_process_not_hidden_by_unavailable_caps", func(t *testing.T) {
-		app, stdout, stderr := newTestApp("JSON.stringify({ top: help(), proc: help('process'), res: require('process').tag })\nexit(0)\n", emptyEnv)
+	t.Run("extra_native_exec_not_hidden_by_unavailable_caps", func(t *testing.T) {
+		app, stdout, stderr := newTestApp("JSON.stringify({ top: help(), ex: help('exec'), res: require('exec').tag })\nexit(0)\n", emptyEnv)
 		app.WorkDir = wsDir
 		app.ExtraNativeModules = []mode.NativeModule{{
-			Name:        "process",
-			Description: "custom embedder process helper",
-			Exports:     map[string]any{"tag": "embedder-proc"},
+			Name:        "exec",
+			Description: "custom embedder exec helper",
+			Exports:     map[string]any{"tag": "embedder-exec"},
 		}}
 		if code := app.Run([]string{"--no-setup", "--cap", "none"}); code != ExitOK {
 			t.Fatalf("doro --cap none ExtraNativeModules exit=%d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "embedder-proc") || !strings.Contains(out, "custom embedder process helper") {
-			t.Fatalf("ExtraNativeModules process help missing: %s", out)
+		if !strings.Contains(out, "embedder-exec") || !strings.Contains(out, "custom embedder exec helper") {
+			t.Fatalf("ExtraNativeModules exec help missing: %s", out)
 		}
-		if strings.Contains(out, "Unavailable capabilities:") || strings.Contains(out, "process: unavailable") {
-			t.Fatalf("unavailableCaps shadowed mounted ExtraNativeModules process:\n%s", out)
+		if strings.Contains(out, "exec: unavailable") {
+			t.Fatalf("unavailableCaps shadowed mounted ExtraNativeModules exec:\n%s", out)
 		}
 	})
 }

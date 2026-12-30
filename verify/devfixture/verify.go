@@ -122,21 +122,21 @@ func parsePorcelainZStatus(out string) map[string]string {
 	return res
 }
 
-// VerifyGoTests independently executes `go test -count=1 -v <pkgPattern>` inside
-// repoDir and asserts exit code 0 plus every requiredTest appearing in PASS lines.
+// VerifyGoTests independently executes `go test -count=1 -json <pkgPattern>` inside
+// repoDir and asserts exit code 0 plus every requiredTest recording a structured
+// JSON test pass event (Action == "pass", Test != ""). Spoofed stdout lines like
+// "--- PASS: Fake" and skipped tests (Action == "skip") are never counted as passing.
 // Always returns GoTestResult alongside any error so callers can inspect failures.
 func VerifyGoTests(repoDir, pkgPattern string, requiredTests ...string) (*GoTestResult, error) {
 	if strings.TrimSpace(pkgPattern) == "" {
 		pkgPattern = "./..."
 	}
-	cmd := exec.Command("go", "test", "-count=1", "-v", pkgPattern)
+	cmd := exec.Command("go", "test", "-count=1", "-json", pkgPattern)
 	cmd.Dir = repoDir
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	cmd.Env = goFixtureEnv()
 	outBytes, runErr := cmd.CombinedOutput()
 
-	res := &GoTestResult{
-		Output: string(outBytes),
-	}
+	res := &GoTestResult{}
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
@@ -146,21 +146,42 @@ func VerifyGoTests(repoDir, pkgPattern string, requiredTests ...string) (*GoTest
 		}
 	}
 
+	type goTestEvent struct {
+		Action string `json:"Action"`
+		Test   string `json:"Test"`
+		Output string `json:"Output"`
+	}
+
+	var readableOut strings.Builder
 	sc := bufio.NewScanner(bytes.NewReader(outBytes))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if rest, ok := strings.CutPrefix(line, "--- PASS: "); ok {
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
-				res.PassedTests = append(res.PassedTests, fields[0])
-			}
-		} else if rest, ok := strings.CutPrefix(line, "--- FAIL: "); ok {
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
-				res.FailedTests = append(res.FailedTests, fields[0])
+		rawLine := sc.Text()
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		var ev goTestEvent
+		if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Action == "" {
+			readableOut.WriteString(rawLine)
+			readableOut.WriteByte('\n')
+			continue
+		}
+		if ev.Output != "" {
+			readableOut.WriteString(ev.Output)
+		}
+		if ev.Test != "" {
+			switch ev.Action {
+			case "pass":
+				res.PassedTests = append(res.PassedTests, ev.Test)
+			case "fail":
+				res.FailedTests = append(res.FailedTests, ev.Test)
 			}
 		}
+	}
+	res.Output = readableOut.String()
+	if res.Output == "" && len(outBytes) > 0 {
+		res.Output = string(outBytes)
 	}
 	if scanErr := sc.Err(); scanErr != nil {
 		return res, fmt.Errorf("scan go test %s output: %w", pkgPattern, scanErr)

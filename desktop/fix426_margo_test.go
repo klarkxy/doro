@@ -364,7 +364,7 @@ func TestFix426_DiffPanelRefreshesPatchOnReEditSameFile(t *testing.T) {
 	tt.Frame()
 
 	// Edit 1: write "one\n" and approve.
-	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "one\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("a.txt", "one\n")`)
 	awaitCondition(t, tt, 5*time.Second, "approval for first write", func() bool {
 		return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
 	})
@@ -381,7 +381,7 @@ func TestFix426_DiffPanelRefreshesPatchOnReEditSameFile(t *testing.T) {
 	})
 
 	// Keep Diff Panel OPEN and re-edit the exact same file.
-	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "two\nthree\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("a.txt", "two\nthree\n")`)
 	awaitCondition(t, tt, 5*time.Second, "approval for second write", func() bool {
 		return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
 	})
@@ -432,7 +432,7 @@ func TestFix426_DiffPanelStableIDUndoAndPreviewAfterCD(t *testing.T) {
 	tt.Frame()
 
 	// Turn 1 (in root): modify root a.txt.
-	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "root-new\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("a.txt", "root-new\n")`)
 	awaitCondition(t, tt, 5*time.Second, "approve root write", func() bool {
 		return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
 	})
@@ -442,7 +442,7 @@ func TestFix426_DiffPanelStableIDUndoAndPreviewAfterCD(t *testing.T) {
 	awaitCondition(t, tt, 5*time.Second, "root write done", func() bool { return p.run.Peek() == nil })
 
 	// Turn 2: cd("sub") then modify sub/a.txt (whose display path is also "a.txt").
-	submitDraftAsync(tt, a, p, `require("workspace").cd("sub"); await require("fs").write("a.txt", "sub-new\n")`)
+	submitDraftAsync(tt, a, p, `require("workspace").cd("sub"); await require("node:fs/promises").writeFile("a.txt", "sub-new\n")`)
 	awaitCondition(t, tt, 5*time.Second, "approve sub write", func() bool {
 		return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
 	})
@@ -542,7 +542,7 @@ func TestFix426_ConcurrentApprovalQueueSerializesAndCleansUp(t *testing.T) {
 	tt.Frame()
 
 	// Parallel Promise.all of two writes triggers two concurrent approval requests.
-	submitDraftAsync(tt, a, p, `const fs = require("fs"); await Promise.all([fs.write("a.txt", "alpha\n"), fs.write("b.txt", "beta\n")]); "BOTH_WRITTEN"`)
+	submitDraftAsync(tt, a, p, `const fsp = require("node:fs/promises"); await Promise.all([fsp.writeFile("a.txt", "alpha\n"), fsp.writeFile("b.txt", "beta\n")]); "BOTH_WRITTEN"`)
 
 	awaitCondition(t, tt, 5*time.Second, "first parallel approval queued", func() bool {
 		return p.waiting.Peek() != nil && p.waiting.Peek().actionApproval != nil
@@ -578,7 +578,7 @@ func TestFix426_ConcurrentApprovalQueueSerializesAndCleansUp(t *testing.T) {
 	}
 
 	// Cancel while two parallel approvals are queued -> must settle cleanly with 0 hangs.
-	submitDraftAsync(tt, a, p, `const fs = require("fs"); await Promise.all([fs.write("c.txt", "c\n"), fs.write("d.txt", "d\n")])`)
+	submitDraftAsync(tt, a, p, `const fsp = require("node:fs/promises"); await Promise.all([fsp.writeFile("c.txt", "c\n"), fsp.writeFile("d.txt", "d\n")])`)
 	awaitCondition(t, tt, 5*time.Second, "queued approvals before cancel", func() bool {
 		return p.waiting.Peek() != nil && len(p.waitingQueue) >= 1
 	})
@@ -595,7 +595,7 @@ func TestFix426_AIModeReceiptsRenderedOnQuestionRow(t *testing.T) {
 	dir, home := t.TempDir(), t.TempDir()
 	client := llm.NewMockClient(
 		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			args, _ := json.Marshal(map[string]any{"code": `await require("fs").write("ai_out.txt", "from-ai\n")`})
+			args, _ := json.Marshal(map[string]any{"code": `await require("node:fs/promises").writeFile("ai_out.txt", "from-ai\n")`})
 			call := llm.ToolCall{ID: "call_ai_write_1", Name: agent.DefaultToolName, Arguments: args}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
@@ -867,9 +867,9 @@ func TestFix426R2_DiffPanelShowsCumulativeTrackerDiffMatchingUndo(t *testing.T) 
 	}
 
 	// Case A: Newly created file edited a second time.
-	submitDraftAsync(tt, a, p, `await require("fs").write("created.txt", "one\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("created.txt", "one\n")`)
 	approveOnce("create created.txt")
-	submitDraftAsync(tt, a, p, `await require("fs").write("created.txt", "two\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("created.txt", "two\n")`)
 	approveOnce("edit created.txt")
 
 	// Turn 2's row preserves the per-turn delta (-one / +two, modified).
@@ -905,9 +905,9 @@ func TestFix426R2_DiffPanelShowsCumulativeTrackerDiffMatchingUndo(t *testing.T) 
 	}
 
 	// Case B: Existing file edited twice (lineA -> lineB -> lineC).
-	submitDraftAsync(tt, a, p, `await require("fs").write("exist.txt", "lineB\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("exist.txt", "lineB\n")`)
 	approveOnce("edit exist.txt B")
-	submitDraftAsync(tt, a, p, `await require("fs").write("exist.txt", "lineC\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("exist.txt", "lineC\n")`)
 	approveOnce("edit exist.txt C")
 
 	diffs = p.fileDiffs.Peek()
@@ -1085,9 +1085,9 @@ func TestFix426R3_DiffPanelUndoRejectsWrongIDAndSymlinkSwap(t *testing.T) {
 	}
 
 	// Modify both a.txt and b.txt in the same task (separate turns so each approval settles cleanly).
-	submitDraftAsync(tt, a, p, `await require("fs").write("a.txt", "modA\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("a.txt", "modA\n")`)
 	approveOnce("write a.txt")
-	submitDraftAsync(tt, a, p, `await require("fs").write("b.txt", "modB\n")`)
+	submitDraftAsync(tt, a, p, `await require("node:fs/promises").writeFile("b.txt", "modB\n")`)
 	approveOnce("write b.txt")
 	awaitCondition(t, tt, 5*time.Second, "two diffs tracked", func() bool {
 		return p.run.Peek() == nil && len(p.fileDiffs.Peek()) == 2

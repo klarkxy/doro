@@ -128,7 +128,7 @@ func TestWindowInitialCWDThroughDiskRestart(t *testing.T) {
 	if _, err := m.Reset(t.Context(), key); err != nil {
 		t.Fatal(err)
 	}
-	check(m, "", `require("workspace").cd(".."); (await require("fs").read("root.txt")).content`, "root-tag")
+	check(m, "", `require("workspace").cd(".."); await require("node:fs/promises").readFile("root.txt", "utf8")`, "root-tag")
 	check(m, "", `(() => {try {require("workspace").cd(".."); return "escaped"} catch {return "confined"}})()`, "confined")
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestWindowInitialCWDThroughDiskRestart(t *testing.T) {
 	// The compact record omits initial_cwd when both directories match,
 	// which is also the shape of archives written before this field existed.
 	m = start()
-	check(m, "", `(await require("fs").read("root.txt")).content`, "root-tag")
+	check(m, "", `await require("node:fs/promises").readFile("root.txt", "utf8")`, "root-tag")
 }
 
 func TestBindWindowTypedNilStaticRegistry(t *testing.T) {

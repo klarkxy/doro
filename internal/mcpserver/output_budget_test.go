@@ -107,8 +107,8 @@ func TestMCPArrayReadOnce(t *testing.T) {
 	}
 	c := openWindowClient(t, root, "", "readonly")
 	defer c.close()
-	out := c.run(t, "rows", `const source=await fs.read("rows.json"); if(source.truncated)throw Error("partial");
-		const rows=JSON.parse(source.content); rows`)
+	out := c.run(t, "rows", `const source=await require("node:fs/promises").readFile("rows.json","utf8");
+		const rows=JSON.parse(source); rows`)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestMCPSourcePreviewAndLogBoundaries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "batch.txt"), []byte(source.String()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := openWindowClient(t, root, "", "readonly")
+	c := openLegacyWindowClient(t, root, "", "readonly")
 	defer c.close()
 
 	// Inspect the read's own flag before returning the delivered byte count.

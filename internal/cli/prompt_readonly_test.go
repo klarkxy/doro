@@ -20,9 +20,8 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 			"top-level bindings persist",
 			"_<n>",
 			"inputs",
-			"help()",
-			"dir(x)",
-			"require.available()",
+			"help(name)",
+			"help.search(query)",
 			"partial state",
 			"Mounted capabilities: none",
 		} {
@@ -30,7 +29,7 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 				t.Errorf("zero-module prompt missing %q:\n%s", want, sp)
 			}
 		}
-		for _, forbidden := range []string{`require("fs")`, `require("exec")`, `require("readonly")`, `require("mcp")`} {
+		for _, forbidden := range []string{`require("fs")`, `require("exec")`, `require("readonly")`, `require("mcp")`, `node:fs/promises`} {
 			if strings.Contains(sp, forbidden) {
 				t.Errorf("zero-module prompt should not mention %q:\n%s", forbidden, sp)
 			}
@@ -41,30 +40,26 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		eff := EffectiveConfig{
 			Mode:              ModePrompt,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace"},
+			RegisteredModules: []string{"workspace"},
 			WorkDir:           "/repo",
 			ConfineWorkDir:    true,
 		}
 		sp := buildAgentSystemPrompt(eff, "")
 		for _, want := range []string{
-			"Host capabilities [fs:read]",
-			"not an OS sandbox",
-			"no file-write, edit, remove, or command-execution modules are mounted",
-			`confined to workspace "/repo"`,
-			`require("fs")`,
-			`require("workspace")`,
-			"numbered?",
-			"noIgnore?",
-			"truncatedReason?",
-			"cd(dir)/pwd()",
-			"Promise.all",
+			"Host profile [fs:read]",
+			`FS confined to workspace "/repo" with PathGuard`,
+			`FS (read-only):`,
+			`import fs from "node:fs/promises"`,
+			"No write or exec access.",
+			"doro/grep",
+			"session.diff(path?)",
 			"Reporting discipline:",
 		} {
 			if !strings.Contains(sp, want) {
 				t.Errorf("pure readonly prompt missing %q:\n%s", want, sp)
 			}
 		}
-		for _, forbidden := range []string{"fs.write", "fs.edit", "fs.remove", "exec.run", `require("exec")`, `require("$")`} {
+		for _, forbidden := range []string{"writeFile", "doro/edit", "session.undo", "fs.write", "fs.edit", "fs.remove", "exec.run", `require("exec")`, `require("$")`} {
 			if strings.Contains(sp, forbidden) {
 				t.Errorf("pure readonly prompt leaked writable/exec capability %q:\n%s", forbidden, sp)
 			}
@@ -75,21 +70,21 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		eff := EffectiveConfig{
 			Mode:              ModePrompt,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace", "custom/writer"},
+			RegisteredModules: []string{"workspace", "custom/writer"},
 			WorkDir:           "/repo",
 		}
 		sp := buildAgentSystemPrompt(eff, "")
 		for _, want := range []string{
-			"Host capabilities [fs:read]",
-			"not an OS sandbox",
-			"other mounted modules/MCP tools below have their own capabilities and may have side effects",
+			"Host profile [fs:read]",
+			"FS (inspection-only):",
+			"Other mounted modules/MCP tools below may have side effects.",
 			`require("custom/writer")`,
 		} {
 			if !strings.Contains(sp, want) {
 				t.Errorf("mixed readonly+custom prompt missing %q:\n%s", want, sp)
 			}
 		}
-		if strings.Contains(sp, "no file-write, edit, remove, or command-execution modules are mounted") {
+		if strings.Contains(sp, "No write or exec access.") || strings.Contains(sp, "FS (read-only):") {
 			t.Errorf("mixed readonly+custom prompt must not claim the whole window has no write/exec modules:\n%s", sp)
 		}
 	})
@@ -98,14 +93,15 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		eff := EffectiveConfig{
 			Mode:              ModePrompt,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace", "mcp", "mcp/gh"},
+			RegisteredModules: []string{"workspace", "mcp", "mcp/gh"},
 			MCPServers:        []EffectiveMCPServer{{Name: "gh", Endpoint: "http://127.0.0.1:9999/mcp"}},
 			WorkDir:           "/repo",
 		}
 		sp := buildAgentSystemPrompt(eff, "")
 		for _, want := range []string{
-			"Host capabilities [fs:read]",
-			"other mounted modules/MCP tools below have their own capabilities and may have side effects",
+			"Host profile [fs:read]",
+			"FS (inspection-only):",
+			"Other mounted modules/MCP tools below may have side effects.",
 			`require("mcp")`,
 			`require("mcp/gh")`,
 		} {
@@ -113,7 +109,7 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 				t.Errorf("mixed readonly+mcp prompt missing %q:\n%s", want, sp)
 			}
 		}
-		if strings.Contains(sp, "no file-write, edit, remove, or command-execution modules are mounted") {
+		if strings.Contains(sp, "No write or exec access.") || strings.Contains(sp, "FS (read-only):") {
 			t.Errorf("mixed readonly+mcp prompt must not claim whole window is read-only:\n%s", sp)
 		}
 	})
@@ -122,15 +118,15 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		eff := EffectiveConfig{
 			Mode:              ModePrompt,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace"},
+			RegisteredModules: []string{"workspace"},
 			ModulesDir:        "/extra-mods",
 			WorkDir:           "/repo",
 		}
 		sp := buildAgentSystemPrompt(eff, "")
-		if !strings.Contains(sp, "--modules-dir") || !strings.Contains(sp, "other mounted modules/MCP tools below") {
+		if !strings.Contains(sp, "--modules-dir") || !strings.Contains(sp, "Other mounted modules/MCP tools below may have side effects.") {
 			t.Errorf("readonly+modules-dir prompt mismatch:\n%s", sp)
 		}
-		if strings.Contains(sp, "no file-write, edit, remove, or command-execution modules are mounted") {
+		if strings.Contains(sp, "No write or exec access.") || strings.Contains(sp, "FS (read-only):") {
 			t.Errorf("readonly+modules-dir prompt must not claim whole window has no other capabilities:\n%s", sp)
 		}
 	})
@@ -139,28 +135,26 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		effCoding := EffectiveConfig{
 			Mode:              ModeAgent,
 			HostCaps:          []string{"fs", "exec", "env"},
-			RegisteredModules: []string{"exec", "fs", "workspace", "custom/helper", "mcp", "mcp/docs"},
+			RegisteredModules: []string{"exec", "workspace", "custom/helper", "mcp", "mcp/docs"},
 			MCPServers:        []EffectiveMCPServer{{Name: "docs", Endpoint: "http://127.0.0.1:8080/mcp"}},
 			WorkDir:           "/repo",
 		}
 		sp := buildAgentSystemPrompt(effCoding, "Follow strict style.")
 		for _, want := range []string{
-			"Host capabilities [fs, exec, env]",
-			"globals fs, glob, cd, pwd, exec, $, process",
-			`require("fs")`,
-			`require("workspace")`,
-			"numbered?",
-			"glob?, context?, mode?, offset?, maxMatches?, noIgnore?",
-			"fs.write",
-			"fs.edit",
-			"fs.remove",
-			`require("exec")`,
+			"Host profile [fs,exec,env]",
+			"exec subprocesses are NOT OS-sandboxed",
+			`import fs from "node:fs/promises"`,
+			"writeFile",
+			"doro/edit",
+			"doro/grep",
+			"session.diff(path?)",
+			"session.undo(path?)",
+			"exec.run",
 			"$`cmd arg`",
 			".nothrow()",
-			"cd(dir)/pwd()",
-			"Promise.all",
 			"Workspace hygiene:",
 			"Reporting discipline:",
+			"Coding workflow:",
 			`require("mcp")`,
 			`require("mcp/docs")`,
 			`require("custom/helper")`,
@@ -171,25 +165,25 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 			}
 		}
 
-		// In ACP mode, host globals are bootstrapped into each session VM so prompts advertise them directly.
+		// In ACP mode, unified Capability Card carries the same Node-first FS/Exec guidance.
 		effACP := effCoding
 		effACP.Mode = modeACP
 		spACP := buildAgentSystemPrompt(effACP, "")
-		if !strings.Contains(spACP, "globals fs, glob, cd, pwd, exec, $, process") {
-			t.Errorf("ACP prompt should advertise bootstrapped host globals:\n%s", spACP)
+		if !strings.Contains(spACP, `import fs from "node:fs/promises"`) || !strings.Contains(spACP, "exec.run") {
+			t.Errorf("ACP prompt should advertise Node-first capabilities:\n%s", spACP)
 		}
 
 		// Unpinned ACP readonly describes per-session working directory instead of a fixed startup dir.
 		effACPRO := EffectiveConfig{
 			Mode:              modeACP,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace"},
+			RegisteredModules: []string{"workspace"},
 			ConfineWorkDir:    true,
 		}
 		spACPRO := buildAgentSystemPrompt(effACPRO, "")
 		for _, want := range []string{
-			"confined to each session's working directory",
-			"globals fs, glob, cd, pwd",
+			"FS confined to each session's working directory with PathGuard",
+			"FS (read-only):",
 		} {
 			if !strings.Contains(spACPRO, want) {
 				t.Errorf("unpinned ACP readonly prompt missing %q:\n%s", want, spACPRO)
@@ -202,14 +196,14 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		effSubMCP := EffectiveConfig{
 			Mode:              ModePrompt,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace", "mcp/writer"},
+			RegisteredModules: []string{"workspace", "mcp/writer"},
 			WorkDir:           "/repo",
 		}
 		spSubMCP := buildAgentSystemPrompt(effSubMCP, "")
 		if !strings.Contains(spSubMCP, `require("mcp/writer")`) || strings.Contains(spSubMCP, `require("mcp")`) {
 			t.Errorf("standalone mcp/writer prompt mismatch:\n%s", spSubMCP)
 		}
-		if !strings.Contains(spSubMCP, "other mounted modules/MCP tools below") {
+		if !strings.Contains(spSubMCP, "Other mounted modules/MCP tools below may have side effects.") {
 			t.Errorf("readonly + mcp/writer must not claim whole window has no write/exec modules:\n%s", spSubMCP)
 		}
 
@@ -217,7 +211,7 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 		effMetaOnly := EffectiveConfig{
 			Mode:              ModePrompt,
 			HostCaps:          []string{"fs:read"},
-			RegisteredModules: []string{"fs", "workspace"},
+			RegisteredModules: []string{"workspace"},
 			MCPServers:        []EffectiveMCPServer{{Name: "gh", Endpoint: "http://127.0.0.1:9999/mcp"}},
 			WorkDir:           "/repo",
 		}
@@ -228,18 +222,18 @@ func TestDynamicSystemPromptCombinations(t *testing.T) {
 
 		// 3. Orthogonal HostCaps prompt sections omit unmounted capabilities accurately.
 		spExecOnly := hostcap.PromptSection(hostcap.HostCaps{Exec: true}, hostcap.PromptContext{WorkDir: "/repo", GlobalsBootstrapped: true})
-		for _, want := range []string{"Host capabilities [exec, env]", `require("exec")`, `require("workspace")`, `require("process")`} {
+		for _, want := range []string{"Host capabilities [exec, env]", "exec.run", "process.cwd()", "node:process"} {
 			if !strings.Contains(spExecOnly, want) {
 				t.Errorf("exec-only prompt missing %q:\n%s", want, spExecOnly)
 			}
 		}
-		if strings.Contains(spExecOnly, `require("fs")`) || strings.Contains(spExecOnly, "fs.read") {
+		if strings.Contains(spExecOnly, `node:fs/promises`) || strings.Contains(spExecOnly, "doro/edit") {
 			t.Errorf("exec-only prompt leaked fs guidance:\n%s", spExecOnly)
 		}
 
 		spEnvOnly := hostcap.PromptSection(hostcap.HostCaps{Env: true}, hostcap.PromptContext{WorkDir: "/repo", GlobalsBootstrapped: true})
-		if !strings.Contains(spEnvOnly, "Host capabilities [env]") || !strings.Contains(spEnvOnly, `require("process")`) ||
-			strings.Contains(spEnvOnly, `require("fs")`) || strings.Contains(spEnvOnly, `require("workspace")`) || strings.Contains(spEnvOnly, `require("exec")`) {
+		if !strings.Contains(spEnvOnly, "Host capabilities [env]") || !strings.Contains(spEnvOnly, `node:process`) ||
+			strings.Contains(spEnvOnly, `node:fs/promises`) || strings.Contains(spEnvOnly, "exec.run") {
 			t.Errorf("env-only prompt mismatch:\n%s", spEnvOnly)
 		}
 	})
@@ -254,13 +248,15 @@ func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T
 		t.Fatalf("write .env: %v", err)
 	}
 
-	// 1. `doro run --cap fs:read --trust-mode=false` executes read-only script with bootstrapped globals.
+	// 1. `doro run --cap fs:read --trust-mode=false` executes read-only script with Node-first node:fs/promises.
 	scriptPath := filepath.Join(wsDir, "inspect.js")
 	script := `
-		const txt = (await fs.read("hello.txt", { numbered: true })).content;
-		let execErr = "";
+		const fsp = require("node:fs/promises");
+		const txt = await fsp.readFile("hello.txt", "utf8");
+		let writeErr = "", execErr = "";
+		try { await fsp.writeFile("blocked.txt", "x"); } catch (e) { writeErr = String(e.code || e.message || e); }
 		try { require("exec"); } catch (e) { execErr = String(e.message || e); }
-		({ txt, hasWrite: typeof fs.write, execErr });
+		({ txt, writeErr, execErr });
 	`
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		t.Fatalf("write inspect.js: %v", err)
@@ -271,8 +267,8 @@ func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T
 	if code != ExitOK {
 		t.Fatalf("doro run --cap fs:read exit=%d stderr=%q stdout=%q", code, stderrRun.String(), stdoutRun.String())
 	}
-	if !strings.Contains(stdoutRun.String(), `"1: world\n"`) ||
-		!strings.Contains(stdoutRun.String(), `"hasWrite":"undefined"`) ||
+	if !strings.Contains(stdoutRun.String(), `"world\n"`) ||
+		!strings.Contains(stdoutRun.String(), `"writeErr":"EROFS"`) ||
 		!strings.Contains(strings.ToLower(stdoutRun.String()), "capability not found") {
 		t.Fatalf("unexpected doro run --cap fs:read output: %s", stdoutRun.String())
 	}
@@ -288,7 +284,7 @@ func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T
 			call := llm.ToolCall{
 				ID:        "call_ro_1",
 				Name:      "run_code",
-				Arguments: json.RawMessage(`{"code":"({ rd: (await fs.read('hello.txt')).content.trim(), writeType: typeof fs.write, execType: typeof globalThis.exec, dollarType: typeof globalThis.$, saveType: typeof session.save })"}`),
+				Arguments: json.RawMessage(`{"code":"(async () => { const fsp = require('node:fs/promises'); let writeErr = ''; try { await fsp.writeFile('nope.txt', 'x'); } catch (e) { writeErr = String(e.code || e); } return { rd: (await fsp.readFile('hello.txt', 'utf8')).trim(), writeErr, execType: typeof globalThis.exec, dollarType: typeof globalThis.$, saveType: typeof session.save }; })()"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
 			return llm.Response{Model: "m1", ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
@@ -311,11 +307,11 @@ func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T
 	if pCode != ExitOK {
 		t.Fatalf("doro -p --cap fs:read exit=%d stderr=%q stdout=%q", pCode, stderrPrompt.String(), stdoutPrompt.String())
 	}
-	if !strings.Contains(capturedSystem, "Host capabilities [fs:read]") || strings.Contains(capturedSystem, "fs.write") {
+	if !strings.Contains(capturedSystem, "Host profile [fs:read]") || strings.Contains(capturedSystem, "writeFile") || strings.Contains(capturedSystem, "doro/edit") {
 		t.Fatalf("unexpected system prompt in -p --cap fs:read:\n%s", capturedSystem)
 	}
 	outStr := stdoutPrompt.String()
-	for _, want := range []string{`"rd":"world"`, `"writeType":"undefined"`, `"execType":"undefined"`, `"dollarType":"undefined"`, `"saveType":"undefined"`} {
+	for _, want := range []string{`"rd":"world"`, `"writeErr":"EROFS"`, `"execType":"undefined"`, `"dollarType":"undefined"`, `"saveType":"undefined"`} {
 		if !strings.Contains(outStr, want) {
 			t.Fatalf("doro -p --cap fs:read output missing %q: %s", want, outStr)
 		}
@@ -337,14 +333,14 @@ func TestCLIReadOnlyPresetEndToEnd_PromptRunAndSessionExportBlocked(t *testing.T
 		}
 	}
 
-	// 4. `doro repl --cap fs:read --json` keeps readonly globals across .reset.
-	replInput := "(await fs.read('hello.txt')).content.trim()\n.reset\n({ f: typeof fs, w: typeof fs.write, cd: typeof cd, pwd: typeof pwd })\n.exit\n"
+	// 4. `doro repl --cap fs:read --json` keeps readonly Node FS and workspace globals across .reset.
+	replInput := "(await require('node:fs/promises').readFile('hello.txt', 'utf8')).trim()\n.reset\n({ f: typeof require('node:fs/promises').readFile, cd: typeof cd, pwd: typeof pwd })\n.exit\n"
 	appRepl, stdoutRepl, stderrRepl := newTestApp(replInput, emptyEnv)
 	appRepl.WorkDir = wsDir
 	if c := appRepl.Run([]string{"repl", "--cap", "fs:read", "--trust-mode=false", "--workdir", wsDir, "--json"}); c != ExitOK {
 		t.Fatalf("repl --cap fs:read exit=%d stderr=%q stdout=%q", c, stderrRepl.String(), stdoutRepl.String())
 	}
-	if !strings.Contains(stdoutRepl.String(), `"world"`) || !strings.Contains(stdoutRepl.String(), `"f":"object"`) || !strings.Contains(stdoutRepl.String(), `"w":"undefined"`) || !strings.Contains(stdoutRepl.String(), `"cd":"function"`) || !strings.Contains(stdoutRepl.String(), `"pwd":"function"`) {
+	if !strings.Contains(stdoutRepl.String(), `"world"`) || !strings.Contains(stdoutRepl.String(), `"f":"function"`) || !strings.Contains(stdoutRepl.String(), `"cd":"function"`) || !strings.Contains(stdoutRepl.String(), `"pwd":"function"`) {
 		t.Fatalf("unexpected repl --cap fs:read output: %s", stdoutRepl.String())
 	}
 }

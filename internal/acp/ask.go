@@ -256,6 +256,7 @@ func (o *overlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name st
 }
 
 func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+func (o *overlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry  { return o.base }
 
 func (o *overlayRegistry) HostContextInitializer() func(context.Context) {
 	if h, ok := o.base.(interface{ HostContextInitializer() func(context.Context) }); ok && h != nil {

@@ -225,8 +225,9 @@ func TestWave2B_SessionUndoApprovalSaveAndReceipts(t *testing.T) {
 	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code: `
-			await fs.edit("app.txt", "v1", "v2");
-			await fs.edit("drift.txt", "init", "doro-edit");
+			const { edit } = require("doro/edit");
+			await edit("app.txt", { target: "v1", replacement: "v2" });
+			await edit("drift.txt", { target: "init", replacement: "doro-edit" });
 			"edited"
 		`,
 	}, func(ev console.WindowEvent) error {
@@ -546,7 +547,7 @@ func TestWave2B_HostBridgeRealBuildWiring(t *testing.T) {
 			const exec = require("exec");
 			const process = require("process");
 			const h = await user.ask("API key?", { secret: true });
-			const cmd = process.platform === "windows"
+			const cmd = process.platform === "win32"
 				? ["cmd", "/c", "echo %MY_SECRET%"]
 				: ["sh", "-c", "printf %s \"$MY_SECRET\""];
 			const out = await exec.run(cmd[0], cmd.slice(1), { secretEnv: { MY_SECRET: h } });
@@ -573,7 +574,7 @@ func TestWave2B_HostBridgeRealBuildWiring(t *testing.T) {
 	var diffs []filediff.FileDiff
 	_, err = win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
-		Code:  `const fs = require("fs"); await fs.write("hello.txt", "world\n"); "ok"`,
+		Code:  `const fsp = require("node:fs/promises"); await fsp.writeFile("hello.txt", "world\n", "utf8"); "ok"`,
 	}, func(ev console.WindowEvent) error {
 		if ev.Type == console.EventToolCallResult {
 			diffs = append(diffs, ev.FileDiffs...)

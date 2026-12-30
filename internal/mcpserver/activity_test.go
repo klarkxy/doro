@@ -194,7 +194,7 @@ func TestMCPWindowCrossTurnReadAndArchive(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := openWindowClient(t, root, archive, preset)
+			c := openLegacyWindowClient(t, root, archive, preset)
 			defer c.close()
 			first := c.run(t, "reader", `
 				cd("sub");

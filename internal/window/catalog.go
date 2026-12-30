@@ -3,6 +3,7 @@ package window
 import (
 	"slices"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -51,4 +52,24 @@ func (d *deferredWindowOverlayRegistry) CatalogNativeSource(owner mode.ModuleReg
 		return nil
 	}
 	return d.base
+}
+
+// DiscoverySnapshot builds a live, capability-scoped catalog.DiscoverySnapshot
+// from the window's active registry, reflecting mount changes, resets, and
+// cold wakes without touching the JS loop or scanning package directories.
+func (w *Window) DiscoverySnapshot() *catalog.DiscoverySnapshot {
+	if w == nil || w.Closed() {
+		return nil
+	}
+	cat := w.inspectionCatalog()
+	var installed []catalog.InstalledPackage
+	if w.cfg.InstalledPackagesProvider != nil {
+		installed = w.cfg.InstalledPackagesProvider()
+	}
+	hasSession := true
+	return catalog.BuildDiscoverySnapshot(cat.registry, catalog.DiscoveryOptions{
+		Redact:             cat.redact,
+		InstalledPackages:  installed,
+		HasSessionControls: &hasSession,
+	})
 }

@@ -91,6 +91,7 @@ type DiffStat struct {
 	Additions  int    `json:"additions,omitempty"`
 	Deletions  int    `json:"deletions,omitempty"`
 	Binary     bool   `json:"binary,omitempty"`
+	Reverted   bool   `json:"reverted,omitempty"`
 	Version    string `json:"version,omitempty"`
 	DiffID     string `json:"diff_id,omitempty"`
 }

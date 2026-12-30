@@ -1685,7 +1685,7 @@ func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) 
 	}
 
 	r1, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+		Code: `const fsp = require("node:fs/promises"); await fsp.readFile("marker.txt", "utf8")`,
 	}, host.SubmitOptions{
 		CWD: dirA,
 		Env: map[string]string{"DORO_TEST_TAG": "gen1"},
@@ -1713,7 +1713,7 @@ func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) 
 	}
 
 	r2, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+		Code: `const fsp = require("node:fs/promises"); await fsp.readFile("marker.txt", "utf8")`,
 	}, host.SubmitOptions{WakePolicy: host.WakeDirect})
 	if err != nil {
 		t.Fatalf("gen 2 fs.read: %v", err)
@@ -1737,7 +1737,7 @@ func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) 
 		t.Fatalf("Reset: %v", err)
 	}
 	r3, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+		Code: `const fsp = require("node:fs/promises"); await fsp.readFile("marker.txt", "utf8")`,
 	}, host.SubmitOptions{})
 	if err != nil {
 		t.Fatalf("gen 3 fs.read: %v", err)

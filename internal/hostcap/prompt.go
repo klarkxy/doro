@@ -14,11 +14,13 @@ type PromptContext struct {
 	DynamicWorkDir      bool // true when each session may choose its own CWD (e.g. unpinned ACP)
 	GlobalsBootstrapped bool
 	HasOtherCaps        bool
+	InstalledPackages   []string // optional sanitized "name@version" list for #439 card
 }
 
-// PromptSection returns concise, model-facing capability guidance derived from
-// normalized HostCaps. It never describes a window as read-only when exec or
-// other external capabilities are enabled.
+// PromptSection returns concise, Node-first, model-facing capability guidance
+// derived from normalized HostCaps (#439). It never overclaims an OS sandbox
+// and never describes a window as read-only when exec or other external
+// capabilities are enabled.
 func PromptSection(caps HostCaps, ctx PromptContext) string {
 	caps = caps.Normalize()
 	if caps.IsEmpty() {
@@ -26,96 +28,81 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 	}
 
 	wsScope := formatWorkspaceScope(ctx)
-	var shortcuts []string
-	var reqParts []string
-	if caps.HasFS() {
-		shortcuts = append(shortcuts, "fs", "glob")
-		reqParts = append(reqParts, `const fs = require("fs")`)
-	}
-	if caps.HasWorkspace() {
-		shortcuts = append(shortcuts, "cd", "pwd")
-		reqParts = append(reqParts, `const { cd, pwd } = require("workspace")`)
-	}
-	if caps.Exec {
-		shortcuts = append(shortcuts, "exec", "$")
-		reqParts = append(reqParts, `const exec = require("exec"), $ = require("$")`)
-	}
-	if caps.Env {
-		shortcuts = append(shortcuts, "process")
-		reqParts = append(reqParts, `const process = require("process")`)
-	}
-
-	accessHint := "bind via " + strings.Join(reqParts, "; ")
-	if ctx.GlobalsBootstrapped {
-		accessHint = "globals " + strings.Join(shortcuts, ", ") + " and require(...)"
-	}
-
 	var sb strings.Builder
+
 	switch {
 	case caps.IsReadOnlyFSOnly():
 		var boundary string
 		if ctx.HasOtherCaps {
-			boundary = "fs module exposes inspection methods only (PathGuard interface restriction, not an OS sandbox); other mounted modules/MCP tools below have their own capabilities and may have side effects"
+			boundary = "FS exposes read-only operations via PathGuard (not an OS sandbox); other mounted modules/MCP tools below have their own capabilities and may have side effects"
 		} else {
-			boundary = "built-in read-only filesystem capability set (PathGuard interface restriction, not an OS sandbox); no file-write, edit, remove, or command-execution modules are mounted"
+			boundary = "read-only filesystem profile via PathGuard (not an OS sandbox); no file-write, edit, remove, or command-execution modules are mounted"
 		}
-		fmt.Fprintf(&sb, "Host capabilities [%s] (%s; %s; %s):\n", strings.Join(caps.Names(), ", "), boundary, accessHint, wsScope)
+		fmt.Fprintf(&sb, "Host capabilities [%s] (%s; %s):\n", strings.Join(caps.Names(), ", "), boundary, wsScope)
 	case caps.FS == FSRead && caps.Exec:
 		extra := ""
 		if ctx.HasOtherCaps {
 			extra = "; other mounted modules/MCP tools below may also have side effects"
 		}
-		fmt.Fprintf(&sb, "Host capabilities [%s] (fs API is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files%s; %s; %s):\n", strings.Join(caps.Names(), ", "), extra, accessHint, wsScope)
+		fmt.Fprintf(&sb, "Host capabilities [%s] (FS is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files%s; %s):\n", strings.Join(caps.Names(), ", "), extra, wsScope)
 	case caps.FS == FSRead && caps.Env:
 		extra := ""
 		if ctx.HasOtherCaps {
 			extra = "; other mounted modules/MCP tools below may also have side effects"
 		}
-		fmt.Fprintf(&sb, "Host capabilities [%s] (fs API is inspection-only via PathGuard, not an OS sandbox, plus host process.env access%s; %s; %s):\n", strings.Join(caps.Names(), ", "), extra, accessHint, wsScope)
+		fmt.Fprintf(&sb, "Host capabilities [%s] (FS is read-only via PathGuard, not an OS sandbox, plus host process.env access%s; %s):\n", strings.Join(caps.Names(), ", "), extra, wsScope)
 	default:
-		fmt.Fprintf(&sb, "Host capabilities [%s] (%s; %s):\n", strings.Join(caps.Names(), ", "), accessHint, wsScope)
+		extra := ""
+		if caps.Exec {
+			extra = "exec subprocesses are NOT OS-sandboxed; "
+		}
+		fmt.Fprintf(&sb, "Host capabilities [%s] (%s%s):\n", strings.Join(caps.Names(), ", "), extra, wsScope)
 	}
 
 	if caps.HasFS() {
-		switch {
-		case caps.HasFSWrite():
-			sb.WriteString("- require(\"fs\") (all methods return Promises, use await):\n")
-		case caps.Exec:
-			sb.WriteString("- require(\"fs\") (inspection methods only via PathGuard; exec subprocesses below are not OS-sandboxed and may modify files; all methods return Promises, use await):\n")
-		default:
-			sb.WriteString("- require(\"fs\") (inspection methods only via PathGuard; all methods return Promises, use await):\n")
+		procNote := "`node:process` (`cwd`, `chdir`)"
+		if caps.Env {
+			procNote = "`node:process` (`cwd`, `chdir`, `env`)"
 		}
-		writeReadOnlyFSGuidance(&sb)
 		if caps.HasFSWrite() {
-			sb.WriteString("  - " + fsWriteUsage + "\n")
-			sb.WriteString("  - " + fsEditUsage + "\n")
-			sb.WriteString("  - " + fsRemoveUsage + "\n")
+			sb.WriteString("- FS: `import fs from \"node:fs/promises\"` (`readFile`, `writeFile`, `appendFile`, `readdir`, `stat`, `lstat`, `rm`, `mkdir`, `rename`, `copyFile`, `glob`) + `node:path`, `node:buffer`, " + procNote + ". Writes are atomic and auto-tracked for diff/undo.\n")
+			sb.WriteString("- Helpers: `doro/edit` (`edit` atomic multi-hunk patch, BOM/CRLF-safe), `doro/grep` (`grep` .gitignore-aware streaming search), `session.diff(path?)`, `session.undo(path?)`.\n")
+		} else if caps.Exec {
+			sb.WriteString("- FS (inspection-only): `import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`) + `node:path`, `node:buffer`, " + procNote + ". No FS write access (exec subprocesses below are NOT OS-sandboxed).\n")
+			sb.WriteString("- Helpers: `doro/grep` (`grep` .gitignore-aware streaming search), `session.diff(path?)`.\n")
+		} else if ctx.HasOtherCaps {
+			sb.WriteString("- FS (inspection-only): `import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`) + `node:path`, `node:buffer`, " + procNote + ". Other mounted modules/MCP tools below may have side effects.\n")
+			sb.WriteString("- Helpers: `doro/grep` (`grep` .gitignore-aware streaming search), `session.diff(path?)`.\n")
+		} else {
+			sb.WriteString("- FS (read-only): `import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`) + `node:path`, `node:buffer`, " + procNote + ". No write or exec access.\n")
+			sb.WriteString("- Helpers: `doro/grep` (`grep` .gitignore-aware streaming search), `session.diff(path?)`.\n")
 		}
 	}
 
 	if caps.Exec {
-		sb.WriteString("- require(\"exec\") & require(\"$\") (not an OS sandbox; subprocesses run with host-user permissions and may modify files):\n")
-		sb.WriteString("  - " + execRunUsage + "\n")
-		sb.WriteString("  - " + execStartUsage + " (plus status, logs, waitReady, waitExit, stop, restart, list)\n")
-		sb.WriteString("  - $`cmd arg` (no shell; .env(), .secretEnv(), .text(), .json(), .lines(), .bytes(), .nothrow())\n")
+		sb.WriteString("- Exec (not an OS sandbox; subprocesses run with host-user permissions): `exec.run(cmd, args?, opts?)`, `exec.start(...)` (`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`), ``$`cmd arg` `` (no shell; `.env()`, `.secretEnv()`, `.text()`, `.json()`, `.lines()`, `.bytes()`, `.nothrow()`).\n")
 	}
 
 	if caps.HasWorkspace() {
 		if ctx.GlobalsBootstrapped {
-			sb.WriteString("- require(\"workspace\") -> { cd, pwd }; use cd(dir)/pwd() for per-window cwd (synced across mounted fs/exec/$ operations) and Promise.all([...]) for parallel I/O/commands.")
+			sb.WriteString("- Workspace: `process.cwd()` / `process.chdir(dir)` (plus globals `cd(dir)` / `pwd()`) stay synced across mounted FS and exec operations; use `Promise.all([...])` for parallel I/O.")
 		} else {
-			sb.WriteString("- require(\"workspace\") -> { cd, pwd }; load via require(...) before calling mounted modules, and use Promise.all([...]) for parallel I/O/commands.")
+			sb.WriteString("- Workspace: `process.cwd()` / `process.chdir(dir)` stay synced across mounted FS and exec operations; use `Promise.all([...])` for parallel I/O.")
 		}
 	}
 
 	if caps.Env && !caps.HasWorkspace() {
-		sb.WriteString("- require(\"process\") -> { platform, cwd(), env } (window-isolated environment variables with secret scrubbing).")
+		sb.WriteString("- Process: `node:process` / `process` (`platform`, `cwd()`, `env` — window-isolated with automatic secret scrubbing).")
 	} else if caps.Env {
-		sb.WriteString("\n- require(\"process\") -> { platform, cwd(), env } (window-isolated environment variables with secret scrubbing).")
+		sb.WriteString("\n- Process: `node:process` / `process` (`platform`, `cwd()`, `env` — window-isolated with automatic secret scrubbing).")
+	}
+
+	if len(ctx.InstalledPackages) > 0 {
+		sb.WriteString("\n- Installed npm packages: " + strings.Join(ctx.InstalledPackages, ", ") + " (import directly; `require.available()` for full list).")
 	}
 
 	if caps.HasFSWrite() || caps.Exec {
-		sb.WriteString("\n- Workspace hygiene: for analysis, inspection, or review tasks, do not modify tracked files or leave temporary/untracked files in the workspace (keep scratch data in JS window memory; if an external tool must write temporary files, use the system temp directory when permitted or delete them before finishing).")
+		sb.WriteString("\n- Workspace hygiene: for analysis, inspection, or review tasks, do not modify tracked files or leave temporary/untracked files in the workspace (keep scratch data in JS window memory; delete any temporary files before finishing).")
 	}
 	writeReportingDisciplineGuidance(&sb)
 	return sb.String()
@@ -142,15 +129,6 @@ func formatWorkspaceScope(ctx PromptContext) string {
 		return fmt.Sprintf("primary workspace %q, workspaces %q; cross-directory access allowed subject to sensitive-path guardrails", wd, ctx.WorkDirs)
 	}
 	return fmt.Sprintf("primary workspace %q; cross-directory access allowed subject to sensitive-path guardrails", wd)
-}
-
-func writeReadOnlyFSGuidance(sb *strings.Builder) {
-	sb.WriteString("  - " + fsReadUsage + "\n")
-	sb.WriteString("  - " + fsListUsage + "\n")
-	sb.WriteString("  - " + fsGrepUsage + "\n")
-	sb.WriteString("  - " + fsGlobUsage + "\n")
-	sb.WriteString("  - " + fsStatUsage + "\n")
-	sb.WriteString("  - " + fsDiffUsage + "\n")
 }
 
 func writeReportingDisciplineGuidance(sb *strings.Builder) {

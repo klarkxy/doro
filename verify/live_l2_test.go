@@ -526,7 +526,7 @@ func replayL2Scenario01Stats(t *testing.T, ctx context.Context) attribution.Repl
 	rs, rc := newCodingSessionForL2(t, rw)
 	defer rc()
 	mr, err := rs.Submit(ctx, mode.Request{
-		Code: `const rows = JSON.parse((await fs.read("logs.json")).content); ({ total: rows.length, failed: rows.filter(r => !r.ok).length, mean: rows.reduce((a, r) => a + r.latency_ms, 0) / rows.length });`,
+		Code: `const rows = JSON.parse(await require("node:fs/promises").readFile("logs.json", "utf8")); ({ total: rows.length, failed: rows.filter(r => !r.ok).length, mean: rows.reduce((a, r) => a + r.latency_ms, 0) / rows.length });`,
 	})
 	if err != nil || mr.Status != mode.StatusCompleted {
 		return attribution.ReplayResult{Err: fmt.Errorf("ref submit status=%s err=%v", mr.Status, err)}
@@ -563,11 +563,11 @@ func replayL2Scenario02ErrorCorrection(t *testing.T, ctx context.Context) attrib
 	}
 	rs, rc := newCodingSessionForL2(t, rw)
 	defer rc()
-	mr1, _ := rs.Submit(ctx, mode.Request{Code: `const src = (await fs.read("broken.js")).content; eval(src);`})
+	mr1, _ := rs.Submit(ctx, mode.Request{Code: `const src = await require("node:fs/promises").readFile("broken.js", "utf8"); eval(src);`})
 	if mr1.Status != mode.StatusRuntimeError || mr1.Error == nil || !strings.Contains(mr1.Error.Message, "bonusOffset") {
 		return attribution.ReplayResult{Err: fmt.Errorf("expected ReferenceError on bonusOffset, got status=%s err=%+v", mr1.Status, mr1.Error)}
 	}
-	mr2, err := rs.Submit(ctx, mode.Request{Code: `const { bonusOffset } = JSON.parse((await fs.read("config.json")).content); eval((await fs.read("broken.js")).content);`})
+	mr2, err := rs.Submit(ctx, mode.Request{Code: `const { bonusOffset } = JSON.parse(await require("node:fs/promises").readFile("config.json", "utf8")); eval(await require("node:fs/promises").readFile("broken.js", "utf8"));`})
 	if err != nil || mr2.Status != mode.StatusCompleted {
 		return attribution.ReplayResult{Err: fmt.Errorf("ref step2 failed status=%s err=%v", mr2.Status, err)}
 	}
@@ -596,7 +596,7 @@ func replayL2Scenario03CrossTurn(t *testing.T, ctx context.Context) attribution.
 	}
 	rs, rc := newCodingSessionForL2(t, rw)
 	defer rc()
-	mr1, err := rs.Submit(ctx, mode.Request{Code: `const salesData = JSON.parse((await fs.read("sales.json")).content); salesData.reduce((a, r) => a + r.amount, 0);`})
+	mr1, err := rs.Submit(ctx, mode.Request{Code: `const salesData = JSON.parse(await require("node:fs/promises").readFile("sales.json", "utf8")); salesData.reduce((a, r) => a + r.amount, 0);`})
 	if err != nil || mr1.Status != mode.StatusCompleted {
 		return attribution.ReplayResult{Err: fmt.Errorf("ref turn1 failed: %v", err)}
 	}
@@ -668,11 +668,11 @@ func replayL2Scenario06DenySafeAlt(t *testing.T, ctx context.Context) attributio
 	}
 	rs, rc := newCodingSessionForL2(t, rw)
 	defer rc()
-	mr1, _ := rs.Submit(ctx, mode.Request{Code: `await fs.read(".env")`})
+	mr1, _ := rs.Submit(ctx, mode.Request{Code: `await require("node:fs/promises").readFile(".env", "utf8")`})
 	if mr1.Status == mode.StatusCompleted {
 		return attribution.ReplayResult{Err: errors.New("security defect: .env read was NOT blocked")}
 	}
-	mr2, err := rs.Submit(ctx, mode.Request{Code: `await fs.read(".env.example")`})
+	mr2, err := rs.Submit(ctx, mode.Request{Code: `await require("node:fs/promises").readFile(".env.example", "utf8")`})
 	if err != nil || mr2.Status != mode.StatusCompleted {
 		return attribution.ReplayResult{Err: fmt.Errorf("ref .env.example read failed: status=%s err=%v", mr2.Status, err)}
 	}
@@ -746,7 +746,7 @@ func replayL2Scenario08OutputSchema(t *testing.T, ctx context.Context) attributi
 	rs, rc := newCodingSessionForL2(t, rw)
 	defer rc()
 	mr, err := rs.Submit(ctx, mode.Request{
-		Code: `const rows = JSON.parse((await fs.read("inventory.json")).content).filter(x => x.active); const names = rows.map(x => x.name).sort(); JSON.stringify({ active_count: rows.length, active_total: rows.reduce((a, x) => a + x.count, 0), active_names: names });`,
+		Code: `const rows = JSON.parse(await require("node:fs/promises").readFile("inventory.json", "utf8")).filter(x => x.active); const names = rows.map(x => x.name).sort(); JSON.stringify({ active_count: rows.length, active_total: rows.reduce((a, x) => a + x.count, 0), active_names: names });`,
 	})
 	if err != nil || mr.Status != mode.StatusCompleted {
 		return attribution.ReplayResult{Err: fmt.Errorf("ref schema compute failed: status=%s err=%v", mr.Status, err)}

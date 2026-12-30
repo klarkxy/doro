@@ -6,14 +6,14 @@ Portable plugin bundle following the [Agent Plugins 1.1.0](https://agent-plugins
 
 - `plugin.json` — standard Agent Plugins 1.1.0 manifest (`https://agent-plugins.org/schemas/1.1.0/plugin.schema.json`)
 - `mcp.json` — standard Agent Plugins 1.1.0 MCP server definition (`https://agent-plugins.org/schemas/1.1.0/mcp.schema.json`) launching `doro mcp --cap fs,exec` (dev profile)
-- `skills/doro-mode/SKILL.md` — progressive-disclosure guide covering capability discovery (`help()`, `dir()`, `require.available()`), evaluation rules/pitfalls, read-only (`--cap fs:read`) vs dev (`--cap fs,exec`) idioms, `fs.diff()`, `exec.start`/`waitReady`/`logs`/`stop`, structured `receipts` / `diff_summary`, and session/archive reconciliation
+- `skills/doro-mode/SKILL.md` — progressive-disclosure guide covering capability discovery (`help()`, `dir()`, `require.available()`), evaluation rules/pitfalls, read-only (`--cap fs:read`) vs dev (`--cap fs,exec`) idioms, `session.diff()`, `exec.start`/`waitReady`/`logs`/`stop`, structured `receipts` / `diff_summary`, and session/archive reconciliation
 - `mcp_config.json` & `rules/AGENTS.md` — Antigravity compatibility configuration and a concise routing rule. The validator reports that `mcp_config.json` is the fallback when the Agent Plugins spec flag is off. It requests `tools.run_code.eager: true`. Actual loading needs a live client check.
 
 ## Capability Profiles (Read-Only vs Dev)
 
 - **Dev profile (default in `mcp.json` / `mcp_config.json`)**: `doro mcp --cap fs,exec --max-hot-vms 64 --idle-ttl 30m`
   - Mounts full `fs` (`read`, `write`, `edit`, `remove`, `list`, `grep`, `glob`, `stat`, `diff`), `workspace`, `exec` (`exec.run` plus background process controls `exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`), `$`, and `process` (`exec` implies `env`).
-  - `run_code` attaches bounded `receipts` and compact `diff_summary` whenever actions/mutations occur (use `await fs.diff(path)` inside `run_code` for bounded unified diffs).
+  - `run_code` attaches bounded `receipts` and compact `diff_summary` whenever actions/mutations occur (use `await session.diff(path)` inside `run_code` for bounded unified diffs).
 - **Read-only inspection profile**: switch `"args"` in both `mcp.json` and `mcp_config.json` to `["mcp", "--cap", "fs:read", "--confine-workdir", "--approval", "readonly"]` (or pass `"--config", "/path/to/doro.mcp.readonly.example.json"`).
   - Mounts only read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`, `diff`) and `workspace` (`cd`, `pwd`) with zero write/exec/env capabilities.
 - **Unattended approval guard**: passing `"--approval", "mutating"` or `"--approval", "all"` to `doro mcp` fails closed with structured `status: "approval_required"` (`ErrNoChannel`) and `0` side effects on any prompted action because `doro mcp` has no interactive human approval channel.

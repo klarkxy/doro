@@ -494,7 +494,7 @@ func TestAgent_CleanTeardownAndNoSelfRecursionWithCodingPreset(t *testing.T) {
 	app.LLMClient = llm.NewMockClient(
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			// Verify system prompt includes factual coding module docs when --preset coding is active.
-			if !strings.Contains(req.System, `require("fs")`) || !strings.Contains(req.System, `require("exec")`) {
+			if !strings.Contains(req.System, `node:fs/promises`) || !strings.Contains(req.System, `exec.run`) {
 				t.Errorf("expected coding preset guidance in system prompt, got: %q", req.System)
 			}
 			var cmdJS string
@@ -588,7 +588,7 @@ func TestModelConfig_AlignedPathsOverridesAndRedaction(t *testing.T) {
 
 	// Verify zero-module system prompt emits concise window guidance without claiming any host modules.
 	spZero := buildAgentSystemPrompt(EffectiveConfig{}, "")
-	for _, want := range []string{"run_code", "help()", "dir(x)", "require.available()", "Mounted capabilities: none"} {
+	for _, want := range []string{"run_code", "help(name)", "help.search(query)", "Mounted capabilities: none"} {
 		if !strings.Contains(spZero, want) {
 			t.Fatalf("zero-module system prompt missing %q:\n%s", want, spZero)
 		}

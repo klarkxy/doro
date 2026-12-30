@@ -89,7 +89,7 @@ func TestWindowStateCWDAndEnvIsolation(t *testing.T) {
 		res, err := sess.Submit(context.Background(), mode.Request{
 			Code: `({
 				pwd: pwd(),
-				file: (await fs.read("who.txt")).content,
+				file: await require("node:fs/promises").readFile("who.txt", "utf8"),
 				envJS: process.env.WIN_OWNER,
 				envChild: (await $` + "`${inputs.exe} env WIN_OWNER`" + `.text()).trim(),
 				childPwd: (await $` + "`${inputs.exe} pwd`" + `.text()).trim()
@@ -394,7 +394,7 @@ func TestSharedRegistryWithPerSessionWindowStateAndProxySemantics(t *testing.T) 
 		t.Fatalf("sess2 mutate: %v", err)
 	}
 
-	r1, err := sess1.Submit(ctx1, mode.Request{Code: `({ tag: (await fs.read("tag.txt")).content, env: process.env.SESS, str: String(process.env), hasOwn: process.env.hasOwnProperty("SESS") })`})
+	r1, err := sess1.Submit(ctx1, mode.Request{Code: `({ tag: await require("node:fs/promises").readFile("tag.txt", "utf8"), env: process.env.SESS, str: String(process.env), hasOwn: process.env.hasOwnProperty("SESS") })`})
 	if err != nil || r1.Status != mode.StatusCompleted {
 		t.Fatalf("sess1 read: err=%v resErr=%+v", err, r1.Error)
 	}
@@ -404,7 +404,7 @@ func TestSharedRegistryWithPerSessionWindowStateAndProxySemantics(t *testing.T) 
 		try { process.env.DORO_API_KEY = "sk-nope-12345678"; } catch (e) { secretErr = String(e.message || e); }
 		let secretValErr = "";
 		try { process.env.ANY_VAR = "sk-registered-secret-123456"; } catch (e) { secretValErr = String(e.message || e); }
-		({ tag: (await fs.read("tag.txt")).content, env: process.env.SESS, defined: process.env.DEFINED_KEY, secretErr, secretValErr })
+		({ tag: await require("node:fs/promises").readFile("tag.txt", "utf8"), env: process.env.SESS, defined: process.env.DEFINED_KEY, secretErr, secretValErr })
 	`})
 	if err != nil || r2.Status != mode.StatusCompleted {
 		t.Fatalf("sess2 read: err=%v resErr=%+v", err, r2.Error)

@@ -34,9 +34,9 @@ func TestFix425_MCPRunCodeReceiptsAndBeat1Omission(t *testing.T) {
 	defer built.Close()
 
 	// Mount a slow mutating native helper on the static registry to trigger a deterministic timeout unknown write.
-	sr, ok := built.Registry.(*mode.StaticRegistry)
-	if !ok {
-		t.Fatalf("expected *mode.StaticRegistry from hostcap.Build, got %T", built.Registry)
+	sr := built.Static
+	if sr == nil {
+		t.Fatalf("expected non-nil Static from hostcap.Build")
 	}
 	if err := sr.RegisterNative("slowmut", map[string]any{
 		"hang": mode.NewFunc("slowmut.hang", func(ctx context.Context, _ []any) (any, error) {
@@ -75,7 +75,7 @@ func TestFix425_MCPRunCodeReceiptsAndBeat1Omission(t *testing.T) {
 	ephRes, err := client.CallTool(context.Background(), &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
-			"code": `const fs = require("fs"); await fs.write("ephemeral.txt", "hello"); "ok"`,
+			"code": `const fsp = require("node:fs/promises"); await fsp.writeFile("ephemeral.txt", "hello", "utf8"); "ok"`,
 		},
 	})
 	if err != nil {
@@ -94,7 +94,7 @@ func TestFix425_MCPRunCodeReceiptsAndBeat1Omission(t *testing.T) {
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "work",
-			"code":    `const fs = require("fs"); await fs.write("named.txt", "v1"); "saved"`,
+			"code":    `const fsp = require("node:fs/promises"); await fsp.writeFile("named.txt", "v1", "utf8"); "saved"`,
 		},
 	})
 	if err != nil {
@@ -132,15 +132,15 @@ func TestFix425_MCPRunCodeReceiptsAndBeat1Omission(t *testing.T) {
 
 	// 4. Archive named session, externally edit arch.txt, and verify Beat-1 session_archived wake has Receipts == nil
 	//    AND surfaces reconciliation notice!
-	_, err = client.CallTool(context.Background(), &mcp.CallToolParams{
+	archWriteRes, err := client.CallTool(context.Background(), &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "arch",
-			"code":    `const fs = require("fs"); await fs.write("arch.txt", "v1"); "ok"`,
+			"code":    `await require("node:fs/promises").writeFile("arch.txt", "v1", "utf8"); "ok"`,
 		},
 	})
-	if err != nil {
-		t.Fatalf("arch write CallTool: %v", err)
+	if err != nil || archWriteRes.IsError {
+		t.Fatalf("arch write CallTool: err=%v res=%+v", err, archWriteRes)
 	}
 	archKey := host.SessionKey{Namespace: srv.namespace, Name: "arch"}
 	srv.hostMgr.MarkUnknownReceipt(archKey)
@@ -155,7 +155,7 @@ func TestFix425_MCPRunCodeReceiptsAndBeat1Omission(t *testing.T) {
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "arch",
-			"code":    `const fs = require("fs"); await fs.write("should_not_run.txt", "x");`,
+			"code":    `await require("node:fs/promises").writeFile("should_not_run.txt", "x", "utf8");`,
 		},
 	})
 	if err != nil {

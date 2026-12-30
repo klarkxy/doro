@@ -108,3 +108,20 @@ The Phase 1 continuous-interaction window update (lightweight JS rows, explicit 
 2. Launch the previous release's `doro Desktop.exe` from its original directory (portable installations never overwrite another version's folder).
 3. Your user config (including unknown fields), saved project index, layout preferences, and `plugins.json` pinned/unloaded state remain intact. If rolling back CLI/TUI scripts that still rely on legacy `fs.*` globals, pass `--compat-legacy-fs` as described in Section 3.
 
+---
+
+## 5. Phase 2 Multi-Agent, Subagent & Cross-Task Approval Notes / Rollback (`#455`–`#457`)
+
+Phase 2 adds opt-in GUI/TUI collaboration capabilities on top of Phase 1 without breaking single-Agent workflows, legacy configs, archives, or MCP/ACP boundaries:
+
+- **Zero change when unused**: Windows with no invited participants and no `require("subagent")` calls keep identical single-Agent / pure-JS behavior, prompt layouts, and `_` / `_n` semantics.
+- **Unchanged MCP & ACP boundary**: `doro mcp` and `doro acp` still expose strictly one tool (`run_code`) and do **not** mount `require("subagent")` or multi-participant orchestration.
+- **Read-only archive & exit safety**:
+  - Closing or archiving a GUI/TUI window cancels and drains all active subagents and atomically revokes every pending cross-task approval.
+  - Reopening an archived window displays historical subagent entries strictly as read-only snapshots (`归档只读` / `archived(ro)`) with zero code execution and zero automatic re-dispatch.
+- **No privilege escalation & fail-closed rollback**:
+  - Subagents default to read-only. Scoped write tasks (`mode: "write"` with `writePaths` or `isolatedWorkspace: true`) can never exceed the parent window's `HostCaps`, reject stale/revoked/mismatched/duplicate approvals before touching disk, fail closed whenever no approval channel is connected, and reject concurrent same-file write collisions cleanly.
+  - To disable subagent writes without rolling back the binary, run the window with `--cap fs:read` or `--cap none` (or omit `mode: "write"`): subagent write requests fail immediately with `escalation_denied` / `readonly_violation`.
+  - Rolling back to a Phase 1 binary requires no config or archive migration: `~/.doro/config.json`, `layout.json`, `workspace.json`, `plugins.json`, and existing archives remain fully compatible (any archived read-only subagent rows or onboarding notices are ignored or rendered neutrally as static records).
+
+

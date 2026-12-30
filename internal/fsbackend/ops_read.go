@@ -134,6 +134,9 @@ func (b *Backend) readFileRaw(ctx context.Context, syncCall bool, syscallName, r
 	if tr := b.activeTracker(ctx); tr != nil {
 		tr.RecordRead(absPath, safeDisplay, ver)
 	}
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		wg.RecordRead(owner, absPath, ver)
+	}
 	rh.MarkCompleted(&receipts.DiffStat{Version: ver}, nil)
 	return data, nil
 }

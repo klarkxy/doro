@@ -118,6 +118,7 @@ type TUI struct {
 	recipient         string
 	modeDrafts        map[string]tuiDraftState
 	inputMu           sync.Mutex
+	approvalPromptMu  sync.Mutex
 	ttyReadSemMu      sync.Mutex
 	ttyReadSem        chan struct{}
 	draftMu           sync.Mutex
@@ -560,6 +561,9 @@ func (t *TUI) Run(ctx context.Context) error {
 					paths = append(paths, fmt.Sprintf("%s (%s)", d.Path, d.ChangeType))
 				}
 				notice += "；中断前已发生外部变更：" + strings.Join(paths, ", ")
+			}
+			if running := t.runningSubagentSummaries(); len(running) > 0 {
+				notice += "；仍在运行的后台子任务：" + strings.Join(running, ", ")
 			}
 			_ = t.consumer.Consume(console.WindowEvent{
 				Type:   console.EventSystemNotice,

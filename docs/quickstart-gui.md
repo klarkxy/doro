@@ -76,8 +76,28 @@ JS › ▏
 | `Ctrl+Shift+X` | Toggle `APP` panel |
 | `Ctrl+End` | Jump to active prompt / latest output |
 
-## 7. Workspace, npm, Approvals & Rollback
+## 7. Multi-Agent Collaboration (Phase 2: `#455`–`#457`)
+
+Desktop GUI supports two complementary collaboration modes in the same window (without changing the single `run_code` model tool contract or adding orchestration to `doro mcp` / `doro acp`):
+
+1. **In-session participants (`#455`, shared live VM / independent model contexts)**:
+   - In AI mode, open **`邀请参与者`** / **`参与者 (N)`** above the active prompt to invite another Agent into the live window (or call `doro.new({ name, model, history_scope })` in JS).
+   - **Onboarding disclosure**: Every invitation explicitly displays the visible public history range (`from_join` / `recent` / `all`), granted host capabilities, target model/provider destination, and the **shared-VM security notice** (*the shared VM is not a confidentiality boundary*; private model histories are never copied and VMs are never cloned).
+   - **Addressing & leaving**: Switch the default recipient with the inline pills, address a single turn with `@<name> <msg>` without changing the default recipient, or click **`退出`** (`doro.leave(name)`). If the active recipient leaves or goes offline, Desktop warns clearly and preserves your draft instead of silently rerouting.
+   - **Safe human takeover**: Stopping an active run immediately revokes pending approvals, stops subsequent Agent dispatches, preserves valid JS variables and your draft, and waits cooperatively for floor release without auto-destroying a still-busy VM (click Stop a second time to explicitly force-reset). Takeover notices report both **already-occurred external file side effects** and **still-running background subagent tasks**.
+
+2. **Independent parallel subagents (`#456`)**:
+   - Dispatch isolated tasks from JS or Agent `run_code` via `require("subagent")` (`spawn`, `list`, `status`, `open`, `transcript`, `wait`, `result`, `cancel`). Each subagent runs in its own Session, JS VM, transcript, and cancel scope with bounded budgets and pure-JSON transfer (mutable handles, secrets, recursive dispatch, and `DORO_NESTED` bypasses are rejected).
+   - The main document shows only a lightweight inline task entry; subagent logs stay in the right-side **`独立子任务`** panel. Background completions never steal focus, never overwrite your draft, and never alter main-window `_` or `_n`. Reopened archived tasks are strictly read-only snapshots (`归档只读`) and never re-dispatch.
+
+3. **Cross-task approvals & same-file write conflict protection (`#457`)**:
+   - Subagents are **read-only by default**. When a host grants write access (`mode: "write"` with explicit `writePaths` or `isolatedWorkspace: true`), permissions never exceed the parent window's `HostCaps` (`fs`), and every mutating operation requires **host-independent cross-task approval**.
+   - Even while a parent turn is blocked in `await subagent.wait(id)` (or while you are typing at an idle prompt), Desktop renders a non-focus-stealing **`跨任务审批`** card showing **dispatcher**, **child task ID/title**, **target path**, **impact scope**, and **precondition digest**.
+   - Approvals are strictly bound to `(TaskID, RequestID, VMGeneration, ArgsHash, TargetPath, Precondition)`. If the file content/mtime/size, target path, scope, or VM generation changes before execution — or if a duplicate/late/revoked reply arrives — Desktop rejects the stale approval cleanly and performs zero writes. Missing approval channels always fail closed.
+   - Concurrent writes to the same canonical file (parent vs child or two concurrent subagents) are caught by the host-level write coordinator and rejected with a structured conflict error instead of silently clobbering. Closing or archiving a window cancels and drains all active subagents and pending approvals cleanly.
+
+## 8. Workspace, npm, Approvals & Rollback
 
 1. **Workspace & capabilities**: Host capabilities (`host_caps.interactive`, default `fs,exec`) and `confine_workdir` come from trusted user config (`~/.doro/config.json`; see [CLI.md](../CLI.md)). Desktop launches embedded windows with `--confirm` (`mutating` approval mode), prompting inline for mutating writes, deletes, out-of-workspace reads, and subprocess execution. Synchronous `*Sync` calls never deadlock the UI; they fail closed with `ERR_DORO_SYNC_APPROVAL_REQUIRED` when confirmation is required.
 2. **Optional `npm` packages**: `npm` is **disabled by default**. Enable it via `~/.doro/config.json` (`{ "npm": { "cache_dir": "./npm-cache" } }`) or `go run . --npm-cache-dir ./npm-cache` (or `--npm-lockfile ./doro-lock.json --npm-offline` for offline replay), then run `const npm = require("npm"); await npm.install("ms@2.1.3"); const { default: ms } = await import("ms");`.
-3. **Safety & rollback**: `PathGuard` is an in-process guardrail, not an OS sandbox. For legacy `fs.read`/`fs.write` scripts use `--compat-legacy-fs` or `"compat_legacy_fs": true`. For legacy config, archive, APP state, and binary rollback, see [Upgrade and Rollback](upgrade-and-rollback.md).
+3. **Safety & rollback**: `PathGuard` is an in-process guardrail, not an OS sandbox. For legacy `fs.read`/`fs.write` scripts use `--compat-legacy-fs` or `"compat_legacy_fs": true`. For legacy config, archive, APP state, Phase 2 rollback notes, and binary rollback, see [Upgrade and Rollback](upgrade-and-rollback.md).

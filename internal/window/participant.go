@@ -16,6 +16,7 @@ import (
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -202,15 +203,16 @@ type ResolvedInviteTarget struct {
 
 // TakeoverResult summarizes the outcome of a safe human takeover request.
 type TakeoverResult struct {
-	WasBusy          bool                   `json:"was_busy"`
-	Released         bool                   `json:"released"`
-	StillBusy        bool                   `json:"still_busy"`
-	PreservedVM      bool                   `json:"preserved_vm"`
-	RevokedApprovals int                    `json:"revoked_approvals"`
-	FloorHolders     []string               `json:"floor_holders,omitempty"`
-	SideEffects      []string               `json:"side_effects,omitempty"`
-	FileDiffs        []filediff.FileDiff    `json:"file_diffs,omitempty"`
-	Receipts         []receipts.TurnSummary `json:"receipts,omitempty"`
+	WasBusy          bool                    `json:"was_busy"`
+	Released         bool                    `json:"released"`
+	StillBusy        bool                    `json:"still_busy"`
+	PreservedVM      bool                    `json:"preserved_vm"`
+	RevokedApprovals int                     `json:"revoked_approvals"`
+	FloorHolders     []string                `json:"floor_holders,omitempty"`
+	SideEffects      []string                `json:"side_effects,omitempty"`
+	FileDiffs        []filediff.FileDiff     `json:"file_diffs,omitempty"`
+	Receipts         []receipts.TurnSummary  `json:"receipts,omitempty"`
+	RunningSubagents []subagent.TaskSnapshot `json:"running_subagents,omitempty"`
 }
 
 // ParticipantStatus is the read-only status snapshot returned by Participant.Status().

@@ -1168,15 +1168,19 @@ func (a *workspace) close() {
 	a.closeOnboarding()
 	for _, s := range a.sheets.Peek() {
 		s.clearAllInteractions()
+		a.revokePendingSubagentApprovals(s, "workspace closed")
 		if s.state.Peek() != stateHot {
+			cleanupSubagentsOnClose(s.id)
 			continue
 		}
 		if e := s.run.Peek(); e != nil {
 			e.cancel()
 			<-e.done
 		}
+		snapshotSubagentsForArchive(s)
 		if s.ended.Peek() {
 			_ = s.closeAndPurge()
+			cleanupSubagentsOnClose(s.id)
 			s.state.Set(stateClosed)
 			s.live.Set(false)
 			a.ownedWindows[s.id] = true
@@ -1583,10 +1587,13 @@ func (s *sheet) stop() {
 	if e := s.run.Peek(); e != nil {
 		if !e.stopping.Peek() {
 			e.stopping.Set(true)
-			// Safe Human Takeover (#455): immediately revoke any pending GUI
-			// approvals/interactions, stop subsequent Agent dispatches, and
-			// unwind the floor cleanly without touching user drafts.
+			// Safe Human Takeover (#455/#457): immediately revoke any pending GUI
+			// & cross-task approvals/interactions, stop subsequent Agent dispatches,
+			// and unwind the floor cleanly without touching user drafts.
 			s.clearAllInteractions()
+			if s.ws != nil {
+				s.ws.revokePendingSubagentApprovals(s, "revoked by human takeover")
+			}
 			if s.win != nil {
 				s.win.RequestTakeover()
 			}
@@ -1705,6 +1712,30 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 				paths = append(paths, fmt.Sprintf("%s (%s)", d.Path, d.ChangeType))
 			}
 			msg += " 中断前已发生外部文件变更：" + strings.Join(paths, "、")
+		}
+		if s.win != nil {
+			if wg := s.win.WriteGuard(); wg != nil {
+				if muts := wg.RecentMutations(); len(muts) > 0 {
+					var subPaths []string
+					for _, m := range muts {
+						if m.Owner != "" && m.Owner != "user" && m.Owner != "parent" {
+							disp := m.DisplayPath
+							if disp == "" {
+								disp = m.Path
+							}
+							subPaths = append(subPaths, fmt.Sprintf("[%s] %s (%s)", m.Owner, disp, m.ChangeType))
+						}
+					}
+					if len(subPaths) > 0 {
+						msg += " 子任务已产生写入：" + strings.Join(subPaths, "、")
+					}
+				}
+			}
+		}
+		if s.ws != nil {
+			if running := s.ws.runningSubagentSummariesForSheet(s); len(running) > 0 {
+				msg += " 仍在运行的后台子任务：" + strings.Join(running, "、")
+			}
 		}
 		s.append("note", "停止", msg)
 	}

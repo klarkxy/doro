@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
@@ -282,6 +283,9 @@ func (w *Window) executeHumanTurn(
 		actorKind: console.ActorHuman,
 	})
 	runCtx := w.withTurnActionApproval(ctxWithOrigin, actor, floorDepth, emit)
+	if wg := w.WriteGuard(); wg != nil {
+		runCtx = approval.WithWriteGuard(runCtx, wg, actor)
+	}
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	beforeDiffs := w.snapshotDiffVersions(runCtx)
 	execCtx := withTurnDiffSnapshot(runCtx, beforeDiffs)

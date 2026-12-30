@@ -40,6 +40,7 @@ type TakeoverOutcome struct {
 	RevokedApprovals int
 	FloorHolders     []string
 	SideEffects      []string
+	RunningSubagents []string
 }
 
 func (t *TUI) participantController() ParticipantController {
@@ -273,6 +274,7 @@ func (t *TUI) Takeover(ctx context.Context) TakeoverOutcome {
 	t.snapshotActiveDraft()
 	if tc := t.takeoverController(); tc != nil {
 		wasBusy, released, stillBusy, preservedVM, revoked, holders, sideEffects := tc.TakeoverStatus(ctx)
+		runningSubagents := t.runningSubagentSummaries()
 		out := TakeoverOutcome{
 			WasBusy:          wasBusy,
 			Released:         released,
@@ -281,17 +283,22 @@ func (t *TUI) Takeover(ctx context.Context) TakeoverOutcome {
 			RevokedApprovals: revoked,
 			FloorHolders:     slices.Clone(holders),
 			SideEffects:      slices.Clone(sideEffects),
+			RunningSubagents: slices.Clone(runningSubagents),
 		}
 		if stillBusy {
 			holderText := strings.Join(holders, " -> ")
 			if holderText == "" {
 				holderText = "未知参与者"
 			}
+			msg := fmt.Sprintf("正在安全接管，仍在等待执行环境安全释放发言权（当前持有：%s），未强制解锁 VM；请等待释放或显式硬重置。", holderText)
+			if len(runningSubagents) > 0 {
+				msg += " 仍在运行的后台子任务：" + strings.Join(runningSubagents, ", ")
+			}
 			_ = t.consumer.Consume(console.WindowEvent{
 				Type:   console.EventSystemNotice,
-				Notice: fmt.Sprintf("正在安全接管，仍在等待执行环境安全释放发言权（当前持有：%s），未强制解锁 VM；请等待释放或显式硬重置。", holderText),
+				Notice: msg,
 			})
-		} else if wasBusy {
+		} else if wasBusy || revoked > 0 || len(sideEffects) > 0 || len(runningSubagents) > 0 {
 			var parts []string
 			if preservedVM {
 				parts = append(parts, "已安全接管，执行环境与已有变量已保留，草稿未覆写")
@@ -304,6 +311,9 @@ func (t *TUI) Takeover(ctx context.Context) TakeoverOutcome {
 			if len(sideEffects) > 0 {
 				parts = append(parts, "中断前已发生外部影响："+strings.Join(sideEffects, "; "))
 			}
+			if len(runningSubagents) > 0 {
+				parts = append(parts, "仍在运行的后台子任务："+strings.Join(runningSubagents, ", "))
+			}
 			_ = t.consumer.Consume(console.WindowEvent{
 				Type:   console.EventSystemNotice,
 				Notice: strings.Join(parts, "；"),
@@ -314,8 +324,10 @@ func (t *TUI) Takeover(ctx context.Context) TakeoverOutcome {
 
 	// Fallback when backend does not implement TakeoverController: soft interrupt only.
 	action := t.interrupts.SoftInterruptNoTimer()
+	runningSubagents := t.runningSubagentSummaries()
 	return TakeoverOutcome{
-		WasBusy:  action == InterruptSoft,
-		Released: action != InterruptSoft,
+		WasBusy:          action == InterruptSoft,
+		Released:         action != InterruptSoft,
+		RunningSubagents: slices.Clone(runningSubagents),
 	}
 }

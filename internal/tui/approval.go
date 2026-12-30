@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/subagent"
 )
 
 // errConfirmationEscaped signals that the user pressed standalone Esc at a
@@ -51,8 +52,34 @@ func FormatActionApprovalRequest(act approval.Action, floorDepth int, theme cons
 	indent := console.FloorIndent(floorDepth)
 	var lines []string
 
-	title := fmt.Sprintf("[confirm action] %s -> %s", act.Kind, act.Target)
-	lines = append(lines, indent+wrapTheme(theme, theme.SystemNotice, title))
+	if strings.TrimSpace(act.TaskID) != "" {
+		title := fmt.Sprintf("[confirm subagent action] %s -> %s", act.Kind, act.Target)
+		lines = append(lines, indent+wrapTheme(theme, theme.SystemNotice, title))
+		dispatcher := strings.TrimSpace(act.Dispatcher)
+		if dispatcher == "" {
+			dispatcher = "user"
+		}
+		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "dispatcher: ")+dispatcher)
+		taskLabel := act.TaskID
+		if strings.TrimSpace(act.TaskTitle) != "" {
+			taskLabel += " (" + act.TaskTitle + ")"
+		}
+		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "task: ")+taskLabel)
+		if strings.TrimSpace(act.Target) != "" {
+			lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "target: ")+act.Target)
+		}
+		scopeText := strings.TrimSpace(act.ImpactScope)
+		if scopeText == "" {
+			scopeText = "scoped subagent write"
+		}
+		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "impact scope: ")+scopeText)
+		if strings.TrimSpace(act.Precondition) != "" {
+			lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "precondition: ")+act.Precondition)
+		}
+	} else {
+		title := fmt.Sprintf("[confirm action] %s -> %s", act.Kind, act.Target)
+		lines = append(lines, indent+wrapTheme(theme, theme.SystemNotice, title))
+	}
 	if strings.TrimSpace(act.Detail) != "" {
 		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "detail: ")+act.Detail)
 	}
@@ -90,6 +117,70 @@ func (t *TUI) ActionApprovalHandler() console.ActionApprovalHandler {
 	return func(ctx context.Context, act approval.Action) (approval.Reply, error) {
 		return t.PromptActionApproval(ctx, act)
 	}
+}
+
+// SubagentApprovalBridge adapts this TUI into a host-independent
+// subagent.ApprovalBridge (#457) so child subagents can request and receive
+// dispatch-time approvals even while the parent turn is blocked in
+// `await subagent.wait(id)`.
+func (t *TUI) SubagentApprovalBridge() subagent.ApprovalBridge {
+	return subagent.ApprovalBridgeFunc(func(ctx context.Context, req subagent.TaskApprovalRequest) (approval.Reply, error) {
+		return t.PromptTaskApproval(ctx, req)
+	})
+}
+
+// PromptTaskApproval presents a host-independent cross-task approval prompt on
+// the terminal, serializing concurrent subagent prompts cleanly and explicitly
+// displaying dispatcher, child task ID/title, target path, impact scope, and
+// precondition digest. Fails closed when no interactive terminal is available.
+func (t *TUI) PromptTaskApproval(ctx context.Context, req subagent.TaskApprovalRequest) (approval.Reply, error) {
+	if t == nil || (t.plain && t.cfg.Editor == nil) {
+		return approval.Reply{
+			Decision: approval.DenyOnce,
+			Reason:   approval.ErrNoChannel.Error(),
+		}, approval.ErrNoChannel
+	}
+	if err := ctx.Err(); err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+
+	t.approvalPromptMu.Lock()
+	defer t.approvalPromptMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+
+	act := req.Action
+	if act.RequestID == "" {
+		act.RequestID = req.RequestID
+	}
+	if act.TaskID == "" {
+		act.TaskID = req.TaskID
+	}
+	if act.TaskTitle == "" {
+		act.TaskTitle = req.TaskTitle
+	}
+	if act.Dispatcher == "" {
+		act.Dispatcher = req.Dispatcher
+	}
+	if act.Target == "" {
+		act.Target = req.TargetPath
+	}
+	if act.ImpactScope == "" {
+		act.ImpactScope = req.ImpactScope
+	}
+	if act.Precondition == "" {
+		act.Precondition = req.Precondition
+	}
+	if act.VMGeneration == 0 {
+		act.VMGeneration = req.VMGeneration
+	}
+	if act.ArgsHash == "" {
+		act.ArgsHash = req.ArgsHash
+	}
+
+	return t.PromptActionApproval(ctx, act)
 }
 
 // PromptActionApproval presents an IME-safe dispatch-time per-action

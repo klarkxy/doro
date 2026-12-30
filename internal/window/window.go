@@ -104,6 +104,15 @@ type Config struct {
 	// InviteResolver optionally resolves a client, provider label, and profile
 	// when inviting a new in-session participant via InviteParticipant / doro.new.
 	InviteResolver func(opts InviteParticipantOptions) (ResolvedInviteTarget, error)
+
+	// SubagentBridge optionally links a GUI/TUI SubagentBridge so Window shares
+	// its WriteGuard, reports still-running subagents on takeover, and cancels
+	// active subagents & pending cross-task approvals on Close (#457).
+	SubagentBridge *SubagentBridge
+
+	// WriteGuard optionally supplies a shared host-level file write conflict
+	// coordinator (auto-inherited from SubagentBridge when nil).
+	WriteGuard *approval.WriteGuard
 }
 
 var nextWindowID atomic.Uint64
@@ -159,6 +168,10 @@ type Window struct {
 	defaultRecipient string
 	disclosures      []OnboardingDisclosure
 
+	subagentMu     sync.RWMutex
+	subagentBridge *SubagentBridge
+	writeGuard     *approval.WriteGuard
+
 	activeMu               sync.RWMutex
 	activeEmit             func(console.WindowEvent) error
 	activeCancel           context.CancelFunc
@@ -213,6 +226,10 @@ func New(cfg Config) (*Window, error) {
 		renderer:     renderer,
 		record:       NewPublicRecord(renderer),
 		vmGeneration: 1,
+		writeGuard:   cfg.WriteGuard,
+	}
+	if cfg.SubagentBridge != nil {
+		cfg.SubagentBridge.BindWindow(w)
 	}
 	w.initProjectContext()
 	w.user = &UserParticipant{
@@ -659,13 +676,60 @@ func (w *Window) Closed() bool {
 	return closed
 }
 
-// Close permanently closes the Window and its underlying *mode.Session.
+// AttachSubagentBridge links bridge to w so parent Window turns and child
+// subagents share the same WriteGuard, takeover reporting, and Close cleanup.
+func (w *Window) AttachSubagentBridge(bridge *SubagentBridge) {
+	if w == nil || bridge == nil {
+		return
+	}
+	bridge.BindWindow(w)
+}
+
+func (w *Window) attachSubagentBridgeLocked(bridge *SubagentBridge) {
+	w.subagentMu.Lock()
+	w.subagentBridge = bridge
+	if bridge.writeGuard != nil {
+		w.writeGuard = bridge.writeGuard
+	}
+	w.subagentMu.Unlock()
+}
+
+// SubagentBridge returns the linked SubagentBridge, if any.
+func (w *Window) SubagentBridge() *SubagentBridge {
+	if w == nil {
+		return nil
+	}
+	w.subagentMu.RLock()
+	defer w.subagentMu.RUnlock()
+	return w.subagentBridge
+}
+
+// WriteGuard returns the shared host-level WriteGuard bound to this Window, if any.
+func (w *Window) WriteGuard() *approval.WriteGuard {
+	if w == nil {
+		return nil
+	}
+	w.subagentMu.RLock()
+	defer w.subagentMu.RUnlock()
+	return w.writeGuard
+}
+
+// Close permanently closes the Window, cancels & drains any linked subagents
+// and pending cross-task approvals, and closes its underlying *mode.Session.
 func (w *Window) Close() error {
 	w.mu.Lock()
 	w.closed = true
 	sess := w.sess
 	w.sess = nil
 	w.mu.Unlock()
+
+	w.subagentMu.RLock()
+	sb := w.subagentBridge
+	w.subagentMu.RUnlock()
+	if sb != nil {
+		_ = sb.Close()
+	}
+
 	w.vaultMu.Lock()
 	fv := w.fallbackVault
 	w.fallbackVault = nil
@@ -1113,6 +1177,9 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		actorKind: console.ActorAgent,
 	})
 	runCtx := w.withTurnActionApproval(ctx, actor, 0, nil)
+	if wg := w.WriteGuard(); wg != nil {
+		runCtx = approval.WithWriteGuard(runCtx, wg, actor)
+	}
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
 		MinTurnSeq: turnSeq,

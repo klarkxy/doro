@@ -20,6 +20,7 @@ func (a *workspace) document(p *sheet) {
 	ui.Box().Style(flex, s.Width(s.Fill), s.Position(s.Relative)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
 		ui.Column().Selectable().Style(full).Children(func() {
 			a.inlineRecoveryBanner(p)
+			a.renderPendingSubagentApprovals(p)
 			p.list = ui.List(p.projectedItems, func(it docItem) string { return it.key }, func(it docItem, _ ui.ListRow) {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 18)).Children(func() {
 					switch it.kind {

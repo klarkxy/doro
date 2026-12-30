@@ -22,6 +22,7 @@ import (
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/internal/window"
 )
 
@@ -328,10 +329,24 @@ func standalone(a *workspace, p *sheet) error {
 		store = wakeStore
 	}
 
-	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
+	hbCfg := window.HostBridgeConfig{
 		Key:        key,
 		HumanActor: "user",
+	}
+	subBridge, err := window.AttachSubagentToHostBridge(&hbCfg, window.SubagentBridgeConfig{
+		ParentSessionID: p.id,
+		Dispatcher:      "user",
+		WorkDir:         workDir,
+		ConfineWorkDir:  p.boundary.ConfineWorkDir,
+		ApprovalBridge:  a.subagentApprovalBridge(p),
+		OnTaskEvent: func(ev subagent.TaskEvent) {
+			a.handleSubagentTaskEvent(p, ev)
+		},
 	})
+	if err != nil {
+		return err
+	}
+	bridge := window.NewHostBridgeWithConfig(hbCfg)
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
@@ -339,10 +354,12 @@ func standalone(a *workspace, p *sheet) error {
 		DefaultCWD:    workDir,
 	})
 	if err != nil {
+		_ = subBridge.Close()
 		return err
 	}
 	acq, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: workDir})
 	if err != nil {
+		_ = subBridge.Close()
 		_ = mgr.Close()
 		return err
 	}
@@ -355,11 +372,14 @@ func standalone(a *workspace, p *sheet) error {
 		ViewHost:           a.makeViewHost(p, askViews),
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
+		SubagentBridge:     subBridge,
 	})
 	if err != nil {
+		_ = subBridge.Close()
 		_ = mgr.Close()
 		return err
 	}
+	a.attachSubagentManager(p, subBridge.Manager())
 	if wakeStore != nil {
 		wakeStore.commitReady()
 		_, p.reopenCWDNotice = wakeStore.cwdFallback()
@@ -396,6 +416,7 @@ func standalone(a *workspace, p *sheet) error {
 	}()
 	p.release = sync.OnceFunc(func() {
 		close(release)
+		_ = subBridge.Close()
 		_ = w.Close()
 		_ = mgr.Close()
 		<-done
@@ -503,13 +524,20 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			return a.decideAction(ctx, p, act)
 		})
 		app.Frontend = &cli.WindowFrontend{
-			Ask:               a.makeUserAsker(p, ask),
-			SecretAsker:       func(ctx context.Context, req window.UserAskRequest) (string, error) { return a.askSecret(ctx, p, req) },
-			SupportsSecretAsk: true,
-			View:              a.makeViewHost(p, askViews),
-			SessionKey:        key,
-			ArchiveStore:      store,
-			PrimaryWorkDir:    primaryOverride,
+			Ask:                    a.makeUserAsker(p, ask),
+			SecretAsker:            func(ctx context.Context, req window.UserAskRequest) (string, error) { return a.askSecret(ctx, p, req) },
+			SupportsSecretAsk:      true,
+			View:                   a.makeViewHost(p, askViews),
+			SessionKey:             key,
+			ArchiveStore:           store,
+			PrimaryWorkDir:         primaryOverride,
+			SubagentApprovalBridge: a.subagentApprovalBridge(p),
+			OnSubagentEvent: func(ev subagent.TaskEvent) {
+				a.handleSubagentTaskEvent(p, ev)
+			},
+			OnSubagentManager: func(mgr *subagent.Manager) {
+				a.attachSubagentManager(p, mgr)
+			},
 			OnModelInfo: func(info cli.WindowModelInfo) {
 				modelInfoMu.Lock()
 				resolvedModelInfo = info

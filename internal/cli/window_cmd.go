@@ -1291,41 +1291,7 @@ func (r *printModeWindowRunner) Execute(ctx context.Context, req agent.ExecReque
 	}
 	out, err := r.win.ExecuteAgentTool(ctx, req)
 	if debuglog.Enabled && r.debugRec != nil {
-		ev := debuglog.Execution{
-			SessionID:               out.SessionID,
-			SessionRebuilt:          out.SessionRebuilt,
-			SessionClosed:           out.SessionClosed,
-			CallID:                  req.CallID,
-			Interrupted:             out.Status == string(mode.StatusCanceled) || out.Status == string(mode.StatusInterrupted),
-			Code:                    req.Code,
-			Inputs:                  req.Inputs,
-			Duration:                time.Since(start),
-			Status:                  out.Status,
-			IsError:                 err != nil,
-			HasResult:               out.HasResult,
-			Result:                  out.Value,
-			IsNull:                  out.IsNull,
-			IsUndefined:             out.IsUndefined,
-			Preview:                 out.Preview,
-			Truncated:               out.Truncated,
-			LogsCount:               len(out.Logs),
-			LogsTruncated:           out.LogsTruncated,
-			LogsDropped:             out.LogsDropped,
-			BackgroundLogsCount:     len(out.BackgroundLogs),
-			BackgroundLogsTruncated: out.BackgroundLogsTruncated,
-			BackgroundLogsDropped:   out.BackgroundLogsDropped,
-			Notice:                  out.Notice,
-		}
-		if out.Error != nil {
-			ev.ErrorStatus = out.Error.Status
-			ev.ErrorMessage = out.Error.Message
-			ev.ErrorFilename = out.Error.Filename
-			ev.ErrorLine = out.Error.Line
-			ev.ErrorColumn = out.Error.Column
-		} else if err != nil {
-			ev.ErrorMessage = err.Error()
-		}
-		r.debugRec.Record(ev)
+		agent.RecordExecution(r.debugRec, start, req, out, err)
 	}
 	return out, err
 }

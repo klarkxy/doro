@@ -30,7 +30,7 @@ doro repl --cap none
   - Use first-line dot commands when terminals or IMEs intercept `Ctrl+/`:
     - `.mode js` — switch to JS
     - `.mode ai` — switch to AI (current recipient)
-    - `.mode ai <recipient>` or `.to <recipient>` — target a specific recipient
+    - `.mode ai <recipient>` or `.to <recipient>` — target a specific recipient *(Phase 1 ships with the default built-in `doro` recipient; additional recipients and multi-recipient history/draft isolation become active once added by the host / Phase 2 `.invite`)*
     - `.mode toggle` — toggle JS / AI
   - Unavailable recipients display a clear warning and preserve your draft without silently rerouting.
   - Pure comments (`// ...` or `/* ... */`) still borrow the floor to ask the configured Agent (`await doro.ask("...")`). Bracketed multiline paste keeps embedded lines (including `.mode js`) literal.

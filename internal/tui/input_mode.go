@@ -55,6 +55,9 @@ const (
 	dotCmdMode
 	dotCmdDiff
 	dotCmdUndo
+	dotCmdTrace
+	dotCmdFailures
+	dotCmdReceipts
 )
 
 type dotCommand struct {
@@ -71,6 +74,9 @@ func (m inputMode) parseDotCommand(depth int, line string) dotCommand {
 	if next := m.command(line); next != "" {
 		return dotCommand{kind: dotCmdMode, mode: next}
 	}
+	if depth != 0 {
+		return dotCommand{}
+	}
 	trimmed := strings.Trim(line, " \t")
 	switch {
 	case trimmed == ".to":
@@ -79,11 +85,6 @@ func (m inputMode) parseDotCommand(depth int, line string) dotCommand {
 		return dotCommand{kind: dotCmdMode, mode: aiInput, target: strings.TrimSpace(trimmed[len(".to"):]), hasTarget: true}
 	case strings.HasPrefix(trimmed, ".mode ai "), strings.HasPrefix(trimmed, ".mode ai\t"):
 		return dotCommand{kind: dotCmdMode, mode: aiInput, target: strings.TrimSpace(trimmed[len(".mode ai"):]), hasTarget: true}
-	}
-	if depth != 0 {
-		return dotCommand{}
-	}
-	switch {
 	case trimmed == ".diff":
 		return dotCommand{kind: dotCmdDiff}
 	case strings.HasPrefix(trimmed, ".diff "), strings.HasPrefix(trimmed, ".diff\t"):
@@ -92,9 +93,22 @@ func (m inputMode) parseDotCommand(depth int, line string) dotCommand {
 		return dotCommand{kind: dotCmdUndo}
 	case strings.HasPrefix(trimmed, ".undo "), strings.HasPrefix(trimmed, ".undo\t"):
 		return dotCommand{kind: dotCmdUndo, target: strings.TrimSpace(trimmed[len(".undo"):])}
-	default:
-		return dotCommand{}
 	}
+	// Detail recall commands (.trace / .failures / .receipts) are bare top-level
+	// dot commands in JS mode only — never intercept AI questions or pure comments.
+	if m == jsInput {
+		switch {
+		case trimmed == ".trace":
+			return dotCommand{kind: dotCmdTrace}
+		case strings.HasPrefix(trimmed, ".trace "), strings.HasPrefix(trimmed, ".trace\t"):
+			return dotCommand{kind: dotCmdTrace, target: strings.TrimSpace(trimmed[len(".trace"):])}
+		case trimmed == ".failures":
+			return dotCommand{kind: dotCmdFailures}
+		case trimmed == ".receipts":
+			return dotCommand{kind: dotCmdReceipts}
+		}
+	}
+	return dotCommand{}
 }
 
 type lineInput struct {
@@ -105,6 +119,7 @@ type lineInput struct {
 	first                 bool
 	literal               bool // Pasted or recalled text must not become a mode/dot command or approval.
 	confirm               bool // Dispatch-time confirmation prompt (Esc denies once; no history).
+	noHistory             bool // Form/auxiliary prompt (no history or syntax highlighting).
 	preserveDraftOnToggle bool
 	switchedByToggle      bool
 	capturedDraft         string
@@ -257,6 +272,44 @@ func (t *TUI) readSubmission(ctx context.Context, depth int) (string, console.In
 
 // readPrompt is shared by the top-level prompt and user.ask replies.
 func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string, console.InputClassification, error) {
+	// Nested user.ask prompts (depth > 0) keep their own isolated draft slots so
+	// top-level drafts never leak into nested replies and nested replies never
+	// leak back into top-level per-mode/per-recipient drafts.
+	var nestedDrafts map[string]tuiDraftState
+	saveDraftLocked := func(mode inputMode, recipient, text string, cursor int) {
+		if depth == 0 {
+			t.saveDraftLocked(mode, recipient, text, cursor)
+			return
+		}
+		if mode == "" {
+			return
+		}
+		key := draftSlotKey(mode, recipient)
+		if text == "" {
+			delete(nestedDrafts, key)
+			return
+		}
+		if nestedDrafts == nil {
+			nestedDrafts = make(map[string]tuiDraftState)
+		}
+		nestedDrafts[key] = tuiDraftState{text: text, cursor: cursor}
+	}
+	takeDraftLocked := func(mode inputMode, recipient string) (string, int) {
+		if depth == 0 {
+			return t.takeDraftLocked(mode, recipient)
+		}
+		if mode == "" || nestedDrafts == nil {
+			return "", -1
+		}
+		key := draftSlotKey(mode, recipient)
+		st, ok := nestedDrafts[key]
+		if !ok {
+			return "", -1
+		}
+		delete(nestedDrafts, key)
+		return st.text, st.cursor
+	}
+
 	for {
 		t.inputMu.Lock()
 		recipient := console.NormalizeRecipient(t.recipient)
@@ -266,7 +319,7 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 			prefill, prefillCursor = t.takeQueuedDraft()
 		}
 		if prefill == "" && p.mode != "" {
-			prefill, prefillCursor = t.takeDraftLocked(p.mode, recipient)
+			prefill, prefillCursor = takeDraftLocked(p.mode, recipient)
 		}
 		t.inputMu.Unlock()
 
@@ -299,7 +352,7 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 				if depth == 0 {
 					t.restoreQueuedDraftIfEmpty(prefill, prefillCursor)
 				} else if p.mode != "" {
-					t.saveDraftLocked(p.mode, recipient, prefill, prefillCursor)
+					saveDraftLocked(p.mode, recipient, prefill, prefillCursor)
 				}
 			}
 			t.inputMu.Unlock()
@@ -310,8 +363,8 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 			if p.mode == aiInput && cls.Kind != console.InputEmpty {
 				curRecipient := console.NormalizeRecipient(t.recipient)
 				if ok, reason := t.validateRecipientLocked(curRecipient); !ok {
-					// Never silently reroute to another recipient; keep draft intact.
-					t.saveDraftLocked(aiInput, curRecipient, text, -1)
+					// Never silently reroute to another recipient; keep draft + cursor intact.
+					saveDraftLocked(aiInput, curRecipient, text, input.capturedCursor)
 					t.inputMu.Unlock()
 					if err := t.consumer.Consume(console.WindowEvent{
 						Type:       console.EventSystemNotice,
@@ -333,7 +386,7 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 			prevMode := p.mode
 			prevRecipient := console.NormalizeRecipient(t.recipient)
 			if input.switchedByToggle {
-				t.saveDraftLocked(prevMode, prevRecipient, input.capturedDraft, input.capturedCursor)
+				saveDraftLocked(prevMode, prevRecipient, input.capturedDraft, input.capturedCursor)
 			}
 			nextMode := cmd.mode
 			nextRecipient := prevRecipient
@@ -362,13 +415,28 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 				}
 			}
 			t.inputMode, p.mode = nextMode, nextMode
-			if cmd.hasTarget {
+			if cmd.hasTarget && depth == 0 {
 				t.recipient = nextRecipient
 			}
 			t.inputMu.Unlock()
 		case dotCmdDiff:
 			t.inputMu.Unlock()
 			if err := t.renderDiffCommand(depth, cmd.target); err != nil {
+				return "", console.InputClassification{}, err
+			}
+		case dotCmdTrace:
+			t.inputMu.Unlock()
+			if err := t.RecallTrace(cmd.target, depth); err != nil {
+				return "", console.InputClassification{}, err
+			}
+		case dotCmdFailures:
+			t.inputMu.Unlock()
+			if err := t.RecallFailures(depth); err != nil {
+				return "", console.InputClassification{}, err
+			}
+		case dotCmdReceipts:
+			t.inputMu.Unlock()
+			if err := t.RecallReceipts(depth); err != nil {
 				return "", console.InputClassification{}, err
 			}
 		case dotCmdUndo:

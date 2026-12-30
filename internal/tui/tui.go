@@ -475,16 +475,6 @@ func (t *TUI) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Append-only interactive detail recall (.trace / .failures / .receipts):
-		// appends read-only details at the bottom without rewriting scrollback,
-		// executing JS, or mutating Agent model context (#451).
-		if handled, recallErr := t.tryHandleDetailRecall(code, classification); handled {
-			if recallErr != nil {
-				return recallErr
-			}
-			continue
-		}
-
 		// No prompt is printed while executing; events stream directly into scrollback.
 		var outcome console.SubmitOutcome
 		var submitErr error
@@ -620,6 +610,24 @@ func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, 
 		return "", err
 	}
 	// Authorization decisions are neither JS submissions nor AI questions.
+	return raw, nil
+}
+
+// PromptViewLine reads a single line for terminal Deep View ask_view form
+// prompts without mutating JS/AI history or interpreting dot commands.
+func (t *TUI) PromptViewLine(ctx context.Context, prompt string) (string, error) {
+	p, err := t.beginPrompt(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	input := lineInput{prompt: p, first: true, noHistory: true}
+	readCtx := context.WithValue(ctx, lineInputKey{}, &input)
+	raw, err := t.editor.ReadLine(readCtx, prompt)
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	if err := t.promptErrorLocked(ctx, p, err); err != nil {
+		return "", err
+	}
 	return raw, nil
 }
 
@@ -821,32 +829,6 @@ func (t *TUI) RecallReceipts(floorDepth int) error {
 	}
 	diffs := t.currentDiffs()
 	return t.writeAppendOnlyBlock(FormatReceiptsOverview(sums, diffs, floorDepth, t.recallTheme()))
-}
-
-func (t *TUI) tryHandleDetailRecall(code string, cls console.InputClassification) (bool, error) {
-	if t.plain {
-		return false, nil
-	}
-	raw := code
-	if cls.Kind == console.InputCommentOnly {
-		raw = cls.CommentText
-	}
-	if strings.ContainsAny(raw, "\r\n") {
-		return false, nil
-	}
-	trimmed := strings.TrimSpace(raw)
-	switch {
-	case trimmed == ".trace":
-		return true, t.RecallTrace("", 0)
-	case strings.HasPrefix(trimmed, ".trace "), strings.HasPrefix(trimmed, ".trace\t"):
-		return true, t.RecallTrace(strings.TrimSpace(trimmed[len(".trace"):]), 0)
-	case trimmed == ".failures":
-		return true, t.RecallFailures(0)
-	case trimmed == ".receipts":
-		return true, t.RecallReceipts(0)
-	default:
-		return false, nil
-	}
 }
 
 func (t *TUI) acquireTTYReadLock(ctx context.Context) (func(), error) {

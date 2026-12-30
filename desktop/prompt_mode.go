@@ -16,9 +16,11 @@ import (
 )
 
 // draftCitation represents one removable data-element source/citation attached
-// to a specific window's AI question draft (never touching the JS draft).
+// to a specific window's AI question draft for a specific recipient (never
+// touching the JS draft or other recipients' drafts).
 type draftCitation struct {
 	ID          string
+	Recipient   string
 	Kind        string // "chart" | "table"
 	Title       string
 	Detail      string
@@ -71,10 +73,15 @@ func (p *sheet) addDraftCitation(c draftCitation) {
 	if c.ID == "" {
 		c.ID = nextCitationID()
 	}
+	if strings.TrimSpace(c.Recipient) == "" {
+		c.Recipient = p.activeRecipient()
+	} else {
+		c.Recipient = console.NormalizeRecipient(c.Recipient)
+	}
 	sig := p.draftCitationsSignal()
 	cur := slices.Clone(sig.Peek())
 	for _, existing := range cur {
-		if existing.Line == c.Line {
+		if console.NormalizeRecipient(existing.Recipient) == c.Recipient && existing.Line == c.Line {
 			return
 		}
 	}
@@ -87,6 +94,11 @@ func (p *sheet) queuePendingCitation(c draftCitation) {
 	}
 	if c.ID == "" {
 		c.ID = nextCitationID()
+	}
+	if strings.TrimSpace(c.Recipient) == "" {
+		c.Recipient = p.activeRecipient()
+	} else {
+		c.Recipient = console.NormalizeRecipient(c.Recipient)
 	}
 	sheetCitationsMu.Lock()
 	sheetPendingCitationsMap[p] = append(sheetPendingCitationsMap[p], c)
@@ -150,6 +162,22 @@ func (p *sheet) aiDraftBuffer() *editor.Buffer {
 	return p.alternate
 }
 
+func (p *sheet) aiDraftBufferFor(recipient string) *editor.Buffer {
+	if p == nil {
+		return nil
+	}
+	target := console.NormalizeRecipient(recipient)
+	if target == p.activeRecipient() {
+		return p.aiDraftBuffer()
+	}
+	if p.recipientDrafts != nil {
+		if slot := p.recipientDrafts[target]; slot != nil {
+			return slot.buf
+		}
+	}
+	return nil
+}
+
 func removeCitationLineFromText(text, line string) string {
 	if line == "" || text == "" {
 		return text
@@ -190,7 +218,7 @@ func (p *sheet) removeDraftCitation(id string) bool {
 	cur = slices.Delete(cur, idx, idx+1)
 	sig.Set(cur)
 
-	if buf := p.aiDraftBuffer(); buf != nil {
+	if buf := p.aiDraftBufferFor(target.Recipient); buf != nil {
 		next := removeCitationLineFromText(buf.String(), target.Line)
 		buf.Set(next)
 		if st := p.editors[buf]; st != nil {
@@ -200,8 +228,10 @@ func (p *sheet) removeDraftCitation(id string) bool {
 	return true
 }
 
-// reconcileDraftCitations drops citations whose line is no longer in the AI
-// draft buffer (for example after the user submits the AI question).
+// reconcileDraftCitations drops citations whose line is no longer in their
+// owning recipient's AI draft buffer (for example after the user submits that
+// recipient's AI question), while preserving citations belonging to inactive
+// recipients whose drafts remain intact.
 func (p *sheet) reconcileDraftCitations() {
 	if p == nil {
 		return
@@ -216,15 +246,11 @@ func (p *sheet) reconcileDraftCitations() {
 	if len(cur) == 0 {
 		return
 	}
-	buf := p.aiDraftBuffer()
-	text := ""
-	if buf != nil {
-		text = buf.String()
-	}
 	kept := make([]draftCitation, 0, len(cur))
 	changed := false
 	for _, c := range cur {
-		if c.Line != "" && strings.Contains(text, c.Line) {
+		buf := p.aiDraftBufferFor(c.Recipient)
+		if buf != nil && c.Line != "" && strings.Contains(buf.String(), c.Line) {
 			kept = append(kept, c)
 		} else {
 			changed = true
@@ -244,33 +270,38 @@ func (a *workspace) renderDraftCitations(p *sheet) {
 		if !p.ai.Get() {
 			return ""
 		}
+		activeRec := p.activeRecipientReactive()
 		items := sig.Get()
 		if len(items) == 0 {
 			return ""
 		}
-		// Keep chips synchronized with the live AI draft text (e.g. post-submit).
+		// Keep chips synchronized with the active recipient's live AI draft text.
 		bufText := ""
 		if p.draft != nil {
 			bufText = p.draft.String()
 		}
 		var keys []string
 		for _, c := range items {
-			if c.Line != "" && strings.Contains(bufText, c.Line) {
+			if console.NormalizeRecipient(c.Recipient) == activeRec && c.Line != "" && strings.Contains(bufText, c.Line) {
 				keys = append(keys, c.ID)
 			}
 		}
-		return strings.Join(keys, "\x00")
+		if len(keys) == 0 {
+			return ""
+		}
+		return activeRec + "\x00" + strings.Join(keys, "\x00")
 	}, func(key string) {
 		if key == "" {
 			return
 		}
+		activeRec := p.activeRecipient()
 		bufText := ""
 		if p.draft != nil {
 			bufText = p.draft.String()
 		}
 		var visible []draftCitation
 		for _, c := range sig.Peek() {
-			if c.Line != "" && strings.Contains(bufText, c.Line) {
+			if console.NormalizeRecipient(c.Recipient) == activeRec && c.Line != "" && strings.Contains(bufText, c.Line) {
 				visible = append(visible, c)
 			}
 		}

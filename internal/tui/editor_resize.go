@@ -50,6 +50,7 @@ type promptTTY struct {
 	searchWidth   int             // Nonzero when feedback alone occupies the prompt row.
 	pendingWidth  int
 	pendingHeight int
+	lastCursor    int
 	resize        func(int, int)
 }
 
@@ -57,7 +58,7 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
 	// readline positions the input relative to the last prompt row.
 	start := strings.LastIndexByte(prompt, '\n') + 1
-	term := &promptTTY{Tty: ed.Tty, out: ed.Out, promptPrefix: prompt[:start], prompt: prompt[start:]}
+	term := &promptTTY{Tty: ed.Tty, out: ed.Out, promptPrefix: prompt[:start], prompt: prompt[start:], lastCursor: -1}
 	term.columns = int(readline.GetStringWidth(console.StripANSI(term.prompt)))
 	if onAttach != nil {
 		onAttach(term)
@@ -70,6 +71,9 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 		// The initial empty line is drawn before the first GetKey.
 		term.mu.Lock()
 		term.buffer = b
+		if b != nil {
+			term.lastCursor = b.Cursor
+		}
 		term.mu.Unlock()
 		ed.OnAfterRender = render
 		if render != nil {
@@ -79,6 +83,9 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 	ed.AfterCommand = func(b *readline.Buffer) {
 		term.mu.Lock()
 		term.buffer = b
+		if b != nil {
+			term.lastCursor = b.Cursor
+		}
 		term.inCommand = nil
 		if term.oldPrefix != nil {
 			b.Out, b.Coloring = term.out, coloring //nolint:staticcheck // SA1019: restores readline.Coloring after stagedPaint.
@@ -90,6 +97,9 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 	}
 	defer func() {
 		term.mu.Lock()
+		if term.buffer != nil {
+			term.lastCursor = term.buffer.Cursor
+		}
 		term.waiting = false
 		term.buffer = nil
 		term.mu.Unlock()

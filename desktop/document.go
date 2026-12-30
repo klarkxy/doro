@@ -99,6 +99,29 @@ func (a *workspace) inspectRow(p *sheet, r *row) {
 	a.showInspector()
 }
 
+func canReferenceRowResult(p *sheet, r *row, paired *row) (string, bool) {
+	if p == nil || r == nil || p.ended.Peek() || !p.live.Peek() || p.snapshot.Peek() == nil {
+		return "", false
+	}
+	if r.archivedReplay || r.expired(p) || (r.card != nil && r.card.snapshotOnly) {
+		return "", false
+	}
+	switch r.kind {
+	case "input", "tool":
+		if paired != nil && (paired.archivedReplay || paired.expired(p) || (paired.card != nil && paired.card.snapshotOnly)) {
+			return "", false
+		}
+		if r.turnLabel != "" && strings.HasPrefix(r.turnLabel, "_") {
+			return r.turnLabel, true
+		}
+	case "result":
+		if r.turn > 0 && strings.HasPrefix(r.caption, "_") {
+			return r.caption, true
+		}
+	}
+	return "", false
+}
+
 func (a *workspace) buildRowContextMenu(p *sheet, r *row, m *ui.Menu) {
 	if p == nil || r == nil || m == nil {
 		return
@@ -120,9 +143,8 @@ func (a *workspace) buildRowContextMenu(p *sheet, r *row, m *ui.Menu) {
 		} else {
 			m.Item("查看执行详情").OnClick(func() { a.inspectRow(p, r) })
 		}
-		if r.turnLabel != "" && strings.HasPrefix(r.turnLabel, "_") {
-			if snap := p.snapshot.Peek(); snap != nil && !p.ended.Peek() && p.live.Peek() {
-				refName := r.turnLabel
+		if refName, ok := canReferenceRowResult(p, r, paired); ok {
+			if snap := p.snapshot.Peek(); snap != nil {
 				m.Item("引用结果 " + refName).Disabled(p.run.Peek() != nil).OnClick(func() {
 					a.insertReference(p, snap, refName)
 				})
@@ -149,9 +171,8 @@ func (a *workspace) buildRowContextMenu(p *sheet, r *row, m *ui.Menu) {
 		if r.turn > 0 {
 			m.Item("在检查器中查看").OnClick(func() { a.inspectRow(p, r) })
 		}
-		if r.turn > 0 && strings.HasPrefix(r.caption, "_") && !r.expired(p) {
-			if snap := p.snapshot.Peek(); snap != nil && !p.ended.Peek() && p.live.Peek() {
-				refName := r.caption
+		if refName, ok := canReferenceRowResult(p, r, nil); ok {
+			if snap := p.snapshot.Peek(); snap != nil {
 				m.Item("插入引用 " + refName).Disabled(p.run.Peek() != nil).OnClick(func() {
 					a.insertReference(p, snap, refName)
 				})

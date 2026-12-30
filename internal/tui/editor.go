@@ -421,7 +421,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 // editLine runs with the editor lock held.
 func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lineInput) (string, error) {
 	mode, first := input.mode, input.first
-	e.allowTabComplete = !input.confirm && mode != aiInput && e.hasCompleter()
+	e.allowTabComplete = !input.confirm && !input.noHistory && mode != aiInput && e.hasCompleter()
 	e.tabState = tabCompletionState{}
 	if e.allowTabComplete {
 		e.editor.BindKey(keys.CtrlI, &readline.GoCommand{Name: "CAPABILITY_COMPLETE", Func: e.completeCapability})
@@ -435,9 +435,9 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 		input.readline = e
 		defer installPromptKeys(ctx, e.editor, input)()
 	}
-	if input.confirm {
-		// Confirmation prompts never expose or mutate JS/AI history, disable
-		// syntax highlighting, and bind standalone Esc to deny once cleanly.
+	if input.confirm || input.noHistory {
+		// Confirmation and Deep View form prompts never expose or mutate JS/AI
+		// history and disable JS syntax highlighting.
 		origHistory := e.editor.History
 		origHighlight := e.editor.Highlight
 		e.editor.History = nil
@@ -506,13 +506,22 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 		defer e.editor.BindKey(keys.CtrlUnderbar, nil)
 	}
 
-	line, err := readWithPromptAttached(ctx, e.editor, prompt, e.setActivePrompt)
+	var lastPrompt *promptTTY
+	line, err := readWithPromptAttached(ctx, e.editor, prompt, func(pt *promptTTY) {
+		if pt != nil {
+			lastPrompt = pt
+		}
+		e.setActivePrompt(pt)
+	})
 	if escaped && err == nil {
 		return "", errConfirmationEscaped
 	}
 	if toggle && err == nil {
 		input.literal = false
 		return ".mode toggle", nil
+	}
+	if err == nil && first && lastPrompt != nil && lastPrompt.lastCursor >= 0 {
+		input.capturedCursor = lastPrompt.lastCursor
 	}
 	if errors.Is(err, readline.CtrlC) {
 		return "", ErrInterrupted

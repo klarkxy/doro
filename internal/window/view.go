@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/mode"
@@ -583,6 +584,10 @@ func (h *terminalViewHost) AskView(ctx context.Context, req ViewRequest) (any, e
 		_ = h.renderer.WriteLine(h.renderer.RenderSystemNotice(req.FloorDepth, "终端无法解析该表单结构，请在桌面端查看。"))
 		return nil, ErrViewInteractiveUnsupported
 	}
+	if err := validateTerminalViewSpec(req.View, root); err != nil {
+		_ = h.renderer.WriteLine(h.renderer.RenderSystemNotice(req.FloorDepth, fmt.Sprintf("表单定义未通过安全与约束校验：%v", err)))
+		return nil, err
+	}
 
 	inputs, answers := collectTerminalFormNodes(root)
 	if len(answers) == 0 {
@@ -594,6 +599,9 @@ func (h *terminalViewHost) AskView(ctx context.Context, req ViewRequest) (any, e
 	for _, in := range inputs {
 		val, err := h.promptTerminalInput(ctx, in)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, ErrViewCancelled
+			}
 			return nil, mapViewCtxErr(err)
 		}
 		id, _ := in["id"].(string)
@@ -608,6 +616,9 @@ func (h *terminalViewHost) AskView(ctx context.Context, req ViewRequest) (any, e
 		}
 	}
 	actionID, _ := target["id"].(string)
+	if !isDeclaredTerminalAnswerID(answers, actionID) {
+		return nil, fmt.Errorf("%w: unknown answer action %q", mode.ErrInvalidArgument, actionID)
+	}
 	out := map[string]any{
 		"id":     req.RequestID,
 		"action": actionID,
@@ -617,6 +628,9 @@ func (h *terminalViewHost) AskView(ctx context.Context, req ViewRequest) (any, e
 	if t, _ := target["type"].(string); t == "options" {
 		selected, err := h.promptTerminalOptions(ctx, target)
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, ErrViewCancelled
+			}
 			return nil, mapViewCtxErr(err)
 		}
 		selAny := make([]any, len(selected))
@@ -632,15 +646,191 @@ func (h *terminalViewHost) AskView(ctx context.Context, req ViewRequest) (any, e
 		if strings.TrimSpace(label) == "" {
 			label = "提交"
 		}
-		line, err := h.promptLine(ctx, fmt.Sprintf("输入 Enter 确认「%s」，或输入 q 取消: ", label))
+		line, err := h.promptLine(ctx, fmt.Sprintf("输入 Enter 确认「%s」，或输入 .cancel / q 取消: ", label))
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, ErrViewCancelled
+			}
 			return nil, mapViewCtxErr(err)
 		}
-		if isTerminalCancel(line) {
+		if isExplicitTerminalCancel(line) || isTerminalCancel(line) {
 			return nil, ErrViewCancelled
 		}
 	}
 	return out, nil
+}
+
+const (
+	terminalViewMaxBytes   = 32 << 10
+	terminalViewMaxNodes   = 64
+	terminalViewMaxDepth   = 8
+	terminalViewMaxOptions = 12
+	terminalViewMaxText    = 2000
+)
+
+func isTerminalSafeID(s string) bool {
+	if len(s) == 0 || len(s) > 80 {
+		return false
+	}
+	switch s {
+	case "true", "false", "__proto__", "constructor", "prototype":
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_') {
+				return false
+			}
+		} else {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func terminalTextSafe(s string, multiline bool, maxRunes int) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	if strings.ContainsAny(s, "\x00\x1b") {
+		return false
+	}
+	if !multiline && strings.ContainsAny(s, "\r\n") {
+		return false
+	}
+	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
+		return false
+	}
+	return true
+}
+
+func validateTerminalViewSpec(raw any, root map[string]any) error {
+	if enc, err := json.Marshal(raw); err != nil {
+		return fmt.Errorf("%w: invalid view payload", mode.ErrInvalidArgument)
+	} else if len(enc) > terminalViewMaxBytes {
+		return fmt.Errorf("%w: view exceeds %d byte limit", mode.ErrInvalidArgument, terminalViewMaxBytes)
+	}
+	nodes := 0
+	ids := make(map[string]bool)
+	var walk func(n map[string]any, depth int) error
+	walk = func(n map[string]any, depth int) error {
+		if n == nil {
+			return fmt.Errorf("%w: nil view node", mode.ErrInvalidArgument)
+		}
+		if depth > terminalViewMaxDepth {
+			return fmt.Errorf("%w: view depth exceeds %d", mode.ErrInvalidArgument, terminalViewMaxDepth)
+		}
+		nodes++
+		if nodes > terminalViewMaxNodes {
+			return fmt.Errorf("%w: view node count exceeds %d", mode.ErrInvalidArgument, terminalViewMaxNodes)
+		}
+		t := strings.ToLower(strings.TrimSpace(stringField(n, "type")))
+		if idRaw, hasID := n["id"]; hasID && idRaw != nil {
+			id, ok := idRaw.(string)
+			if !ok || !isTerminalSafeID(id) {
+				return fmt.Errorf("%w: invalid node id %v", mode.ErrInvalidArgument, idRaw)
+			}
+			if ids[id] {
+				return fmt.Errorf("%w: duplicate node id %q", mode.ErrInvalidArgument, id)
+			}
+			ids[id] = true
+		}
+		switch t {
+		case "input":
+			id, _ := n["id"].(string)
+			if !isTerminalSafeID(id) {
+				return fmt.Errorf("%w: input node requires valid id", mode.ErrInvalidArgument)
+			}
+			if rawML, ok := n["maxLength"]; ok && rawML != nil {
+				ml, okF := toFiniteFloat(rawML)
+				if !okF || ml < 0 || ml > terminalViewMaxText {
+					return fmt.Errorf("%w: invalid maxLength for %s", mode.ErrInvalidArgument, id)
+				}
+			}
+		case "number", "slider":
+			id, _ := n["id"].(string)
+			if !isTerminalSafeID(id) {
+				return fmt.Errorf("%w: %s node requires valid id", mode.ErrInvalidArgument, t)
+			}
+			var hasMin, hasMax bool
+			var minV, maxV float64
+			if rawMin, ok := n["min"]; ok && rawMin != nil {
+				v, okF := toFiniteFloat(rawMin)
+				if !okF {
+					return fmt.Errorf("%w: invalid min for %s", mode.ErrInvalidArgument, id)
+				}
+				hasMin, minV = true, v
+			}
+			if rawMax, ok := n["max"]; ok && rawMax != nil {
+				v, okF := toFiniteFloat(rawMax)
+				if !okF {
+					return fmt.Errorf("%w: invalid max for %s", mode.ErrInvalidArgument, id)
+				}
+				hasMax, maxV = true, v
+			}
+			if hasMin && hasMax && minV > maxV {
+				return fmt.Errorf("%w: min > max for %s", mode.ErrInvalidArgument, id)
+			}
+		case "toggle":
+			if id, _ := n["id"].(string); !isTerminalSafeID(id) {
+				return fmt.Errorf("%w: toggle node requires valid id", mode.ErrInvalidArgument)
+			}
+		case "choice", "options":
+			id, _ := n["id"].(string)
+			if !isTerminalSafeID(id) {
+				return fmt.Errorf("%w: %s node requires valid id", mode.ErrInvalidArgument, t)
+			}
+			opts := extractTerminalOptions(n["options"])
+			if len(opts) == 0 || len(opts) > terminalViewMaxOptions {
+				return fmt.Errorf("%w: %s requires 1..%d options", mode.ErrInvalidArgument, id, terminalViewMaxOptions)
+			}
+			seenLabels := make(map[string]bool, len(opts))
+			for _, opt := range opts {
+				if opt.label == "" || !terminalTextSafe(opt.label, false, 144) || seenLabels[opt.label] {
+					return fmt.Errorf("%w: invalid or duplicate option label %q in %s", mode.ErrInvalidArgument, opt.label, id)
+				}
+				seenLabels[opt.label] = true
+			}
+		case "submit":
+			if id, _ := n["id"].(string); !isTerminalSafeID(id) {
+				return fmt.Errorf("%w: submit node requires valid id", mode.ErrInvalidArgument)
+			}
+		case "stack", "row", "tabs":
+			if children, ok := n["children"].([]any); ok {
+				for _, ch := range children {
+					m, okM := ch.(map[string]any)
+					if !okM {
+						return fmt.Errorf("%w: invalid child node", mode.ErrInvalidArgument)
+					}
+					if err := walk(m, depth+1); err != nil {
+						return err
+					}
+				}
+			} else if children, ok := n["children"].([]map[string]any); ok {
+				for _, m := range children {
+					if err := walk(m, depth+1); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	return walk(root, 0)
+}
+
+func isDeclaredTerminalAnswerID(answers []map[string]any, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, a := range answers {
+		if aid, _ := a["id"].(string); aid == id {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeTerminalViewRoot(raw any) (map[string]any, bool) {
@@ -703,9 +893,13 @@ func collectTerminalFormNodes(root map[string]any) (inputs []map[string]any, ans
 	return inputs, answers
 }
 
+func isExplicitTerminalCancel(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), ".cancel")
+}
+
 func isTerminalCancel(s string) bool {
 	low := strings.ToLower(strings.TrimSpace(s))
-	return low == "q" || low == "cancel" || low == "取消"
+	return low == ".cancel" || low == "q" || low == "cancel" || low == "取消"
 }
 
 func (h *terminalViewHost) promptTerminalInput(ctx context.Context, n map[string]any) (any, error) {
@@ -722,63 +916,88 @@ func (h *terminalViewHost) promptTerminalInput(ctx context.Context, n map[string
 		if defVal {
 			defHint = "Y/n"
 		}
-		line, err := h.promptLine(ctx, fmt.Sprintf("%s [%s] (q 取消): ", label, defHint))
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s [%s] (输入 .cancel / q 取消): ", label, defHint))
 		if err != nil {
 			return nil, err
 		}
-		if isTerminalCancel(line) {
+		if isExplicitTerminalCancel(line) || isTerminalCancel(line) {
 			return nil, ErrViewCancelled
 		}
 		trim := strings.ToLower(strings.TrimSpace(line))
 		if trim == "" {
 			return defVal, nil
 		}
-		return trim == "y" || trim == "yes" || trim == "true" || trim == "1" || trim == "是", nil
+		switch trim {
+		case "y", "yes", "true", "1", "是":
+			return true, nil
+		case "n", "no", "false", "0", "否":
+			return false, nil
+		default:
+			return nil, fmt.Errorf("%w: invalid toggle value %q for %s", mode.ErrInvalidArgument, trim, label)
+		}
 
 	case "number", "slider":
-		line, err := h.promptLine(ctx, fmt.Sprintf("%s (数字, q 取消): ", label))
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s (数字, 输入 .cancel / q 取消): ", label))
 		if err != nil {
 			return nil, err
 		}
-		if isTerminalCancel(line) {
+		if isExplicitTerminalCancel(line) || isTerminalCancel(line) {
 			return nil, ErrViewCancelled
 		}
 		trim := strings.TrimSpace(line)
+		var f float64
+		var hasVal bool
 		if trim == "" {
 			if defF, ok := toFiniteFloat(n["value"]); ok {
-				return defF, nil
-			}
-			if !required && t == "number" {
+				f, hasVal = defF, true
+			} else if !required && t == "number" {
 				return nil, nil
+			} else {
+				return nil, fmt.Errorf("%w: required number %s is empty", mode.ErrInvalidArgument, label)
 			}
-			return float64(0), nil
+		} else {
+			parsed, err := strconv.ParseFloat(trim, 64)
+			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+				return nil, fmt.Errorf("%w: invalid number for %s", mode.ErrInvalidArgument, label)
+			}
+			f, hasVal = parsed, true
 		}
-		f, err := strconv.ParseFloat(trim, 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil, fmt.Errorf("%w: invalid number for %s", mode.ErrInvalidArgument, label)
+		if hasVal {
+			if minV, ok := toFiniteFloat(n["min"]); ok && f < minV {
+				return nil, fmt.Errorf("%w: %s value %v is below min %v", mode.ErrInvalidArgument, label, f, minV)
+			}
+			if maxV, ok := toFiniteFloat(n["max"]); ok && f > maxV {
+				return nil, fmt.Errorf("%w: %s value %v exceeds max %v", mode.ErrInvalidArgument, label, f, maxV)
+			}
 		}
 		return f, nil
 
 	case "choice":
 		opts := extractTerminalOptions(n["options"])
 		allowCustom, _ := n["allowCustom"].(bool)
-		line, err := h.promptLine(ctx, fmt.Sprintf("%s (输入编号 1-%d 或标签, q 取消): ", label, len(opts)))
+		cancelHint := "输入 .cancel 取消"
+		if !allowCustom {
+			cancelHint = "输入 .cancel / q 取消"
+		}
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s (输入编号 1-%d 或标签, %s): ", label, len(opts), cancelHint))
 		if err != nil {
 			return nil, err
-		}
-		if isTerminalCancel(line) {
-			return nil, ErrViewCancelled
 		}
 		trim := strings.TrimSpace(line)
 		if trim == "" {
 			if def, ok := n["value"]; ok && def != nil {
 				return def, nil
 			}
+			if required {
+				return nil, fmt.Errorf("%w: required choice %s is empty", mode.ErrInvalidArgument, label)
+			}
 			if len(opts) > 0 {
 				return opts[0].value, nil
 			}
 			return "", nil
 		}
+		// Match declared option indices/labels/values BEFORE checking cancel tokens
+		// so options literally named "q" / "cancel" / "取消" remain selectable.
 		if idx, err := strconv.Atoi(trim); err == nil && idx >= 1 && idx <= len(opts) {
 			return opts[idx-1].value, nil
 		}
@@ -787,25 +1006,45 @@ func (h *terminalViewHost) promptTerminalInput(ctx context.Context, n map[string
 				return opt.value, nil
 			}
 		}
+		if isExplicitTerminalCancel(trim) || (!allowCustom && isTerminalCancel(trim)) {
+			return nil, ErrViewCancelled
+		}
 		if allowCustom {
+			if !terminalTextSafe(trim, false, terminalViewMaxText) {
+				return nil, fmt.Errorf("%w: invalid characters or length for %s", mode.ErrInvalidArgument, label)
+			}
 			return trim, nil
 		}
 		return nil, fmt.Errorf("%w: invalid choice %q for %s", mode.ErrInvalidArgument, trim, label)
 
 	default: // "input"
-		line, err := h.promptLine(ctx, fmt.Sprintf("%s (q 取消): ", label))
+		multiline, _ := n["multiline"].(bool)
+		maxLen := terminalViewMaxText
+		if rawML, ok := toFiniteFloat(n["maxLength"]); ok && int(rawML) > 0 && int(rawML) < maxLen {
+			maxLen = int(rawML)
+		}
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s (输入 .cancel 取消): ", label))
 		if err != nil {
 			return nil, err
 		}
-		if isTerminalCancel(line) {
+		// Free-text inputs ONLY cancel on explicit `.cancel` (or EOF), never on
+		// ordinary text values such as "q", "cancel", or "取消".
+		if isExplicitTerminalCancel(line) {
 			return nil, ErrViewCancelled
 		}
-		if strings.TrimSpace(line) == "" {
-			if def, ok := n["value"].(string); ok {
-				return def, nil
+		val := line
+		if strings.TrimSpace(val) == "" {
+			if def, ok := n["value"].(string); ok && def != "" {
+				val = def
 			}
 		}
-		return line, nil
+		if required && strings.TrimSpace(val) == "" {
+			return nil, fmt.Errorf("%w: required field %s is empty", mode.ErrInvalidArgument, label)
+		}
+		if !terminalTextSafe(val, multiline, maxLen) {
+			return nil, fmt.Errorf("%w: %s violates text or maxLength (%d) constraint", mode.ErrInvalidArgument, label, maxLen)
+		}
+		return val, nil
 	}
 }
 
@@ -842,42 +1081,86 @@ func (h *terminalViewHost) promptTerminalOptions(ctx context.Context, n map[stri
 	opts := extractTerminalOptions(n["options"])
 	multi, _ := n["multi"].(bool)
 	allowCustom, _ := n["allowCustom"].(bool)
-	prompt := fmt.Sprintf("请选择编号 1-%d (q 取消): ", len(opts))
+	cancelHint := "输入 .cancel / q 取消"
+	if allowCustom {
+		cancelHint = "输入 .cancel 取消"
+	}
+	prompt := fmt.Sprintf("请选择编号 1-%d (%s): ", len(opts), cancelHint)
 	if multi {
-		prompt = fmt.Sprintf("请选择编号 1-%d，多个用逗号分隔 (q 取消): ", len(opts))
+		prompt = fmt.Sprintf("请选择编号 1-%d，多个用逗号分隔 (%s): ", len(opts), cancelHint)
 	}
 	line, err := h.promptLine(ctx, prompt)
 	if err != nil {
 		return nil, err
 	}
-	if isTerminalCancel(line) {
+	trimmedLine := strings.TrimSpace(line)
+	if isExplicitTerminalCancel(trimmedLine) {
 		return nil, ErrViewCancelled
 	}
-	parts := []string{strings.TrimSpace(line)}
-	if multi {
-		parts = strings.Split(line, ",")
+	if !multi {
+		// Check exact option match first so an option labeled "q"/"cancel"/"取消" can be chosen.
+		if idx, err := strconv.Atoi(trimmedLine); err == nil && idx >= 1 && idx <= len(opts) {
+			return []string{opts[idx-1].label}, nil
+		}
+		for _, opt := range opts {
+			if strings.EqualFold(trimmedLine, opt.label) {
+				return []string{opt.label}, nil
+			}
+		}
+		if !allowCustom && isTerminalCancel(trimmedLine) {
+			return nil, ErrViewCancelled
+		}
+		if trimmedLine == "" {
+			return nil, fmt.Errorf("%w: no option selected", mode.ErrInvalidArgument)
+		}
+		if allowCustom {
+			if !terminalTextSafe(trimmedLine, false, terminalViewMaxText) {
+				return nil, fmt.Errorf("%w: invalid custom option", mode.ErrInvalidArgument)
+			}
+			return []string{trimmedLine}, nil
+		}
+		return nil, fmt.Errorf("%w: invalid option %q", mode.ErrInvalidArgument, trimmedLine)
 	}
+
+	parts := strings.Split(line, ",")
 	var selected []string
+	seen := make(map[string]bool)
 	for _, rawPart := range parts {
 		tok := strings.TrimSpace(rawPart)
 		if tok == "" {
 			continue
 		}
 		if idx, err := strconv.Atoi(tok); err == nil && idx >= 1 && idx <= len(opts) {
-			selected = append(selected, opts[idx-1].label)
+			lbl := opts[idx-1].label
+			if !seen[lbl] {
+				seen[lbl] = true
+				selected = append(selected, lbl)
+			}
 			continue
 		}
 		matched := false
 		for _, opt := range opts {
 			if strings.EqualFold(tok, opt.label) {
-				selected = append(selected, opt.label)
+				if !seen[opt.label] {
+					seen[opt.label] = true
+					selected = append(selected, opt.label)
+				}
 				matched = true
 				break
 			}
 		}
 		if !matched {
+			if len(parts) == 1 && !allowCustom && isTerminalCancel(tok) {
+				return nil, ErrViewCancelled
+			}
 			if allowCustom {
-				selected = append(selected, tok)
+				if !terminalTextSafe(tok, false, terminalViewMaxText) {
+					return nil, fmt.Errorf("%w: invalid custom option", mode.ErrInvalidArgument)
+				}
+				if !seen[tok] {
+					seen[tok] = true
+					selected = append(selected, tok)
+				}
 			} else {
 				return nil, fmt.Errorf("%w: invalid option %q", mode.ErrInvalidArgument, tok)
 			}

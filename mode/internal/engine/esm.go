@@ -501,6 +501,31 @@ func (e *esmLoader) registerInFlightTLA(rlm *moejsengine.Realm, g *moejsengine.M
 		origin:  origin,
 		promise: evalPromise,
 	}
+	// Snapshot candidate scope IDs under tlaMu.RLock and query EventLoop
+	// cancellation outside tlaMu so lock ordering stays strictly
+	// EventLoop.mu -> tlaMu (avoiding AB-BA deadlock with CancelScope).
+	var canceledIDs map[int64]bool
+	if e.rt != nil && e.rt.loop != nil {
+		e.tlaMu.RLock()
+		var candidateIDs []int64
+		for _, name := range names {
+			for _, prev := range e.inFlightTLA[name] {
+				if prev != nil && prev.origin.id != 0 {
+					candidateIDs = append(candidateIDs, prev.origin.id)
+				}
+			}
+		}
+		e.tlaMu.RUnlock()
+		for _, id := range candidateIDs {
+			if _, seen := canceledIDs[id]; seen {
+				continue
+			}
+			if canceledIDs == nil {
+				canceledIDs = make(map[int64]bool, len(candidateIDs))
+			}
+			canceledIDs[id] = e.rt.loop.IsScopeCanceled(id)
+		}
+	}
 	e.tlaMu.Lock()
 	for _, name := range names {
 		existing := e.inFlightTLA[name]
@@ -515,7 +540,7 @@ func (e *esmLoader) registerInFlightTLA(rlm *moejsengine.Realm, g *moejsengine.M
 					continue
 				}
 			}
-			if prev.origin.id != 0 && e.rt != nil && e.rt.loop != nil && e.rt.loop.IsScopeCanceled(prev.origin.id) {
+			if prev.origin.id != 0 && canceledIDs[prev.origin.id] {
 				continue
 			}
 			if prev.promise == evalPromise && prev.origin.id == origin.id {

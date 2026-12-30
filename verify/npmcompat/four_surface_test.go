@@ -478,6 +478,9 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 	t.Run("migration_and_rollback_drill_436", func(t *testing.T) {
 		ctx := context.Background()
 		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
 		filePath := filepath.Join(dir, "sample.txt")
 		if err := os.WriteFile(filePath, []byte("alpha\nbeta\ngamma\n"), 0o644); err != nil {
 			t.Fatal(err)

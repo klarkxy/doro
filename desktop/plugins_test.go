@@ -330,7 +330,15 @@ func TestAppLegacyStateKeyboardSearchNarrowAndCollapsedSidebars(t *testing.T) {
 	tt.Key(ui.Cmd, ui.KeyI)
 	tt.Advance(150 * time.Millisecond)
 
-	// 5. Sidebar search surfaces APP for "APP", legacy "插件", and "工作区速查", never leaks invalid plugins.
+	// 5. Sidebar search surfaces APP for "APP", legacy "插件", and "工作区速查", never leaks invalid plugins,
+	// and never pollutes unrelated short/substring queries with the manager hit.
+	for _, q := range []string{"a", "p", "管", "理", "插", "apple"} {
+		for _, h := range a.searchApps(q) {
+			if h.OpenManager {
+				t.Fatalf("query %q unexpectedly matched APP manager: %+v", q, h)
+			}
+		}
+	}
 	if hits := a.searchApps("APP"); len(hits) == 0 || !hits[0].OpenManager || hits[0].Title != "APP" {
 		t.Fatalf("searchApps(APP) = %+v", hits)
 	}
@@ -344,8 +352,23 @@ func TestAppLegacyStateKeyboardSearchNarrowAndCollapsedSidebars(t *testing.T) {
 		t.Fatalf("invalid plugin leaked into searchApps: %+v", hits)
 	}
 
-	// Verify UI search renders APP result and clicking it opens the sample view.
+	// Clicking an APP manager search hit while APP manager is ALREADY open must keep it open (not toggle-close).
 	a.left.Set(true)
+	a.openPanel(a.plugins.panel)
+	a.searchQuery.Set("APP")
+	tt.Advance(200 * time.Millisecond)
+	if !a.right.Peek() || a.panel.Peek() != a.plugins.panel {
+		t.Fatal("precondition: APP manager should be open")
+	}
+	if err := tt.Click("APP: APP"); err != nil {
+		t.Fatalf("click APP manager search hit: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !a.right.Peek() || a.panel.Peek() != a.plugins.panel {
+		t.Fatalf("clicking APP manager search hit toggle-closed the open panel: right=%v panel=%v", a.right.Peek(), a.panel.Peek())
+	}
+
+	// Verify UI search renders APP result and clicking it opens the sample view.
 	a.searchQuery.Set("速查")
 	tt.Advance(200 * time.Millisecond)
 	if !tt.HasText("APP: 工作区速查样例") && !tt.HasText("工作区速查样例") {

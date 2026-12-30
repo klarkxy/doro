@@ -41,6 +41,14 @@ func matchManagedApp(m *plugins.ManagedPlugin, needle string) bool {
 	return false
 }
 
+func isAppManagerQuery(needle string) bool {
+	switch needle {
+	case "app", "apps", "app 管理", "app管理", "管理 app", "管理app", "插件", "插件管理", "插件 管理":
+		return true
+	}
+	return strings.HasPrefix(needle, "app ") || strings.HasPrefix(needle, "插件")
+}
+
 // searchApps returns matching APP manager / extension entries for the sidebar search box.
 // It never mutates plugin state, never exposes invalid/isolated diagnostics, and preserves
 // searchWindows semantics separately.
@@ -51,7 +59,7 @@ func (a *workspace) searchApps(query string) []appSearchHit {
 	}
 	var hits []appSearchHit
 	// Support both "APP" and legacy "插件" search terms for smooth discoverability.
-	if needle == "app" || strings.Contains("app 管理", needle) || strings.Contains("插件", needle) {
+	if isAppManagerQuery(needle) {
 		hits = append(hits, appSearchHit{
 			PluginID:    "doro.plugins",
 			Title:       "APP",

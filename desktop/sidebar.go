@@ -164,7 +164,12 @@ func (a *workspace) searchResultList() {
 		})
 		ui.Show(func() bool { return len(appHits()) > 0 }, func() {
 			ui.Text("APP").Style(muted, s.FontSize(11), s.FontWeight(s.Semibold), s.Padding(8, 8, 2, 8))
-			ui.For(appHits, func(h appSearchHit) string { return h.PluginID }, func(h appSearchHit) {
+			ui.For(appHits, func(h appSearchHit) string {
+				if h.OpenManager {
+					return "manager:" + h.PluginID
+				}
+				return "app:" + h.PluginID
+			}, func(h appSearchHit) {
 				row := kit.Press(ui.ButtonBase().
 					Label("APP: "+h.Title).
 					Tooltip(h.Subtitle).
@@ -174,7 +179,9 @@ func (a *workspace) searchResultList() {
 							a.openPluginView(h.Plugin, *h.View)
 							return
 						}
-						a.openPlugins()
+						if a.plugins != nil && a.plugins.panel != nil {
+							a.openPanel(a.plugins.panel)
+						}
 					}).
 					Style(
 						s.Width(s.Fill), s.Direction(s.Vertical), s.Align(s.Stretch), s.Gap(2),

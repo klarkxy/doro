@@ -303,3 +303,138 @@ func TestFenceBoundaries(t *testing.T) {
 		t.Fatal("quote was not closed")
 	}
 }
+
+func TestDeepViewInlineOrderZoomTableCitationAndRemoval(t *testing.T) {
+	a, tt := agentFixture(t, "mock", mockAgent())
+	p := a.active()
+
+	// Seed an AI draft and a JS draft in window 1 to verify neither is overwritten.
+	tt.Type("已有问题")
+	switchMode(t, tt, p, false)
+	runLine(t, tt, p, viewSetup)
+	runLine(t, tt, p, plotJS)
+	// Also render an inline table card in chronological order after the chart.
+	runLine(t, tt, p, `({deepui:{title:"服务指标表",view:{type:"table",columns:[{key:"svc",label:"服务"},{key:"qps",label:"QPS"}],rows:[["api",320],["worker",180]]}}})`)
+	p.beforeTail(&row{
+		id:      999,
+		kind:    "markdown",
+		caption: "doro",
+		live:    ui.NewSignal("结论：周四访问量最高，api 服务 QPS 为 320。"),
+		done:    ui.NewSignal(true),
+	})
+	tt.Type("visits[0] + 1")
+	tt.Advance(350 * time.Millisecond)
+
+	// 1. Chronological in-place rendering: chart -> table -> conclusion appear top-to-bottom
+	//    inside the main document without forcing the right sidebar open.
+	if a.right.Peek() {
+		t.Fatal("Deep View must stay inline and not force the right sidebar open")
+	}
+	bChart, okC := tt.Find("本周访问量")
+	bTable, okT := tt.Find("服务指标表")
+	bConcl, okM := tt.Find("结论：周四访问量最高，api 服务 QPS 为 320。")
+	if !okC || !okT || !okM {
+		t.Fatalf("missing inline chronological elements: chart=%v table=%v conclusion=%v texts=%.900s", okC, okT, okM, strings.Join(tt.Texts(), " "))
+	}
+	if !(bChart.Y < bTable.Y && bTable.Y < bConcl.Y) {
+		t.Fatalf("expected strict chronological top-to-bottom order: chart=%v table=%v conclusion=%v", bChart, bTable, bConcl)
+	}
+
+	// 2. Inline chart expand / zoom toggle increases rendered vertical span and restores cleanly.
+	tt.Resize(1150, 1200)
+	tt.Advance(200 * time.Millisecond)
+	bTable, _ = tt.Find("服务指标表")
+	beforeTableY := bTable.Y
+	clickCard(t, tt, "放大图表")
+	afterZoomTable, okZ := tt.Find("服务指标表")
+	if !okZ || afterZoomTable.Y <= beforeTableY+100 {
+		t.Fatalf("expected inline chart zoom to expand chart height: beforeY=%.1f afterY=%.1f", beforeTableY, afterZoomTable.Y)
+	}
+	clickCard(t, tt, "还原尺寸")
+	afterRestoreTable, _ := tt.Find("服务指标表")
+	if afterRestoreTable.Y >= afterZoomTable.Y-100 {
+		t.Fatalf("expected inline chart restore to shrink back: zoomedY=%.1f restoredY=%.1f", afterZoomTable.Y, afterRestoreTable.Y)
+	}
+
+	// 3. Chart point follow-up attaches a removable source chip to THIS window's AI draft,
+	//    does NOT auto-send, and does NOT overwrite the JS draft.
+	clickCard(t, tt, "下一个数据点")
+	clickCard(t, tt, "追问数据点")
+	tt.Advance(200 * time.Millisecond)
+	if !p.ai.Peek() || p.run.Peek() != nil {
+		t.Fatalf("expected AI draft focused without auto-sending: ai=%v running=%v", p.ai.Peek(), p.run.Peek() != nil)
+	}
+	if p.alternate.String() != "visits[0] + 1" {
+		t.Fatalf("JS draft was overwritten: %q", p.alternate.String())
+	}
+	if len(p.draftCitationsList()) != 1 || !tt.HasText("移除来源 周一 · 访问 12 次") && !tt.HasText("图表 · 本周访问量 · 周一 · 访问 12 次") {
+		t.Fatalf("expected removable chart source chip: cites=%+v texts=%.900s", p.draftCitationsList(), strings.Join(tt.Texts(), " "))
+	}
+
+	// 4. Table row click + follow-up attaches a second removable source chip.
+	clickCard(t, tt, "api")
+	if !tt.HasText("已选行：服务 api，QPS 320") {
+		t.Fatalf("clicking table cell did not select row: %.900s", strings.Join(tt.Texts(), " "))
+	}
+	clickCard(t, tt, "追问表格行")
+	tt.Advance(200 * time.Millisecond)
+	if len(p.draftCitationsList()) != 2 || !strings.Contains(p.draft.String(), "服务 api") {
+		t.Fatalf("expected table row citation appended: cites=%+v draft=%q", p.draftCitationsList(), p.draft.String())
+	}
+
+	// 5. Removing one source chip strips ONLY that citation line while keeping user's own AI draft & other chip.
+	clickCard(t, tt, "移除来源 周一 · 访问 12 次")
+	if len(p.draftCitationsList()) != 1 {
+		t.Fatalf("expected 1 citation remaining after removal, got %+v", p.draftCitationsList())
+	}
+	if !strings.Contains(p.draft.String(), "已有问题") || strings.Contains(p.draft.String(), "访问 12 次") || !strings.Contains(p.draft.String(), "服务 api") {
+		t.Fatalf("removing chart citation corrupted AI draft: %q", p.draft.String())
+	}
+	if p.alternate.String() != "visits[0] + 1" {
+		t.Fatalf("removing citation affected JS draft: %q", p.alternate.String())
+	}
+
+	// 6. Cross-window isolation: opening a second window must have zero citations or draft leakage.
+	if err := a.addSheet(); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	w2 := a.active()
+	if w2 == p {
+		t.Fatal("failed to switch to second window")
+	}
+	if len(w2.draftCitationsList()) != 0 || w2.draft.String() != "" {
+		t.Fatalf("citations leaked to second window: cites=%+v draft=%q", w2.draftCitationsList(), w2.draft.String())
+	}
+}
+
+func TestDeepViewSnapshotDistinctFromLiveVMSameNameVariable(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+
+	// VM generation 1: define `visits` and render a chart snapshot.
+	runLine(t, tt, p, viewSetup)
+	runLine(t, tt, p, plotJS)
+	tt.Advance(300 * time.Millisecond)
+
+	// Reset VM (generation 1 -> 2) and redefine `visits` with completely different values.
+	runLine(t, tt, p, `session.reset()`)
+	runLine(t, tt, p, `const visits = [999, 888, 777, 666, 555]; visits[0]`)
+	tt.Advance(350 * time.Millisecond)
+	if !tt.HasExactText("999") {
+		t.Fatalf("expected live VM visits[0] == 999, texts=%.900s", strings.Join(tt.Texts(), " "))
+	}
+
+	// Old chart MUST clearly display historical snapshot badge and retain its captured value (12),
+	// NEVER accidentally reading the newly defined live VM variable `visits` (999).
+	if !tt.HasText("历史快照 · VM 代次 1") {
+		t.Fatalf("expected historical snapshot badge distinguishing old chart from live VM: %.1000s", strings.Join(tt.Texts(), " "))
+	}
+	clickCard(t, tt, "下一个数据点")
+	if !tt.HasText("周一 · 访问 12 次") {
+		t.Fatalf("old chart failed to retain frozen snapshot value 12: %.1000s", strings.Join(tt.Texts(), " "))
+	}
+	if tt.HasText("周一 · 访问 999 次") {
+		t.Fatal("old chart mistakenly bound to newly defined live VM variable visits!")
+	}
+}

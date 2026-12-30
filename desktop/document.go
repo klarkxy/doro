@@ -509,6 +509,21 @@ func (a *workspace) line(p *sheet, r *row) {
 				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
 					Style(s.Width(s.Fill), s.MinWidth(0), s.Font(mono), s.LineHeight(1.4), s.FontSize(fontSize))
 			}
+		case "approval_history":
+			// Strictly read-only archived approval record (single visual boundary, zero buttons).
+			ui.Column().Label("历史审批只读记录").Style(
+				s.Width(s.Fill), s.MinWidth(0), s.Padding(10, 14), s.Gap(4),
+				s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(8),
+			).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Icon(icon.Must("shield-alert")).Style(s.Width(14), s.Height(14), muted, s.Shrink(0))
+					ui.Text("历史审批").Style(s.FontSize(13), s.FontWeight(s.Semibold), muted)
+					ui.Spacer()
+					ui.Text("历史只读").Unselectable().Style(s.FontSize(11), s.FontWeight(s.Semibold), muted, s.NoWrap(true))
+				})
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+					Style(s.Width(s.Fill), s.MinWidth(0), s.FontSize(13), muted).Selectable()
+			})
 		case "reply":
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
 				if r.caption != "" {
@@ -529,8 +544,8 @@ func (a *workspace) line(p *sheet, r *row) {
 		}
 
 		// Render zero-height floating hover/focus actions on interactive rows
-		// (omitted on Deep View cards which carry their own inline toolbar).
-		if r.card == nil {
+		// (omitted on Deep View cards and read-only historical approval rows).
+		if r.card == nil && r.kind != "approval_history" {
 			a.renderRowHoverOverlay(p, r, topPad, hovered, focused)
 		}
 	})
@@ -553,8 +568,10 @@ func (a *workspace) prompt(p *sheet, r *row) {
 			}).Style(muted, s.FontSize(13))
 		})
 	}
+	p.reconcileDraftCitations()
 	ui.Column().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Gap(6)).Children(func() {
 		a.renderRecipientSelector(p)
+		a.renderDraftCitations(p)
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10)).Children(func() {
 			mode := ui.ButtonBase().KeepFocus().Unselectable().Label("切换 AI 和 JS").Tooltip(func() string {
 				return modeToggleTooltip(p.ai.Get(), p.activeRecipientReactive(), p.model.Get() != "")

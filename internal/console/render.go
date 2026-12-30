@@ -793,6 +793,10 @@ func formatResultRaw(val any, opts ResultRenderOptions, theme Theme, maxDepth, m
 		return formatShellResultRaw(sr, theme)
 	}
 
+	if dvTitle, dvView, ok := ExtractDeepView(val); ok {
+		return RenderDeepViewFallback(dvTitle, dvView, theme).Text
+	}
+
 	if s, ok := val.(string); ok {
 		if opts.Preview || strings.Contains(s, "\n") {
 			return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")

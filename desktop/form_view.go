@@ -303,7 +303,9 @@ func (st *formState) defaultSubmitAction() string {
 }
 
 func (st *formState) submit(p *sheet, v *interaction, actionID string, selected []string) bool {
-	if v == nil || v.viewPrompt == nil || st.status.Peek() != "" || st.anyComposing() {
+	// Security boundary: ordinary Deep View forms can ONLY settle a ViewPrompt
+	// and must NEVER answer or bypass permission/action approval/secret prompts.
+	if v == nil || v.viewPrompt == nil || v.confirm != nil || v.actionApproval != nil || v.secretPrompt != nil || st.status.Peek() != "" || st.anyComposing() {
 		return false
 	}
 	st.clearErrors()
@@ -332,7 +334,7 @@ func (st *formState) submit(p *sheet, v *interaction, actionID string, selected 
 }
 
 func (st *formState) cancel(p *sheet, v *interaction) bool {
-	if v == nil || v.viewPrompt == nil || st.status.Peek() != "" {
+	if v == nil || v.viewPrompt == nil || v.confirm != nil || v.actionApproval != nil || v.secretPrompt != nil || st.status.Peek() != "" {
 		return false
 	}
 	if !v.cancelView() {
@@ -385,18 +387,21 @@ func formStatusLabel(status string) (string, s.Color) {
 }
 
 func (a *workspace) drawFormCard(p *sheet, st *formState, v *interaction, readOnly bool) {
-	live := !readOnly && v != nil && v.viewPrompt != nil
+	live := !readOnly && v != nil && v.viewPrompt != nil && v.confirm == nil && v.actionApproval == nil && v.secretPrompt == nil
+	// Single visual boundary: render all form controls flat inside one container.
 	ui.Column().Label(st.safe(st.card.AccessibleText())).Style(
-		s.Width(s.Fill), s.MinWidth(0), s.Padding(14, 16), s.Background(side), s.Gap(12), s.Radius(10),
+		s.Width(s.Fill), s.MinWidth(0), s.Padding(12, 14),
+		s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Gap(10), s.Radius(8),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(st.safe(st.card.Title)).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.FontSize(16)).Selectable()
+			ui.Text(st.safe(st.card.Title)).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.FontSize(15)).Selectable()
 			ui.DynamicOn(st.status.Get, func(status string) {
 				if readOnly && status == "" {
 					status = "readonly"
 				}
 				label, color := formStatusLabel(status)
-				ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(color), s.Background(surface), s.Padding(3, 8), s.Radius(6))
+				ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(color), s.NoWrap(true))
 			})
 		})
 		ui.DynamicOn(st.status.Get, func(status string) {
@@ -419,6 +424,7 @@ func (a *workspace) drawFormCard(p *sheet, st *formState, v *interaction, readOn
 				return
 			}
 
+			ui.Text("普通交互表单 · 仅收集输入数据，不授予高风险或系统操作权限").Unselectable().Style(s.FontSize(11), muted)
 			firstAssigned := false
 			a.drawFormNode(p, st, v, &st.card.View, &firstAssigned)
 

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
@@ -12,6 +14,319 @@ import (
 
 	"github.com/klarkxy/doro/internal/console"
 )
+
+// draftCitation represents one removable data-element source/citation attached
+// to a specific window's AI question draft (never touching the JS draft).
+type draftCitation struct {
+	ID          string
+	Kind        string // "chart" | "table"
+	Title       string
+	Detail      string
+	SnapshotTag string
+	Line        string
+}
+
+var (
+	citationIDSeq            atomic.Uint64
+	sheetCitationsMu         sync.Mutex
+	sheetCitationsMap        = map[*sheet]*ui.Signal[[]draftCitation]{}
+	sheetPendingCitationsMap = map[*sheet][]draftCitation{}
+)
+
+func nextCitationID() string {
+	return fmt.Sprintf("cite-%d", citationIDSeq.Add(1))
+}
+
+func (p *sheet) draftCitationsSignal() *ui.Signal[[]draftCitation] {
+	if p == nil {
+		return nil
+	}
+	sheetCitationsMu.Lock()
+	defer sheetCitationsMu.Unlock()
+	sig := sheetCitationsMap[p]
+	if sig == nil {
+		sig = ui.NewSignalFunc([]draftCitation(nil), slices.Equal)
+		sheetCitationsMap[p] = sig
+	}
+	return sig
+}
+
+func (p *sheet) draftCitationsList() []draftCitation {
+	if p == nil {
+		return nil
+	}
+	sheetCitationsMu.Lock()
+	sig := sheetCitationsMap[p]
+	sheetCitationsMu.Unlock()
+	if sig == nil {
+		return nil
+	}
+	return slices.Clone(sig.Peek())
+}
+
+func (p *sheet) addDraftCitation(c draftCitation) {
+	if p == nil || strings.TrimSpace(c.Line) == "" {
+		return
+	}
+	if c.ID == "" {
+		c.ID = nextCitationID()
+	}
+	sig := p.draftCitationsSignal()
+	cur := slices.Clone(sig.Peek())
+	for _, existing := range cur {
+		if existing.Line == c.Line {
+			return
+		}
+	}
+	sig.Set(append(cur, c))
+}
+
+func (p *sheet) queuePendingCitation(c draftCitation) {
+	if p == nil || strings.TrimSpace(c.Line) == "" {
+		return
+	}
+	if c.ID == "" {
+		c.ID = nextCitationID()
+	}
+	sheetCitationsMu.Lock()
+	sheetPendingCitationsMap[p] = append(sheetPendingCitationsMap[p], c)
+	sheetCitationsMu.Unlock()
+}
+
+func (p *sheet) takePendingCitations() []draftCitation {
+	if p == nil {
+		return nil
+	}
+	sheetCitationsMu.Lock()
+	items := slices.Clone(sheetPendingCitationsMap[p])
+	delete(sheetPendingCitationsMap, p)
+	sheetCitationsMu.Unlock()
+	return items
+}
+
+func (p *sheet) clearPendingCitations() {
+	if p == nil {
+		return
+	}
+	sheetCitationsMu.Lock()
+	delete(sheetPendingCitationsMap, p)
+	sheetCitationsMu.Unlock()
+}
+
+func (p *sheet) clearDraftCitations() {
+	if p == nil {
+		return
+	}
+	sheetCitationsMu.Lock()
+	sig := sheetCitationsMap[p]
+	delete(sheetPendingCitationsMap, p)
+	sheetCitationsMu.Unlock()
+	if sig != nil {
+		sig.Set(nil)
+	}
+}
+
+func (p *sheet) releaseDraftCitations() {
+	if p == nil {
+		return
+	}
+	sheetCitationsMu.Lock()
+	sig := sheetCitationsMap[p]
+	delete(sheetCitationsMap, p)
+	delete(sheetPendingCitationsMap, p)
+	sheetCitationsMu.Unlock()
+	if sig != nil {
+		sig.Set(nil)
+	}
+}
+
+func (p *sheet) aiDraftBuffer() *editor.Buffer {
+	if p == nil {
+		return nil
+	}
+	if p.ai != nil && p.ai.Peek() {
+		return p.draft
+	}
+	return p.alternate
+}
+
+func removeCitationLineFromText(text, line string) string {
+	if line == "" || text == "" {
+		return text
+	}
+	if text == line {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	removed := false
+	for _, l := range lines {
+		if !removed && l == line {
+			removed = true
+			continue
+		}
+		out = append(out, l)
+	}
+	if removed {
+		return strings.Join(out, "\n")
+	}
+	return strings.TrimSpace(strings.Replace(text, line, "", 1))
+}
+
+// removeDraftCitation removes one attached citation chip and strips its exact
+// citation line from this window's AI draft buffer without touching the JS draft
+// or any user-typed question text.
+func (p *sheet) removeDraftCitation(id string) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	sig := p.draftCitationsSignal()
+	cur := slices.Clone(sig.Peek())
+	idx := slices.IndexFunc(cur, func(c draftCitation) bool { return c.ID == id })
+	if idx < 0 {
+		return false
+	}
+	target := cur[idx]
+	cur = slices.Delete(cur, idx, idx+1)
+	sig.Set(cur)
+
+	if buf := p.aiDraftBuffer(); buf != nil {
+		next := removeCitationLineFromText(buf.String(), target.Line)
+		buf.Set(next)
+		if st := p.editors[buf]; st != nil {
+			st.Select(buf.Len(), buf.Len())
+		}
+	}
+	return true
+}
+
+// reconcileDraftCitations drops citations whose line is no longer in the AI
+// draft buffer (for example after the user submits the AI question).
+func (p *sheet) reconcileDraftCitations() {
+	if p == nil {
+		return
+	}
+	sheetCitationsMu.Lock()
+	sig := sheetCitationsMap[p]
+	sheetCitationsMu.Unlock()
+	if sig == nil {
+		return
+	}
+	cur := sig.Peek()
+	if len(cur) == 0 {
+		return
+	}
+	buf := p.aiDraftBuffer()
+	text := ""
+	if buf != nil {
+		text = buf.String()
+	}
+	kept := make([]draftCitation, 0, len(cur))
+	changed := false
+	for _, c := range cur {
+		if c.Line != "" && strings.Contains(text, c.Line) {
+			kept = append(kept, c)
+		} else {
+			changed = true
+		}
+	}
+	if changed {
+		sig.Set(kept)
+	}
+}
+
+func (a *workspace) renderDraftCitations(p *sheet) {
+	if p == nil {
+		return
+	}
+	sig := p.draftCitationsSignal()
+	ui.DynamicOn(func() string {
+		if !p.ai.Get() {
+			return ""
+		}
+		items := sig.Get()
+		if len(items) == 0 {
+			return ""
+		}
+		// Keep chips synchronized with the live AI draft text (e.g. post-submit).
+		bufText := ""
+		if p.draft != nil {
+			bufText = p.draft.String()
+		}
+		var keys []string
+		for _, c := range items {
+			if c.Line != "" && strings.Contains(bufText, c.Line) {
+				keys = append(keys, c.ID)
+			}
+		}
+		return strings.Join(keys, "\x00")
+	}, func(key string) {
+		if key == "" {
+			return
+		}
+		bufText := ""
+		if p.draft != nil {
+			bufText = p.draft.String()
+		}
+		var visible []draftCitation
+		for _, c := range sig.Peek() {
+			if c.Line != "" && strings.Contains(bufText, c.Line) {
+				visible = append(visible, c)
+			}
+		}
+		if len(visible) == 0 {
+			return
+		}
+		ui.Row().Unselectable().Label("追问数据来源").Style(
+			s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(0, 0, 4, 96), s.Wrap(true),
+		).Children(func() {
+			ui.Text("来源").Style(muted, s.FontSize(11), s.NoWrap(true))
+			for _, item := range visible {
+				c := item
+				kindLabel := "图表"
+				if c.Kind == "table" {
+					kindLabel = "表格"
+				}
+				chipText := kindLabel + " · " + c.Detail
+				if c.Title != "" && !strings.Contains(c.Detail, c.Title) {
+					chipText = kindLabel + " · " + c.Title + " · " + c.Detail
+				}
+				if c.SnapshotTag != "" {
+					chipText += "（" + c.SnapshotTag + "）"
+				}
+				ui.Row().Unselectable().Style(
+					s.Align(s.Center), s.Gap(5), s.Padding(2, 6, 2, 8), s.Radius(999),
+					s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+				).Children(func() {
+					ui.Icon(icon.Must("sparkles")).Style(s.Width(11), s.Height(11), s.TextColor(pink), s.Shrink(0))
+					ui.Text(chipText).Style(s.FontSize(11), s.TextColor(ink), s.NoWrap(true))
+					ui.ButtonBase().KeepFocus().Unselectable().
+						Label("移除来源 "+c.Detail).
+						Tooltip("移除此数据来源引用（保留已输入的其他内容）").
+						OnClick(func() {
+							p.removeDraftCitation(c.ID)
+							a.c.Post(a.focus)
+						}).Style(
+						s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+						s.Width(16), s.Height(16), s.Radius(999),
+						s.TextColor(quiet),
+						s.Hover(s.Of(s.Background(s.Palette.SurfaceHover), s.TextColor(ink))),
+					).Children(func() {
+						ui.Icon(icon.Must("x")).Style(s.Width(11), s.Height(11))
+					})
+				})
+			}
+			if len(visible) > 1 {
+				ui.Button("清除全部来源").KeepFocus().Unselectable().OnClick(func() {
+					for _, c := range slices.Clone(visible) {
+						p.removeDraftCitation(c.ID)
+					}
+					a.c.Post(a.focus)
+				}).Style(s.FontSize(11), s.Padding(2, 6))
+			}
+		})
+	})
+}
 
 // recipientDraftSlot preserves an AI recipient's isolated draft buffer,
 // command history, recall position, and saved draft. Cursor and selection

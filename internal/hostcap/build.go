@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -757,7 +758,10 @@ func BuiltinHostCapsForRegistry(reg mode.ModuleRegistry) (HostCaps, bool) {
 			return HostCaps{}, false
 		}
 		next := u.UnwrapModuleSources()
-		if next == nil || next == cur {
+		if next == nil {
+			return HostCaps{}, false
+		}
+		if reflect.ValueOf(cur).Comparable() && reflect.ValueOf(next).Comparable() && next == cur {
 			return HostCaps{}, false
 		}
 		cur = next

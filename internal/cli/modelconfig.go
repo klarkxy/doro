@@ -1495,11 +1495,16 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	}
 
 	var parsedNPM NPMConfig
-	if !isWorkspace && len(raw.NPM) > 0 {
-		var npmErr error
-		parsedNPM, npmErr = parseNPMUserConfigJSON(raw.NPM, path, filepath.Dir(path))
-		if npmErr != nil {
-			return loadedConfigFile{}, npmErr
+	if !isWorkspace {
+		if countJSONKeyMembers(topMembers, "npm") > 1 {
+			return loadedConfigFile{}, fmt.Errorf("parse config %q: duplicate field \"npm\" (including case variants) is not allowed", path)
+		}
+		if len(raw.NPM) > 0 {
+			var npmErr error
+			parsedNPM, npmErr = parseNPMUserConfigJSON(raw.NPM, path, filepath.Dir(path))
+			if npmErr != nil {
+				return loadedConfigFile{}, npmErr
+			}
 		}
 	}
 

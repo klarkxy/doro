@@ -617,6 +617,15 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 		t.Fatalf("mixed interface+non-comparable overlay BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
 	}
 
+	// Regression for #443 P2 2363f37b96ce: adjacent non-comparable overlays must not panic in BuiltinHostCapsForRegistry.
+	twoNonComp := nonComparableOverlay{
+		base: nonComparableOverlay{base: res.Registry, tags: []string{"inner"}},
+		tags: []string{"outer"},
+	}
+	if gotCaps, ok := BuiltinHostCapsForRegistry(twoNonComp); !ok || gotCaps != FullLocal() {
+		t.Fatalf("BuiltinHostCapsForRegistry(twoNonComp) = (%+v, %v), want (FullLocal, true)", gotCaps, ok)
+	}
+
 	// 3. Custom wrapper embedding *mode.StaticRegistry and overriding LoadSource
 	//    must NOT be trusted to eagerly bootstrap $ or process.
 	overridden := &loadSourceOverrideEmbed{StaticRegistry: res.Static}

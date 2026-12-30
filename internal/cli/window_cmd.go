@@ -430,8 +430,21 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	}
 	var actionDecider approval.Decider = a.ActionDecider
 	if actionDecider == nil && a.Frontend == nil && effectiveApproval != "" && effectiveApproval != approval.ModeYOLO {
+		startupDecider := opts.ActionDecider
+		if startupDecider == nil && (interactive || opts.ForcePrompt) {
+			startupDecider = a.interactiveActionDecider(opts.ForcePrompt, nil)
+		}
 		actionDecider = console.ActionApprovalHandler(func(dCtx context.Context, act approval.Action) (approval.Reply, error) {
-			if ui == nil || (!interactive && !opts.ForcePrompt) {
+			if ui == nil {
+				if startupDecider != nil {
+					return startupDecider.DecideAction(dCtx, act)
+				}
+				return approval.Reply{
+					Decision: approval.DenyOnce,
+					Reason:   "non-interactive window cannot prompt for action confirmation",
+				}, approval.ErrNoChannel
+			}
+			if !interactive && !opts.ForcePrompt {
 				return approval.Reply{
 					Decision: approval.DenyOnce,
 					Reason:   "non-interactive window cannot prompt for action confirmation",

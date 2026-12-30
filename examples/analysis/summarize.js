@@ -23,7 +23,9 @@ while (pending.length) {
 async function readComplete(path) {
   const st = await fsp.stat(path);
   if (st.size > 8192) throw new Error("incomplete read: " + path);
-  return await fsp.readFile(path, "utf8");
+  const raw = await fsp.readFile(path);
+  if (raw.length > 8192) throw new Error("incomplete read: " + path);
+  return raw.toString("utf8");
 }
 
 const data = entries.filter(item => !item.isDir);

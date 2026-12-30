@@ -166,14 +166,16 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	}
 
 	absPath := cleanPath
-	if abs, err := filepath.Abs(cleanPath); err == nil {
+	if resolvedRawPath != "" {
+		absPath = resolvedRawPath
+	} else if abs, err := filepath.Abs(cleanPath); err == nil {
 		absPath = abs
 	}
 	cfgDir := filepath.Dir(absPath)
 
-	readPath := cleanPath
-	if resolvedRawPath != "" {
-		readPath = resolvedRawPath
+	readPath := absPath
+	if resolvedRawPath == "" {
+		readPath = cleanPath
 	}
 	raw, err := os.ReadFile(readPath)
 	if err != nil {
@@ -298,8 +300,13 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 			hasJSONKey(topKeys, "workdir") || hasJSONKey(topKeys, "workdirs") || hasJSONKey(topKeys, "confine_workdir") {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceConfinementNotAllowed)
 		}
-	} else if countJSONKeyMembers(topMembers, "host_caps") > 1 {
-		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: duplicate field \"host_caps\" (including case variants) is not allowed", cleanPath)
+	} else {
+		if countJSONKeyMembers(topMembers, "host_caps") > 1 {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: duplicate field \"host_caps\" (including case variants) is not allowed", cleanPath)
+		}
+		if countJSONKeyMembers(topMembers, "npm") > 1 {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: duplicate field \"npm\" (including case variants) is not allowed", cleanPath)
+		}
 	}
 
 	res := ResolvedMCPConfig{

@@ -62,6 +62,8 @@ type NPMConfig struct {
 	AllowPackagesSet   bool                    `json:"-"`
 	DenyPackages       []string                `json:"deny_packages,omitempty"`
 	DenyPackagesSet    bool                    `json:"-"`
+	PinnedLockfileRaw  []byte                  `json:"-"`
+	SkipLockfileSeed   bool                    `json:"-"`
 }
 
 // NPMUserConfigJSON is the strict JSON schema accepted in trusted user-level
@@ -144,6 +146,7 @@ func (c NPMConfig) Clone() NPMConfig {
 	out.PrivatePatterns = slices.Clone(c.PrivatePatterns)
 	out.AllowPackages = slices.Clone(c.AllowPackages)
 	out.DenyPackages = slices.Clone(c.DenyPackages)
+	out.PinnedLockfileRaw = slices.Clone(c.PinnedLockfileRaw)
 	if len(c.Registries) > 0 {
 		out.Registries = make([]npmpkg.RegistryConfig, len(c.Registries))
 		for i, r := range c.Registries {
@@ -306,9 +309,8 @@ func NPMBoundaryDigest(cfg NPMConfig, getenv func(string) string) string {
 			Private:         r.IsPrivate(),
 		})
 	}
-	slices.SortFunc(regs, func(a, b regFP) int {
-		return strings.Compare(a.ID, b.ID)
-	})
+	// Preserve exact registry declaration order because RegistryRouter.Route
+	// resolves overlapping scopes/patterns by first match.
 
 	lockPath := strings.TrimSpace(cfg.Lockfile)
 	lockHash := ""
@@ -316,7 +318,10 @@ func NPMBoundaryDigest(cfg NPMConfig, getenv func(string) string) string {
 		if abs, err := filepath.Abs(lockPath); err == nil {
 			lockPath = filepath.ToSlash(filepath.Clean(abs))
 		}
-		if raw, err := os.ReadFile(strings.TrimSpace(cfg.Lockfile)); err == nil {
+		if len(cfg.PinnedLockfileRaw) > 0 {
+			sum := sha256.Sum256(cfg.PinnedLockfileRaw)
+			lockHash = hex.EncodeToString(sum[:16])
+		} else if raw, err := os.ReadFile(strings.TrimSpace(cfg.Lockfile)); err == nil {
 			sum := sha256.Sum256(raw)
 			lockHash = hex.EncodeToString(sum[:16])
 		}
@@ -406,6 +411,9 @@ func parseNPMUserConfigJSON(raw json.RawMessage, cfgPath, cfgDir string) (NPMCon
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return NPMConfig{}, nil
+	}
+	if err := checkNoDuplicateJSONKeysCI(trimmed); err != nil {
+		return NPMConfig{}, fmt.Errorf("config %q: field \"npm\": %s", cfgPath, redactSecretErrorText(err.Error()))
 	}
 	var parsed NPMUserConfigJSON
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
@@ -617,6 +625,48 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 	cache := npmpkg.NewCache(cacheDir, npmpkg.DefaultUnpackLimits())
 
 	var activePrepare atomic.Int32
+	var receiptMu sync.Mutex
+	activeHandles := make(map[*receipts.Collector][]*receipts.Handle)
+
+	peekActiveHandle := func(col *receipts.Collector) *receipts.Handle {
+		if col == nil {
+			return nil
+		}
+		receiptMu.Lock()
+		defer receiptMu.Unlock()
+		stack := activeHandles[col]
+		if len(stack) == 0 {
+			return nil
+		}
+		return stack[len(stack)-1]
+	}
+	pushActiveHandle := func(col *receipts.Collector, h *receipts.Handle) {
+		if col == nil || h == nil {
+			return
+		}
+		receiptMu.Lock()
+		activeHandles[col] = append(activeHandles[col], h)
+		receiptMu.Unlock()
+	}
+	popActiveHandle := func(col *receipts.Collector) *receipts.Handle {
+		if col == nil {
+			return nil
+		}
+		receiptMu.Lock()
+		defer receiptMu.Unlock()
+		stack := activeHandles[col]
+		if len(stack) == 0 {
+			return nil
+		}
+		h := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if len(stack) == 0 {
+			delete(activeHandles, col)
+		} else {
+			activeHandles[col] = stack
+		}
+		return h
+	}
 
 	approveFn := func(aCtx context.Context, req npmpkg.InstallApprovalRequest) error {
 		// Enforce allow_packages / deny_packages for EVERY direct, transitive,
@@ -645,7 +695,8 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 			Target:   req.Package + "@" + req.Version,
 			Detail:   detail,
 		}
-		return eng.Check(aCtx, act, nil)
+		rh := peekActiveHandle(receipts.FromContext(aCtx))
+		return eng.Check(aCtx, act, rh)
 	}
 
 	receiptFn := func(rCtx context.Context, ev npmpkg.ReceiptEvent) {
@@ -663,20 +714,28 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 		if col == nil {
 			return
 		}
-		if ev.Status == "started" {
-			return
-		}
 		kind := receipts.Kind("npm." + ev.Action)
 		mutating := ev.Action == "install" || ev.Action == "prepare"
 		target := ev.Package
 		if ev.Version != "" {
 			target = ev.Package + "@" + ev.Version
 		}
-		h := col.Attempt(kind, mutating, target)
+		if ev.Status == "started" {
+			h := col.Attempt(kind, mutating, target)
+			h.MarkStarted(nil)
+			pushActiveHandle(col, h)
+			return
+		}
+		h := popActiveHandle(col)
+		if h == nil {
+			h = col.Attempt(kind, mutating, target)
+		}
 		switch ev.Status {
 		case "completed":
 			h.MarkCompleted(nil, nil)
 		case "denied":
+			// If approval.Engine already marked this handle with readonly_policy
+			// or approval_unavailable, MarkDenied is a no-op (first terminal wins).
 			h.MarkDenied("npm_denied", ev.Error)
 		default:
 			h.MarkFailed("npm_error", ev.Error, nil)
@@ -706,10 +765,14 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 	}
 
 	var pkgCtx *mode.PackageContext
-	if lfPath := strings.TrimSpace(cfg.Lockfile); lfPath != "" {
-		raw, rErr := os.ReadFile(lfPath)
-		if rErr != nil {
-			return nil, nil, fmt.Errorf("read --npm-lockfile %q: %w", lfPath, rErr)
+	if lfPath := strings.TrimSpace(cfg.Lockfile); lfPath != "" || len(cfg.PinnedLockfileRaw) > 0 {
+		raw := cfg.PinnedLockfileRaw
+		if len(raw) == 0 {
+			var rErr error
+			raw, rErr = os.ReadFile(lfPath)
+			if rErr != nil {
+				return nil, nil, fmt.Errorf("read --npm-lockfile %q: %w", lfPath, rErr)
+			}
 		}
 		lock, pErr := npmpkg.ParseLockfile(raw)
 		if pErr != nil {
@@ -718,13 +781,38 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 		if vErr := validateLockfileAgainstPolicy(lock, cfg, router); vErr != nil {
 			return nil, nil, fmt.Errorf("replay --npm-lockfile %q: %w", lfPath, vErr)
 		}
-		if _, sErr := bridge.SeedLockfile(ctx, lock); sErr != nil {
-			return nil, nil, fmt.Errorf("replay --npm-lockfile %q: %w", lfPath, sErr)
+		if !cfg.SkipLockfileSeed {
+			if _, sErr := bridge.SeedLockfile(ctx, lock); sErr != nil {
+				return nil, nil, fmt.Errorf("replay --npm-lockfile %q: %w", lfPath, sErr)
+			}
+			pkgCtx = BridgePackageContext(bridge.Lockfile())
 		}
-		pkgCtx = BridgePackageContext(bridge.Lockfile())
 	}
 
 	return bridge, pkgCtx, nil
+}
+
+// PinNPMLockfile reads and validates cfg.Lockfile once at startup and stores
+// its immutable bytes in cfg.PinnedLockfileRaw so boundary digests and all
+// subsequent VM generations / cold wakes / session.reset() calls use the exact
+// same lockfile snapshot regardless of later on-disk replacements.
+func PinNPMLockfile(cfg *NPMConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	lfPath := strings.TrimSpace(cfg.Lockfile)
+	if lfPath == "" || len(cfg.PinnedLockfileRaw) > 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(lfPath)
+	if err != nil {
+		return fmt.Errorf("read --npm-lockfile %q: %w", lfPath, err)
+	}
+	if _, err := npmpkg.ParseLockfile(raw); err != nil {
+		return fmt.Errorf("parse --npm-lockfile %q: %w", lfPath, err)
+	}
+	cfg.PinnedLockfileRaw = slices.Clone(raw)
+	return nil
 }
 
 // BridgePackageContext projects a validated *npmpkg.Lockfile into `#430`'s
@@ -745,12 +833,14 @@ func BridgePackageContext(lock *npmpkg.Lockfile) *mode.PackageContext {
 	}
 	for _, pkg := range lock.Packages {
 		deps := make(map[string]string, len(pkg.Dependencies)+len(pkg.OptionalDependencies)+len(pkg.PeerDependencies))
-		for depName, childID := range pkg.OptionalDependencies {
+		// Match npmpkg.MountedGraph.ResolveDependency priority:
+		// Dependencies > OptionalDependencies > PeerDependencies.
+		for depName, childID := range pkg.PeerDependencies {
 			if child, ok := lock.Packages[childID]; ok {
 				deps[depName] = child.VirtualRoot
 			}
 		}
-		for depName, childID := range pkg.PeerDependencies {
+		for depName, childID := range pkg.OptionalDependencies {
 			if child, ok := lock.Packages[childID]; ok {
 				deps[depName] = child.VirtualRoot
 			}
@@ -812,9 +902,9 @@ func LivePackageContextProvider(bridge *npmpkg.Bridge, fallback *mode.PackageCon
 		}
 	}
 	return func() *mode.PackageContext {
-		cur := bridge.VirtualView()
 		mu.Lock()
 		defer mu.Unlock()
+		cur := bridge.VirtualView()
 		if cur == lastView {
 			return lastCtx
 		}
@@ -884,6 +974,35 @@ func ComposeSourceLoader(local mode.SourceLoader, bridge *npmpkg.Bridge) mode.So
 	return &compositeNPMSourceLoader{local: local, bridge: bridge}
 }
 
+func (c *compositeNPMSourceLoader) localOwnsRootPackage(virtualPath string) bool {
+	if c.local == nil {
+		return false
+	}
+	clean := path.Clean(virtualPath)
+	if !strings.HasPrefix(clean, "/node_modules/") {
+		return false
+	}
+	rest := strings.TrimPrefix(clean, "/node_modules/")
+	if strings.Contains(rest, "/node_modules/") {
+		return false
+	}
+	pkgName, _, ok := splitNPMNodeModulesRel(rest)
+	if !ok || pkgName == "" {
+		return false
+	}
+	// Check whether c.local provides a package manifest or lists this package so
+	// a local package's manifest can never be mixed with files from a same-named npm package.
+	if _, err := c.local.Load("/node_modules/" + pkgName + "/package.json"); err == nil {
+		return true
+	}
+	if pl, ok := c.local.(mode.PackageLister); ok {
+		if slices.Contains(pl.ListPackages(), pkgName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *compositeNPMSourceLoader) Load(virtualPath string) ([]byte, error) {
 	if strings.HasPrefix(path.Clean(virtualPath), "/pkg/") {
 		return c.bridge.Load(virtualPath)
@@ -892,6 +1011,9 @@ func (c *compositeNPMSourceLoader) Load(virtualPath string) ([]byte, error) {
 		data, err := c.local.Load(virtualPath)
 		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
 			return data, err
+		}
+		if c.localOwnsRootPackage(virtualPath) {
+			return nil, mode.ErrModuleNotFound
 		}
 	}
 	if data, err := c.bridge.Load(virtualPath); err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
@@ -916,6 +1038,9 @@ func (c *compositeNPMSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]b
 			if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
 				return data, "", err
 			}
+		}
+		if c.localOwnsRootPackage(virtualPath) {
+			return nil, "", mode.ErrModuleNotFound
 		}
 	}
 	data, err := c.Load(virtualPath)
@@ -1353,4 +1478,56 @@ func extractPackageFromRegistryPath(relEscaped string) string {
 		return ""
 	}
 	return unescaped
+}
+
+// checkNoDuplicateJSONKeysCI recursively verifies that no JSON object inside raw
+// contains duplicate keys (case-insensitive), preventing silent override of
+// security-sensitive npm fields such as offline, private_patterns, or registries.
+func checkNoDuplicateJSONKeysCI(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	return scanJSONValueNoDupKeys(dec)
+}
+
+func scanJSONValueNoDupKeys(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch d {
+	case '{':
+		seen := make(map[string]string)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected string object key")
+			}
+			lc := strings.ToLower(key)
+			if prev, dup := seen[lc]; dup {
+				return fmt.Errorf("duplicate JSON key %q (conflicts with %q)", key, prev)
+			}
+			seen[lc] = key
+			if err := scanJSONValueNoDupKeys(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // closing '}'
+		return err
+	case '[':
+		for dec.More() {
+			if err := scanJSONValueNoDupKeys(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // closing ']'
+		return err
+	}
+	return nil
 }

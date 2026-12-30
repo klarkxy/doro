@@ -313,9 +313,22 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		secretValues = append(secretValues, modelCfg.APIKey)
 	}
 
+	// Pin any configured --npm-lockfile once at ACP startup and defer interactive
+	// SeedLockfile approval to each session's VM factory (where the ACP client
+	// approval channel is active), while still validating lockfile syntax & policy here.
+	if common.NPM.Enabled() {
+		if err := PinNPMLockfile(&common.NPM); err != nil {
+			fmt.Fprintf(a.stderr(), "acp: %s\n", redactSecretErrorText(err.Error()))
+			return nil, nil, 1
+		}
+	}
+	startupCommon := common
+	startupCommon.NPM = common.NPM.Clone()
+	startupCommon.NPM.SkipLockfileSeed = true
+
 	// Build unified module registry once for validation / shared MCP bridge, and
 	// materialize per-session CWD into preset registries when --workdir/workdirs are not pinned.
-	buildRes, mount, npmRes, err := a.buildModulesWithNPM(ctx, common, nil, secretValues...)
+	buildRes, mount, npmRes, err := a.buildModulesWithNPM(ctx, startupCommon, nil, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return nil, nil, 1

@@ -788,13 +788,25 @@ func (a *App) runAgent(args []string) int {
 		if strings.TrimSpace(modelCfg.APIKey) != "" {
 			secretValues = append(secretValues, modelCfg.APIKey)
 		}
+		// Pin any configured --npm-lockfile once before initialBuild & boundary digest
+		// so every VM generation / session.reset() replays the same immutable snapshot
+		// and only prompts once when VM Gen 1 mounts inside runInteractiveWindow.
+		if common.NPM.Enabled() {
+			if err := PinNPMLockfile(&common.NPM); err != nil {
+				fmt.Fprintf(a.stderr(), "doro: %s\n", redactSecretErrorText(err.Error()))
+				return 1
+			}
+		}
 		// Build once and hand ownership to runInteractiveWindow for VM generation 1,
 		// avoiding double preset/MCP-server initialization on startup.
 		var interactiveDecider approval.Decider
 		if a.ActionDecider == nil && a.Frontend == nil && common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
 			interactiveDecider = a.interactiveActionDecider(a.AgentPrompt, nil)
 		}
-		initialBuild, _, err := a.buildModulesAndMount(ctx, common, func(ao *hostcap.ApplyOptions) {
+		initialCommon := common
+		initialCommon.NPM = common.NPM.Clone()
+		initialCommon.NPM.SkipLockfileSeed = true
+		initialBuild, _, err := a.buildModulesAndMount(ctx, initialCommon, func(ao *hostcap.ApplyOptions) {
 			applyInteractiveActionDecider(ao, interactiveDecider)
 		}, secretValues...)
 		if err != nil {
@@ -1186,12 +1198,25 @@ func (a *App) runREPL(args []string) int {
 		return 2
 	}
 
+	if common.NPM.Enabled() {
+		if err := PinNPMLockfile(&common.NPM); err != nil {
+			fmt.Fprintf(a.stderr(), "repl: %s\n", redactSecretErrorText(err.Error()))
+			return 1
+		}
+	}
 	var interactiveDecider approval.Decider
 	if !common.JSONOutput && a.REPLHandler == nil && a.ActionDecider == nil && a.Frontend == nil &&
 		common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
 		interactiveDecider = a.interactiveActionDecider(a.REPLPrompt, nil)
 	}
-	buildRes, _, npmRes, err := a.buildModulesWithNPM(ctx, common, func(ao *hostcap.ApplyOptions) {
+	startupCommon := common
+	if !common.JSONOutput && a.REPLHandler == nil {
+		// Interactive REPL rebuilds Gen 1 with genState + genEng inside
+		// runInteractiveWindow; validate lockfile policy here without double-prompting.
+		startupCommon.NPM = common.NPM.Clone()
+		startupCommon.NPM.SkipLockfileSeed = true
+	}
+	buildRes, _, npmRes, err := a.buildModulesWithNPM(ctx, startupCommon, func(ao *hostcap.ApplyOptions) {
 		applyInteractiveActionDecider(ao, interactiveDecider)
 	})
 	if err != nil {
@@ -1427,6 +1452,10 @@ func (a *App) runMCP(args []string) int {
 			return 2
 		}
 		if lf := strings.TrimSpace(protectedCommon.NPM.Lockfile); lf != "" {
+			if err := PinNPMLockfile(&protectedCommon.NPM); err != nil {
+				fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
+				return 1
+			}
 			if _, _, err := BuildNPMBridge(ctx, protectedCommon.NPM, NPMBridgeBuildOptions{
 				Getenv:   a.getenv,
 				Scrubber: a.buildSecretScrubberForFlags(protectedCommon),

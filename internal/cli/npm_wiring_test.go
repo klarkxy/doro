@@ -25,6 +25,7 @@ import (
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/npmpkg"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -1285,3 +1286,244 @@ func TestNPM_DynamicInstallSharedTransitiveDepInitializesOnce(t *testing.T) {
 		t.Fatalf("expected shared transitive dep to initialize strictly once across app-a & app-b, got %+v", payload.Result)
 	}
 }
+
+// Regression tests for PR #443 P2 warnings:
+// - aa2bc120d32c: NPMBoundaryDigest preserves registry declaration order
+// - 53bdec90067b: higher-priority offline:false overrides lower-priority offline:true
+// - ba752afc07c8: duplicate case-insensitive npm keys rejected in user & MCP config
+// - ae445cdc7e53: BridgePackageContext prioritizes Dependencies > OptionalDependencies > PeerDependencies
+// - 86a621fa8d59: compositeNPMSourceLoader never mixes local package manifest with npm package files
+// - 9d352f90f129 & 5cc340131963: PinNPMLockfile pins immutable lockfile snapshot against disk swap
+// - 6015c40a22e7: receiptFn tracks in-flight started handles and preserves approval denial categories
+// - addf1db5f477: system prompt avoids duplicate unbudgeted Task index and hides session.diff in ACP
+// - c1b77713f1b9: LoadMCPConfigFileForWorkDirs resolves relative npm paths against symlink-resolved config dir
+func TestNPM_PR443_P2SweepRegressions(t *testing.T) {
+	t.Run("aa2bc120d32c_registry_order_changes_digest", func(t *testing.T) {
+		regA := npmpkg.RegistryConfig{ID: "a", URL: "https://a.example", Scopes: []string{"@corp"}, Private: true}
+		regB := npmpkg.RegistryConfig{ID: "b", URL: "https://b.example", Scopes: []string{"@corp"}, Private: true}
+		dAB := NPMBoundaryDigest(NPMConfig{Configured: true, CacheDir: "/tmp/c", Registries: []npmpkg.RegistryConfig{regA, regB}}, nil)
+		dBA := NPMBoundaryDigest(NPMConfig{Configured: true, CacheDir: "/tmp/c", Registries: []npmpkg.RegistryConfig{regB, regA}}, nil)
+		if dAB == "" || dBA == "" || dAB == dBA {
+			t.Fatalf("overlapping registry order swap must change NPMBoundaryDigest: ab=%q ba=%q", dAB, dBA)
+		}
+	})
+
+	t.Run("53bdec90067b_explicit_offline_false_overrides_true", func(t *testing.T) {
+		low, err := parseNPMUserConfigJSON(json.RawMessage(`{"offline":true,"cache_dir":"c1"}`), "low.json", t.TempDir())
+		if err != nil {
+			t.Fatalf("parse low: %v", err)
+		}
+		high, err := parseNPMUserConfigJSON(json.RawMessage(`{"offline":false}`), "high.json", t.TempDir())
+		if err != nil {
+			t.Fatalf("parse high: %v", err)
+		}
+		merged := low.Clone()
+		mergeNPMConfig(&merged, high)
+		if merged.Offline {
+			t.Fatalf("expected explicit high-priority offline:false to override offline:true, got %+v", merged)
+		}
+	})
+
+	t.Run("ba752afc07c8_duplicate_npm_keys_rejected", func(t *testing.T) {
+		tmp := t.TempDir()
+		mcpPath := filepath.Join(tmp, "dup_mcp.json")
+		if err := os.WriteFile(mcpPath, []byte(`{"npm":{"offline":true},"NPM":{"cache_dir":"./c"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadMCPConfigFileForWorkDirs(mcpPath, []string{tmp}); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected duplicate top-level npm key error in MCP config, got %v", err)
+		}
+		if _, err := parseNPMUserConfigJSON(json.RawMessage(`{"offline":true,"Offline":false}`), "u.json", tmp); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected duplicate nested npm key error, got %v", err)
+		}
+		userCfgPath := filepath.Join(tmp, "dup_user.json")
+		if err := os.WriteFile(userCfgPath, []byte(`{"npm":{"offline":true},"NPM":{"cache_dir":"./c"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfigFile(userCfgPath, false, false, "", ""); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected duplicate top-level npm key error in user config, got %v", err)
+		}
+	})
+
+	t.Run("ae445cdc7e53_optional_beats_peer_in_package_context", func(t *testing.T) {
+		lock := &npmpkg.Lockfile{
+			Roots: map[string]string{"app": "app@1.0.0"},
+			Packages: map[string]npmpkg.LockedPackage{
+				"app@1.0.0": {
+					InstanceID:           "app@1.0.0",
+					Name:                 "app",
+					Version:              "1.0.0",
+					VirtualRoot:          "/pkg/default/app@1.0.0-aaaa",
+					OptionalDependencies: map[string]string{"shared": "shared@1.0.0"},
+					PeerDependencies:     map[string]string{"shared": "shared@2.0.0"},
+				},
+				"shared@1.0.0": {InstanceID: "shared@1.0.0", Name: "shared", Version: "1.0.0", VirtualRoot: "/pkg/default/shared@1.0.0-bbbb"},
+				"shared@2.0.0": {InstanceID: "shared@2.0.0", Name: "shared", Version: "2.0.0", VirtualRoot: "/pkg/default/shared@2.0.0-cccc"},
+			},
+		}
+		pctx := BridgePackageContext(lock)
+		got := pctx.Packages["/pkg/default/app@1.0.0-aaaa"].Dependencies["shared"]
+		if got != "/pkg/default/shared@1.0.0-bbbb" {
+			t.Fatalf("OptionalDependencies must take precedence over PeerDependencies, got %q", got)
+		}
+	})
+
+	t.Run("86a621fa8d59_no_mixed_local_and_npm_package_files", func(t *testing.T) {
+		npmRaw, npmSRI := buildCLITestTarball(t, map[string]string{
+			"package.json": `{"name":"foo","version":"1.0.0","exports":{".":"./public.js"}}`,
+			"public.js":    `module.exports = "npm-public";`,
+			"entry.js":     `module.exports = "npm-private-entry";`,
+		})
+		srv, _ := startTestNPMRegistry(t, "", map[string][]testNPMMockPkg{
+			"foo": {{Version: "1.0.0", Type: "commonjs", Tarball: npmRaw, Integrity: npmSRI}},
+		})
+		bridge, _, err := BuildNPMBridge(context.Background(), NPMConfig{
+			Configured:  true,
+			CacheDir:    filepath.Join(t.TempDir(), "cache"),
+			RegistryURL: srv.URL,
+		}, NPMBridgeBuildOptions{Getenv: func(string) string { return "" }})
+		if err != nil {
+			t.Fatalf("BuildNPMBridge: %v", err)
+		}
+		if _, err := bridge.Install(context.Background(), []npmpkg.PackageSpec{{Name: "foo", Range: "1.0.0"}}, npmpkg.InstallOptions{}); err != nil {
+			t.Fatalf("Install foo: %v", err)
+		}
+		// Local --modules-dir defines foo/package.json pointing to ./entry.js which is missing locally.
+		localReg := mode.NewStaticRegistry(nil)
+		if err := localReg.RegisterPackage("foo", map[string]string{
+			"package.json": `{"name":"foo","exports":{".":"./entry.js"}}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		composed := ComposeSourceLoader(localSourceAdapter{localReg}, bridge)
+		if _, err := composed.Load("/node_modules/foo/entry.js"); !errors.Is(err, mode.ErrModuleNotFound) {
+			t.Fatalf("expected missing local foo/entry.js NOT to fall through to npm package, got err=%v", err)
+		}
+	})
+
+	t.Run("9d352f90f129_5cc340131963_pinned_lockfile_ignores_disk_swap", func(t *testing.T) {
+		v1Raw, v1SRI := buildCLITestTarball(t, map[string]string{
+			"package.json": `{"name":"pinpkg","version":"1.0.0","main":"index.js"}`,
+			"index.js":     `module.exports = { v: 1 };`,
+		})
+		v2Raw, v2SRI := buildCLITestTarball(t, map[string]string{
+			"package.json": `{"name":"pinpkg","version":"2.0.0","main":"index.js"}`,
+			"index.js":     `module.exports = { v: 2 };`,
+		})
+		srv, _ := startTestNPMRegistry(t, "", map[string][]testNPMMockPkg{
+			"pinpkg": {
+				{Version: "1.0.0", Type: "commonjs", Tarball: v1Raw, Integrity: v1SRI},
+				{Version: "2.0.0", Type: "commonjs", Tarball: v2Raw, Integrity: v2SRI},
+			},
+		})
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		makeLock := func(ver string) []byte {
+			b, _, err := BuildNPMBridge(context.Background(), NPMConfig{Configured: true, CacheDir: cacheDir, RegistryURL: srv.URL}, NPMBridgeBuildOptions{Getenv: func(string) string { return "" }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := b.Install(context.Background(), []npmpkg.PackageSpec{{Name: "pinpkg", Range: ver}}, npmpkg.InstallOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := npmpkg.MarshalLockfile(r.Lockfile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		lock1 := makeLock("1.0.0")
+		lock2 := makeLock("2.0.0")
+		lockPath := filepath.Join(tmp, "doro-lock.json")
+		if err := os.WriteFile(lockPath, lock1, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := NPMConfig{Configured: true, Offline: true, CacheDir: cacheDir, RegistryURL: srv.URL, Lockfile: lockPath}
+		if err := PinNPMLockfile(&cfg); err != nil {
+			t.Fatalf("PinNPMLockfile: %v", err)
+		}
+		digestBefore := NPMBoundaryDigest(cfg, nil)
+
+		// Swap lockfile on disk to v2 AFTER pinning.
+		if err := os.WriteFile(lockPath, lock2, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		digestAfter := NPMBoundaryDigest(cfg, nil)
+		if digestAfter != digestBefore {
+			t.Fatalf("pinned NPMBoundaryDigest drifted after disk swap: %s vs %s", digestBefore, digestAfter)
+		}
+		b, _, err := BuildNPMBridge(context.Background(), cfg.Clone(), NPMBridgeBuildOptions{Getenv: func(string) string { return "" }})
+		if err != nil {
+			t.Fatalf("BuildNPMBridge(pinned): %v", err)
+		}
+		inst, ok := b.VirtualView().RootInstance("pinpkg")
+		if !ok || inst.Version != "1.0.0" {
+			t.Fatalf("expected pinned v1.0.0 despite disk swap to v2.0.0, got ok=%v inst=%+v", ok, inst)
+		}
+	})
+
+	t.Run("6015c40a22e7_receipts_preserve_readonly_policy_category", func(t *testing.T) {
+		raw, sri := buildCLITestTarball(t, map[string]string{
+			"package.json": `{"name":"ro-pkg","version":"1.0.0","main":"index.js"}`,
+			"index.js":     `module.exports = 1;`,
+		})
+		srv, _ := startTestNPMRegistry(t, "", map[string][]testNPMMockPkg{
+			"ro-pkg": {{Version: "1.0.0", Type: "commonjs", Tarball: raw, Integrity: sri}},
+		})
+		b, _, err := BuildNPMBridge(context.Background(), NPMConfig{
+			Configured:  true,
+			CacheDir:    filepath.Join(t.TempDir(), "cache"),
+			RegistryURL: srv.URL,
+		}, NPMBridgeBuildOptions{
+			Getenv:   func(string) string { return "" },
+			Approval: &approval.Engine{Mode: approval.ModeMutating}, // nil Decider -> approval_unavailable
+		})
+		if err != nil {
+			t.Fatalf("BuildNPMBridge: %v", err)
+		}
+		col := receipts.NewCollector(receipts.Options{})
+		ctx := receipts.WithCollector(context.Background(), col)
+		if _, err := b.Install(ctx, []npmpkg.PackageSpec{{Name: "ro-pkg", Range: "1.0.0"}}, npmpkg.InstallOptions{}); err == nil {
+			t.Fatal("expected Install to be denied without decider")
+		}
+		sum := col.Finalize(false)
+		foundUnavail := false
+		for _, it := range sum.Items {
+			if it.ErrorCategory == "approval_unavailable" {
+				foundUnavail = true
+			}
+		}
+		if !foundUnavail {
+			t.Fatalf("expected approval_unavailable category preserved in receipts, got %+v", sum.Items)
+		}
+	})
+
+	t.Run("addf1db5f477_no_duplicate_task_index_and_acp_hides_session_diff", func(t *testing.T) {
+		eff := EffectiveConfig{
+			Mode:              ModePrompt,
+			HostCaps:          []string{"fs"},
+			RegisteredModules: []string{"custom/alpha", "custom/beta", "custom/gamma", "custom/delta"},
+			MaxSummaryBytes:   64,
+			taskIndex:         `Task index: custom/alpha (call help.search("..."))`,
+		}
+		prompt := buildAgentSystemPrompt(eff, "")
+		if count := strings.Count(prompt, "Task index:"); count != 1 {
+			t.Fatalf("expected exactly 1 Task index in prompt, got %d:\n%s", count, prompt)
+		}
+		acpEff := EffectiveConfig{
+			Mode:     modeACP,
+			HostCaps: []string{"fs"},
+		}
+		acpPrompt := buildAgentSystemPrompt(acpEff, "")
+		if strings.Contains(acpPrompt, "session.diff") || strings.Contains(acpPrompt, "session.undo") {
+			t.Fatalf("ACP prompt must not advertise unmounted session.diff/session.undo:\n%s", acpPrompt)
+		}
+	})
+}
+
+type localSourceAdapter struct{ reg *mode.StaticRegistry }
+
+func (a localSourceAdapter) Load(vp string) ([]byte, error) { return a.reg.LoadSource(vp) }
+func (a localSourceAdapter) ListPackages() []string         { return a.reg.ListSourcePackages() }

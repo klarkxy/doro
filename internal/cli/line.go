@@ -685,11 +685,17 @@ func (r effectiveBoundaryRegistry) HostCapBoundary() hostcap.BoundaryMetadata {
 
 func buildDiscoveryCardForEffectiveConfig(eff EffectiveConfig, caps hostcap.HostCaps, mcpSubModules, customModules []string, hasOtherCaps bool) string {
 	reg := mode.NewStaticRegistry(nil)
-	for _, m := range mcpSubModules {
-		_ = reg.RegisterModule(mode.NativeModule{Name: m})
-	}
-	for _, m := range customModules {
-		_ = reg.RegisterModule(mode.NativeModule{Name: m})
+	// When eff.taskIndex was already generated from the real registry with the
+	// effective --max-summary-bytes budget, do not register custom/MCP modules
+	// into this synthetic registry so RenderCapabilityCard never emits a second
+	// unbudgeted Task index alongside eff.taskIndex.
+	if eff.taskIndex == "" {
+		for _, m := range mcpSubModules {
+			_ = reg.RegisterModule(mode.NativeModule{Name: m})
+		}
+		for _, m := range customModules {
+			_ = reg.RegisterModule(mode.NativeModule{Name: m})
+		}
 	}
 	workDirs := slices.Clone(eff.WorkDirs)
 	if len(workDirs) == 0 && strings.TrimSpace(eff.WorkDir) != "" {
@@ -704,11 +710,16 @@ func buildDiscoveryCardForEffectiveConfig(eff EffectiveConfig, caps hostcap.Host
 			RunMode:        eff.Mode == ModeRun,
 		},
 	}
-	snap := catalog.BuildDiscoverySnapshot(wrapped, catalog.DiscoveryOptions{
+	discOpts := catalog.DiscoveryOptions{
 		SummaryBytes:   catalog.DefaultDiscoverySummaryBytes,
 		HasOtherCaps:   hasOtherCaps,
 		DynamicWorkDir: eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
-	})
+	}
+	if eff.Mode == modeACP {
+		noSession := false
+		discOpts.HasSessionControls = &noSession
+	}
+	snap := catalog.BuildDiscoverySnapshot(wrapped, discOpts)
 	return strings.TrimSpace(snap.RenderCapabilityCard())
 }
 
@@ -849,7 +860,11 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 		workflow = append(workflow, "Coding workflow:")
 		workflow = append(workflow, "- Inspect the project structure, conventions, and any pre-existing user changes before modifying files.")
 		if caps.HasFSWrite() {
-			workflow = append(workflow, "- Read files with `node:fs/promises` (`readFile`) before editing; prefer `doro/edit` or `writeFile` (atomic, conflict-checked, BOM/CRLF-preserving) and review changes with `session.diff()`.")
+			if eff.Mode == modeACP {
+				workflow = append(workflow, "- Read files with `node:fs/promises` (`readFile`) before editing; prefer `doro/edit` or `writeFile` (atomic, conflict-checked, BOM/CRLF-preserving).")
+			} else {
+				workflow = append(workflow, "- Read files with `node:fs/promises` (`readFile`) before editing; prefer `doro/edit` or `writeFile` (atomic, conflict-checked, BOM/CRLF-preserving) and review changes with `session.diff()`.")
+			}
 		}
 		if caps.Exec {
 			workflow = append(workflow, "- Run relevant build, lint, or test checks after edits; if checks fail, diagnose and iterate until verified or report the exact remaining failure.")

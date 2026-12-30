@@ -5,7 +5,95 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/klarkxy/doro/desktop/internal/plugins"
 )
+
+type appSearchHit struct {
+	PluginID    string
+	Title       string
+	Subtitle    string
+	Glyph       string
+	OpenManager bool
+	Plugin      *plugins.Plugin
+	View        *plugins.ViewSpec
+}
+
+func matchManagedApp(m *plugins.ManagedPlugin, needle string) bool {
+	if m == nil || m.Plugin == nil || needle == "" {
+		return false
+	}
+	pl := m.Plugin
+	if strings.Contains(strings.ToLower(pl.ID), needle) ||
+		strings.Contains(strings.ToLower(pl.Manifest.Name), needle) ||
+		strings.Contains(strings.ToLower(pl.Manifest.Title()), needle) ||
+		strings.Contains(strings.ToLower(pl.Manifest.Description), needle) {
+		return true
+	}
+	if pl.Manifest.Doro != nil {
+		for _, v := range pl.Manifest.Doro.SidebarViews {
+			if strings.Contains(strings.ToLower(v.Title), needle) ||
+				strings.Contains(strings.ToLower(v.Summary), needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// searchApps returns matching APP manager / extension entries for the sidebar search box.
+// It never mutates plugin state, never exposes invalid/isolated diagnostics, and preserves
+// searchWindows semantics separately.
+func (a *workspace) searchApps(query string) []appSearchHit {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" || a.plugins == nil || a.plugins.manager == nil {
+		return nil
+	}
+	var hits []appSearchHit
+	// Support both "APP" and legacy "插件" search terms for smooth discoverability.
+	if needle == "app" || strings.Contains("app 管理", needle) || strings.Contains("插件", needle) {
+		hits = append(hits, appSearchHit{
+			PluginID:    "doro.plugins",
+			Title:       "APP",
+			Subtitle:    "管理已识别与已卸载的 APP",
+			Glyph:       "blocks",
+			OpenManager: true,
+		})
+	}
+	for _, m := range a.plugins.manager.Managed() {
+		if m == nil || m.Plugin == nil || !matchManagedApp(m, needle) {
+			continue
+		}
+		pl := m.Plugin
+		glyph := "blocks"
+		var view *plugins.ViewSpec
+		if m.Enabled && !m.Unloaded && pl.HasSidebarViews() {
+			v := pl.Manifest.Doro.SidebarViews[0]
+			view = &v
+			if v.Icon != "" && plugins.AllowedIcons[v.Icon] {
+				glyph = v.Icon
+			}
+		}
+		subtitle := "已启用"
+		switch {
+		case m.Unloaded:
+			subtitle = "已卸载"
+		case !m.Enabled:
+			subtitle = "已停用"
+		case view != nil:
+			subtitle = "侧栏: " + view.Title
+		}
+		hits = append(hits, appSearchHit{
+			PluginID: pl.ID,
+			Title:    pl.Manifest.Title(),
+			Subtitle: subtitle,
+			Glyph:    glyph,
+			Plugin:   pl,
+			View:     view,
+		})
+	}
+	return hits
+}
 
 const (
 	searchScopeProject = "当前项目"

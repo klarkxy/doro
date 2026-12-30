@@ -279,7 +279,7 @@ func (b *Bridge) jsInstall(ctx context.Context, args []any) (any, error) {
 	for _, raw := range rawSpecs {
 		sp, pErr := ParsePackageSpec(raw)
 		if pErr != nil {
-			return nil, pErr
+			return nil, b.redactErr(pErr)
 		}
 		specs = append(specs, sp)
 	}

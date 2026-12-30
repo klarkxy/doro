@@ -68,12 +68,13 @@ type ApprovalFunc func(ctx context.Context, req InstallApprovalRequest) error
 // Installer coordinates controlled semver resolution, multi-version dependency
 // locking, SRI-verified singleflight caching, and strict offline replay.
 type Installer struct {
-	Registry    *RegistryClient
-	Cache       *Cache
-	Approve     ApprovalFunc
-	PrePublish  func(ctx context.Context, pkg, ver, regID string) error
-	MaxPackages int
-	MaxDepth    int
+	Registry      *RegistryClient
+	Cache         *Cache
+	PackagePolicy func(pkgName string) error
+	Approve       ApprovalFunc
+	PrePublish    func(ctx context.Context, pkg, ver, regID string) error
+	MaxPackages   int
+	MaxDepth      int
 }
 
 // InstallOptions tunes a single Install invocation.
@@ -109,6 +110,20 @@ func (in *Installer) maxDepth() int {
 	return 32
 }
 
+func (in *Installer) verifyRouterOrigin(pkg LockedPackage) error {
+	if in == nil || in.Registry == nil || in.Registry.Router == nil {
+		return nil
+	}
+	reg, err := in.Registry.Router.Route(pkg.Name)
+	if err != nil {
+		return err
+	}
+	if reg.ID != pkg.RegistryID || CacheDomainKey(reg) != pkg.CacheDomain {
+		return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, "locked package origin/cache domain does not match active registry router")
+	}
+	return nil
+}
+
 // Install resolves specs (and all transitive dependencies) into a deterministic
 // multi-version Lockfile and immutable MountedGraph. Existing locked roots in
 // existingLock are preserved when not explicitly replaced by specs.
@@ -132,20 +147,29 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 	}
 
 	st := &resolveState{
-		in:          in,
-		opts:        opts,
-		lock:        lock,
-		cached:      make(map[string]*CachedPackage),
-		packuments:  make(map[string]packumentEntry),
-		visiting:    make(map[string]bool),
-		maxPackages: in.maxPackages(),
-		maxDepth:    in.maxDepth(),
+		in:                 in,
+		opts:               opts,
+		lock:               lock,
+		cached:             make(map[string]*CachedPackage),
+		packuments:         make(map[string]packumentEntry),
+		visiting:           make(map[string]bool),
+		approvedDirect:     make(map[string]bool),
+		approvedTransitive: make(map[string]bool),
+		prePublished:       make(map[string]bool),
+		maxPackages:        in.maxPackages(),
+		maxDepth:           in.maxDepth(),
 	}
 
-	// Ensure any preserved existing locked packages are verified in cache first.
+	// Ensure any preserved existing locked packages pass cache, identity, and router checks.
 	for id, pkg := range lock.Packages {
+		if err := in.verifyRouterOrigin(pkg); err != nil {
+			return nil, err
+		}
 		cp, err := in.Cache.LookupVerified(pkg.CacheDomain, pkg.Integrity)
 		if err != nil {
+			return nil, err
+		}
+		if err := verifyCachedPackageIdentity(pkg, cp); err != nil {
 			return nil, err
 		}
 		st.cached[id] = cp
@@ -165,6 +189,35 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 	// Prune unreachable packages if a root was upgraded or replaced.
 	pruneUnreachable(lock, st.cached)
 
+	// Re-verify window policy, approval, and prePublish for any preserved existing
+	// locked packages that remain reachable so passing a foreign lockfile can never
+	// bypass the current window's policy or authorization.
+	directIDs := make(map[string]bool, len(lock.Roots))
+	for _, id := range lock.Roots {
+		directIDs[id] = true
+	}
+	survivingIDs := make([]string, 0, len(lock.Packages))
+	for id := range lock.Packages {
+		survivingIDs = append(survivingIDs, id)
+	}
+	slices.Sort(survivingIDs)
+	for _, id := range survivingIDs {
+		pkg := lock.Packages[id]
+		if in.PackagePolicy != nil {
+			if err := in.PackagePolicy(pkg.Name); err != nil {
+				return nil, err
+			}
+		}
+		if err := st.authorizeInstance(ctx, pkg, directIDs[id], true); err != nil {
+			return nil, err
+		}
+	}
+	for _, rootID := range lock.Roots {
+		if err := st.verifySubgraphDepth(rootID, 0, make(map[string]bool)); err != nil {
+			return nil, err
+		}
+	}
+
 	graph, err := NewMountedGraph(lock, st.cached)
 	if err != nil {
 		return nil, err
@@ -178,8 +231,8 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 }
 
 // ReplayOffline verifies and mounts an existing Lockfile with ZERO network access.
-// Every locked package must exist in the local cache and pass SHA-256 verification;
-// per-window approval (if configured) is still enforced even on cache hits.
+// Every locked package must satisfy window policy, router origin (if configured),
+// cache SHA-256 & identity verification, per-window approval, and PrePublish.
 func (in *Installer) ReplayOffline(ctx context.Context, lock *Lockfile) (*MountedGraph, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, newPkgErr(CodeCanceled, err, "", "", "", "offline replay canceled")
@@ -207,6 +260,21 @@ func (in *Installer) ReplayOffline(ctx context.Context, lock *Lockfile) (*Mounte
 			return nil, newPkgErr(CodeCanceled, err, "", "", "", "offline replay canceled")
 		}
 		pkg := lock.Packages[id]
+		if in.PackagePolicy != nil {
+			if err := in.PackagePolicy(pkg.Name); err != nil {
+				return nil, err
+			}
+		}
+		if err := in.verifyRouterOrigin(pkg); err != nil {
+			return nil, err
+		}
+		cp, err := in.Cache.LookupVerified(pkg.CacheDomain, pkg.Integrity)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyCachedPackageIdentity(pkg, cp); err != nil {
+			return nil, err
+		}
 		if in.Approve != nil {
 			if err := in.Approve(ctx, InstallApprovalRequest{
 				Phase:      "replay",
@@ -220,9 +288,10 @@ func (in *Installer) ReplayOffline(ctx context.Context, lock *Lockfile) (*Mounte
 				return nil, newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkg.Name, pkg.Version, pkg.RegistryID, err.Error())
 			}
 		}
-		cp, err := in.Cache.LookupVerified(pkg.CacheDomain, pkg.Integrity)
-		if err != nil {
-			return nil, err
+		if in.PrePublish != nil {
+			if err := in.PrePublish(ctx, pkg.Name, pkg.Version, pkg.RegistryID); err != nil {
+				return nil, newPkgErr(CodeRevoked, ErrRevoked, pkg.Name, pkg.Version, pkg.RegistryID, err.Error())
+			}
 		}
 		cached[id] = cp
 	}
@@ -235,15 +304,180 @@ type packumentEntry struct {
 }
 
 type resolveState struct {
-	in          *Installer
-	opts        InstallOptions
-	lock        *Lockfile
-	cached      map[string]*CachedPackage
-	packuments  map[string]packumentEntry
-	visiting    map[string]bool
-	stats       InstallStats
-	maxPackages int
-	maxDepth    int
+	in                 *Installer
+	opts               InstallOptions
+	lock               *Lockfile
+	cached             map[string]*CachedPackage
+	packuments         map[string]packumentEntry
+	visiting           map[string]bool
+	approvedDirect     map[string]bool
+	approvedTransitive map[string]bool
+	prePublished       map[string]bool
+	stats              InstallStats
+	maxPackages        int
+	maxDepth           int
+}
+
+func (s *resolveState) authorizeInstance(ctx context.Context, pkg LockedPackage, direct, cacheHit bool) error {
+	needsApproval := false
+	if direct {
+		needsApproval = !s.approvedDirect[pkg.InstanceID]
+	} else {
+		needsApproval = !s.approvedDirect[pkg.InstanceID] && !s.approvedTransitive[pkg.InstanceID]
+	}
+	if needsApproval && s.in.Approve != nil {
+		if err := s.in.Approve(ctx, InstallApprovalRequest{
+			Phase:      "install",
+			Package:    pkg.Name,
+			Version:    pkg.Version,
+			RegistryID: pkg.RegistryID,
+			Integrity:  pkg.Integrity,
+			Direct:     direct,
+			CacheHit:   cacheHit,
+		}); err != nil {
+			return newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkg.Name, pkg.Version, pkg.RegistryID, err.Error())
+		}
+	}
+	if direct {
+		s.approvedDirect[pkg.InstanceID] = true
+	} else {
+		s.approvedTransitive[pkg.InstanceID] = true
+	}
+	if !s.prePublished[pkg.InstanceID] && s.in.PrePublish != nil {
+		if err := s.in.PrePublish(ctx, pkg.Name, pkg.Version, pkg.RegistryID); err != nil {
+			return newPkgErr(CodeRevoked, ErrRevoked, pkg.Name, pkg.Version, pkg.RegistryID, err.Error())
+		}
+	}
+	s.prePublished[pkg.InstanceID] = true
+	return nil
+}
+
+func (s *resolveState) verifySubgraphDepth(id string, depth int, pathSeen map[string]bool) error {
+	if depth > s.maxDepth {
+		pkg := s.lock.Packages[id]
+		return newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dependency depth exceeds max (%d)", s.maxDepth))
+	}
+	if pathSeen[id] {
+		return nil
+	}
+	pkg, ok := s.lock.Packages[id]
+	if !ok {
+		return nil
+	}
+	pathSeen[id] = true
+	defer delete(pathSeen, id)
+	for _, cid := range pkg.Dependencies {
+		if err := s.verifySubgraphDepth(cid, depth+1, pathSeen); err != nil {
+			return err
+		}
+	}
+	for _, cid := range pkg.OptionalDependencies {
+		if err := s.verifySubgraphDepth(cid, depth+1, pathSeen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *resolveState) findSatisfyingLockedInstance(pkgName, rangeExpr string) (LockedPackage, bool) {
+	expr := strings.TrimSpace(rangeExpr)
+	var expectedRegID, expectedDomain string
+	if s.in.Registry != nil && s.in.Registry.Router != nil {
+		reg, rErr := s.in.Registry.Router.Route(pkgName)
+		if rErr != nil {
+			return LockedPackage{}, false
+		}
+		expectedRegID = reg.ID
+		expectedDomain = CacheDomainKey(reg)
+	}
+	matchesOrigin := func(pkg LockedPackage) bool {
+		return expectedRegID == "" || (pkg.RegistryID == expectedRegID && pkg.CacheDomain == expectedDomain)
+	}
+	// Unspecified version ("") prefers an already-locked instance (existing root
+	// first, then highest locked version from the same origin), whereas explicit
+	// dist-tags like "latest"/"next" always re-resolve against the registry.
+	if expr == "" {
+		if rootID, ok := s.lock.Roots[pkgName]; ok {
+			if pkg, exists := s.lock.Packages[rootID]; exists && s.cached[rootID] != nil && matchesOrigin(pkg) {
+				return pkg, true
+			}
+		}
+		var bestPkg LockedPackage
+		var bestVer Version
+		found := false
+		for id, pkg := range s.lock.Packages {
+			if pkg.Name != pkgName || s.cached[id] == nil || !matchesOrigin(pkg) {
+				continue
+			}
+			v, vErr := ParseVersion(pkg.Version)
+			if vErr != nil {
+				continue
+			}
+			if !found || CompareVersions(v, bestVer) > 0 {
+				bestPkg = pkg
+				bestVer = v
+				found = true
+			}
+		}
+		return bestPkg, found
+	}
+	r, err := ParseRange(expr)
+	if err != nil {
+		// Explicit dist-tags like "latest"/"next" resolve against the registry.
+		return LockedPackage{}, false
+	}
+	var bestPkg LockedPackage
+	var bestVer Version
+	found := false
+	for id, pkg := range s.lock.Packages {
+		if pkg.Name != pkgName || s.cached[id] == nil || !matchesOrigin(pkg) {
+			continue
+		}
+		v, vErr := ParseVersion(pkg.Version)
+		if vErr != nil || !r.Match(v) {
+			continue
+		}
+		if !found || CompareVersions(v, bestVer) > 0 {
+			bestPkg = pkg
+			bestVer = v
+			found = true
+		}
+	}
+	return bestPkg, found
+}
+
+func (s *resolveState) authorizeLockedSubgraph(ctx context.Context, id string, direct bool, depth int, visited map[string]bool) error {
+	if depth > s.maxDepth {
+		pkg := s.lock.Packages[id]
+		return newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dependency depth exceeds max (%d)", s.maxDepth))
+	}
+	pkg, ok := s.lock.Packages[id]
+	if !ok {
+		return nil
+	}
+	if s.in.PackagePolicy != nil {
+		if err := s.in.PackagePolicy(pkg.Name); err != nil {
+			return err
+		}
+	}
+	if err := s.authorizeInstance(ctx, pkg, direct, true); err != nil {
+		return err
+	}
+	if visited[id] {
+		return nil
+	}
+	visited[id] = true
+	for _, cid := range pkg.Dependencies {
+		if err := s.authorizeLockedSubgraph(ctx, cid, false, depth+1, visited); err != nil {
+			return err
+		}
+	}
+	for _, cid := range pkg.OptionalDependencies {
+		if err := s.authorizeLockedSubgraph(ctx, cid, false, depth+1, visited); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *resolveState) getPackument(ctx context.Context, pkgName string) (*Packument, *RegistryConfig, error) {
@@ -264,6 +498,22 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 	}
 	if depth > s.maxDepth {
 		return "", newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, rangeExpr, "", fmt.Sprintf("dependency depth exceeds max (%d)", s.maxDepth))
+	}
+	if s.in.PackagePolicy != nil {
+		if err := s.in.PackagePolicy(pkgName); err != nil {
+			return "", err
+		}
+	}
+
+	// Prefer an already-locked verified instance satisfying a concrete semver range
+	// without hitting the network (prevents silent drift and supports offline incremental reuse).
+	if !s.opts.IncludeOptional {
+		if lockedPkg, ok := s.findSatisfyingLockedInstance(pkgName, rangeExpr); ok {
+			if err := s.authorizeLockedSubgraph(ctx, lockedPkg.InstanceID, direct, depth, make(map[string]bool)); err != nil {
+				return "", err
+			}
+			return lockedPkg.InstanceID, nil
+		}
 	}
 
 	doc, reg, err := s.getPackument(ctx, pkgName)
@@ -287,11 +537,47 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 	cacheDomain := CacheDomainKey(reg)
 	instanceID := CanonicalInstanceID(reg.ID, pkgName, selectedVerStr, integrity, "")
 
-	// If already resolved or currently visiting (dependency cycle), reuse canonical instance!
-	if _, exists := s.lock.Packages[instanceID]; exists && s.cached[instanceID] != nil {
+	// If currently visiting (dependency cycle), authorize and reuse canonical instance!
+	if s.visiting[instanceID] {
+		if existingPkg, ok := s.lock.Packages[instanceID]; ok {
+			if err := s.authorizeInstance(ctx, existingPkg, direct, true); err != nil {
+				return "", err
+			}
+		}
 		return instanceID, nil
 	}
-	if s.visiting[instanceID] {
+
+	// If already in lock/cache, separate content dedup from window authorization:
+	// enforce approval (including Direct promotion), subgraph depth, and optional deps if requested.
+	if existingPkg, exists := s.lock.Packages[instanceID]; exists && s.cached[instanceID] != nil {
+		if err := s.authorizeLockedSubgraph(ctx, instanceID, direct, depth, make(map[string]bool)); err != nil {
+			return "", err
+		}
+		if s.opts.IncludeOptional && len(verMeta.OptionalDependencies) > 0 {
+			optNames := make([]string, 0, len(verMeta.OptionalDependencies))
+			for dep := range verMeta.OptionalDependencies {
+				optNames = append(optNames, dep)
+			}
+			slices.Sort(optNames)
+			updated := existingPkg
+			for _, dep := range optNames {
+				if _, already := updated.OptionalDependencies[dep]; already {
+					continue
+				}
+				childID, optErr := s.resolvePackage(ctx, dep, verMeta.OptionalDependencies[dep], false, depth+1)
+				if optErr != nil {
+					if ctx.Err() != nil || errors.Is(optErr, ErrApprovalDenied) || errors.Is(optErr, ErrRevoked) {
+						return "", optErr
+					}
+					continue
+				}
+				if updated.OptionalDependencies == nil {
+					updated.OptionalDependencies = make(map[string]string)
+				}
+				updated.OptionalDependencies[dep] = childID
+			}
+			s.lock.Packages[instanceID] = updated
+		}
 		return instanceID, nil
 	}
 	if len(s.lock.Packages) >= s.maxPackages {
@@ -315,6 +601,11 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 			return "", newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkgName, selectedVerStr, reg.ID, err.Error())
 		}
 	}
+	if direct {
+		s.approvedDirect[instanceID] = true
+	} else {
+		s.approvedTransitive[instanceID] = true
+	}
 
 	var prePub PublishCheckFunc
 	if s.in.PrePublish != nil {
@@ -333,6 +624,7 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 	if err != nil {
 		return "", err
 	}
+	s.prePublished[instanceID] = true
 	if cp.CacheHit {
 		s.stats.CacheHits++
 	} else {

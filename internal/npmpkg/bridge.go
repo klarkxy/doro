@@ -126,6 +126,15 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	if opts.Installer == nil {
 		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", "bridge requires non-nil Installer")
 	}
+	switch opts.AutoFetch {
+	case AutoFetchDisabled, AutoFetchAllowed:
+	case AutoFetchPrompt:
+		if opts.Installer.Approve == nil {
+			return nil, newPkgErr(CodeApprovalDenied, ErrApprovalDenied, "", "", "", "AutoFetchPrompt requires an Installer.Approve callback")
+		}
+	default:
+		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", fmt.Sprintf("unknown AutoFetchPolicy %d", opts.AutoFetch))
+	}
 	emptyLock := NewLockfile()
 	emptyGraph, err := NewMountedGraph(emptyLock, map[string]*CachedPackage{})
 	if err != nil {
@@ -158,19 +167,28 @@ func (b *Bridge) redactErr(err error) error {
 	if b == nil || b.redactFn == nil {
 		return err
 	}
-	redacted := b.redactFn(err.Error())
-	if redacted == err.Error() {
-		return err
-	}
 	var pe *PackageError
 	if errors.As(err, &pe) {
 		cp := *pe
+		cp.Package = b.redactFn(pe.Package)
+		cp.Version = b.redactFn(pe.Version)
+		cp.RegistryID = b.redactFn(pe.RegistryID)
 		cp.Detail = b.redactFn(pe.Detail)
 		if pe.Err != nil {
 			// Keep sentinel unwrapping while avoiding raw secret leakage in Err text.
 			cp.Err = unwrapSentinel(pe.Err)
+			if cp.Detail == "" {
+				cp.Detail = b.redactFn(pe.Err.Error())
+			}
+		}
+		if cp.Package == pe.Package && cp.Version == pe.Version && cp.RegistryID == pe.RegistryID && cp.Detail == pe.Detail && b.redactFn(err.Error()) == err.Error() {
+			return err
 		}
 		return &cp
+	}
+	redacted := b.redactFn(err.Error())
+	if redacted == err.Error() {
+		return err
 	}
 	if sentinel := unwrapSentinel(err); sentinel != nil {
 		return fmt.Errorf("%w: %s", sentinel, redacted)
@@ -219,14 +237,22 @@ func (b *Bridge) emitReceipt(ctx context.Context, ev ReceiptEvent) {
 
 func (b *Bridge) checkPackagePolicy(pkgName string) error {
 	for _, pat := range b.denyPatterns {
-		if matchPrivatePattern(pat, pkgName) {
+		matched, err := matchPrivatePatternWithErr(pat, pkgName)
+		if err != nil {
+			return newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkgName, "", "", fmt.Sprintf("invalid deny policy pattern %q", pat))
+		}
+		if matched {
 			return newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkgName, "", "", fmt.Sprintf("package %q blocked by deny policy %q", pkgName, pat))
 		}
 	}
 	if len(b.allowPatterns) > 0 {
 		allowed := false
 		for _, pat := range b.allowPatterns {
-			if matchPrivatePattern(pat, pkgName) {
+			matched, err := matchPrivatePatternWithErr(pat, pkgName)
+			if err != nil {
+				return newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkgName, "", "", fmt.Sprintf("invalid allow policy pattern %q", pat))
+			}
+			if matched {
 				allowed = true
 				break
 			}
@@ -238,17 +264,32 @@ func (b *Bridge) checkPackagePolicy(pkgName string) error {
 	return nil
 }
 
+func (b *Bridge) scopedInstaller() *Installer {
+	inst := *b.installer
+	basePolicy := inst.PackagePolicy
+	inst.PackagePolicy = func(pkgName string) error {
+		if err := b.checkPackagePolicy(pkgName); err != nil {
+			return err
+		}
+		if basePolicy != nil {
+			return basePolicy(pkgName)
+		}
+		return nil
+	}
+	return &inst
+}
+
 // SeedLockfile verifies and mounts an existing lockfile strictly offline (zero network).
 func (b *Bridge) SeedLockfile(ctx context.Context, lock *Lockfile) (*MountedGraph, error) {
 	b.installMu.Lock()
 	defer b.installMu.Unlock()
 
 	b.emitReceipt(ctx, ReceiptEvent{Action: "replay", Status: "started"})
-	graph, err := b.installer.ReplayOffline(ctx, lock)
+	graph, err := b.scopedInstaller().ReplayOffline(ctx, lock)
 	if err != nil {
 		redErr := b.redactErr(err)
 		status := "failed"
-		if errors.Is(err, ErrApprovalDenied) {
+		if errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrRevoked) || errors.Is(err, ErrPrivateBlocked) {
 			status = "denied"
 		}
 		b.emitReceipt(ctx, ReceiptEvent{Action: "replay", Status: status, Error: redErr.Error()})
@@ -274,17 +315,14 @@ func (b *Bridge) SeedLockfile(ctx context.Context, lock *Lockfile) (*MountedGrap
 // Search performs metadata-only package search (zero downloads, zero package init).
 func (b *Bridge) Search(ctx context.Context, query string, opts SearchOptions) (SearchResult, error) {
 	if b.installer.Registry == nil {
-		return SearchResult{}, newPkgErr(CodeOffline, ErrOffline, "", "", "", "registry client not configured")
+		return SearchResult{}, b.redactErr(newPkgErr(CodeOffline, ErrOffline, "", "", opts.RegistryID, "registry client not configured"))
 	}
 	b.emitReceipt(ctx, ReceiptEvent{Action: "search", Status: "started", Detail: query})
-	res, err := b.installer.Registry.Search(ctx, query, opts)
+	res, err := b.installer.Registry.searchWithRedact(ctx, query, opts, b.redactFn)
 	if err != nil {
 		redErr := b.redactErr(err)
 		b.emitReceipt(ctx, ReceiptEvent{Action: "search", Status: "failed", Error: redErr.Error()})
 		return SearchResult{}, redErr
-	}
-	for i := range res.Items {
-		res.Items[i].Description = b.redact(res.Items[i].Description)
 	}
 	b.emitReceipt(ctx, ReceiptEvent{Action: "search", Status: "completed", Detail: fmt.Sprintf("%d items", len(res.Items))})
 	return res, nil
@@ -293,17 +331,15 @@ func (b *Bridge) Search(ctx context.Context, query string, opts SearchOptions) (
 // Info fetches metadata-only package details (zero downloads, zero package init).
 func (b *Bridge) Info(ctx context.Context, pkgName string) (PackageInfo, error) {
 	if b.installer.Registry == nil {
-		return PackageInfo{}, newPkgErr(CodeOffline, ErrOffline, pkgName, "", "", "registry client not configured")
+		return PackageInfo{}, b.redactErr(newPkgErr(CodeOffline, ErrOffline, pkgName, "", "", "registry client not configured"))
 	}
 	b.emitReceipt(ctx, ReceiptEvent{Action: "info", Package: pkgName, Status: "started"})
-	info, err := b.installer.Registry.Info(ctx, pkgName)
+	info, err := b.installer.Registry.infoWithRedact(ctx, pkgName, b.redactFn)
 	if err != nil {
 		redErr := b.redactErr(err)
 		b.emitReceipt(ctx, ReceiptEvent{Action: "info", Package: pkgName, Status: "failed", Error: redErr.Error()})
 		return PackageInfo{}, redErr
 	}
-	info.Description = b.redact(info.Description)
-	info.Unsupported = b.redact(info.Unsupported)
 	b.emitReceipt(ctx, ReceiptEvent{Action: "info", Package: info.Name, Version: info.LatestVersion, RegistryID: info.RegistryID, Status: "completed"})
 	return info, nil
 }
@@ -311,7 +347,7 @@ func (b *Bridge) Info(ctx context.Context, pkgName string) (PackageInfo, error) 
 // Versions fetches paginated version metadata (zero downloads, zero package init).
 func (b *Bridge) Versions(ctx context.Context, pkgName string, opts VersionsOptions) (VersionsResult, error) {
 	if b.installer.Registry == nil {
-		return VersionsResult{}, newPkgErr(CodeOffline, ErrOffline, pkgName, "", "", "registry client not configured")
+		return VersionsResult{}, b.redactErr(newPkgErr(CodeOffline, ErrOffline, pkgName, "", "", "registry client not configured"))
 	}
 	b.emitReceipt(ctx, ReceiptEvent{Action: "versions", Package: pkgName, Status: "started"})
 	res, err := b.installer.Registry.Versions(ctx, pkgName, opts)
@@ -327,16 +363,15 @@ func (b *Bridge) Versions(ctx context.Context, pkgName string, opts VersionsOpti
 // Readme fetches bounded package README text (zero downloads, zero package init).
 func (b *Bridge) Readme(ctx context.Context, pkgName string, maxBytes int) (ReadmeResult, error) {
 	if b.installer.Registry == nil {
-		return ReadmeResult{}, newPkgErr(CodeOffline, ErrOffline, pkgName, "", "", "registry client not configured")
+		return ReadmeResult{}, b.redactErr(newPkgErr(CodeOffline, ErrOffline, pkgName, "", "", "registry client not configured"))
 	}
 	b.emitReceipt(ctx, ReceiptEvent{Action: "readme", Package: pkgName, Status: "started"})
-	res, err := b.installer.Registry.Readme(ctx, pkgName, maxBytes)
+	res, err := b.installer.Registry.readmeWithRedact(ctx, pkgName, maxBytes, b.redactFn)
 	if err != nil {
 		redErr := b.redactErr(err)
 		b.emitReceipt(ctx, ReceiptEvent{Action: "readme", Package: pkgName, Status: "failed", Error: redErr.Error()})
 		return ReadmeResult{}, redErr
 	}
-	res.Content = b.redact(res.Content)
 	b.emitReceipt(ctx, ReceiptEvent{Action: "readme", Package: res.Name, RegistryID: res.RegistryID, Status: "completed"})
 	return res, nil
 }
@@ -349,7 +384,7 @@ func (b *Bridge) Install(ctx context.Context, specs []PackageSpec, opts InstallO
 	defer b.installMu.Unlock()
 
 	if len(specs) == 0 {
-		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", "install requires at least one package spec")
+		return nil, b.redactErr(newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", "install requires at least one package spec"))
 	}
 	pkgNames := make([]string, 0, len(specs))
 	for _, sp := range specs {
@@ -374,7 +409,7 @@ func (b *Bridge) Install(ctx context.Context, specs []PackageSpec, opts InstallO
 	curLock := b.lock.Clone()
 	b.mu.RUnlock()
 
-	res, err := b.installer.Install(ctx, curLock, specs, opts)
+	res, err := b.scopedInstaller().Install(ctx, curLock, specs, opts)
 	if err != nil {
 		redErr := b.redactErr(err)
 		status := "failed"
@@ -440,11 +475,16 @@ func ParseBarePackageName(specifier string) (string, bool) {
 
 // FormatMissingPackageError builds an actionable diagnostic for an uninstalled package.
 func (b *Bridge) FormatMissingPackageError(pkgName, specifier, referrer string) error {
+	redPkg := b.redact(pkgName)
+	suggestion := fmt.Sprintf("await npm.install(%q)", redPkg)
+	if redPkg != pkgName {
+		suggestion = `await npm.install("<package>")`
+	}
 	return &MissingPackageError{
-		Package:    b.redact(pkgName),
+		Package:    redPkg,
 		Specifier:  b.redact(specifier),
 		Referrer:   b.redact(referrer),
-		Suggestion: fmt.Sprintf("await npm.install(%q)", pkgName),
+		Suggestion: suggestion,
 	}
 }
 
@@ -459,11 +499,11 @@ func (b *Bridge) FormatMissingPackageError(pkgName, specifier, referrer string) 
 // pending `import()` Promise resumes without re-running the turn script.
 func (b *Bridge) PrepareForImport(ctx context.Context, specifier, referrer string) (*PrepareResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, newPkgErr(CodeCanceled, err, "", "", "", "prepare for import canceled")
+		return nil, b.redactErr(newPkgErr(CodeCanceled, err, "", "", "", "prepare for import canceled"))
 	}
 	pkgName, ok := ParseBarePackageName(specifier)
 	if !ok {
-		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", specifier, "", fmt.Sprintf("specifier %q is not a bare npm package", specifier))
+		return nil, b.redactErr(newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", specifier, "", fmt.Sprintf("specifier %q is not a bare npm package", specifier)))
 	}
 
 	// Fast path: already mounted in current graph (either via referrer's dependency edge or root).
@@ -477,7 +517,8 @@ func (b *Bridge) PrepareForImport(ctx context.Context, specifier, referrer strin
 		}, nil
 	}
 
-	if b.autoFetch == AutoFetchDisabled {
+	switch b.autoFetch {
+	case AutoFetchDisabled:
 		diag := b.FormatMissingPackageError(pkgName, specifier, referrer)
 		b.emitReceipt(ctx, ReceiptEvent{
 			Action:  "prepare",
@@ -487,6 +528,29 @@ func (b *Bridge) PrepareForImport(ctx context.Context, specifier, referrer strin
 			Detail:  "auto-fetch disabled",
 		})
 		return nil, diag
+	case AutoFetchPrompt:
+		if b.installer == nil || b.installer.Approve == nil {
+			err := b.redactErr(newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkgName, "", "", "AutoFetchPrompt requires an approval callback"))
+			b.emitReceipt(ctx, ReceiptEvent{
+				Action:  "prepare",
+				Package: pkgName,
+				Status:  "denied",
+				Error:   err.Error(),
+				Detail:  "missing approval callback",
+			})
+			return nil, err
+		}
+	case AutoFetchAllowed:
+		// Proceed to Install (which still honors Installer.Approve if configured).
+	default:
+		err := b.redactErr(newPkgErr(CodeApprovalDenied, ErrApprovalDenied, pkgName, "", "", "unsupported auto-fetch policy"))
+		b.emitReceipt(ctx, ReceiptEvent{
+			Action:  "prepare",
+			Package: pkgName,
+			Status:  "denied",
+			Error:   err.Error(),
+		})
+		return nil, err
 	}
 
 	b.emitReceipt(ctx, ReceiptEvent{
@@ -531,18 +595,71 @@ func (b *Bridge) lookupMountedForReferrer(pkgName, referrer string) (LockedPacka
 	if g == nil {
 		return LockedPackage{}, false
 	}
-	if referrer != "" {
-		cleanRef := path.Clean(referrer)
-		for _, pkg := range g.ListPackages() {
-			vr := strings.TrimRight(pkg.VirtualRoot, "/")
-			if cleanRef == vr || strings.HasPrefix(cleanRef, vr+"/") {
-				if dep, ok := g.ResolveDependency(pkg.InstanceID, pkgName); ok {
-					return dep, true
-				}
+	if parent, hasParent := findEnclosingLockedPackage(g, referrer); hasParent {
+		// Locked packages resolve dependencies strictly via their declared edges
+		// (never silently falling back to an unrelated root version).
+		return g.ResolveDependency(parent.InstanceID, pkgName)
+	}
+	return g.RootInstance(pkgName)
+}
+
+func findEnclosingLockedPackage(g *MountedGraph, referrer string) (LockedPackage, bool) {
+	if g == nil || strings.TrimSpace(referrer) == "" {
+		return LockedPackage{}, false
+	}
+	cleanRef := path.Clean(strings.TrimPrefix(strings.TrimSpace(referrer), "doro-pkg://"))
+	// 1. Canonical `/pkg/...` virtual roots (longest prefix first via g.sortedRoots).
+	for _, vr := range g.sortedRoots {
+		if cleanRef == vr || strings.HasPrefix(cleanRef, vr+"/") {
+			if pkg, ok := g.PackageByVirtualRoot(vr); ok {
+				return pkg, true
 			}
 		}
 	}
-	return g.RootInstance(pkgName)
+	// 2. Compatibility `/node_modules/<pkg>/...` (including workspace-prefixed,
+	// scoped, and nested `/node_modules/<parent>/node_modules/<child>/...` chains).
+	nmRest := ""
+	if idx := strings.Index(cleanRef, "/node_modules/"); idx >= 0 {
+		nmRest = cleanRef[idx+len("/node_modules/"):]
+	} else if strings.HasPrefix(cleanRef, "node_modules/") {
+		nmRest = strings.TrimPrefix(cleanRef, "node_modules/")
+	}
+	if nmRest != "" {
+		parts := strings.Split(nmRest, "/node_modules/")
+		firstName, _, ok := splitNodeModulesPath(parts[0])
+		if !ok {
+			if ValidatePackageName(parts[0]) == nil {
+				firstName = parts[0]
+				ok = true
+			}
+		}
+		if !ok {
+			return LockedPackage{}, false
+		}
+		cur, found := g.RootInstance(firstName)
+		if !found {
+			return LockedPackage{}, false
+		}
+		for i := 1; i < len(parts); i++ {
+			segName, _, ok := splitNodeModulesPath(parts[i])
+			if !ok {
+				if ValidatePackageName(parts[i]) == nil {
+					segName = parts[i]
+					ok = true
+				}
+			}
+			if !ok {
+				return LockedPackage{}, false
+			}
+			next, found := g.ResolveDependency(cur.InstanceID, segName)
+			if !found {
+				return LockedPackage{}, false
+			}
+			cur = next
+		}
+		return cur, true
+	}
+	return LockedPackage{}, false
 }
 
 // VirtualView returns the current immutable VirtualFSView snapshot for `#430`.

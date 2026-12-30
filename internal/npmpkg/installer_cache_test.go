@@ -18,13 +18,14 @@ import (
 )
 
 type mockPkgVersion struct {
-	Files        map[string]string
-	Dependencies map[string]string
-	Type         string
-	Main         string
-	Exports      json.RawMessage
-	Tarball      []byte
-	Integrity    string
+	Files                map[string]string
+	Dependencies         map[string]string
+	OptionalDependencies map[string]string
+	Type                 string
+	Main                 string
+	Exports              json.RawMessage
+	Tarball              []byte
+	Integrity            string
 }
 
 type mockRegistry struct {
@@ -138,17 +139,22 @@ func (mr *mockRegistry) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		DistTags: cloneStringMap(pd.DistTags),
 		Versions: make(map[string]*PackumentVersion, len(pd.Versions)),
 	}
+	baseURL := mr.server.URL
+	if r.Host != "" {
+		baseURL = "http://" + r.Host
+	}
 	safePathName := strings.ReplaceAll(pkgName, "/", "__")
 	for ver, mv := range pd.Versions {
 		doc.Versions[ver] = &PackumentVersion{
-			Name:         pkgName,
-			Version:      ver,
-			Type:         mv.Type,
-			Main:         mv.Main,
-			Exports:      mv.Exports,
-			Dependencies: cloneStringMap(mv.Dependencies),
+			Name:                 pkgName,
+			Version:              ver,
+			Type:                 mv.Type,
+			Main:                 mv.Main,
+			Exports:              mv.Exports,
+			Dependencies:         cloneStringMap(mv.Dependencies),
+			OptionalDependencies: cloneStringMap(mv.OptionalDependencies),
 			Dist: PackumentDist{
-				Tarball:   fmt.Sprintf("%s/tarballs/%s/%s.tgz", mr.server.URL, safePathName, ver),
+				Tarball:   fmt.Sprintf("%s/tarballs/%s/%s.tgz", baseURL, safePathName, ver),
 				Integrity: mv.Integrity,
 			},
 		}

@@ -162,8 +162,20 @@ func (l *Lockfile) Summary() LockfileSummary {
 	}
 }
 
-// Validate checks schema version, package names, SRI format, virtual roots, and
-// referential integrity of all root and transitive dependency edges.
+func isValidCanonicalInstanceID(pkg LockedPackage) bool {
+	base := CanonicalInstanceID(pkg.RegistryID, pkg.Name, pkg.Version, pkg.Integrity, "")
+	if pkg.InstanceID == base {
+		return true
+	}
+	if suffix, ok := strings.CutPrefix(pkg.InstanceID, base+":"); ok && len(suffix) == 8 {
+		_, err := hex.DecodeString(suffix)
+		return err == nil
+	}
+	return false
+}
+
+// Validate checks schema version, package names, SRI format, canonical instance IDs,
+// canonical unique virtual roots, and referential integrity of all edges.
 func (l *Lockfile) Validate() error {
 	if l == nil {
 		return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", "lockfile is nil")
@@ -175,10 +187,15 @@ func (l *Lockfile) Validate() error {
 		if err := ValidatePackageName(rootName); err != nil {
 			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, rootName, "", "", "invalid root package name")
 		}
-		if _, ok := l.Packages[id]; !ok {
+		pkg, ok := l.Packages[id]
+		if !ok {
 			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, rootName, "", "", fmt.Sprintf("dangling root reference %q", id))
 		}
+		if pkg.Name != rootName {
+			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, rootName, pkg.Version, pkg.RegistryID, fmt.Sprintf("root %q references package %q", rootName, pkg.Name))
+		}
 	}
+	seenRoots := make(map[string]string, len(l.Packages))
 	for id, pkg := range l.Packages {
 		if id == "" || pkg.InstanceID != id {
 			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, "package key/instance_id mismatch")
@@ -195,9 +212,18 @@ func (l *Lockfile) Validate() error {
 		if pkg.CacheDomain == "" || pkg.RegistryID == "" {
 			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, "missing registry_id or cache_domain")
 		}
-		if !strings.HasPrefix(pkg.VirtualRoot, "/pkg/") || strings.Contains(pkg.VirtualRoot, "..") {
-			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("invalid virtual_root %q", pkg.VirtualRoot))
+		if !isValidCanonicalInstanceID(pkg) {
+			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("non-canonical instance_id %q", pkg.InstanceID))
 		}
+		wantRoot := CanonicalVirtualRoot(pkg.RegistryID, pkg.Name, pkg.Version, pkg.Integrity)
+		cleanRoot := strings.TrimRight(pkg.VirtualRoot, "/")
+		if !strings.HasPrefix(cleanRoot, "/pkg/") || strings.Contains(cleanRoot, "..") || cleanRoot != wantRoot {
+			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("non-canonical virtual_root %q (want %q)", pkg.VirtualRoot, wantRoot))
+		}
+		if prevID, dup := seenRoots[cleanRoot]; dup {
+			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("duplicate virtual_root %q shared by %q and %q", cleanRoot, prevID, id))
+		}
+		seenRoots[cleanRoot] = id
 		for depName, childID := range pkg.Dependencies {
 			if _, ok := l.Packages[childID]; !ok {
 				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dangling dependency %q -> %q", depName, childID))
@@ -212,6 +238,17 @@ func (l *Lockfile) Validate() error {
 			if _, ok := l.Packages[childID]; !ok {
 				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dangling peer dependency %q -> %q", depName, childID))
 			}
+		}
+	}
+	// Reject any overlapping/shadowing virtual roots.
+	roots := make([]string, 0, len(seenRoots))
+	for r := range seenRoots {
+		roots = append(roots, r)
+	}
+	slices.Sort(roots)
+	for i := 0; i < len(roots)-1; i++ {
+		if strings.HasPrefix(roots[i+1], roots[i]+"/") {
+			return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("overlapping virtual_root %q and %q", roots[i], roots[i+1]))
 		}
 	}
 	return nil
@@ -271,10 +308,24 @@ type VirtualFSView interface {
 // MountedGraph implements VirtualFSView over verified cached package directories.
 type MountedGraph struct {
 	lock          *Lockfile
-	filesByRoot   map[string]string              // VirtualRoot -> verified cache FilesDir
-	verifiedFiles map[string]map[string]struct{} // VirtualRoot -> verified rel slash paths
-	pkgByRoot     map[string]LockedPackage       // VirtualRoot -> LockedPackage
-	sortedRoots   []string                       // longest-first for unambiguous prefix matching
+	filesByRoot   map[string]string            // VirtualRoot -> verified cache FilesDir
+	verifiedFiles map[string]map[string]string // VirtualRoot -> rel slash path -> expected hex SHA-256
+	pkgByRoot     map[string]LockedPackage     // VirtualRoot -> LockedPackage
+	sortedRoots   []string                     // longest-first for unambiguous prefix matching
+}
+
+func verifyCachedPackageIdentity(pkg LockedPackage, cp *CachedPackage) error {
+	if cp == nil || cp.FilesDir == "" {
+		return newPkgErr(CodeCacheMissing, ErrCacheMissing, pkg.Name, pkg.Version, pkg.RegistryID, "missing verified cache directory for mounted package")
+	}
+	if cp.Meta.Name != pkg.Name ||
+		cp.Meta.Version != pkg.Version ||
+		cp.Meta.RegistryID != pkg.RegistryID ||
+		cp.Meta.CacheDomain != pkg.CacheDomain ||
+		cp.Meta.Integrity != pkg.Integrity {
+		return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, "lockfile package identity does not match verified cache metadata")
+	}
+	return nil
 }
 
 // NewMountedGraph constructs an immutable VirtualFSView from a validated Lockfile
@@ -286,22 +337,28 @@ func NewMountedGraph(lock *Lockfile, cached map[string]*CachedPackage) (*Mounted
 	mg := &MountedGraph{
 		lock:          lock.Clone(),
 		filesByRoot:   make(map[string]string, len(lock.Packages)),
-		verifiedFiles: make(map[string]map[string]struct{}, len(lock.Packages)),
+		verifiedFiles: make(map[string]map[string]string, len(lock.Packages)),
 		pkgByRoot:     make(map[string]LockedPackage, len(lock.Packages)),
 		sortedRoots:   make([]string, 0, len(lock.Packages)),
 	}
 	for id, pkg := range mg.lock.Packages {
 		cp, ok := cached[id]
-		if !ok || cp == nil || cp.FilesDir == "" {
+		if !ok {
 			return nil, newPkgErr(CodeCacheMissing, ErrCacheMissing, pkg.Name, pkg.Version, pkg.RegistryID, "missing verified cache directory for mounted package")
 		}
-		vroot := strings.TrimRight(pkg.VirtualRoot, "/")
-		mg.filesByRoot[vroot] = cp.FilesDir
-		vset := make(map[string]struct{}, len(cp.Meta.FileHashes))
-		for rel := range cp.Meta.FileHashes {
-			vset[rel] = struct{}{}
+		if err := verifyCachedPackageIdentity(pkg, cp); err != nil {
+			return nil, err
 		}
-		mg.verifiedFiles[vroot] = vset
+		vroot := strings.TrimRight(pkg.VirtualRoot, "/")
+		if _, dup := mg.filesByRoot[vroot]; dup {
+			return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("duplicate virtual_root %q", vroot))
+		}
+		mg.filesByRoot[vroot] = cp.FilesDir
+		vmap := make(map[string]string, len(cp.Meta.FileHashes))
+		for rel, digest := range cp.Meta.FileHashes {
+			vmap[rel] = digest
+		}
+		mg.verifiedFiles[vroot] = vmap
 		mg.pkgByRoot[vroot] = pkg
 		mg.sortedRoots = append(mg.sortedRoots, vroot)
 	}
@@ -437,7 +494,8 @@ func (g *MountedGraph) ReadFile(virtualPath string) ([]byte, error) {
 	}
 	defer root.Close()
 
-	if _, ok := g.verifiedFiles[vroot][rel]; !ok {
+	wantHash, recorded := g.verifiedFiles[vroot][rel]
+	if !recorded {
 		if _, statErr := root.Lstat(rel); statErr == nil {
 			return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("unverified file %q present in mounted package", rel))
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
@@ -447,20 +505,18 @@ func (g *MountedGraph) ReadFile(virtualPath string) ([]byte, error) {
 	}
 	lfi, err := root.Lstat(rel)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", fmt.Sprintf("unsafe cached path %q: %v", rel, err))
+		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("verified cached file %q unavailable: %v", rel, err))
 	}
 	if !lfi.Mode().IsRegular() {
-		return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", "non-regular file in mounted package")
+		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("verified cached file %q is no longer regular", rel))
 	}
 	data, err := root.ReadFile(rel)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", fmt.Sprintf("read mounted path %q: %v", rel, err))
+		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("read verified mounted path %q: %v", rel, err))
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != wantHash {
+		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("mounted file %q failed SHA-256 verification (modified after mount)", rel))
 	}
 	return data, nil
 }
@@ -473,7 +529,7 @@ func (g *MountedGraph) Stat(virtualPath string) (VirtualFileInfo, error) {
 	if rel == "" {
 		lfi, err := os.Lstat(filesDir)
 		if err != nil {
-			return VirtualFileInfo{}, err
+			return VirtualFileInfo{}, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("mounted cache root missing: %v", err))
 		}
 		if lfi.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 || !lfi.IsDir() {
 			return VirtualFileInfo{}, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", "symlink/irregular root directory forbidden in mounted package")
@@ -490,9 +546,13 @@ func (g *MountedGraph) Stat(virtualPath string) (VirtualFileInfo, error) {
 	}
 	defer root.Close()
 
+	_, recorded := g.verifiedFiles[vroot][rel]
 	lfi, err := root.Lstat(rel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			if recorded {
+				return VirtualFileInfo{}, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("verified cached file %q missing after mount", rel))
+			}
 			return VirtualFileInfo{}, err
 		}
 		return VirtualFileInfo{}, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", fmt.Sprintf("unsafe cached path %q: %v", rel, err))
@@ -501,9 +561,11 @@ func (g *MountedGraph) Stat(virtualPath string) (VirtualFileInfo, error) {
 		return VirtualFileInfo{}, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", "symlink/irregular file forbidden in mounted package")
 	}
 	if lfi.Mode().IsRegular() {
-		if _, ok := g.verifiedFiles[vroot][rel]; !ok {
+		if !recorded {
 			return VirtualFileInfo{}, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("unverified file %q present in mounted package", rel))
 		}
+	} else if recorded {
+		return VirtualFileInfo{}, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("verified cached file %q changed file type after mount", rel))
 	}
 	return VirtualFileInfo{
 		Path:  path.Clean(virtualPath),

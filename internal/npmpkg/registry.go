@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -26,15 +27,17 @@ const (
 // AuthTokenEnv names an environment variable read at request time; the token
 // value is never stored in configs, caches, lockfiles, or errors.
 type RegistryConfig struct {
-	ID              string   `json:"id"`
-	URL             string   `json:"url"`
-	Scopes          []string `json:"scopes,omitempty"`           // e.g. ["@corp", "@internal"]
-	PrivatePatterns []string `json:"private_patterns,omitempty"` // glob patterns e.g. "corp-*", "@secret/*"
-	AuthTokenEnv    string   `json:"auth_token_env,omitempty"`   // env var name (never literal secret)
-	Private         bool     `json:"private,omitempty"`
+	ID                    string   `json:"id"`
+	URL                   string   `json:"url"`
+	Scopes                []string `json:"scopes,omitempty"`                  // e.g. ["@corp", "@internal"]
+	PrivatePatterns       []string `json:"private_patterns,omitempty"`        // glob patterns e.g. "corp-*", "@secret/*"
+	AllowedTarballOrigins []string `json:"allowed_tarball_origins,omitempty"` // optional explicit extra CDN origins for public registries
+	AuthTokenEnv          string   `json:"auth_token_env,omitempty"`          // env var name (never literal secret)
+	Private               bool     `json:"private,omitempty"`
 }
 
 // NormalizedURL returns the trimmed, scheme-validated registry base URL.
+// Never echoes raw URL strings (which may carry credentials/signatures) in errors.
 func (c RegistryConfig) NormalizedURL() (string, error) {
 	raw := strings.TrimRight(strings.TrimSpace(c.URL), "/")
 	if raw == "" {
@@ -42,7 +45,7 @@ func (c RegistryConfig) NormalizedURL() (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", c.ID, fmt.Sprintf("invalid registry URL %q", c.URL))
+		return "", newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", c.ID, "invalid registry URL (must be http or https with host)")
 	}
 	if u.User != nil {
 		return "", newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", c.ID, "registry URL must not embed credentials; use AuthTokenEnv")
@@ -50,9 +53,9 @@ func (c RegistryConfig) NormalizedURL() (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-// IsPrivate reports whether this registry carries private/authenticated scope.
+// IsPrivate reports whether this registry carries private/scoped/authenticated scope.
 func (c RegistryConfig) IsPrivate() bool {
-	return c.Private || strings.TrimSpace(c.AuthTokenEnv) != "" || len(c.PrivatePatterns) > 0
+	return c.Private || strings.TrimSpace(c.AuthTokenEnv) != "" || len(c.PrivatePatterns) > 0 || len(c.Scopes) > 0
 }
 
 // RegistryRouter deterministically maps package names to registries while
@@ -118,24 +121,55 @@ func pkgScope(name string) string {
 	return ""
 }
 
-func matchPrivatePattern(pattern, pkgName string) bool {
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[")
+}
+
+func matchPrivatePatternWithErr(pattern, pkgName string) (bool, error) {
 	p := strings.ToLower(strings.TrimSpace(pattern))
 	n := strings.ToLower(strings.TrimSpace(pkgName))
 	if p == "" || n == "" {
-		return false
+		return false, nil
 	}
 	if strings.HasPrefix(p, "@") && !strings.Contains(p, "/") {
-		return pkgScope(n) == p
+		sc := pkgScope(n)
+		if sc == "" {
+			if strings.HasPrefix(n, "@") {
+				sc = n
+			} else {
+				return false, nil
+			}
+		}
+		if !hasGlobMeta(p) {
+			return sc == p, nil
+		}
+		return path.Match(p, sc)
 	}
 	if strings.HasSuffix(p, "/*") && strings.HasPrefix(p, "@") {
-		return pkgScope(n) == strings.TrimSuffix(p, "/*")
+		scopePat := strings.TrimSuffix(p, "/*")
+		sc := pkgScope(n)
+		if sc == "" {
+			if strings.HasPrefix(n, "@") {
+				sc = n
+			} else {
+				return false, nil
+			}
+		}
+		if !hasGlobMeta(scopePat) {
+			return sc == scopePat, nil
+		}
+		return path.Match(scopePat, sc)
 	}
-	ok, err := path.Match(p, n)
+	return path.Match(p, n)
+}
+
+func matchPrivatePattern(pattern, pkgName string) bool {
+	ok, err := matchPrivatePatternWithErr(pattern, pkgName)
 	return err == nil && ok
 }
 
 // Route returns the RegistryConfig that owns pkgName. Private package names or
-// scopes never fall back to DefaultRegistry.
+// scopes never fall back to DefaultRegistry. Invalid private glob patterns fail closed.
 func (r *RegistryRouter) Route(pkgName string) (*RegistryConfig, error) {
 	if err := ValidatePackageName(pkgName); err != nil {
 		return nil, err
@@ -149,7 +183,11 @@ func (r *RegistryRouter) Route(pkgName string) (*RegistryConfig, error) {
 	for i := range r.Registries {
 		reg := &r.Registries[i]
 		for _, pat := range reg.PrivatePatterns {
-			if matchPrivatePattern(pat, pkgName) {
+			matched, err := matchPrivatePatternWithErr(pat, pkgName)
+			if err != nil {
+				return nil, newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, pkgName, "", reg.ID, fmt.Sprintf("invalid private pattern %q", pat))
+			}
+			if matched {
 				return reg, nil
 			}
 		}
@@ -171,7 +209,11 @@ func (r *RegistryRouter) Route(pkgName string) (*RegistryConfig, error) {
 	}
 	// 3. Global private patterns must fail closed (never hit default/public registry).
 	for _, pat := range r.PrivatePatterns {
-		if matchPrivatePattern(pat, pkgName) {
+		matched, err := matchPrivatePatternWithErr(pat, pkgName)
+		if err != nil {
+			return nil, newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, pkgName, "", "", fmt.Sprintf("invalid global private pattern %q", pat))
+		}
+		if matched {
 			return nil, newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, pkgName, "", "", fmt.Sprintf("package matches private pattern %q with no configured private registry", pat))
 		}
 	}
@@ -237,6 +279,7 @@ type RegistryClient struct {
 	Router     *RegistryRouter
 	HTTPClient *http.Client
 	Getenv     func(string) string
+	Redact     func(string) string
 	Offline    bool
 	Budgets    RegistryBudgets
 
@@ -404,7 +447,26 @@ func (c *RegistryClient) lookupToken(reg *RegistryConfig) string {
 	return ""
 }
 
-func (c *RegistryClient) buildHTTPClient(forPrivate bool) *http.Client {
+func isAllowedRegistryOrigin(reg *RegistryConfig, regURL, targetURL *url.URL) bool {
+	if sameURLOrigin(regURL, targetURL) {
+		return true
+	}
+	if reg == nil || reg.IsPrivate() {
+		return false
+	}
+	for _, raw := range reg.AllowedTarballOrigins {
+		allowed, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || (allowed.Scheme != "http" && allowed.Scheme != "https") || allowed.Host == "" {
+			continue
+		}
+		if sameURLOrigin(allowed, targetURL) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *RegistryClient) buildHTTPClientForRegistry(reg *RegistryConfig, regURL *url.URL) *http.Client {
 	b := c.budgets()
 	var client http.Client
 	if c.HTTPClient != nil {
@@ -416,9 +478,12 @@ func (c *RegistryClient) buildHTTPClient(forPrivate bool) *http.Client {
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) > 0 && !sameURLOrigin(via[0].URL, req.URL) {
 			req.Header.Del("Authorization")
-			if forPrivate {
+		}
+		if regURL != nil && !isAllowedRegistryOrigin(reg, regURL, req.URL) {
+			if reg != nil && reg.IsPrivate() {
 				return errors.New("cross-origin redirect rejected for private registry")
 			}
+			return errors.New("cross-origin redirect rejected (origin not in allowed_tarball_origins)")
 		}
 		if origCheck != nil {
 			return origCheck(req, via)
@@ -485,25 +550,48 @@ func (c *RegistryClient) selectSearchRegistry(registryID string) (*RegistryConfi
 	return c.Router.DefaultRegistry, nil
 }
 
-func (r *RegistryRouter) checkSearchQueryNotPrivate(query string) error {
-	if r == nil {
-		return nil
+func extractSearchCandidates(query string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
 	}
-	candidates := []string{strings.TrimSpace(query)}
-	for _, tok := range strings.Fields(query) {
-		tok = strings.Trim(tok, `"'(),;`)
-		if tok != "" {
-			candidates = append(candidates, tok)
-			if strings.HasPrefix(strings.ToLower(tok), "scope:") {
-				sc := strings.TrimSpace(tok[len("scope:"):])
-				if sc != "" {
-					if !strings.HasPrefix(sc, "@") {
-						sc = "@" + sc
-					}
-					candidates = append(candidates, sc)
-				}
+	add(query)
+	tokens := strings.FieldsFunc(query, func(r rune) bool {
+		if unicode.IsSpace(r) {
+			return true
+		}
+		return strings.ContainsRune(`,;()[]{}"'=|&+<>!`, r)
+	})
+	for _, tok := range tokens {
+		add(tok)
+		// Handle search qualifiers like `scope:corp`, `name:@corp/pkg`, `keywords:internal-foo`.
+		if idx := strings.IndexByte(tok, ':'); idx > 0 && idx < len(tok)-1 {
+			key := strings.ToLower(strings.TrimSpace(tok[:idx]))
+			val := strings.TrimSpace(tok[idx+1:])
+			add(val)
+			if key == "scope" && val != "" && !strings.HasPrefix(val, "@") {
+				add("@" + val)
 			}
 		}
+		// Extract any embedded `@scope` / `@scope/pkg` inside a token.
+		if at := strings.IndexByte(tok, '@'); at > 0 && at < len(tok)-1 {
+			add(tok[at:])
+		}
+	}
+	return out
+}
+
+func (r *RegistryRouter) validateSearchTarget(query string, target *RegistryConfig) error {
+	if r == nil {
+		return nil
 	}
 	matchesScope := func(scope, cand string) bool {
 		norm := strings.ToLower(strings.TrimSpace(scope))
@@ -516,23 +604,53 @@ func (r *RegistryRouter) checkSearchQueryNotPrivate(query string) error {
 		lc := strings.ToLower(strings.TrimSpace(cand))
 		return lc == norm || strings.HasPrefix(lc, norm+"/")
 	}
-	for _, cand := range candidates {
+
+	var matchedOwnerID string
+	for _, cand := range extractSearchCandidates(query) {
+		ownerID := ""
+		// 1. Check configured registries' scopes and private patterns.
 		for i := range r.Registries {
 			reg := &r.Registries[i]
 			for _, sc := range reg.Scopes {
 				if matchesScope(sc, cand) {
-					return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", fmt.Sprintf("search query %q matches private scope %q; specify registryId explicitly", query, sc))
+					ownerID = reg.ID
+					break
 				}
 			}
-			for _, pat := range reg.PrivatePatterns {
-				if matchPrivatePattern(pat, cand) || matchesScope(strings.TrimSuffix(pat, "/*"), cand) {
-					return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", fmt.Sprintf("search query %q matches private pattern %q; specify registryId explicitly", query, pat))
+			if ownerID == "" {
+				for _, pat := range reg.PrivatePatterns {
+					matched, err := matchPrivatePatternWithErr(pat, cand)
+					if err != nil {
+						return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", reg.ID, fmt.Sprintf("invalid private pattern %q", pat))
+					}
+					if matched {
+						ownerID = reg.ID
+						break
+					}
 				}
+			}
+			if ownerID != "" {
+				break
 			}
 		}
+		if ownerID != "" {
+			if target == nil || target.ID != ownerID {
+				return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", fmt.Sprintf("search query matches private registry %q and cannot be sent to target registry", ownerID))
+			}
+			if matchedOwnerID != "" && matchedOwnerID != ownerID {
+				return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", "search query spans multiple incompatible private registries")
+			}
+			matchedOwnerID = ownerID
+			continue
+		}
+		// 2. Check global unowned PrivatePatterns (must ALWAYS fail closed on any registry!).
 		for _, pat := range r.PrivatePatterns {
-			if matchPrivatePattern(pat, cand) || (strings.HasPrefix(pat, "@") && matchesScope(strings.TrimSuffix(pat, "/*"), cand)) {
-				return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", fmt.Sprintf("search query %q matches private pattern %q; cannot query public registry", query, pat))
+			matched, err := matchPrivatePatternWithErr(pat, cand)
+			if err != nil {
+				return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", fmt.Sprintf("invalid global private pattern %q", pat))
+			}
+			if matched {
+				return newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, cand, "", "", fmt.Sprintf("search query matches private pattern %q with no configured private registry", pat))
 			}
 		}
 	}
@@ -541,6 +659,10 @@ func (r *RegistryRouter) checkSearchQueryNotPrivate(query string) error {
 
 // Search executes a metadata-only paginated search query against a configured registry.
 func (c *RegistryClient) Search(ctx context.Context, query string, opts SearchOptions) (SearchResult, error) {
+	return c.searchWithRedact(ctx, query, opts, c.Redact)
+}
+
+func (c *RegistryClient) searchWithRedact(ctx context.Context, query string, opts SearchOptions, redact func(string) string) (SearchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return SearchResult{}, newPkgErr(CodeCanceled, err, "", "", "", "search canceled")
 	}
@@ -551,19 +673,20 @@ func (c *RegistryClient) Search(ctx context.Context, query string, opts SearchOp
 	if q == "" {
 		return SearchResult{}, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", opts.RegistryID, "search query must not be empty")
 	}
-	if strings.TrimSpace(opts.RegistryID) == "" && c.Router != nil {
-		if err := c.Router.checkSearchQueryNotPrivate(q); err != nil {
-			return SearchResult{}, err
-		}
-	}
 	reg, err := c.selectSearchRegistry(opts.RegistryID)
 	if err != nil {
 		return SearchResult{}, err
+	}
+	if c.Router != nil {
+		if err := c.Router.validateSearchTarget(q, reg); err != nil {
+			return SearchResult{}, err
+		}
 	}
 	baseURL, err := reg.NormalizedURL()
 	if err != nil {
 		return SearchResult{}, err
 	}
+	regURL, _ := url.Parse(baseURL)
 	b := c.budgets()
 	size := opts.Size
 	if size <= 0 {
@@ -584,7 +707,7 @@ func (c *RegistryClient) Search(ctx context.Context, query string, opts SearchOp
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	resp, err := c.buildHTTPClient(reg.IsPrivate()).Do(req)
+	resp, err := c.buildHTTPClientForRegistry(reg, regURL).Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return SearchResult{}, newPkgErr(CodeCanceled, ctx.Err(), "", "", reg.ID, "search canceled")
@@ -619,10 +742,14 @@ func (c *RegistryClient) Search(ctx context.Context, query string, opts SearchOp
 		if len(items) >= size {
 			break
 		}
+		desc := obj.Package.Description
+		if redact != nil {
+			desc = redact(desc)
+		}
 		items = append(items, SearchItem{
 			Name:        obj.Package.Name,
 			Version:     obj.Package.Version,
-			Description: truncateUTF8(obj.Package.Description, 240),
+			Description: truncateUTF8(desc, 240),
 		})
 	}
 	return SearchResult{
@@ -655,6 +782,7 @@ func (c *RegistryClient) fetchPackumentWithAccept(ctx context.Context, pkgName, 
 	if err != nil {
 		return nil, reg, err
 	}
+	regURL, _ := url.Parse(baseURL)
 	b := c.budgets()
 	reqURL := baseURL + "/" + encodePackagePathSegment(pkgName)
 	cacheKey := reg.ID + "|" + reqURL + "|" + accept
@@ -679,7 +807,7 @@ func (c *RegistryClient) fetchPackumentWithAccept(ctx context.Context, pkgName, 
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	resp, err := c.buildHTTPClient(reg.IsPrivate()).Do(req)
+	resp, err := c.buildHTTPClientForRegistry(reg, regURL).Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, reg, newPkgErr(CodeCanceled, ctx.Err(), pkgName, "", reg.ID, "packument fetch canceled")
@@ -725,6 +853,10 @@ func (c *RegistryClient) fetchPackumentWithAccept(ctx context.Context, pkgName, 
 
 // Info returns metadata-only package details without installing or initializing anything.
 func (c *RegistryClient) Info(ctx context.Context, pkgName string) (PackageInfo, error) {
+	return c.infoWithRedact(ctx, pkgName, c.Redact)
+}
+
+func (c *RegistryClient) infoWithRedact(ctx context.Context, pkgName string, redact func(string) string) (PackageInfo, error) {
 	doc, reg, err := c.FetchPackument(ctx, pkgName)
 	if err != nil {
 		return PackageInfo{}, err
@@ -741,19 +873,25 @@ func (c *RegistryClient) Info(ctx context.Context, pkgName string) (PackageInfo,
 		SortVersionsDesc(keys)
 		latest = keys[0]
 	}
+	rawDesc := doc.Description
+	if rawDesc == "" {
+		if v := doc.Versions[latest]; v != nil {
+			rawDesc = v.Description
+		}
+	}
+	if redact != nil {
+		rawDesc = redact(rawDesc)
+	}
 	info := PackageInfo{
 		Name:          doc.Name,
 		RegistryID:    reg.ID,
-		Description:   truncateUTF8(doc.Description, 512),
+		Description:   truncateUTF8(rawDesc, 512),
 		LatestVersion: latest,
 		DistTags:      cloneStringMap(doc.DistTags),
 		VersionCount:  len(doc.Versions),
 		Supported:     true,
 	}
 	if v := doc.Versions[latest]; v != nil {
-		if info.Description == "" {
-			info.Description = truncateUTF8(v.Description, 512)
-		}
 		info.Type = v.Type
 		info.Dependencies = cloneStringMap(v.Dependencies)
 		if lic, ok := v.License.(string); ok {
@@ -761,7 +899,11 @@ func (c *RegistryClient) Info(ctx context.Context, pkgName string) (PackageInfo,
 		}
 		if err := CheckVersionSupported(doc.Name, v); err != nil {
 			info.Supported = false
-			info.Unsupported = err.Error()
+			msg := err.Error()
+			if redact != nil {
+				msg = redact(msg)
+			}
+			info.Unsupported = msg
 		}
 	}
 	return info, nil
@@ -807,6 +949,10 @@ func (c *RegistryClient) Versions(ctx context.Context, pkgName string, opts Vers
 
 // Readme fetches bounded package README text (using full JSON packument, never installing).
 func (c *RegistryClient) Readme(ctx context.Context, pkgName string, maxBytes int) (ReadmeResult, error) {
+	return c.readmeWithRedact(ctx, pkgName, maxBytes, c.Redact)
+}
+
+func (c *RegistryClient) readmeWithRedact(ctx context.Context, pkgName string, maxBytes int, redact func(string) string) (ReadmeResult, error) {
 	doc, reg, err := c.fetchPackumentWithAccept(ctx, pkgName, "application/json", true)
 	if err != nil {
 		return ReadmeResult{}, err
@@ -816,7 +962,12 @@ func (c *RegistryClient) Readme(ctx context.Context, pkgName string, maxBytes in
 	if maxBytes > 0 && maxBytes < limit {
 		limit = maxBytes
 	}
+	// Redact BEFORE truncating so a truncation boundary inside a secret never
+	// exposes an unredacted prefix, and re-enforce the byte budget afterward.
 	content := doc.Readme
+	if redact != nil {
+		content = redact(content)
+	}
 	truncated := false
 	if len(content) > limit {
 		content = truncateUTF8(content, limit)
@@ -831,8 +982,9 @@ func (c *RegistryClient) Readme(ctx context.Context, pkgName string, maxBytes in
 }
 
 // DownloadTarball opens a bounded tarball response stream. Auth headers are ONLY
-// sent when tarballURL matches the configured registry origin, and private
-// registries reject cross-origin tarball URLs outright.
+// sent when tarballURL matches the configured registry origin. Cross-origin
+// tarball URLs are rejected unless explicitly listed in AllowedTarballOrigins
+// on a non-private registry.
 func (c *RegistryClient) DownloadTarball(ctx context.Context, reg *RegistryConfig, pkgName, ver, tarballURL string) (io.ReadCloser, error) {
 	if reg == nil {
 		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, pkgName, ver, "", "registry config is nil")
@@ -845,7 +997,10 @@ func (c *RegistryClient) DownloadTarball(ctx context.Context, reg *RegistryConfi
 	}
 	u, err := url.Parse(strings.TrimSpace(tarballURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, pkgName, ver, reg.ID, fmt.Sprintf("invalid tarball URL %q", tarballURL))
+		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, pkgName, ver, reg.ID, "invalid tarball URL (must be http or https with host)")
+	}
+	if u.User != nil {
+		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, pkgName, ver, reg.ID, "tarball URL must not embed credentials")
 	}
 	regURLStr, err := reg.NormalizedURL()
 	if err != nil {
@@ -854,8 +1009,11 @@ func (c *RegistryClient) DownloadTarball(ctx context.Context, reg *RegistryConfi
 	regURL, _ := url.Parse(regURLStr)
 
 	sameOrigin := sameURLOrigin(regURL, u)
-	if reg.IsPrivate() && !sameOrigin {
-		return nil, newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, pkgName, ver, reg.ID, "cross-origin tarball URL rejected for private registry")
+	if !isAllowedRegistryOrigin(reg, regURL, u) {
+		if reg.IsPrivate() {
+			return nil, newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, pkgName, ver, reg.ID, "cross-origin tarball URL rejected for private registry")
+		}
+		return nil, newPkgErr(CodePrivateBlocked, ErrPrivateBlocked, pkgName, ver, reg.ID, "cross-origin tarball URL rejected (origin not allowed for registry)")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -865,7 +1023,7 @@ func (c *RegistryClient) DownloadTarball(ctx context.Context, reg *RegistryConfi
 	if tok := c.lookupToken(reg); tok != "" && sameOrigin {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := c.buildHTTPClient(reg.IsPrivate()).Do(req)
+	resp, err := c.buildHTTPClientForRegistry(reg, regURL).Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, newPkgErr(CodeCanceled, ctx.Err(), pkgName, ver, reg.ID, "tarball download canceled")

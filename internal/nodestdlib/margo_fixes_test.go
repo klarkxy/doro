@@ -481,14 +481,22 @@ func TestFix442_11_ChildKillAndAbortSignalCancelRunningProcess(t *testing.T) {
 			DORO_TEST_SLEEP_MARKER: `+jsonQuote(marker)+`,
 		});
 
-		// 1. child.kill() cancels an ALREADY-RUNNING spawned OS subprocess!
+		// 1. child.kill() cancels an ALREADY-RUNNING spawned OS subprocess with NO 'error' listener!
 		const killRes = await new Promise((resolve) => {
 			const c = cp.spawn(`+jsonQuote(selfExe)+`, ["-test.run=^TestHelperSleep5s$"], { env: sleepEnv });
-			let errCode = "";
-			c.on("error", (e) => { errCode = e.code || ""; });
+			let exitSeen = false;
+			let exitSig = null;
+			c.on("exit", (code, sig) => { exitSeen = true; exitSig = sig; });
 			let killedOk = false;
 			setTimeout(() => { killedOk = c.kill("SIGTERM"); }, 80);
-			c.on("close", (code, sig) => resolve({ killedOk, killedProp: c.killed, code, sig, errCode }));
+			c.on("close", (code, sig) => resolve({ killedOk, killedProp: c.killed, code, sig, exitSeen, exitSig }));
+		});
+
+		// 1b. immediate child.kill() before start with NO 'error' listener closes cleanly without throwing!
+		const preKillRes = await new Promise((resolve) => {
+			const c = cp.spawn(`+jsonQuote(selfExe)+`, ["-test.run=^TestHelperSleep5s$"], { env: sleepEnv });
+			const killedOk = c.kill("SIGTERM");
+			c.on("close", (code, sig) => resolve({ killedOk, killedProp: c.killed, code, sig }));
 		});
 
 		// 2. AbortSignal cancels an ALREADY-RUNNING promisify(execFile)!
@@ -501,7 +509,7 @@ func TestFix442_11_ChildKillAndAbortSignalCancelRunningProcess(t *testing.T) {
 		let abortCode = "";
 		try { await p; } catch (e) { abortCode = e.code || e.name; }
 
-		return { killRes, abortCode };
+		return { killRes, preKillRes, abortCode };
 	`).(map[string]any)
 	elapsed := time.Since(start)
 
@@ -509,8 +517,12 @@ func TestFix442_11_ChildKillAndAbortSignalCancelRunningProcess(t *testing.T) {
 		t.Fatalf("kill/AbortSignal took too long (%v), process likely not canceled", elapsed)
 	}
 	kr := val["killRes"].(map[string]any)
-	if kr["killedOk"] != true || kr["killedProp"] != true {
-		t.Fatalf("child.kill() did not cancel handle: %#v", kr)
+	if kr["killedOk"] != true || kr["killedProp"] != true || kr["exitSeen"] != true || kr["exitSig"] != "SIGTERM" || kr["sig"] != "SIGTERM" {
+		t.Fatalf("child.kill() without error listener failed: %#v", kr)
+	}
+	pkr := val["preKillRes"].(map[string]any)
+	if pkr["killedOk"] != true || pkr["killedProp"] != true || pkr["sig"] != "SIGTERM" {
+		t.Fatalf("immediate pre-start child.kill() without error listener failed: %#v", pkr)
 	}
 	if val["abortCode"] != "ABORT_ERR" && val["abortCode"] != "AbortError" {
 		t.Fatalf("AbortSignal did not reject with ABORT_ERR: %#v", val)

@@ -1722,8 +1722,15 @@ function spawn(command, args, options) {
       if (errBytes.byteLength > 0) child.stderr.push(errBytes);
       child.stderr.push(null);
 
+      const abortedBySignal = Boolean(opts && opts.signal && opts.signal.aborted);
+
       if (!res.started) {
-        const spawnErr = (opts && opts.signal && opts.signal.aborted)
+        if (res.killed && !abortedBySignal) {
+          child.signalCode = res.signal || "SIGTERM";
+          child.emit("close", null, child.signalCode);
+          return;
+        }
+        const spawnErr = abortedBySignal
           ? makeAbortError(opts.signal)
           : makeExecResultError(res, outBytes, errBytes);
         child.emit("error", spawnErr);
@@ -1733,12 +1740,13 @@ function spawn(command, args, options) {
 
       child.exitCode = res.status >= 0 ? res.status : null;
       child.signalCode = res.signal || null;
-      if (res.errCode && res.errCode !== "ERR_CHILD_PROCESS_SIGNALED") {
-        const err = (opts && opts.signal && opts.signal.aborted)
-          ? makeAbortError(opts.signal)
-          : makeExecResultError(res, outBytes, errBytes);
-        if (child.listenerCount("error") > 0 || res.errCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || res.errCode === "ABORT_ERR") {
-          child.emit("error", err);
+      if (abortedBySignal) {
+        child.emit("error", makeAbortError(opts.signal));
+      } else if (res.errCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        child.emit("error", makeExecResultError(res, outBytes, errBytes));
+      } else if (res.errCode && res.errCode !== "ERR_CHILD_PROCESS_SIGNALED" && res.errCode !== "ABORT_ERR") {
+        if (child.listenerCount("error") > 0) {
+          child.emit("error", makeExecResultError(res, outBytes, errBytes));
         }
       }
       child.emit("exit", child.exitCode, child.signalCode);

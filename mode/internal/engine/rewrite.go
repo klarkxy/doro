@@ -146,7 +146,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	rewritten := rewriteTopLevel(wrapped, fnLit, hoistedImports)
+	rewritten, impGuardIdent := rewriteTopLevel(wrapped, fnLit, hoistedImports)
 
 	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
 	if err != nil {
@@ -185,7 +185,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 			Column:   1,
 		}
 	}
-	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit)
+	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit, impGuardIdent, "")
 
 	compiled, err := compiler.CompileScript(rewrittenParsed)
 	if err != nil {
@@ -251,8 +251,7 @@ type turnRewriter struct {
 	src            string
 	defIdent       string
 	varIdent       string
-	liveIdent      string
-	chkIdent       string
+	impGuardIdent  string
 	impPrefix      string
 	noResIdent     string
 	rhsIdent       string
@@ -274,8 +273,7 @@ func newTurnRewriter(src string) *turnRewriter {
 		src:            src,
 		defIdent:       freshIdent(src, "__doro_df"),
 		varIdent:       freshIdent(src, "__doro_vr"),
-		liveIdent:      freshIdent(src, "__doro_lv"),
-		chkIdent:       freshIdent(src, "__doro_ck"),
+		impGuardIdent:  freshIdent(src, "__doro_ig"),
 		impPrefix:      freshIdent(src, "__doro_im"),
 		noResIdent:     noResIdent,
 		rhsIdent:       freshIdent(src, "__doro_rhs"),
@@ -322,7 +320,7 @@ func (rw *turnRewriter) addVar(name string) {
 	}
 }
 
-func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []extractedImport) string {
+func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []extractedImport) (string, string) {
 	rw := newTurnRewriter(wrapped)
 	body := fnLit.Body.Body
 
@@ -573,7 +571,11 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []ex
 		seq:  rw.nextSeq(),
 	})
 
-	return applyEdits(wrapped, 0, len(wrapped), edits)
+	impGuardIdent := ""
+	if len(hoistedImports) > 0 {
+		impGuardIdent = rw.impGuardIdent
+	}
+	return applyEdits(wrapped, 0, len(wrapped), edits), impGuardIdent
 }
 
 func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, isVar bool) string {
@@ -708,6 +710,7 @@ type astEditHooks interface {
 	collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]textEdit)
 	collectFunctionEdits(fn *syntax.Function, edits *[]textEdit)
 	collectCallExprEdits(call *syntax.CallExpr, edits *[]textEdit)
+	collectImportCallEdits(imp *syntax.ImportCall, edits *[]textEdit)
 }
 
 func walkClassEdits(h astEditHooks, cls *syntax.Class, edits *[]textEdit) {
@@ -828,8 +831,12 @@ func walkExprEdits(h astEditHooks, expr syntax.Expr, edits *[]textEdit) {
 			walkExprEdits(h, e.Quasi, edits)
 		}
 	case *syntax.ImportCall:
-		walkExprEdits(h, e.Source, edits)
+		h.collectImportCallEdits(e, edits)
 	}
+}
+
+func (rw *turnRewriter) collectImportCallEdits(imp *syntax.ImportCall, edits *[]textEdit) {
+	walkExprEdits(rw, imp.Source, edits)
 }
 
 func (rw *turnRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) {

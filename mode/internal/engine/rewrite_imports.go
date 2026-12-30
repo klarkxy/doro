@@ -256,50 +256,63 @@ func checkNestedVarConflicts(stmt syntax.Stmt, check func(name string, pos int) 
 }
 
 // appendHoistedImports emits the hoisted interactive import prologue:
-//  1. All `await import(spec)` calls run before any bindings are committed.
-//  2. All requested named/default exports are verified on each namespace object.
-//  3. Only after every import and export check succeeds are all live read-only
-//     bindings committed atomically via liveIdent(local, ns, exportName, isNS).
+//  1. All static `await (<guard>.beginStaticImport(), import(spec))` calls run
+//     before any bindings are committed (and are tagged Dynamic: false).
+//  2. All namespaces, requested exports, and globalThis target configurability /
+//     extensibility are verified and committed atomically in a single private
+//     `<guard>.commitLiveImports(...)` call (unreachable from user JS / arguments).
 func appendHoistedImports(b *strings.Builder, rw *turnRewriter, imports []extractedImport) {
 	if len(imports) == 0 {
 		return
 	}
-	fmt.Fprintf(b, "const %s=%s.live,%s=%s.checkExport;", rw.liveIdent, rw.defIdent, rw.chkIdent, rw.defIdent)
 
-	// 1. Evaluate all imports atomically into lexical temporaries.
+	// 1. Evaluate all imports into lexical temporaries, tagging each as static.
 	for i, imp := range imports {
-		fmt.Fprintf(b, "const %s_%d=await import(%s);", rw.impPrefix, i, strconv.Quote(imp.decl.Source.Value))
+		fmt.Fprintf(b, "const %s_%d=await (%s.beginStaticImport(),import(%s));",
+			rw.impPrefix, i, rw.impGuardIdent, strconv.Quote(imp.decl.Source.Value))
 	}
 
-	// 2. Verify every default and named export exists BEFORE committing ANY binding.
-	for i, imp := range imports {
+	// 2. Verify namespaces/exports and commit all live read-only bindings atomically.
+	hasAnyBinding := false
+	for _, imp := range imports {
 		d := imp.decl
-		specQ := strconv.Quote(d.Source.Value)
-		if d.Default != nil {
-			fmt.Fprintf(b, "%s(%s_%d,%s,\"default\");", rw.chkIdent, rw.impPrefix, i, specQ)
+		if d.Default != nil || d.Namespace != nil || len(d.Specs) > 0 {
+			hasAnyBinding = true
+			break
 		}
-		for _, sp := range d.Specs {
-			if sp != nil && sp.Imported != nil {
-				fmt.Fprintf(b, "%s(%s_%d,%s,%s);", rw.chkIdent, rw.impPrefix, i, specQ, strconv.Quote(sp.Imported.Name))
+	}
+	if !hasAnyBinding {
+		return
+	}
+	fmt.Fprintf(b, "%s.commitLiveImports([", rw.impGuardIdent)
+	for i, imp := range imports {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		d := imp.decl
+		fmt.Fprintf(b, "[%s,%s_%d,[", strconv.Quote(d.Source.Value), rw.impPrefix, i)
+		first := true
+		writeBinding := func(localName, exportName string, isNS bool) {
+			if !first {
+				b.WriteByte(',')
 			}
+			first = false
+			fmt.Fprintf(b, "[%s,%s,%t]", strconv.Quote(localName), strconv.Quote(exportName), isNS)
 		}
-	}
-
-	// 3. Commit all live read-only bindings atomically.
-	for i, imp := range imports {
-		d := imp.decl
 		if d.Default != nil {
-			fmt.Fprintf(b, "%s(%s,%s_%d,\"default\",false);", rw.liveIdent, strconv.Quote(d.Default.Name), rw.impPrefix, i)
+			writeBinding(d.Default.Name, "default", false)
 		}
 		if d.Namespace != nil {
-			fmt.Fprintf(b, "%s(%s,%s_%d,\"\",true);", rw.liveIdent, strconv.Quote(d.Namespace.Name), rw.impPrefix, i)
+			writeBinding(d.Namespace.Name, "", true)
 		}
 		for _, sp := range d.Specs {
 			if sp != nil && sp.Imported != nil && sp.Local != nil {
-				fmt.Fprintf(b, "%s(%s,%s_%d,%s,false);", rw.liveIdent, strconv.Quote(sp.Local.Name), rw.impPrefix, i, strconv.Quote(sp.Imported.Name))
+				writeBinding(sp.Local.Name, sp.Imported.Name, false)
 			}
 		}
+		b.WriteString("]]")
 	}
+	b.WriteString("]);")
 }
 
 // --- Lexical scanner for locating top-level static `import` declaration spans ---

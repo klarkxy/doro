@@ -542,30 +542,34 @@ func (r *Runtime) checkHostAuthorization(origin asyncScope, boundScope *evalScop
 	return nil
 }
 
-// resolveHostOrigin returns the effective asyncScope for a HostFunc call.
+// resolveHostOrigin returns the effective asyncScope for a HostFunc call and
+// whether the origin was resolved from an active in-flight ESM module evaluation
+// frame on the live JS call stack.
 // Unattributed continuations (origin.id == 0 && origin.hosts == nil) stay
 // unattributed for module/native HostFuncs and for completed/canceled turn
-// inputs. Only a still-live, non-aborted creating turn's own inputs.* function
-// may fall back to its boundScope when an unrewritten await resumes inside
-// that same live turn.
-func (r *Runtime) resolveHostOrigin(origin asyncScope, boundScope *evalScope) asyncScope {
-	if origin.id == 0 && origin.hosts == nil && r.loop != nil && r.loop.inDrain && r.loop.esmEvalScope.id != 0 {
-		return r.loop.esmEvalScope
-	}
+// inputs. Only an active in-flight ESM module top-level frame (verified on the
+// live JS call stack) or a still-live, non-aborted creating turn's own inputs.*
+// function may recover its scope when execScope is unattributed.
+func (r *Runtime) resolveHostOrigin(vm *moejs.Runtime, origin asyncScope, boundScope *evalScope) (asyncScope, bool) {
 	if origin.id != 0 || origin.hosts != nil {
-		return origin
+		return origin, false
+	}
+	if r.esmLoader != nil && vm != nil {
+		if modOrigin, ok := r.esmLoader.activeModuleEvalOrigin(vm.Realm()); ok {
+			return modOrigin, true
+		}
 	}
 	if boundScope != nil && !boundScope.outcomeSent.Load() &&
 		!boundScope.aborted.Load() &&
 		(boundScope.hosts == nil || !boundScope.hosts.stopped.Load()) &&
 		!r.loop.IsScopeCanceled(boundScope.scopeID) &&
 		r.getScope(boundScope.scopeID) == boundScope {
-		return asyncScope{id: boundScope.scopeID, hosts: boundScope.hosts}
+		return asyncScope{id: boundScope.scopeID, hosts: boundScope.hosts}, false
 	}
-	return origin
+	return origin, false
 }
 
-func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope, origin asyncScope) (context.Context, *evalScope, func()) {
+func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope, origin asyncScope, fromModuleEval bool) (context.Context, *evalScope, func()) {
 	// The registering turn supplies the limits even after it unregisters.
 	// Only a still-active foreground turn can supply a floor token.
 	hosts := origin.hosts
@@ -575,7 +579,7 @@ func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope,
 	}
 	var ownerScope *evalScope
 	if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() {
-		if !r.loop.IsBackgroundExecution() || (r.loop.execScope.id == 0 && scope == boundScope) {
+		if !r.loop.IsBackgroundExecution() || fromModuleEval || (r.loop.execScope.id == 0 && scope == boundScope) {
 			ownerScope = scope
 			if scope.hostCtx != nil {
 				parent = scope.hostCtx
@@ -822,12 +826,15 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		// Reject clearly unauthorized or canceled calls before reading JS argument
 		// getters so dead/unattributed continuations cannot enter argument probes
 		// or the Go handler.
-		origin := r.resolveHostOrigin(r.loop.execScope, boundScope)
+		origin, fromModuleEval := r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+		if !hf.sync && origin.reload != nil && origin.reload.aborted.Load() {
+			return r.loop.pendingPromise(), nil
+		}
 		if origin.id == 0 && origin.hosts == nil {
 			return rejectImmediate(hostError(context.Canceled))
 		}
 		if r.loop.IsScopeCanceled(origin.id) || (origin.hosts != nil && origin.hosts.stopped.Load()) {
-			if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() && !r.loop.IsBackgroundExecution() {
+			if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() && (!r.loop.IsBackgroundExecution() || fromModuleEval) {
 				if hf.sync {
 					return moejs.Undefined(), syncAbortErr(scope)
 				}
@@ -859,8 +866,11 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 			activeReload = r.modLoader.reload
 			candidate = activeReload.owner
 		}
-		origin = r.resolveHostOrigin(r.loop.execScope, boundScope)
-		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate, boundScope, origin)
+		origin, fromModuleEval = r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+		if !hf.sync && origin.reload != nil && origin.reload.aborted.Load() {
+			return r.loop.pendingPromise(), nil
+		}
+		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate, boundScope, origin, fromModuleEval)
 		rejectCall := func(jsErr *moejs.Object) (moejs.Value, error) {
 			cleanup()
 			return rejectImmediate(jsErr)

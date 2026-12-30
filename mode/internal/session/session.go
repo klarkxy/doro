@@ -208,9 +208,21 @@ type Options struct {
 	// for unified require()/import resolution (#430).
 	PackageContext *modules.PackageContext
 
+	// PackageContextProvider optionally returns the current immutable
+	// PackageContext snapshot on every require()/import resolution so dynamic
+	// package installs update the dependency graph safely without data races.
+	// When nil (or when it returns nil), PackageContext is used.
+	PackageContextProvider func() *modules.PackageContext
+
 	// ESMResolver optionally overrides native ESM static/dynamic import resolution.
 	// When nil, a default resolver backed by Modules and node:buffer is used.
 	ESMResolver ESMResolver
+
+	// PrepareDynamicImport optionally prepares an uninstalled bare/subpath package
+	// off the JS event loop when async import() misses the current registry/graph
+	// (never invoked for synchronous require()). Returning nil causes the engine
+	// to re-resolve and evaluate that pending import() Promise in place.
+	PrepareDynamicImport func(ctx context.Context, specifier, referrer string) error
 
 	// WithHostContext optionally attaches session-scoped values to HostFunc
 	// contexts, including calls from background timers. It must return a
@@ -463,7 +475,9 @@ func New(opts Options) (*Session, error) {
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
 		Modules:                 opts.Modules,
 		PackageContext:          opts.PackageContext,
+		PackageContextProvider:  opts.PackageContextProvider,
 		ESMResolver:             opts.ESMResolver,
+		PrepareDynamicImport:    opts.PrepareDynamicImport,
 		WithHostContext:         opts.WithHostContext,
 		InputLimits:             opts.InputLimits,
 		ModuleLimits:            opts.ModuleLimits,

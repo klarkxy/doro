@@ -6,14 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moejs"
+	"github.com/MoeForge/moejs/bytecode"
 	moejsengine "github.com/MoeForge/moejs/engine"
 	moejsnode "github.com/MoeForge/moejs/node"
 	"github.com/MoeForge/moejs/syntax"
@@ -86,6 +89,7 @@ type esmResolveCacheKey struct {
 	fromID      string
 	fromPkgRoot string
 	spec        string
+	dynamic     bool
 }
 
 type esmRecord struct {
@@ -99,6 +103,19 @@ type esmRecord struct {
 	native      *modules.NativeModule
 	cjsSource   []byte
 	jsonSource  []byte
+	linked      bool
+	billedESM   bool
+	pendingMod  bool
+}
+
+type esmCompileTx struct {
+	prevResolved map[esmResolveCacheKey]*moejs.Module
+	added        []*esmRecord
+}
+
+type esmTLASub struct {
+	origin  asyncScope
+	promise *moejs.Object
 }
 
 // esmLoader owns per-VM native ESM compilation, linking, synthetic wrappers,
@@ -109,28 +126,36 @@ type esmLoader struct {
 	resolver ESMResolver
 	importer *moejs.Importer
 
-	compiled       map[string]*esmRecord
-	byModule       map[*moejs.Module]*esmRecord
-	resolvedCache  map[esmResolveCacheKey]*moejs.Module
-	scriptRefs     map[*moejs.Script]esmReferrerInfo
-	cjsRefCache    map[esmReferrerInfo]*moejs.Script
-	pendingOrigins map[any][]asyncScope
-	turnRefScript  *moejs.Script
-	bufferMod      *moejs.Module
-	rawLink        func(r *moejsengine.Realm, module any) (*moejsengine.ModuleGraph, error)
-	activeDynamic  bool
+	compiled           map[string]*esmRecord
+	byModule           map[*moejs.Module]*esmRecord
+	resolvedCache      map[esmResolveCacheKey]*moejs.Module
+	scriptRefs         map[*moejs.Script]esmReferrerInfo
+	cjsRefCache        map[esmReferrerInfo]*moejs.Script
+	pendingOrigins     map[any][]asyncScope
+	verifiedNamespaces map[*moejs.Object]struct{}
+	inFlightTLA        map[string][]*esmTLASub
+	activeTx           []*esmCompileTx
+	pendingModules     int
+	pendingBytes       int
+	turnRefScript      *moejs.Script
+	bufferMod          *moejs.Module
+	rawLink            func(r *moejsengine.Realm, module any) (*moejsengine.ModuleGraph, error)
+	nextLoadStatic     bool
+	inDynamicLoad      bool
 }
 
 func newESMLoader(rt *Runtime, custom ESMResolver) *esmLoader {
 	el := &esmLoader{
-		rt:             rt,
-		resolver:       custom,
-		compiled:       make(map[string]*esmRecord),
-		byModule:       make(map[*moejs.Module]*esmRecord),
-		resolvedCache:  make(map[esmResolveCacheKey]*moejs.Module),
-		scriptRefs:     make(map[*moejs.Script]esmReferrerInfo),
-		cjsRefCache:    make(map[esmReferrerInfo]*moejs.Script),
-		pendingOrigins: make(map[any][]asyncScope),
+		rt:                 rt,
+		resolver:           custom,
+		compiled:           make(map[string]*esmRecord),
+		byModule:           make(map[*moejs.Module]*esmRecord),
+		resolvedCache:      make(map[esmResolveCacheKey]*moejs.Module),
+		scriptRefs:         make(map[*moejs.Script]esmReferrerInfo),
+		cjsRefCache:        make(map[esmReferrerInfo]*moejs.Script),
+		pendingOrigins:     make(map[any][]asyncScope),
+		verifiedNamespaces: make(map[*moejs.Object]struct{}),
+		inFlightTLA:        make(map[string][]*esmTLASub),
 	}
 	el.importer = &moejs.Importer{
 		Resolve: el.resolve,
@@ -149,14 +174,282 @@ func (e *esmLoader) reset() {
 	clear(e.scriptRefs)
 	clear(e.cjsRefCache)
 	clear(e.pendingOrigins)
+	clear(e.verifiedNamespaces)
+	clear(e.inFlightTLA)
+	e.activeTx = nil
+	e.pendingModules = 0
+	e.pendingBytes = 0
 	e.turnRefScript = nil
+	e.nextLoadStatic = false
+	e.inDynamicLoad = false
+}
+
+func (e *esmLoader) clearPendingOrigins() {
+	if e == nil || len(e.pendingOrigins) == 0 {
+		return
+	}
+	clear(e.pendingOrigins)
+}
+
+func (e *esmLoader) isVerifiedNamespace(obj *moejs.Object) bool {
+	if e == nil || obj == nil {
+		return false
+	}
+	_, ok := e.verifiedNamespaces[obj]
+	return ok
+}
+
+func (e *esmLoader) beginCompileTx() *esmCompileTx {
+	tx := &esmCompileTx{
+		prevResolved: maps.Clone(e.resolvedCache),
+	}
+	e.activeTx = append(e.activeTx, tx)
+	return tx
+}
+
+func (e *esmLoader) popCompileTx(tx *esmCompileTx) {
+	for i := len(e.activeTx) - 1; i >= 0; i-- {
+		if e.activeTx[i] == tx {
+			e.activeTx = append(e.activeTx[:i], e.activeTx[i+1:]...)
+			return
+		}
+	}
+}
+
+func (e *esmLoader) commitCompileTx(tx *esmCompileTx) {
+	if e == nil || tx == nil {
+		return
+	}
+	e.popCompileTx(tx)
+}
+
+func (e *esmLoader) rollbackCompileTx(tx *esmCompileTx, releaseModLoaderBudget bool) {
+	if e == nil || tx == nil {
+		return
+	}
+	e.popCompileTx(tx)
+	for _, rec := range tx.added {
+		e.evictRecord(rec, releaseModLoaderBudget)
+	}
+	if tx.prevResolved != nil {
+		e.resolvedCache = tx.prevResolved
+	}
+}
+
+func (e *esmLoader) recordCompiled(rec *esmRecord) {
+	e.compiled[rec.canonicalID] = rec
+	e.byModule[rec.mod] = rec
+	for _, tx := range e.activeTx {
+		tx.added = append(tx.added, rec)
+	}
+}
+
+func (e *esmLoader) evictRecord(rec *esmRecord, releaseModLoaderBudget bool) {
+	if e == nil || rec == nil {
+		return
+	}
+	if e.compiled[rec.canonicalID] == rec {
+		delete(e.compiled, rec.canonicalID)
+	}
+	if rec.mod != nil {
+		if e.byModule[rec.mod] == rec {
+			delete(e.byModule, rec.mod)
+		}
+		for k, v := range e.resolvedCache {
+			if v == rec.mod {
+				delete(e.resolvedCache, k)
+			}
+		}
+	}
+	if rec.billedESM {
+		rec.billedESM = false
+		if releaseModLoaderBudget && e.rt != nil && e.rt.modLoader != nil {
+			e.rt.modLoader.loadedCount--
+			e.rt.modLoader.totalBytes -= rec.sourceBytes
+		}
+	}
+	if rec.pendingMod {
+		rec.pendingMod = false
+		e.pendingModules--
+		e.pendingBytes -= rec.sourceBytes
+	}
+}
+
+func (e *esmLoader) isOriginUsable(origin asyncScope) bool {
+	if origin.id == 0 && origin.hosts == nil {
+		return false
+	}
+	if e.rt == nil || e.rt.loop == nil {
+		return false
+	}
+	if e.rt.loop.IsScopeCanceled(origin.id) {
+		return false
+	}
+	if origin.reload != nil && origin.reload.aborted.Load() {
+		return false
+	}
+	if origin.hosts != nil && origin.hosts.dispatchError(e.rt.baseCtx) != nil {
+		return false
+	}
+	return true
+}
+
+func (e *esmLoader) isOriginForegroundLive(origin asyncScope) bool {
+	if e.rt == nil || origin.id == 0 {
+		return false
+	}
+	sc := e.rt.getScope(origin.id)
+	return sc != nil && !sc.outcomeSent.Load() && !sc.aborted.Load()
+}
+
+func (e *esmLoader) registerInFlightTLA(rlm *moejsengine.Realm, g *moejsengine.ModuleGraph, origin asyncScope, evalPromise *moejs.Object) {
+	if e == nil || g == nil || evalPromise == nil {
+		return
+	}
+	recs := g.Records()
+	names := make([]string, 0, len(recs))
+	seen := make(map[string]struct{}, len(recs))
+	for _, code := range recs {
+		if code == nil || code.Source == nil || code.Source.Name == "" {
+			continue
+		}
+		name := code.Source.Name
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return
+	}
+	sub := &esmTLASub{
+		origin:  origin,
+		promise: evalPromise,
+	}
+	for _, name := range names {
+		e.inFlightTLA[name] = append(e.inFlightTLA[name], sub)
+	}
+	if e.rt != nil && e.rt.promiseThen != nil {
+		cleanup := makeHostFunc(rlm, "clearInFlightTLA", 1, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			e.removeInFlightTLA(names, sub)
+			return moejs.Undefined(), nil
+		})
+		l := e.rt.loop
+		l.internalThenDepth++
+		_, _ = rlm.CallObject(e.rt.promiseThen, objVal(evalPromise), []moejs.Value{objVal(cleanup), objVal(cleanup)})
+		l.internalThenDepth--
+	}
+}
+
+func (e *esmLoader) removeInFlightTLA(names []string, target *esmTLASub) {
+	if e == nil || target == nil {
+		return
+	}
+	for _, name := range names {
+		subs := e.inFlightTLA[name]
+		if len(subs) == 0 {
+			continue
+		}
+		n := 0
+		for _, sub := range subs {
+			if sub != target {
+				subs[n] = sub
+				n++
+			}
+		}
+		if n == 0 {
+			delete(e.inFlightTLA, name)
+		} else {
+			clear(subs[n:])
+			e.inFlightTLA[name] = subs[:n]
+		}
+	}
+}
+
+// activeModuleEvalOrigin verifies on the live JS call stack whether execution
+// is currently inside an in-flight async ESM module top-level body (after TLA
+// or async dependency resume). Unattributed indirect eval / new Function frames
+// and non-module async callbacks are strictly rejected.
+func (e *esmLoader) activeModuleEvalOrigin(rlm *moejsengine.Realm) (asyncScope, bool) {
+	if e == nil || rlm == nil || len(e.inFlightTLA) == 0 {
+		return asyncScope{}, false
+	}
+	errObj := rlm.NewError(moejsengine.KindError, "")
+	ed := errObj.ErrorData()
+	if ed == nil {
+		return asyncScope{}, false
+	}
+	for _, f := range ed.Frames() {
+		code := f.Code()
+		if code == nil {
+			continue
+		}
+		if code.Source == nil {
+			return asyncScope{}, false
+		}
+		srcName := code.Source.Name
+		if srcName == "" || srcName == "<eval>" || srcName == "<anonymous>" || srcName == "anonymous" {
+			return asyncScope{}, false
+		}
+		if code.Kind != bytecode.KindModule {
+			continue
+		}
+		subs := e.inFlightTLA[srcName]
+		if len(subs) == 0 {
+			return asyncScope{}, false
+		}
+		var (
+			liveFG   asyncScope
+			hasFG    bool
+			fallback asyncScope
+			hasFB    bool
+			kept     []*esmTLASub
+		)
+		for _, sub := range subs {
+			if sub == nil {
+				continue
+			}
+			if sub.promise != nil {
+				if st, _, ok := sub.promise.PromiseResult(); ok && st != moejs.PromisePending {
+					continue
+				}
+			}
+			kept = append(kept, sub)
+			if e.isOriginUsable(sub.origin) {
+				if e.isOriginForegroundLive(sub.origin) {
+					if !hasFG {
+						liveFG = sub.origin
+						hasFG = true
+					}
+				} else if !hasFB {
+					fallback = sub.origin
+					hasFB = true
+				}
+			}
+		}
+		if len(kept) == 0 {
+			delete(e.inFlightTLA, srcName)
+		} else if len(kept) != len(subs) {
+			e.inFlightTLA[srcName] = kept
+		}
+		if hasFG {
+			return liveFG, true
+		}
+		if hasFB {
+			return fallback, true
+		}
+		return asyncScope{}, false
+	}
+	return asyncScope{}, false
 }
 
 // installScopeWrapper wraps the realm's ImportHooks.Load and Link callbacks
 // (before moejs/node.Install chains Meta) so dynamic import() preserves the
-// initiating turn's execution scope across MoeJS's linkAndEvaluate microtask
-// for top-level ESM module initialization (subject to normal cancellation and
-// deadline checks in checkHostAuthorization).
+// initiating turn's real execution scope (execScope + runningScope) during
+// synchronous evaluation and tracks in-flight async module graphs across TLA
+// resumptions, while exiting the slice frame synchronously before Link returns
+// so unrelated native microtasks can never borrow the importing turn's scope.
 func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 	if e == nil || vm == nil {
 		return
@@ -171,12 +464,18 @@ func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 	e.rawLink = prevLink
 	wrapped := *prev
 	wrapped.Load = func(r *moejsengine.Realm, referrer any, specifier string) (any, error) {
-		origin := e.rt.loop.execScope
-		if origin.id == 0 && origin.hosts == nil && e.rt.loop.inDrain && e.rt.loop.esmEvalScope.id != 0 {
-			origin = e.rt.loop.esmEvalScope
+		isStatic := e.nextLoadStatic
+		e.nextLoadStatic = false
+		prevDyn := e.inDynamicLoad
+		e.inDynamicLoad = !isStatic
+		defer func() { e.inDynamicLoad = prevDyn }()
+
+		origin := e.rt.loop.effectiveOrigin(r)
+		if e.rt.loop.reloadAborted() || (origin.reload != nil && origin.reload.aborted.Load()) {
+			return nil, r.TypeError("module reload was rolled back")
 		}
 		mod, err := prevLoad(r, referrer, specifier)
-		if err == nil && mod != nil && origin.id != 0 {
+		if err == nil && mod != nil {
 			e.pendingOrigins[mod] = append(e.pendingOrigins[mod], origin)
 		}
 		return mod, err
@@ -191,24 +490,77 @@ func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 				e.pendingOrigins[module] = q[1:]
 			}
 		}
+		if e.rt.loop.reloadAborted() || (origin.reload != nil && origin.reload.aborted.Load()) {
+			if m, ok := module.(*moejs.Module); ok {
+				if rec := e.byModule[m]; rec != nil && !rec.linked {
+					e.evictRecord(rec, true)
+				}
+			}
+			return nil, r.TypeError("module reload was rolled back")
+		}
+		prevDyn := e.inDynamicLoad
+		e.inDynamicLoad = false
+		linkTx := e.beginCompileTx()
 		g, err := prevLink(r, module)
+		e.inDynamicLoad = prevDyn
 		if err != nil {
+			e.rollbackCompileTx(linkTx, true)
+			if m, ok := module.(*moejs.Module); ok {
+				if rec := e.byModule[m]; rec != nil && !rec.linked {
+					e.evictRecord(rec, true)
+				}
+			}
 			return nil, e.enrichLinkError(r, module, err)
 		}
-		if origin.id != 0 {
-			l := e.rt.loop
-			l.esmEvalGen++
-			gen := l.esmEvalGen
-			l.esmEvalScope = origin
-			if l.nativeQueueMicrotask != nil {
-				clearFn := makeHostFunc(r, "clearESMEvalScope", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-					if l.esmEvalGen == gen {
-						l.esmEvalScope = asyncScope{}
-					}
-					return moejs.Undefined(), nil
-				})
-				_, _ = callObj(r, l.nativeQueueMicrotask, moejs.Undefined(), objVal(clearFn))
+		e.commitCompileTx(linkTx)
+		if m, ok := module.(*moejs.Module); ok {
+			if rec := e.byModule[m]; rec != nil {
+				rec.linked = true
 			}
+		}
+		for _, rec := range linkTx.added {
+			if rec != nil {
+				rec.linked = true
+			}
+		}
+
+		// Evaluate the linked module graph inside a real slice frame so
+		// top-level synchronous code (and the sync prefix of TLA modules) runs
+		// with foreground execScope + runningScope, then synchronously exit
+		// before returning to MoeJS's microtask drain.
+		l := e.rt.loop
+		var (
+			evalPromise *moejs.Object
+			evalErr     error
+		)
+		if origin.id != 0 || origin.hosts != nil {
+			var frame asyncSliceFrame
+			l.enterSliceFrame(&frame, origin)
+			_, evalPromise, evalErr = r.EvaluateGraph(g)
+			interrupted := r.Interrupted()
+			if interrupted && isSoftInterrupt(evalErr) && l.consumeReactionInterrupt(origin.id) {
+				interrupted = false
+			}
+			l.exitSliceFrame(&frame)
+			if interrupted {
+				if intErr, ok := evalErr.(*moejs.InterruptedError); ok {
+					l.vm.Interrupt(intErr.Value)
+				}
+				return nil, evalErr
+			}
+		} else {
+			_, evalPromise, evalErr = r.EvaluateGraph(g)
+			if r.Interrupted() && evalErr != nil {
+				return nil, evalErr
+			}
+		}
+		if evalErr == nil {
+			if ns, ok := r.GraphBinding(g, moejsengine.ModuleBinding{Module: 0, Slot: -1}); ok && ns.IsObject() {
+				e.verifiedNamespaces[ns.AsObject()] = struct{}{}
+			}
+		}
+		if evalPromise != nil && (origin.id != 0 || origin.hosts != nil) {
+			e.registerInFlightTLA(r, g, origin, evalPromise)
 		}
 		return g, nil
 	}
@@ -312,24 +664,29 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 	}
 
 	rec, ok := e.compiled[esmRes.CanonicalID]
-	newlyCompiled := false
+	linkTx := e.beginCompileTx()
 	srcBytes := len(esmRes.Source)
 	if !ok || rec == nil {
 		limits := e.rt.modLoader.limits
 		nextDepth := len(e.rt.modLoader.loading) + 1
 		if nextDepth > limits.MaxDepth {
+			e.rollbackCompileTx(linkTx, true)
 			return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
 				"%w: max dependency depth %d exceeded while requiring %q",
 				modules.ErrModuleLimitExceeded, limits.MaxDepth, esmRes.CanonicalID,
 			)))}
 		}
-		if e.rt.modLoader.loadedCount >= limits.MaxModules {
+		totalLoaded := e.rt.modLoader.loadedCount + e.pendingModules
+		if totalLoaded >= limits.MaxModules {
+			e.rollbackCompileTx(linkTx, true)
 			return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
 				"%w: max loaded modules %d exceeded while requiring %q",
 				modules.ErrModuleLimitExceeded, limits.MaxModules, esmRes.CanonicalID,
 			)))}
 		}
-		if srcBytes > limits.MaxTotalBytes-e.rt.modLoader.totalBytes {
+		totalBytes := e.rt.modLoader.totalBytes + e.pendingBytes
+		if srcBytes > limits.MaxTotalBytes-totalBytes {
+			e.rollbackCompileTx(linkTx, true)
 			return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
 				"%w: max total module bytes %d exceeded while requiring %q (%d bytes)",
 				modules.ErrModuleLimitExceeded, limits.MaxTotalBytes, esmRes.CanonicalID, srcBytes,
@@ -338,33 +695,26 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 		var err error
 		rec, err = e.compileResolved(vm, esmRes, nextDepth)
 		if err != nil {
+			e.rollbackCompileTx(linkTx, true)
 			return moejs.Undefined(), err
 		}
 		e.rt.modLoader.loadedCount++
 		e.rt.modLoader.totalBytes += srcBytes
-		e.compiled[rec.canonicalID] = rec
-		e.byModule[rec.mod] = rec
-		newlyCompiled = true
+		rec.billedESM = true
+		e.recordCompiled(rec)
 	}
 
 	rlm := vm.Realm()
 	if e.rawLink == nil {
-		if newlyCompiled {
-			delete(e.compiled, rec.canonicalID)
-			delete(e.byModule, rec.mod)
-			e.rt.modLoader.loadedCount--
-			e.rt.modLoader.totalBytes -= srcBytes
-		}
+		e.rollbackCompileTx(linkTx, true)
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("%w: ESM linker unavailable", modules.ErrUnsupportedFormat)))}
 	}
+	prevDyn := e.inDynamicLoad
+	e.inDynamicLoad = false
 	g, err := e.rawLink(rlm, rec.mod)
+	e.inDynamicLoad = prevDyn
 	if err != nil {
-		if newlyCompiled {
-			delete(e.compiled, rec.canonicalID)
-			delete(e.byModule, rec.mod)
-			e.rt.modLoader.loadedCount--
-			e.rt.modLoader.totalBytes -= srcBytes
-		}
+		e.rollbackCompileTx(linkTx, true)
 		return moejs.Undefined(), e.enrichLinkError(rlm, rec.mod, err)
 	}
 
@@ -372,24 +722,22 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 	// evaluating or blocking sync require().
 	for _, code := range g.Records() {
 		if code != nil && code.Async {
+			e.rollbackCompileTx(linkTx, true)
 			return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, &moduleResolutionError{
 				message: "ERR_REQUIRE_ASYNC_MODULE: cannot require() ES module with top-level await; use await import(...) instead",
 				cause:   errRequireAsyncModule,
 			}))}
 		}
 	}
-
-	// Preserve execution scope during synchronous ESM evaluation so top-level
-	// HostFunc calls in required ESM modules inherit turn attribution.
-	loop := e.rt.loop
-	prevEvalScope := loop.esmEvalScope
-	if loop.execScope.id != 0 {
-		loop.esmEvalScope = loop.execScope
+	e.commitCompileTx(linkTx)
+	rec.linked = true
+	for _, added := range linkTx.added {
+		if added != nil {
+			added.linked = true
+		}
 	}
-	defer func() {
-		loop.esmEvalScope = prevEvalScope
-	}()
 
+	loop := e.rt.loop
 	var evalPromise *moejs.Object
 	_, evalErr := loop.callWithDepthLimit(func() (moejs.Value, error) {
 		_, p, err := rlm.EvaluateGraph(g)
@@ -403,6 +751,9 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 		// per ECMA-262) instead of failing the cycle.
 		if strings.Contains(evalErr.Error(), "a module graph is evaluated while one of its modules evaluates") {
 			if ns, ok := rlm.GraphBinding(g, moejsengine.ModuleBinding{Module: 0, Slot: -1}); ok {
+				if ns.IsObject() {
+					e.verifiedNamespaces[ns.AsObject()] = struct{}{}
+				}
 				return ns, nil
 			}
 		}
@@ -418,6 +769,9 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 	ns, ok := rlm.GraphBinding(g, moejsengine.ModuleBinding{Module: 0, Slot: -1})
 	if !ok {
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("failed to create module namespace for %q", rec.canonicalID)))}
+	}
+	if ns.IsObject() {
+		e.verifiedNamespaces[ns.AsObject()] = struct{}{}
 	}
 	return ns, nil
 }
@@ -475,23 +829,23 @@ func (e *esmLoader) nodeBufferModule() (*moejs.Module, error) {
 	return mod, nil
 }
 
-func (e *esmLoader) referrerInfo(ref moejs.Referrer) (fromID, fromPkgRoot string, parentDepth int, isDynamic bool) {
+func (e *esmLoader) referrerInfo(ref moejs.Referrer) (fromID, fromPkgRoot string, parentDepth int) {
 	if ref == nil {
-		return "", "", 0, true
+		return "", "", 0
 	}
 	switch r := ref.(type) {
 	case *moejs.Module:
 		if rec, ok := e.byModule[r]; ok && rec != nil {
-			return rec.canonicalID, rec.pkgRoot, rec.depth, false
+			return rec.canonicalID, rec.pkgRoot, rec.depth
 		}
-		return r.Name(), "", 0, false
+		return r.Name(), "", 0
 	case *moejs.Script:
 		if info, ok := e.scriptRefs[r]; ok {
-			return info.id, info.pkgRoot, 0, true
+			return info.id, info.pkgRoot, 0
 		}
-		return "", "", 0, true
+		return "", "", 0
 	default:
-		return "", "", 0, true
+		return "", "", 0
 	}
 }
 
@@ -512,13 +866,15 @@ func (e *esmLoader) activeCompileContext() context.Context {
 
 func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.Module, error) {
 	vm := e.rt.loop.vm
-	fromID, fromPkgRoot, parentDepth, isDynamic := e.referrerInfo(referrer)
+	fromID, fromPkgRoot, parentDepth := e.referrerInfo(referrer)
+	isDynamic := e.inDynamicLoad
 	spec := strings.TrimSpace(specifier)
 
 	cacheKey := esmResolveCacheKey{
 		fromID:      fromID,
 		fromPkgRoot: fromPkgRoot,
 		spec:        spec,
+		dynamic:     isDynamic,
 	}
 	if cachedMod, ok := e.resolvedCache[cacheKey]; ok && cachedMod != nil {
 		return cachedMod, nil
@@ -549,6 +905,15 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 		return mod, err
 	}
 
+	if resolved.Format == ESMFormatNative {
+		if resolved.Native == nil {
+			return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("%w: missing native module %q", modules.ErrModuleNotFound, req.Specifier)))}
+		}
+		if resolved.CanonicalID == "" {
+			resolved.CanonicalID = "native:" + resolved.Native.Name
+		}
+	}
+
 	// Return already-compiled module for this canonical identity (preserves
 	// single instantiation, circular dependencies, and turn-2 reuse with init==1).
 	if rec, ok := e.compiled[resolved.CanonicalID]; ok && rec != nil {
@@ -565,18 +930,24 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 			modules.ErrModuleLimitExceeded, limits.MaxDepth, req.Specifier, resolved.CanonicalID,
 		)))}
 	}
-	if e.rt.modLoader.loadedCount >= limits.MaxModules {
-		return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
-			"%w: max loaded modules %d exceeded while importing %q (%s)",
-			modules.ErrModuleLimitExceeded, limits.MaxModules, req.Specifier, resolved.CanonicalID,
-		)))}
-	}
+	alreadyInModCache := (resolved.Format == ESMFormatCJS || resolved.Format == ESMFormatNative) &&
+		e.rt.modLoader.cache[resolved.CanonicalID] != nil
 	srcBytes := len(resolved.Source)
-	if srcBytes > limits.MaxTotalBytes-e.rt.modLoader.totalBytes {
-		return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
-			"%w: max total module bytes %d exceeded while importing %q (%s, %d bytes)",
-			modules.ErrModuleLimitExceeded, limits.MaxTotalBytes, req.Specifier, resolved.CanonicalID, srcBytes,
-		)))}
+	if !alreadyInModCache {
+		totalLoaded := e.rt.modLoader.loadedCount + e.pendingModules
+		if totalLoaded >= limits.MaxModules {
+			return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
+				"%w: max loaded modules %d exceeded while importing %q (%s)",
+				modules.ErrModuleLimitExceeded, limits.MaxModules, req.Specifier, resolved.CanonicalID,
+			)))}
+		}
+		totalBytes := e.rt.modLoader.totalBytes + e.pendingBytes
+		if srcBytes > limits.MaxTotalBytes-totalBytes {
+			return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
+				"%w: max total module bytes %d exceeded while importing %q (%s, %d bytes)",
+				modules.ErrModuleLimitExceeded, limits.MaxTotalBytes, req.Specifier, resolved.CanonicalID, srcBytes,
+			)))}
+		}
 	}
 
 	rec, err := e.compileResolved(vm, resolved, nextDepth)
@@ -585,15 +956,23 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 	}
 
 	// Charge module count & bytes for newly compiled ESM/TS/JSON modules.
-	// CJS and Native modules charge their own budgets inside modLoader when evaluated,
-	// so only charge ESM/TS/JSON here to avoid double-counting.
-	if resolved.Format == ESMFormatESM || resolved.Format == ESMFormatTS || resolved.Format == ESMFormatJSON {
+	// CJS and Native modules charge their permanent budgets inside modLoader
+	// when evaluated in populateMeta; reserve pending quota here until then so
+	// un-evaluated or failed synthetic wrappers cannot bypass limits.
+	switch resolved.Format {
+	case ESMFormatESM, ESMFormatTS, ESMFormatJSON:
 		e.rt.modLoader.loadedCount++
 		e.rt.modLoader.totalBytes += srcBytes
+		rec.billedESM = true
+	case ESMFormatCJS, ESMFormatNative:
+		if e.rt.modLoader.cache[rec.canonicalID] == nil {
+			e.pendingModules++
+			e.pendingBytes += srcBytes
+			rec.pendingMod = true
+		}
 	}
 
-	e.compiled[rec.canonicalID] = rec
-	e.byModule[rec.mod] = rec
+	e.recordCompiled(rec)
 	e.resolvedCache[cacheKey] = rec.mod
 	return rec.mod, nil
 }
@@ -607,7 +986,6 @@ func (e *esmLoader) compileResolved(vm *moejs.Runtime, res *ESMResolvedModule, d
 		format:      res.Format,
 		sourceBytes: len(res.Source),
 		depth:       depth,
-		native:      res.Native,
 	}
 	if rec.url == "" {
 		rec.url = virtualPathToURL(rec.canonicalID)
@@ -619,13 +997,14 @@ func (e *esmLoader) compileResolved(vm *moejs.Runtime, res *ESMResolvedModule, d
 	)
 	switch res.Format {
 	case ESMFormatESM:
-		esmSrc := rewriteESMModuleSource(rec.canonicalID, string(res.Source), ctx)
+		esmSrc := rewriteESMModuleSource(rec.canonicalID, string(res.Source), false, ctx)
 		mod, err = moejs.CompileWith(rec.canonicalID, esmSrc, moejs.CompileOptions{
 			TypeScript: false,
 			Context:    ctx,
 		})
 	case ESMFormatTS:
-		mod, err = moejs.CompileWith(rec.canonicalID, string(res.Source), moejs.CompileOptions{
+		tsSrc := rewriteESMModuleSource(rec.canonicalID, string(res.Source), true, ctx)
+		mod, err = moejs.CompileWith(rec.canonicalID, tsSrc, moejs.CompileOptions{
 			TypeScript: true,
 			Context:    ctx,
 		})
@@ -639,7 +1018,16 @@ func (e *esmLoader) compileResolved(vm *moejs.Runtime, res *ESMResolvedModule, d
 		if res.Native == nil {
 			return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("%w: missing native module %q", modules.ErrModuleNotFound, rec.canonicalID)))}
 		}
-		names := sortedExportableNames(res.Native.Exports)
+		// Snapshot both the NativeModule struct and its Exports map immediately
+		// so a custom registry reusing scratch structs/maps across lookups in
+		// the same module graph cannot alias earlier modules' exports.
+		owned := *res.Native
+		owned.Exports = maps.Clone(res.Native.Exports)
+		rec.native = &owned
+		if rec.canonicalID == "" {
+			rec.canonicalID = "native:" + owned.Name
+		}
+		names := sortedExportableNames(owned.Exports)
 		mod, err = moejs.Compile(rec.canonicalID, buildSyntheticWrapperSource(names))
 	case ESMFormatCJS:
 		rec.cjsSource = bytes.Clone(res.Source)
@@ -711,10 +1099,14 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 
 	case ESMFormatJSON:
 		if e.rt.jsonParseFn == nil {
+			e.evictRecord(rec, true)
 			return &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", rec.canonicalID)))}
 		}
-		val, err := callObj(rlm, e.rt.jsonParseFn, moejs.Undefined(), strVal(string(rec.jsonSource)))
+		jsonSrc := rec.jsonSource
+		rec.jsonSource = nil
+		val, err := callObj(rlm, e.rt.jsonParseFn, moejs.Undefined(), strVal(string(jsonSrc)))
 		if err != nil {
+			e.evictRecord(rec, true)
 			return err
 		}
 		_ = defineDataProp(rlm, meta, "url", strVal(rec.url), true, true, true)
@@ -722,8 +1114,14 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 		return nil
 
 	case ESMFormatNative:
-		val, err := e.rt.modLoader.requireFrom(vm, resolveKey{spec: rec.native.Name})
+		if rec.pendingMod {
+			rec.pendingMod = false
+			e.pendingModules--
+			e.pendingBytes -= rec.sourceBytes
+		}
+		val, err := e.rt.modLoader.requireResolvedNative(vm, rec.canonicalID, rec.native)
 		if err != nil {
+			e.evictRecord(rec, true)
 			return err
 		}
 		_ = defineDataProp(rlm, meta, "url", strVal(rec.url), true, true, true)
@@ -731,13 +1129,21 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 		return nil
 
 	case ESMFormatCJS:
+		if rec.pendingMod {
+			rec.pendingMod = false
+			e.pendingModules--
+			e.pendingBytes -= rec.sourceBytes
+		}
+		cjsSrc := rec.cjsSource
+		rec.cjsSource = nil
 		val, err := e.rt.modLoader.requireResolvedCJS(vm, &modules.ResolvedModule{
 			Kind:        modules.KindJS,
 			ID:          rec.canonicalID,
 			PackageRoot: rec.pkgRoot,
-			Source:      rec.cjsSource,
+			Source:      cjsSrc,
 		})
 		if err != nil {
+			e.evictRecord(rec, true)
 			return err
 		}
 		_ = defineDataProp(rlm, meta, "url", strVal(rec.url), true, true, true)
@@ -791,7 +1197,7 @@ func (e *esmLoader) wrapESMResolveError(vm *moejs.Runtime, spec string, err erro
 	message := "cannot import module (hint: " + discoverHint + ")"
 	switch {
 	case errors.Is(err, modules.ErrModuleLimitExceeded):
-		return &moejs.Exception{Value: objVal(e.rt.newGoError(vm, err))}
+		message = fmt.Sprintf("%s (hint: %s)", modules.ErrModuleLimitExceeded, discoverHint)
 	case errors.Is(err, errUnmountedBuiltin):
 		message = fmt.Sprintf("%s: Node.js built-in module is not mounted in this window (hint: %s)", ErrCapabilityNotFound, discoverHint)
 		err = errors.Join(ErrCapabilityNotFound, err)
@@ -828,19 +1234,273 @@ func (r *Runtime) isUnavailableCapability(spec string) bool {
 	return ok
 }
 
+func (r *Runtime) activePackageContext() *modules.PackageContext {
+	if r == nil {
+		return nil
+	}
+	if r.pkgCtxProvider != nil {
+		if ctx := r.pkgCtxProvider(); ctx != nil {
+			return ctx
+		}
+	}
+	return r.pkgCtx
+}
+
+func isAutoFetchCandidateSpecifier(spec string) bool {
+	if spec == "" || spec == "buffer" {
+		return false
+	}
+	if strings.HasPrefix(spec, ".") ||
+		strings.HasPrefix(spec, "/") ||
+		strings.HasPrefix(spec, "#") ||
+		strings.HasPrefix(spec, "node:") ||
+		strings.HasPrefix(spec, "file:") ||
+		strings.HasPrefix(spec, "http:") ||
+		strings.HasPrefix(spec, "https:") ||
+		strings.HasPrefix(spec, "data:") ||
+		strings.HasPrefix(spec, "doro:") {
+		return false
+	}
+	return true
+}
+
+func (e *esmLoader) shouldPrepareDynamicImport(referrerID, spec string, isStatic bool) bool {
+	if e == nil || e.rt == nil || e.rt.prepareDynamicImport == nil {
+		return false
+	}
+	if e.rt.closed.Load() || e.rt.loop == nil || e.rt.loop.IsClosing() || e.rt.loop.reloadAborted() {
+		return false
+	}
+	if e.rt.modLoader != nil && e.rt.modLoader.reload != nil {
+		return false
+	}
+	if !isAutoFetchCandidateSpecifier(spec) || e.rt.isUnavailableCapability(spec) {
+		return false
+	}
+	referrerPkgRoot := ""
+	if referrerID != "" {
+		if rec := e.compiled[referrerID]; rec != nil {
+			referrerPkgRoot = rec.pkgRoot
+		} else if e.rt.modLoader != nil {
+			if entry := e.rt.modLoader.cache[referrerID]; entry != nil {
+				referrerPkgRoot = entry.packageRoot
+			}
+		}
+	}
+	_, err := e.resolveWithFallback(ESMResolveRequest{
+		ReferrerID:      referrerID,
+		ReferrerPkgRoot: referrerPkgRoot,
+		Specifier:       spec,
+		Dynamic:         !isStatic,
+	})
+	return err != nil && errors.Is(err, modules.ErrModuleNotFound) && !errors.Is(err, errUnmountedBuiltin)
+}
+
+func (r *Runtime) makeDynamicImportFunc(vm *moejs.Runtime) *moejs.Object {
+	rlm := vm.Realm()
+	return makeHostFunc(rlm, "imp", 3, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		return r.handleDynamicImport(vm, rm, args)
+	})
+}
+
+func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args []moejs.Value) (moejs.Value, error) {
+	specVal := moejs.Arg(args, 0)
+	refVal := moejs.Arg(args, 1)
+	nativeImportVal := moejs.Arg(args, 2)
+
+	isStatic := false
+	if r.esmLoader != nil {
+		isStatic = r.esmLoader.nextLoadStatic
+		r.esmLoader.nextLoadStatic = false
+	}
+	if !isCallable(nativeImportVal) {
+		return moejs.Undefined(), throwTypeError(rm, "invalid dynamic import helper")
+	}
+	nativeImportFn := nativeImportVal.AsObject()
+
+	invokeNative := func(arg moejs.Value) (moejs.Value, error) {
+		if r.esmLoader != nil {
+			r.esmLoader.nextLoadStatic = isStatic
+		}
+		out, err := rm.CallObject(nativeImportFn, moejs.Undefined(), []moejs.Value{arg})
+		if r.esmLoader != nil {
+			r.esmLoader.nextLoadStatic = false
+		}
+		return out, err
+	}
+
+	if r.prepareDynamicImport == nil || r.esmLoader == nil {
+		return invokeNative(specVal)
+	}
+
+	specStrObj, err := rm.ToString(specVal)
+	if err != nil {
+		if ex, ok := err.(*moejs.Exception); ok {
+			pVal, _, reject := vm.NewPromise()
+			_ = reject(ex.Value)
+			return pVal, nil
+		}
+		return moejs.Undefined(), err
+	}
+	rawSpec := specStrObj.GoString()
+	trimmedSpec := strings.TrimSpace(rawSpec)
+	referrerID := ""
+	if refVal.IsString() {
+		referrerID = refVal.AsString().GoString()
+	}
+
+	if !r.esmLoader.shouldPrepareDynamicImport(referrerID, trimmedSpec, isStatic) {
+		return invokeNative(strVal(rawSpec))
+	}
+
+	origin, fromModuleEval := r.resolveHostOrigin(vm, r.loop.execScope, nil)
+	if origin.reload != nil && origin.reload.aborted.Load() {
+		return r.loop.pendingPromise(), nil
+	}
+	if origin.id == 0 && origin.hosts == nil {
+		return invokeNative(strVal(rawSpec))
+	}
+
+	callCtx, ownerScope, cleanup := r.deriveCallContext(nil, nil, origin, fromModuleEval)
+	if !ownerScope.canSettleHostCall() {
+		cleanup()
+		return r.loop.pendingPromise(), nil
+	}
+	if authErr := r.checkHostAuthorization(origin, nil, callCtx); authErr != nil {
+		cleanup()
+		return invokeNative(strVal(rawSpec))
+	}
+
+	p := r.newHostPromise(vm)
+	if !r.loop.beginHostCall(origin.id) {
+		cleanup()
+		return objVal(p.promise), nil
+	}
+	var finished atomic.Bool
+	finishAbortedOnce := func() {
+		if finished.CompareAndSwap(false, true) {
+			r.loop.finishHostCall(origin.id, false)
+		}
+	}
+
+	prepareFn := r.prepareDynamicImport
+	go func() {
+		defer cleanup()
+		var prepErr error
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					prepErr = fmt.Errorf("prepare dynamic import panicked: %v", rec)
+				}
+			}()
+			prepErr = prepareFn(callCtx, trimmedSpec, referrerID)
+		}()
+		if (ownerScope != nil && ownerScope.aborted.Load()) || r.closed.Load() || r.loop.IsClosing() {
+			finishAbortedOnce()
+			return
+		}
+		scheduled := r.loop.RunOnLoop(func(vm *moejs.Runtime) {
+			rm := vm.Realm()
+			rm.HoldJobs()
+			var drainErr error
+			r.loop.withAsyncScope(origin, func() {
+				if r.closed.Load() || r.loop.IsClosing() ||
+					!ownerScope.canSettleHostCall() ||
+					r.loop.currentScopeCanceled() {
+					finishAbortedOnce()
+					return
+				}
+				if prepErr != nil {
+					if !finished.CompareAndSwap(false, true) {
+						return
+					}
+					jsErr := r.newGoError(vm, safeHostError(prepErr))
+					r.settleHostPromise(vm, ownerScope, p, objVal(jsErr), true, nil)
+					return
+				}
+				if r.esmLoader != nil {
+					r.esmLoader.nextLoadStatic = isStatic
+				}
+				innerVal, callErr := rm.CallObject(nativeImportFn, moejs.Undefined(), []moejs.Value{strVal(rawSpec)})
+				if r.esmLoader != nil {
+					r.esmLoader.nextLoadStatic = false
+				}
+				if callErr != nil {
+					if !finished.CompareAndSwap(false, true) {
+						return
+					}
+					var rejVal moejs.Value
+					if ex, ok := callErr.(*moejs.Exception); ok {
+						rejVal = ex.Value
+					} else {
+						rejVal = objVal(r.newGoError(vm, safeHostError(callErr)))
+					}
+					r.settleHostPromise(vm, ownerScope, p, rejVal, true, nil)
+					return
+				}
+				innerObj := nativePromise(innerVal)
+				if innerObj == nil {
+					if !finished.CompareAndSwap(false, true) {
+						return
+					}
+					r.settleHostPromise(vm, ownerScope, p, innerVal, false, nil)
+					return
+				}
+				settleForward := func(val moejs.Value, rejected bool) {
+					if !finished.CompareAndSwap(false, true) {
+						return
+					}
+					r.loop.withAsyncScope(origin, func() {
+						if r.closed.Load() || r.loop.IsClosing() ||
+							!ownerScope.canSettleHostCall() ||
+							r.loop.currentScopeCanceled() {
+							r.loop.finishHostCall(origin.id, false)
+							return
+						}
+						r.settleHostPromise(vm, ownerScope, p, val, rejected, nil)
+					})
+				}
+				okCb := makeHostFunc(rm, "dynImportOk", 1, func(_ *moejs.Realm, _ moejs.Value, cbArgs []moejs.Value) (moejs.Value, error) {
+					settleForward(moejs.Arg(cbArgs, 0), false)
+					return moejs.Undefined(), nil
+				})
+				failCb := makeHostFunc(rm, "dynImportFail", 1, func(_ *moejs.Realm, _ moejs.Value, cbArgs []moejs.Value) (moejs.Value, error) {
+					settleForward(moejs.Arg(cbArgs, 0), true)
+					return moejs.Undefined(), nil
+				})
+				r.loop.internalThenDepth++
+				_, thenErr := rm.CallObject(r.promiseThen, innerVal, []moejs.Value{objVal(okCb), objVal(failCb)})
+				r.loop.internalThenDepth--
+				if thenErr != nil {
+					settleForward(objVal(r.newGoError(vm, safeHostError(thenErr))), true)
+				}
+			})
+			drainErr = r.loop.releaseJobsIsolated(origin.id, nil)
+			if drainErr != nil && !isSoftInterrupt(drainErr) {
+				r.reportAsyncError(origin.id, drainErr)
+			}
+		})
+		if !scheduled {
+			finishAbortedOnce()
+		}
+	}()
+	return objVal(p.promise), nil
+}
+
 // --- Unified #430 ESM resolver backed by modules.ResolveUnified ---
 
 func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, error) {
 	reg := e.rt.modLoader.reg
 	spec := req.Specifier
 	explicitNodeScheme := strings.HasPrefix(spec, "node:")
+	pkgCtx := e.rt.activePackageContext()
 
 	resolved, err := modules.ResolveUnified(reg, modules.ResolveRequest{
 		Referrer:        req.ReferrerID,
 		ReferrerPkgRoot: req.ReferrerPkgRoot,
 		Specifier:       spec,
 		Mode:            modules.ModeImport,
-		PackageContext:  e.rt.pkgCtx,
+		PackageContext:  pkgCtx,
 	})
 	if err != nil {
 		if explicitNodeScheme && errors.Is(err, modules.ErrModuleNotFound) {
@@ -905,7 +1565,7 @@ func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, e
 			ReferrerPkgRoot: req.ReferrerPkgRoot,
 			Specifier:       spec,
 			Mode:            modules.ModeImport,
-			PackageContext:  e.rt.pkgCtx,
+			PackageContext:  pkgCtx,
 			Builtins:        []string{},
 		})
 		if err != nil {

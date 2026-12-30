@@ -2,6 +2,7 @@ package engine
 
 import (
 	"cmp"
+	"fmt"
 	"runtime"
 	"slices"
 	"weak"
@@ -415,7 +416,7 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 		failFn = failVal.AsObject()
 	}
 
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 	tracked := false
 	l.mu.Lock()
 	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
@@ -511,7 +512,7 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 // queued callbacks when another turn interrupts and triggers dropJobs.
 func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourceVal moejs.Value) moejs.Value {
 	l := r.loop
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 	source := nativePromise(sourceVal)
 
 	tracked := false
@@ -647,7 +648,7 @@ func (r *Runtime) subscribeTrackedWithBridge(
 ) (moejs.Value, error) {
 	l := r.loop
 	source := nativePromise(pVal)
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 
 	tracked := false
 	l.mu.Lock()
@@ -781,7 +782,7 @@ func (r *Runtime) wrapScopedResolver(rlm *moejs.Realm, fnVal moejs.Value) moejs.
 	}
 	l := r.loop
 	target := fnVal.AsObject()
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 
 	wrapped := makeHostFunc(rlm, "scopedResolver", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
 		if l.IsScopeCanceled(origin.id) {
@@ -1291,6 +1292,7 @@ func (r *Runtime) makePublicAwaitGuard(vm *moejs.Runtime) moejs.Value {
 	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
 	_ = defineDataProp(rlm, guard, "u", objVal(r.makeAwaitUnwrapFunc(vm)), false, false, false)
 	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	_ = defineDataProp(rlm, guard, "imp", objVal(r.makeDynamicImportFunc(vm)), false, false, false)
 	return objVal(guard)
 }
 
@@ -1365,12 +1367,97 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 		}
 		return rm.CallObject(r.wrapAsyncIterFn, moejs.Undefined(), []moejs.Value{src, objVal(guard), moejs.Arg(args, 1)})
 	})
+	beginStaticImport := makeHostFunc(rlm, "beginStaticImport", 0, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+		if r.esmLoader != nil {
+			r.esmLoader.nextLoadStatic = true
+		}
+		return moejs.Undefined(), nil
+	})
+	commitLiveImports := makeHostFunc(rlm, "commitLiveImports", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		itemsVal := moejs.Arg(args, 0)
+		if !itemsVal.IsObject() {
+			return moejs.Undefined(), throwTypeError(rm, "invalid live import batch")
+		}
+		itemsObj := itemsVal.AsObject()
+		itemLenVal, ok := itemsObj.GetOwnDataValue(rm.KeyFromGoString("length"))
+		if !ok {
+			return moejs.Undefined(), throwTypeError(rm, "invalid live import batch")
+		}
+		itemLen := int(itemLenVal.AsNumber())
+		var flatEntries []moejs.Value
+		for i := 0; i < itemLen; i++ {
+			itemVal, ok := itemsObj.GetOwnDataValue(moejsengine.IndexKey(uint32(i)))
+			if !ok || !itemVal.IsObject() {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import entry")
+			}
+			itemObj := itemVal.AsObject()
+			specVal, ok0 := itemObj.GetOwnDataValue(moejsengine.IndexKey(0))
+			nsVal, ok1 := itemObj.GetOwnDataValue(moejsengine.IndexKey(1))
+			bindingsVal, ok2 := itemObj.GetOwnDataValue(moejsengine.IndexKey(2))
+			if !ok0 || !specVal.IsString() || !ok1 || !nsVal.IsObject() || !ok2 || !bindingsVal.IsObject() {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import entry")
+			}
+			spec := specVal.AsString().GoString()
+			nsObj := nsVal.AsObject()
+			if !nsObj.IsModuleNamespace() || (r.esmLoader != nil && !r.esmLoader.isVerifiedNamespace(nsObj)) {
+				return moejs.Undefined(), throwTypeError(rm, "invalid module namespace")
+			}
+			nsKeys, err := rm.OwnKeys(nsObj)
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			bindingsObj := bindingsVal.AsObject()
+			bLenVal, ok := bindingsObj.GetOwnDataValue(rm.KeyFromGoString("length"))
+			if !ok {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import bindings")
+			}
+			bLen := int(bLenVal.AsNumber())
+			for j := 0; j < bLen; j++ {
+				bVal, ok := bindingsObj.GetOwnDataValue(moejsengine.IndexKey(uint32(j)))
+				if !ok || !bVal.IsObject() {
+					return moejs.Undefined(), throwTypeError(rm, "invalid live import binding")
+				}
+				bObj := bVal.AsObject()
+				localVal, okL := bObj.GetOwnDataValue(moejsengine.IndexKey(0))
+				expVal, okE := bObj.GetOwnDataValue(moejsengine.IndexKey(1))
+				isNSVal, okN := bObj.GetOwnDataValue(moejsengine.IndexKey(2))
+				if !okL || !localVal.IsString() || !okE || !expVal.IsString() || !okN {
+					return moejs.Undefined(), throwTypeError(rm, "invalid live import binding")
+				}
+				isNS := toBoolean(isNSVal)
+				exportName := expVal.AsString().GoString()
+				if !isNS {
+					wantKey := rm.KeyFromGoString(exportName)
+					if !slices.Contains(nsKeys, wantKey) {
+						msg := fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", spec, exportName)
+						if r.esmLoader != nil {
+							msg = r.esmLoader.formatMissingExportMessage("", "", spec, exportName)
+						}
+						return moejs.Undefined(), rm.SyntaxError("%s", msg)
+					}
+				}
+				flatEntries = append(flatEntries, objVal(rm.NewArrayFromSlice([]moejs.Value{
+					localVal,
+					nsVal,
+					expVal,
+					moejs.Bool(isNS),
+				})))
+			}
+		}
+		if len(flatEntries) == 0 || r.commitLiveImportsFn == nil {
+			return moejs.Undefined(), nil
+		}
+		return rm.CallObject(r.commitLiveImportsFn, moejs.Undefined(), []moejs.Value{objVal(rm.NewArrayFromSlice(flatEntries))})
+	})
 	_ = defineDataProp(rlm, guard, "enter", objVal(enter), false, false, false)
 	_ = defineDataProp(rlm, guard, "exit", objVal(exit), false, false, false)
 	_ = defineDataProp(rlm, guard, "resume", objVal(resume), false, false, false)
 	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
 	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
 	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	_ = defineDataProp(rlm, guard, "beginStaticImport", objVal(beginStaticImport), false, false, false)
+	_ = defineDataProp(rlm, guard, "commitLiveImports", objVal(commitLiveImports), false, false, false)
+	_ = defineDataProp(rlm, guard, "imp", objVal(r.makeDynamicImportFunc(vm)), false, false, false)
 	return objVal(guard)
 }
 
@@ -1381,10 +1468,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		_, pendingVal := r.newPrivateAwaitPromise(vm)
 		return pendingVal, nil
 	}
-	origin := r.loop.execScope
-	if origin.id == 0 && origin.hosts == nil && r.loop.inDrain && r.loop.esmEvalScope.id != 0 {
-		origin = r.loop.esmEvalScope
-	}
+	origin := r.loop.effectiveOrigin(rlm)
 	if origin.id == 0 && origin.hosts == nil {
 		r.loop.exitSliceFrame(frame)
 		return arg, nil

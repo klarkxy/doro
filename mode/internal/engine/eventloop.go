@@ -156,8 +156,6 @@ type EventLoop struct {
 	inTimer              bool
 	depthBiasApplied     bool
 	execScope            asyncScope
-	esmEvalScope         asyncScope
-	esmEvalGen           uint64
 	asyncStack           []asyncScopeFrame
 	sharedBatch          bool
 	lastBatchScope       int64
@@ -185,13 +183,15 @@ type EventLoop struct {
 	closingCh chan struct{}
 	doneCh    chan struct{}
 
-	onTimerError       func(err *EvalError)
-	onPromiseRejection func(evt PromiseRejectionEvent)
-	onJobComplete      func()
-	onAsyncError       func(scopeID int64, err error)
-	mapError           func(err error) *EvalError
-	mapRejection       func(reason moejs.Value) *EvalError
-	checkScopeCanceled func(scopeID int64) bool
+	onTimerError           func(err *EvalError)
+	onPromiseRejection     func(evt PromiseRejectionEvent)
+	onJobComplete          func()
+	onAsyncError           func(scopeID int64, err error)
+	mapError               func(err error) *EvalError
+	mapRejection           func(reason moejs.Value) *EvalError
+	checkScopeCanceled     func(scopeID int64) bool
+	activeModuleEvalOrigin func(r *moejsengine.Realm) (asyncScope, bool)
+	onJobsEmpty            func()
 }
 
 // NewEventLoop creates a new EventLoop with its own moejs.Runtime (mutable intrinsics,
@@ -521,11 +521,28 @@ func (l *EventLoop) releaseJobsIsolated(ownerHint int64, callErr error) error {
 	stackBase := len(l.asyncStack)
 	l.clearExecScopeForDrainOwner(ownerHint)
 	err := l.realm.ReleaseJobs(callErr)
-	l.esmEvalScope = asyncScope{}
 	if len(l.asyncStack) > stackBase || l.execScope != (asyncScope{}) {
 		l.restoreScopeOnExit(stackBase, asyncScope{}, 0, 0)
 	}
+	if l.onJobsEmpty != nil && l.realm.CallDepth() == 0 && !l.realm.JobsPending() {
+		l.onJobsEmpty()
+	}
 	return err
+}
+
+// effectiveOrigin returns the active execution asyncScope, falling back to an
+// in-flight ESM TLA module frame on the live JS call stack when execScope is
+// currently unattributed. Must be called on the loop goroutine.
+func (l *EventLoop) effectiveOrigin(r *moejsengine.Realm) asyncScope {
+	if l.execScope.id != 0 || l.execScope.hosts != nil {
+		return l.execScope
+	}
+	if l.activeModuleEvalOrigin != nil {
+		if origin, ok := l.activeModuleEvalOrigin(r); ok {
+			return origin
+		}
+	}
+	return asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
 }
 
 // runBracketed executes fn under HoldJobs() and, when outermost (CallDepth()==1),
@@ -837,7 +854,7 @@ func (l *EventLoop) wrapMicrotask(r *moejs.Realm, _ moejs.Value, args []moejs.Va
 		return cbVal, nil
 	}
 	cb := cbVal.AsObject()
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(r)
 
 	l.mu.Lock()
 	canceled := l.closing || l.closed || l.isScopeCanceledLocked(origin.id)
@@ -1349,13 +1366,15 @@ func (l *EventLoop) runJobSafe(job func(*moejs.Runtime)) {
 		}
 		l.internalThenDepth = 0
 		l.nativeThenDepth = 0
-		l.esmEvalScope = asyncScope{}
 		// If a Go panic unwound out of a held call (even if caught inside job,
 		// such as runtime.go's Eval panic guard), restore MoeJS's interpreter
 		// call depth and drop stranded jobs so future turns never wedge.
 		if panicked || (startDepth == 0 && l.realm.CallDepth() != 0) {
 			l.realm.RestoreCallState(cs)
 			l.realm.DropJobs(errors.New("event loop recovered panic"))
+		}
+		if l.onJobsEmpty != nil && l.realm.CallDepth() == 0 && !l.realm.JobsPending() {
+			l.onJobsEmpty()
 		}
 		if len(l.asyncStack) > 0 || l.execScope != (asyncScope{}) {
 			l.restoreScopeOnExit(0, asyncScope{}, 0, 0)
@@ -1472,13 +1491,14 @@ func (l *EventLoop) scheduleTimer(r *moejs.Realm, args []moejs.Value, interval b
 		cbArgs = make([]moejs.Value, len(args)-2)
 		copy(cbArgs, args[2:])
 	}
-	ownerScope := l.currentOwnerScope()
-	hosts := l.execScope.hosts
+	origin := l.effectiveOrigin(r)
+	ownerScope := origin.id
+	hosts := origin.hosts
 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() || (origin.reload != nil && origin.reload.aborted.Load()) {
 		l.mu.Unlock()
 		return moejs.Int(id), nil
 	}
@@ -1512,13 +1532,14 @@ func (l *EventLoop) jsSetImmediate(r *moejs.Realm, _ moejs.Value, args []moejs.V
 		cbArgs = make([]moejs.Value, len(args)-1)
 		copy(cbArgs, args[1:])
 	}
-	ownerScope := l.currentOwnerScope()
-	hosts := l.execScope.hosts
+	origin := l.effectiveOrigin(r)
+	ownerScope := origin.id
+	hosts := origin.hosts
 
 	l.mu.Lock()
 	l.nextTimerID++
 	id := l.nextTimerID
-	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() {
+	if l.closing || l.closed || l.isScopeCanceledLocked(ownerScope) || l.reloadAborted() || (origin.reload != nil && origin.reload.aborted.Load()) {
 		l.mu.Unlock()
 		return moejs.Int(id), nil
 	}

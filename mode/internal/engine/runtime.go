@@ -176,10 +176,22 @@ type RuntimeOptions struct {
 	// for unified require()/import resolution (#430).
 	PackageContext *modules.PackageContext
 
+	// PackageContextProvider optionally returns the current immutable
+	// PackageContext snapshot on every require()/import resolution so dynamic
+	// package installs update the dependency graph safely without data races.
+	// When nil (or when it returns nil), PackageContext is used.
+	PackageContextProvider func() *modules.PackageContext
+
 	// ESMResolver optionally overrides module resolution for native ESM static
 	// imports and dynamic import(). When nil, a default resolver backed by
 	// Modules + node:buffer is used.
 	ESMResolver ESMResolver
+
+	// PrepareDynamicImport optionally prepares an uninstalled bare/subpath package
+	// off the JS event loop when async import() misses the current registry/graph
+	// (never invoked for synchronous require()). Returning nil causes the engine
+	// to re-resolve and evaluate that pending import() Promise in place.
+	PrepareDynamicImport func(ctx context.Context, specifier, referrer string) error
 
 	// WithHostContext decorates both foreground and background host calls.
 	WithHostContext func(context.Context) context.Context
@@ -244,47 +256,50 @@ type RuntimeOptions struct {
 
 // Runtime hosts a single JS execution environment backed by a dedicated EventLoop.
 type Runtime struct {
-	loop             *EventLoop
-	defFn            moejs.Value
-	varFn            moejs.Value
-	noResSym         moejs.Value
-	wrapAsyncIterFn  *moejs.Object
-	listSlotsFn      *moejs.Object
-	restoreSlotFn    *moejs.Object
-	recordResultFn   *moejs.Object
-	lastResultRef    string // loop-only, survives deletion of the latest _n
-	recentBindings   []resultBinding
-	autoUnderscoreFn *moejs.Object
-	recordErrorFn    *moejs.Object
-	listHistoryFn    *moejs.Object
-	hasOwnProperty   *moejs.Object
-	safeOwnMemberFn  *moejs.Object
-	wrapRequire      *moejs.Object
-	objectCtor       *moejs.Object
-	objectProto      *moejs.Object
-	mapProto         *moejs.Object
-	setProto         *moejs.Object
-	mapSize          *moejs.Object
-	setSize          *moejs.Object
-	mapForEach       *moejs.Object
-	setForEach       *moejs.Object
-	regexpParts      *moejs.Object
-	dateToISO        *moejs.Object
-	jsonParseFn      *moejs.Object
-	goErrorCtor      *moejs.Object
-	goErrorProto     *moejs.Object
-	rangeErrorCtor   *moejs.Object
-	promiseCtor      *moejs.Object
-	promiseResolve   *moejs.Object
-	promiseThen      *moejs.Object
-	origEvalFn       *moejs.Object
-	observeAwait     *moejs.Object
-	forwardRecordFn  *moejs.Object
-	modLoader        *moduleLoader
-	esmLoader        *esmLoader
-	pkgCtx           *modules.PackageContext
-	nodeAPI          *moejsnode.API
-	nodeBufferObj    *moejs.Object
+	loop                 *EventLoop
+	defFn                moejs.Value
+	varFn                moejs.Value
+	noResSym             moejs.Value
+	wrapAsyncIterFn      *moejs.Object
+	commitLiveImportsFn  *moejs.Object
+	listSlotsFn          *moejs.Object
+	restoreSlotFn        *moejs.Object
+	recordResultFn       *moejs.Object
+	lastResultRef        string // loop-only, survives deletion of the latest _n
+	recentBindings       []resultBinding
+	autoUnderscoreFn     *moejs.Object
+	recordErrorFn        *moejs.Object
+	listHistoryFn        *moejs.Object
+	hasOwnProperty       *moejs.Object
+	safeOwnMemberFn      *moejs.Object
+	wrapRequire          *moejs.Object
+	objectCtor           *moejs.Object
+	objectProto          *moejs.Object
+	mapProto             *moejs.Object
+	setProto             *moejs.Object
+	mapSize              *moejs.Object
+	setSize              *moejs.Object
+	mapForEach           *moejs.Object
+	setForEach           *moejs.Object
+	regexpParts          *moejs.Object
+	dateToISO            *moejs.Object
+	jsonParseFn          *moejs.Object
+	goErrorCtor          *moejs.Object
+	goErrorProto         *moejs.Object
+	rangeErrorCtor       *moejs.Object
+	promiseCtor          *moejs.Object
+	promiseResolve       *moejs.Object
+	promiseThen          *moejs.Object
+	origEvalFn           *moejs.Object
+	observeAwait         *moejs.Object
+	forwardRecordFn      *moejs.Object
+	modLoader            *moduleLoader
+	esmLoader            *esmLoader
+	pkgCtx               *modules.PackageContext
+	pkgCtxProvider       func() *modules.PackageContext
+	prepareDynamicImport func(ctx context.Context, specifier, referrer string) error
+	nodeAPI              *moejsnode.API
+	nodeBufferObj        *moejs.Object
 
 	arrayProto         *moejs.Object
 	arrayReserved      map[string]bool
@@ -352,11 +367,13 @@ func compiledSlotBootstrap() (*moejs.Script, error) {
 	return slotBootstrapScript, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolvePromiseVal, isPromise, wrapMicrotask, trackSettlement, subscribe, formatMissingExport) {
+const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolvePromiseVal, isPromise, wrapMicrotask, trackSettlement, subscribe) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
   const tryDefineProp = Reflect.defineProperty;
+  const tryDeleteProp = Reflect.deleteProperty;
+  const isExtensible = Object.isExtensible;
   const getOwnDesc = Object.getOwnPropertyDescriptor;
   const getOwnNames = Object.getOwnPropertyNames;
   const uncurryThis = Function.prototype.bind.bind(Function.prototype.call);
@@ -364,7 +381,6 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
   const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
   const createObj = Object.create;
   const IntrinsicTypeError = TypeError;
-  const IntrinsicSyntaxError = SyntaxError;
 
 ` + promiseReactionJS + `
   let underscoreVal = undefined;
@@ -514,20 +530,66 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
       installLive(name, slot);
     }
   }
-  function checkExport(ns, spec, exportName) {
-    if (ns === null || ns === undefined || !hasOwn(ns, exportName)) {
-      let msg = "The requested module '" + spec + "' does not provide an export named '" + exportName + "'";
-      if (typeof formatMissingExport === "function") {
-        const custom = formatMissingExport(spec, exportName);
-        if (typeof custom === "string" && custom.length > 0) {
-          msg = custom;
+  function commitLiveImports(entries) {
+    const len = entries.length;
+    const extensible = isExtensible(windowGlobal);
+    const snapshots = [];
+    for (let i = 0; i < len; i++) {
+      const entry = entries[i];
+      const name = entry[0];
+      const desc = getOwnDesc(windowGlobal, name);
+      if (desc) {
+        if (!desc.configurable) {
+          throw new IntrinsicTypeError("Cannot redefine property: " + name);
         }
+      } else if (!extensible) {
+        throw new IntrinsicTypeError("Cannot define property " + name + ", object is not extensible");
       }
-      throw new IntrinsicSyntaxError(msg);
+      const prevSlot = slots[name];
+      snapshots[i] = {
+        name: name,
+        hadProp: !!desc,
+        desc: desc,
+        hadSlot: !!prevSlot,
+        slot: prevSlot ? {
+          value: prevSlot.value,
+          isConst: prevSlot.isConst,
+          live: prevSlot.live,
+          liveTarget: prevSlot.liveTarget,
+          liveExport: prevSlot.liveExport,
+          liveNamespace: prevSlot.liveNamespace,
+          getter: prevSlot.getter
+        } : null
+      };
+    }
+    const prevUnderscoreOwned = underscoreUserOwned;
+    let applied = 0;
+    try {
+      for (let i = 0; i < len; i++) {
+        const entry = entries[i];
+        defLive(entry[0], entry[1], entry[2], entry[3]);
+        applied = i + 1;
+      }
+    } catch (err) {
+      underscoreUserOwned = prevUnderscoreOwned;
+      for (let i = applied - 1; i >= 0; i--) {
+        const snap = snapshots[i];
+        if (snap.hadSlot) {
+          slots[snap.name] = snap.slot;
+        } else {
+          delete slots[snap.name];
+        }
+        try {
+          if (snap.hadProp) {
+            defineProp(windowGlobal, snap.name, snap.desc);
+          } else {
+            tryDeleteProp(windowGlobal, snap.name);
+          }
+        } catch (_) {}
+      }
+      throw err;
     }
   }
-  defineProp(def, "live", makeDataDesc(defLive, false, false, false));
-  defineProp(def, "checkExport", makeDataDesc(checkExport, false, false, false));
   function ensureVar(name) {
     if (name === "_") {
       return;
@@ -668,6 +730,7 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
 ` + asyncIteratorJS + `
   return {
     def: def,
+    commitLiveImports: commitLiveImports,
     ensureVar: ensureVar,
     noResult: Symbol("doro.no_result"),
     wrapAsyncIter: wrapAsyncIter,
@@ -774,6 +837,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		unavailableCapsList:  unavailList,
 		misuseHints:          hints,
 		pkgCtx:               opts.PackageContext,
+		pkgCtxProvider:       opts.PackageContextProvider,
+		prepareDynamicImport: opts.PrepareDynamicImport,
 	}
 
 	r.esmLoader = newESMLoader(r, opts.ESMResolver)
@@ -914,16 +979,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		wrapMicrotaskFn := makeHostFunc(realm, "wrapMicrotask", 1, r.loop.wrapMicrotask)
 		trackSettlementFn := makeHostFunc(realm, "trackSettlement", 1, r.trackSettlement)
 		subscribeFn := makeHostFunc(realm, "subscribe", 4, r.subscribe)
-		formatMissingExportFn := makeHostFunc(realm, "formatMissingExport", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
-			specArg := moejs.Arg(args, 0)
-			nameArg := moejs.Arg(args, 1)
-			if !specArg.IsString() || !nameArg.IsString() {
-				return strVal(""), nil
-			}
-			spec := specArg.AsString().GoString()
-			exportName := nameArg.AsString().GoString()
-			return strVal(r.esmLoader.formatMissingExportMessage("", "", spec, exportName)), nil
-		})
 
 		val, err := vm.CallFunction(bootFactoryVal, moejs.Undefined(),
 			objVal(takePendingErr),
@@ -933,7 +988,6 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			objVal(wrapMicrotaskFn),
 			objVal(trackSettlementFn),
 			objVal(subscribeFn),
-			objVal(formatMissingExportFn),
 		)
 		if err != nil {
 			initErr <- err
@@ -988,6 +1042,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		}
 
 		r.wrapAsyncIterFn = getCallable("wrapAsyncIter")
+		r.commitLiveImportsFn = getCallable("commitLiveImports")
 		// One immutable, non-enumerable VM property exposing ONLY the isolated public await guard.
 		if err := defineDataProp(realm, realm.Global, awaitGuardName, r.makePublicAwaitGuard(vm), false, false, false); err != nil {
 			initErr <- err
@@ -1020,6 +1075,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		// Wrap ImportHooks for dynamic import() scope attribution first so
 		// moejs/node.Install preserves our Load/Link wrappers while chaining Meta.
 		r.esmLoader.installScopeWrapper(vm)
+		r.loop.activeModuleEvalOrigin = r.esmLoader.activeModuleEvalOrigin
+		r.loop.onJobsEmpty = r.esmLoader.clearPendingOrigins
 		nodeAPI, nodeErr := moejsnode.Install(newNodeLoopAdapter(r.loop), moejsnode.Options{
 			FS:     nil,
 			Buffer: true,
@@ -1067,7 +1124,7 @@ func (r *Runtime) collectLiveRoots(add func(moejs.Value)) {
 	add(r.varFn)
 	add(r.noResSym)
 	for _, o := range []*moejs.Object{
-		r.wrapAsyncIterFn, r.listSlotsFn, r.restoreSlotFn, r.recordResultFn,
+		r.wrapAsyncIterFn, r.commitLiveImportsFn, r.listSlotsFn, r.restoreSlotFn, r.recordResultFn,
 		r.autoUnderscoreFn, r.recordErrorFn, r.listHistoryFn, r.safeOwnMemberFn,
 		r.wrapRequire, r.goErrorCtor, r.goErrorProto, r.promiseCtor,
 		r.promiseResolve, r.promiseThen, r.origEvalFn, r.observeAwait, r.forwardRecordFn,

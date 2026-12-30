@@ -216,6 +216,10 @@ func (m *moduleLoader) replaceModule(vm *moejs.Runtime, key resolveKey, resolved
 	hostDocs, modDocs := m.rt.nativeHostDocs, m.rt.modDocs
 	m.rt.nativeHostDocs = maps.Clone(hostDocs)
 	m.rt.modDocs = maps.Clone(modDocs)
+	var esmTx *esmCompileTx
+	if m.rt != nil && m.rt.esmLoader != nil {
+		esmTx = m.rt.esmLoader.beginCompileTx()
+	}
 	committed := false
 	defer func() {
 		m.reload = nil
@@ -230,7 +234,15 @@ func (m *moduleLoader) replaceModule(vm *moejs.Runtime, key resolveKey, resolved
 				delete(pk.discarded.pins, pk.spec)
 			}
 			m.moduleCache = before
+			if esmTx != nil {
+				// m.moduleCache = before already restored loadedCount and totalBytes;
+				// roll back newly compiled ESM records and resolvedCache without
+				// double-decrementing modLoader counters.
+				m.rt.esmLoader.rollbackCompileTx(esmTx, false)
+			}
 			m.rt.nativeHostDocs, m.rt.modDocs = hostDocs, modDocs
+		} else if esmTx != nil {
+			m.rt.esmLoader.commitCompileTx(esmTx)
 		}
 	}()
 

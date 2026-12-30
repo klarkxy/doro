@@ -21,7 +21,7 @@ const evalGuardGlobalExpr = `globalThis["` + awaitGuardName + `"]`
 // Syntax errors return src unchanged so native eval throws the exact native
 // SyntaxError.
 func rewriteEvalSource(src string) string {
-	if !strings.Contains(src, "await") && !strings.Contains(src, "eval") {
+	if !strings.Contains(src, "await") && !strings.Contains(src, "eval") && !strings.Contains(src, "import") {
 		return src
 	}
 	parsed, err := syntax.ParseScript("<eval>", src, syntax.Options{})
@@ -31,6 +31,7 @@ func rewriteEvalSource(src string) string {
 	rw := &evalRewriter{
 		src:               src,
 		guardIdent:        freshIdent(src, "__doro_eg"),
+		importArgIdent:    freshIdent(src, "__doro_is"),
 		skipTopLevelAwait: true,
 	}
 	var edits []textEdit
@@ -44,24 +45,27 @@ func rewriteEvalSource(src string) string {
 }
 
 // rewriteESMModuleSource rewrites `await`, `for await`, async `return` / async
-// arrow expression bodies, and direct `eval(...)` inside a native ES module so
-// async functions and top-level await preserve the calling turn's execution scope,
-// HostFunc attribution, and cooperative cancellation across microtask resumptions.
-func rewriteESMModuleSource(filename, src string, ctx context.Context) string {
-	if !strings.Contains(src, "await") && !strings.Contains(src, "async") && !strings.Contains(src, "eval") {
+// arrow expression bodies, dynamic `import(...)`, and direct `eval(...)` inside
+// a native ES or TypeScript module so async functions preserve the calling
+// turn's execution scope, HostFunc attribution, cooperative cancellation, and
+// optional dynamic import preparation across microtask resumptions.
+func rewriteESMModuleSource(filename, src string, isTS bool, ctx context.Context) string {
+	if !strings.Contains(src, "await") && !strings.Contains(src, "async") && !strings.Contains(src, "eval") && !strings.Contains(src, "import") {
 		return src
 	}
 	var stop func() error
 	if ctx != nil {
 		stop = ctx.Err
 	}
-	parsed, err := syntax.ParseModule(filename, src, syntax.Options{Stop: stop})
+	parsed, err := syntax.ParseModule(filename, src, syntax.Options{TypeScript: isTS, Stop: stop})
 	if err != nil {
 		return src
 	}
 	rw := &evalRewriter{
 		src:               src,
+		referrerID:        filename,
 		guardIdent:        freshIdent(src, "__doro_eg"),
+		importArgIdent:    freshIdent(src, "__doro_is"),
 		skipTopLevelAwait: true,
 	}
 	var edits []textEdit
@@ -76,7 +80,9 @@ func rewriteESMModuleSource(filename, src string, ctx context.Context) string {
 
 type evalRewriter struct {
 	src               string
+	referrerID        string
 	guardIdent        string
+	importArgIdent    string
 	inAsync           bool
 	inWith            bool
 	withGuard         bool
@@ -185,6 +191,9 @@ func evalContainsAwaitOrAsyncReturn(node syntax.Node, inAsync bool) bool {
 				found = true
 				return false
 			}
+		case *syntax.ImportCall:
+			found = true
+			return false
 		}
 		return true
 	})
@@ -309,6 +318,20 @@ func (rw *evalRewriter) collectCallExprEdits(call *syntax.CallExpr, edits *[]tex
 	for _, a := range call.Args {
 		walkExprEdits(rw, a, edits)
 	}
+}
+
+func (rw *evalRewriter) collectImportCallEdits(imp *syntax.ImportCall, edits *[]textEdit) {
+	if imp == nil || imp.Source == nil {
+		return
+	}
+	srcPos, srcEnd := imp.Source.Range()
+	srcText := rw.renderRangeWithExpr(srcPos, srcEnd, imp.Source)
+	*edits = append(*edits, textEdit{
+		pos:  imp.Pos,
+		end:  imp.End,
+		text: fmt.Sprintf("%s.imp((%s),%s,%s=>import(%s))", rw.guardRef(), srcText, strconv.Quote(rw.referrerID), rw.importArgIdent, rw.importArgIdent),
+		seq:  rw.nextSeq(),
+	})
 }
 
 func (rw *evalRewriter) collectStmtEdits(stmt syntax.Stmt, edits *[]textEdit) {

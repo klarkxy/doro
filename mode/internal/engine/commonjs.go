@@ -330,7 +330,7 @@ func (m *moduleLoader) resolveForRequire(key resolveKey) (*modules.ResolvedModul
 	explicitNodeScheme := strings.HasPrefix(spec, "node:")
 	var pkgCtx *modules.PackageContext
 	if m.rt != nil {
-		pkgCtx = m.rt.pkgCtx
+		pkgCtx = m.rt.activePackageContext()
 	}
 
 	resolved, err := modules.ResolveUnified(m.reg, modules.ResolveRequest{
@@ -428,6 +428,30 @@ func (m *moduleLoader) requireResolvedCJS(vm *moejs.Runtime, resolved *modules.R
 		return m.cachedExports(vm.Realm(), cached)
 	}
 	return m.loadResolved(vm, resolveKey{spec: resolved.ID}, resolved)
+}
+
+// requireResolvedNative binds (or returns the cached exports of) a native
+// module resolved by the ESM loader using its canonical ID and already-resolved
+// NativeModule snapshot directly, sharing the per-VM cache with require(name)
+// when canonicalID matches "native:"+name while allowing custom ESMResolvers to
+// load unregistered or shadowed native modules independently.
+func (m *moduleLoader) requireResolvedNative(vm *moejs.Runtime, canonicalID string, native *modules.NativeModule) (moejs.Value, error) {
+	if native == nil {
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("%w: missing native module %q", modules.ErrModuleNotFound, canonicalID)))}
+	}
+	if canonicalID == "" {
+		canonicalID = "native:" + native.Name
+	}
+	if cached := m.cache[canonicalID]; cached != nil {
+		return m.cachedExports(vm.Realm(), cached)
+	}
+	resolved := &modules.ResolvedModule{
+		Kind:   modules.KindNative,
+		ID:     canonicalID,
+		Format: modules.FormatNative,
+		Native: native,
+	}
+	return m.loadResolved(vm, resolveKey{spec: canonicalID}, resolved)
 }
 
 func (m *moduleLoader) cachedExports(rlm *moejs.Realm, entry *cjsModule) (moejs.Value, error) {
@@ -786,7 +810,7 @@ func compileCJSModule(filename, source string) (*bytecode.Function, error) {
 	// Module callbacks can subscribe to the same promises as turn code.
 	// Bind the gate outside the validated wrapper so the module still sees
 	// exactly five CommonJS arguments, including in strict mode.
-	wrapCommonJSWithAwaitGuard(parsed, exprStmt, fnLit)
+	wrapCommonJSWithAwaitGuard(parsed, exprStmt, fnLit, filename)
 
 	compiled, err := compiler.CompileScript(parsed)
 	if err != nil {

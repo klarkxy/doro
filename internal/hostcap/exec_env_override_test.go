@@ -195,7 +195,7 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 	trueVal := true
 	falseVal := false
 
-	// 1. Unit tests of applyCommandEnvOverrides across explicit caseFold=true (Windows)
+	// 1. Unit tests of ApplyCommandEnvOverrides across explicit caseFold=true (Windows)
 	//    and caseFold=false (Unix), running deterministically on every OS.
 	t.Run("case_folding_unit_matrix", func(t *testing.T) {
 		winState, err := NewWindowState(ApplyOptions{
@@ -207,13 +207,13 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 			t.Fatalf("NewWindowState(win): %v", err)
 		}
 
-		mergedWin, err := winState.applyCommandEnvOverrides(map[string]any{
+		mergedWin, err := winState.ApplyCommandEnvOverrides(map[string]any{
 			"PATH":     "/override/bin",
 			"mixedkey": "updated",
 			"keep":     nil,
 		}, nil)
 		if err != nil {
-			t.Fatalf("applyCommandEnvOverrides(win): %v", err)
+			t.Fatalf("ApplyCommandEnvOverrides(win): %v", err)
 		}
 		if v, ok := mergedWin.EnvGet("path"); !ok || v != "/override/bin" {
 			t.Fatalf("win merged PATH = (%q, %v), want /override/bin", v, ok)
@@ -241,7 +241,7 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 			{"foo": "1", "FOO": "2"},
 			{"path": nil, "PATH": "/new"},
 		} {
-			if _, err := winState.applyCommandEnvOverrides(conflict, nil); !errors.Is(err, mode.ErrInvalidArgument) {
+			if _, err := winState.ApplyCommandEnvOverrides(conflict, nil); !errors.Is(err, mode.ErrInvalidArgument) {
 				t.Fatalf("win conflict %v err = %v, want ErrInvalidArgument", conflict, err)
 			}
 		}
@@ -255,13 +255,13 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewWindowState(unix): %v", err)
 		}
-		mergedUnix, err := unixState.applyCommandEnvOverrides(map[string]any{
+		mergedUnix, err := unixState.ApplyCommandEnvOverrides(map[string]any{
 			"foo": "lower",
 			"bar": nil, // different case on Unix -> does NOT delete BAR
 			"FOO": nil, // exact case -> deletes FOO
 		}, nil)
 		if err != nil {
-			t.Fatalf("applyCommandEnvOverrides(unix): %v", err)
+			t.Fatalf("ApplyCommandEnvOverrides(unix): %v", err)
 		}
 		if _, ok := mergedUnix.EnvGet("FOO"); ok {
 			t.Fatalf("unix FOO should be deleted")

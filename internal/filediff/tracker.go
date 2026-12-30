@@ -797,11 +797,56 @@ func (t *Tracker) applyLiveDrift(tf *trackedFile) FileDiff {
 	return d
 }
 
+func evalLiveOrMissingDir(dir string, allowMissing bool) (string, error) {
+	live, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		return live, nil
+	}
+	if !allowMissing || !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	cur := filepath.Clean(dir)
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		info, stErr := os.Lstat(cur)
+		if stErr != nil {
+			if errors.Is(stErr, os.ErrNotExist) {
+				continue
+			}
+			return "", stErr
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !info.IsDir() {
+			return "", fmt.Errorf("ancestor %q is not a regular directory", cur)
+		}
+		evalAnc, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr != nil {
+			return "", evalErr
+		}
+		for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
+			tail[i], tail[j] = tail[j], tail[i]
+		}
+		parts := make([]string, 0, len(tail)+1)
+		parts = append(parts, evalAnc)
+		parts = append(parts, tail...)
+		return filepath.Join(parts...), nil
+	}
+}
+
 func (t *Tracker) validateUndoTargetLocked(tf *trackedFile, op pathguard.PathOp) error {
 	// Re-resolve the live parent directory under the tracker lock so swapping a
 	// parent directory to a symlink/junction during approval can never redirect
-	// os.Remove or WriteFileAtomic onto another directory's file.
-	liveDir, dirErr := filepath.EvalSymlinks(filepath.Dir(tf.absPath))
+	// os.Remove or WriteFileAtomic onto another directory's file. When restoring
+	// a file deleted as part of a recursive directory removal, allow missing
+	// ancestor directories only if the deepest existing ancestor resolves cleanly
+	// to the original canonicalDir.
+	allowMissingParent := tf.lastWrittenDeleted && op == pathguard.PathOpWrite
+	liveDir, dirErr := evalLiveOrMissingDir(filepath.Dir(tf.absPath), allowMissingParent)
 	if dirErr != nil {
 		return fmt.Errorf("%w: parent directory for %q is unavailable: %v", ErrUndoConflict, tf.displayPath, dirErr)
 	}

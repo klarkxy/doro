@@ -296,17 +296,17 @@ func TestWindowsBatchMetacharacterRejection(t *testing.T) {
 
 func TestUnixBuiltinHints(t *testing.T) {
 	readCases := map[string]string{
-		"ls":   "fs.list()",
-		"cat":  "fs.read",
-		"grep": "fs.grep",
-		"find": "glob",
-		"stat": "fs.stat",
+		"ls":   "fs.promises.readdir()",
+		"cat":  "fs.promises.readFile",
+		"grep": "doro/grep",
+		"find": "fs.promises.glob",
+		"stat": "fs.promises.stat",
 	}
 	writeCases := map[string]string{
-		"rm":    "fs.remove",
-		"rmdir": "fs.remove",
-		"touch": "fs.write",
-		"sed":   "fs.edit",
+		"rm":    "fs.promises.rm",
+		"rmdir": "fs.promises.rm",
+		"touch": "fs.promises.writeFile",
+		"sed":   "doro/edit",
 	}
 
 	// FSReadWrite gets read, write, and pwd hints.
@@ -367,8 +367,8 @@ func TestUnixBuiltinHints(t *testing.T) {
 	if res.Status == mode.StatusCompleted || res.Error == nil {
 		t.Fatalf("expected missing grep to fail when PATH has no grep, got status=%s", res.Status)
 	}
-	if !strings.Contains(res.Error.Message, "fs.grep") {
-		t.Fatalf("missing grep error should include fs.grep hint, got: %s", res.Error.Message)
+	if !strings.Contains(res.Error.Message, "doro/grep") {
+		t.Fatalf("missing grep error should include doro/grep hint, got: %s", res.Error.Message)
 	}
 
 	// Verify exec.run under exec-only (FSNone) does NOT suggest fs.grep or fs.remove, while pwd still suggests pwd().
@@ -411,8 +411,8 @@ func TestUnixBuiltinHints(t *testing.T) {
 	}
 
 	fsReadExec := HostCaps{FS: FSRead, Exec: true}
-	if msg := runWithCaps(fsReadExec, "grep"); !strings.Contains(msg, "fs.grep") {
-		t.Fatalf("fs:read,exec missing grep should suggest fs.grep, got: %s", msg)
+	if msg := runWithCaps(fsReadExec, "grep"); !strings.Contains(msg, "doro/grep") {
+		t.Fatalf("fs:read,exec missing grep should suggest doro/grep, got: %s", msg)
 	}
 	if msg := runWithCaps(fsReadExec, "rm"); strings.Contains(msg, "fs.remove") || strings.Contains(msg, "hint:") {
 		t.Fatalf("fs:read,exec missing rm unexpectedly suggested unavailable fs.remove: %s", msg)

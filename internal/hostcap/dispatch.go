@@ -50,21 +50,21 @@ func (w *workspace) isOutOfWorkspace(absPath string) bool {
 }
 
 func (w *workspace) activeTracker(ctx context.Context) *filediff.Tracker {
-	if st := w.activeState(ctx); st != nil && st.tracker != nil {
-		return st.tracker
+	if st := w.activeState(ctx); st != nil && st.Tracker() != nil {
+		return st.Tracker()
 	}
 	if w.state != nil {
-		return w.state.tracker
+		return w.state.Tracker()
 	}
 	return nil
 }
 
 func (w *workspace) activeVault(ctx context.Context) *secrets.Vault {
-	if st := w.activeState(ctx); st != nil && st.vault != nil {
-		return st.vault
+	if st := w.activeState(ctx); st != nil && st.Vault() != nil {
+		return st.Vault()
 	}
 	if w.state != nil {
-		return w.state.vault
+		return w.state.Vault()
 	}
 	return nil
 }
@@ -92,17 +92,17 @@ func (w *workspace) activeBGProc(ctx context.Context) *bgproc.Manager {
 
 func (w *workspace) activeBGSecrets(ctx context.Context) *bgSecretStore {
 	st := w.activeState(ctx)
-	if st != nil && st != w.state && st.bgSecrets != nil {
-		return st.bgSecrets
+	if st != nil && st != w.state && st.BGSecrets() != nil {
+		return st.BGSecrets()
 	}
 	if w.buildBGSecrets != nil {
 		return w.buildBGSecrets
 	}
-	if st != nil && st.bgSecrets != nil {
-		return st.bgSecrets
+	if st != nil && st.BGSecrets() != nil {
+		return st.BGSecrets()
 	}
 	if w.state != nil {
-		return w.state.bgSecrets
+		return w.state.BGSecrets()
 	}
 	return nil
 }
@@ -115,7 +115,7 @@ func (w *workspace) resolveSecretEnv(ctx context.Context, raw map[string]any, sc
 	state := w.activeState(ctx)
 
 	keys := slices.Sorted(maps.Keys(raw))
-	if state != nil && state.caseFold {
+	if state != nil && state.CaseFold() {
 		seen := make(map[string]string, len(keys))
 		for _, k := range keys {
 			if err := validateEnvKey(k); err != nil {
@@ -165,8 +165,8 @@ func (w *workspace) resolveSecretEnv(ctx context.Context, raw map[string]any, sc
 		if scrubber != nil {
 			scrubber.RegisterValue(val)
 		}
-		if state != nil && state.secrets != nil && state.secrets != scrubber {
-			state.secrets.RegisterValue(val)
+		if state != nil && state.Secrets() != nil && state.Secrets() != scrubber {
+			state.Secrets().RegisterValue(val)
 		}
 		resolved[targetName] = val
 		names = append(names, targetName)
@@ -219,26 +219,38 @@ func injectSecretEnv(base []string, secretValues map[string]string, caseFold boo
 	return out
 }
 
-func fileDiffToJSMap(d filediff.FileDiff) map[string]any {
+// FileDiffToJSMap converts a filediff.FileDiff into the canonical JS object
+// returned by session.diff() and legacy fs.diff(), optionally applying redact.
+func FileDiffToJSMap(d filediff.FileDiff, redact func(string) string) map[string]any {
+	clean := func(s string) string {
+		if redact != nil && s != "" {
+			return redact(s)
+		}
+		return s
+	}
 	m := map[string]any{
-		"id":             d.ID,
-		"path":           d.Path,
+		"id":             clean(d.ID),
+		"path":           clean(d.Path),
 		"change_type":    d.ChangeType,
 		"pre_task_git":   string(d.PreTaskGit),
 		"additions":      int64(d.Additions),
 		"deletions":      int64(d.Deletions),
 		"binary":         d.Binary,
 		"truncated":      d.Truncated,
-		"unified":        d.Unified,
-		"old_version":    d.OldVersion,
-		"new_version":    d.NewVersion,
+		"unified":        clean(d.Unified),
+		"old_version":    clean(d.OldVersion),
+		"new_version":    clean(d.NewVersion),
 		"can_undo":       d.CanUndo,
 		"external_drift": d.ExternalDrift,
 	}
 	if d.UndoBlockedWhy != "" {
-		m["undo_blocked_why"] = d.UndoBlockedWhy
+		m["undo_blocked_why"] = clean(d.UndoBlockedWhy)
 	}
 	return m
+}
+
+func fileDiffToJSMap(d filediff.FileDiff) map[string]any {
+	return FileDiffToJSMap(d, nil)
 }
 
 func commandBasename(cmdName string) string {

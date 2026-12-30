@@ -1,0 +1,998 @@
+package fsbackend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/filediff"
+	"github.com/klarkxy/doro/internal/hostcap/capstate"
+	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
+)
+
+// ReadFile reads a complete file into memory with fail-closed size enforcement
+// (CodeEFBIG above MaxFileBytes — never silently truncated) and records its
+// version in filediff.Tracker for implicit optimistic concurrency.
+func (b *Backend) ReadFile(ctx context.Context, rawPath string, opts ReadFileOptions) ([]byte, error) {
+	return b.readFile(ctx, false, "readFile", rawPath, opts)
+}
+
+// ReadFileSync is the synchronous counterpart of ReadFile. It never blocks on
+// interactive approval (failing closed with CodeSyncApprovalRequired if needed).
+func (b *Backend) ReadFileSync(ctx context.Context, rawPath string, opts ReadFileOptions) ([]byte, error) {
+	return b.readFile(ctx, true, "readFileSync", rawPath, opts)
+}
+
+func (b *Backend) readFile(ctx context.Context, syncCall bool, syscallName, rawPath string, opts ReadFileOptions) ([]byte, error) {
+	ctx = b.withActiveCWD(ctx)
+	if err := validateRawPath(rawPath, syscallName); err != nil {
+		return nil, err
+	}
+	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSRead); err != nil {
+		return nil, err
+	}
+	switch opts.Flag {
+	case "", "r", "rs", "sr":
+	default:
+		return nil, newFSError(CodeEINVAL, syscallName, b.redactText(ctx, rawPath), "", fmt.Sprintf("unsupported read flag %q", opts.Flag), nil)
+	}
+
+	absPath, displayPath, hops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	if err != nil {
+		safe := b.redactText(ctx, rawPath)
+		mapped := mapOSError(err, syscallName, safe, "")
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, safe); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		}
+		return nil, mapped
+	}
+	safeDisplay := b.redactText(ctx, displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, safeDisplay)
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		return nil, mapped
+	}
+
+	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: b.isOutOfWorkspace(absPath),
+		Target:         safeDisplay,
+		Detail:         syscallName,
+	}, rh); err != nil {
+		return nil, err
+	}
+
+	// Re-verify canonical target after approval so symlink swaps cannot redirect reads.
+	reAbs, reDisp, reHops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, reAbs, reDisp, reHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if !sameResolvedPath(absPath, reAbs) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during read", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return nil, conflict
+	}
+
+	rh.MarkStarted(nil)
+	f, err := os.Open(absPath)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if info.IsDir() {
+		dirErr := newFSError(CodeEISDIR, syscallName, safeDisplay, "", "illegal operation on a directory", syscallEISDIR())
+		rh.MarkFailed("is_dir", dirErr.Error(), nil)
+		return nil, dirErr
+	}
+	if info.Size() > b.maxFileBytes {
+		bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("file size %d exceeds maximum allowed %d bytes", info.Size(), b.maxFileBytes), ErrFileTooLarge)
+		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+		return nil, bigErr
+	}
+
+	// Read up to maxFileBytes+1 so a file growing concurrently fails closed with EFBIG
+	// instead of returning silently truncated bytes as complete content.
+	data, err := io.ReadAll(io.LimitReader(f, b.maxFileBytes+1))
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if int64(len(data)) > b.maxFileBytes {
+		bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("file exceeded maximum allowed %d bytes while reading", b.maxFileBytes), ErrFileTooLarge)
+		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+		return nil, bigErr
+	}
+
+	ver := filediff.VersionOf(data)
+	if tr := b.activeTracker(ctx); tr != nil {
+		tr.RecordRead(absPath, safeDisplay, ver)
+	}
+	rh.MarkCompleted(&receipts.DiffStat{Version: ver}, nil)
+	if len(data) > 0 {
+		if sc := b.activeSecrets(ctx); sc != nil {
+			if raw := string(data); raw != "" {
+				if scrubbed := sc.RedactOverlapping(raw); scrubbed != raw {
+					data = []byte(scrubbed)
+				}
+			}
+		}
+	}
+	return data, nil
+}
+
+// Readdir lists directory entries, filtering sensitive paths via PathGuard and
+// failing closed with CodeTooManyEntries if the entry cap is exceeded.
+func (b *Backend) Readdir(ctx context.Context, rawPath string, opts ReaddirOptions) ([]DirEntry, error) {
+	return b.readdir(ctx, false, "readdir", rawPath, opts)
+}
+
+// ReaddirSync is the synchronous counterpart of Readdir.
+func (b *Backend) ReaddirSync(ctx context.Context, rawPath string, opts ReaddirOptions) ([]DirEntry, error) {
+	return b.readdir(ctx, true, "readdirSync", rawPath, opts)
+}
+
+func (b *Backend) readdir(ctx context.Context, syncCall bool, syscallName, rawPath string, opts ReaddirOptions) ([]DirEntry, error) {
+	ctx = b.withActiveCWD(ctx)
+	if err := validateRawPath(rawPath, syscallName); err != nil {
+		return nil, err
+	}
+	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSList); err != nil {
+		return nil, err
+	}
+
+	absPath, displayPath, hops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	if err != nil {
+		safe := b.redactText(ctx, rawPath)
+		mapped := mapOSError(err, syscallName, safe, "")
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSList, false, safe); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		}
+		return nil, mapped
+	}
+	safeDisplay := b.redactText(ctx, displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSList, false, safeDisplay)
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpList, rawPath, absPath, displayPath, hops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		return nil, mapped
+	}
+
+	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: b.isOutOfWorkspace(absPath),
+		Target:         safeDisplay,
+		Detail:         fmt.Sprintf("%s recursive=%t", syscallName, opts.Recursive),
+	}, rh); err != nil {
+		return nil, err
+	}
+
+	reAbs, reDisp, reHops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpList, rawPath, reAbs, reDisp, reHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if !sameResolvedPath(absPath, reAbs) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "directory path changed during readdir", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return nil, conflict
+	}
+
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 || maxEntries > b.maxDirEntries {
+		maxEntries = b.maxDirEntries
+	}
+
+	rh.MarkStarted(nil)
+	info, err := os.Stat(absPath)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return nil, mapped
+	}
+	if !info.IsDir() {
+		notDir := newFSError(CodeENOTDIR, syscallName, safeDisplay, "", "not a directory", nil)
+		rh.MarkFailed("not_dir", notDir.Error(), nil)
+		return nil, notDir
+	}
+
+	var out []DirEntry
+	if !opts.Recursive {
+		entries, err := os.ReadDir(absPath)
+		if err != nil {
+			mapped := mapOSError(err, syscallName, safeDisplay, "")
+			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+			return nil, mapped
+		}
+		for _, ent := range entries {
+			childAbs := filepath.Join(absPath, ent.Name())
+			if !b.guard.EntryAllowed(childAbs, ent) || b.guard.IsSensitiveForTraversal(childAbs) {
+				continue
+			}
+			if len(out) >= maxEntries {
+				ov := newFSError(CodeTooManyEntries, syscallName, safeDisplay, "", fmt.Sprintf("directory exceeded maximum entry limit %d", maxEntries), ErrTooManyEntries)
+				rh.MarkFailed("too_many_entries", ov.Error(), nil)
+				return nil, ov
+			}
+			out = append(out, dirEntryFromOS(ent.Name(), safeDisplay, ent))
+		}
+		rh.MarkCompleted(nil, nil)
+		return out, nil
+	}
+
+	// Recursive traversal without following directory symlinks.
+	walkErr := filepath.WalkDir(absPath, func(cur string, d fs.DirEntry, wErr error) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if wErr != nil {
+			if cur == absPath {
+				return wErr
+			}
+			return nil
+		}
+		if cur == absPath {
+			return nil
+		}
+		if !b.guard.EntryAllowed(cur, d) || b.guard.IsSensitiveForTraversal(cur) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if len(out) >= maxEntries {
+			return newFSError(CodeTooManyEntries, syscallName, safeDisplay, "", fmt.Sprintf("recursive readdir exceeded maximum entry limit %d", maxEntries), ErrTooManyEntries)
+		}
+		rel, err := filepath.Rel(absPath, cur)
+		if err != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		parentRel := filepath.ToSlash(filepath.Dir(rel))
+		parentDisplay := safeDisplay
+		if parentRel != "." && parentRel != "" {
+			if safeDisplay == "." || safeDisplay == "" {
+				parentDisplay = parentRel
+			} else {
+				parentDisplay = strings.TrimRight(safeDisplay, "/") + "/" + parentRel
+			}
+		}
+		// Match Node.js recursive readdir: Dirent.Name is basename when WithFileTypes,
+		// and relative path string when !WithFileTypes (caller can read Name / ParentPath).
+		name := relSlash
+		if opts.WithFileTypes {
+			name = d.Name()
+		}
+		out = append(out, dirEntryFromOS(name, parentDisplay, d))
+		return nil
+	})
+	if walkErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		mapped := mapOSError(walkErr, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return nil, mapped
+	}
+
+	rh.MarkCompleted(nil, nil)
+	return out, nil
+}
+
+// Stat returns Stats following symlinks (Node.js fs.promises.stat).
+func (b *Backend) Stat(ctx context.Context, rawPath string, opts StatOptions) (Stats, bool, error) {
+	return b.statOp(ctx, false, false, "stat", rawPath, opts)
+}
+
+// StatSync is the synchronous counterpart of Stat.
+func (b *Backend) StatSync(ctx context.Context, rawPath string, opts StatOptions) (Stats, bool, error) {
+	return b.statOp(ctx, true, false, "statSync", rawPath, opts)
+}
+
+// Lstat returns Stats without following the leaf symlink (Node.js fs.promises.lstat).
+func (b *Backend) Lstat(ctx context.Context, rawPath string, opts StatOptions) (Stats, bool, error) {
+	return b.statOp(ctx, false, true, "lstat", rawPath, opts)
+}
+
+// LstatSync is the synchronous counterpart of Lstat.
+func (b *Backend) LstatSync(ctx context.Context, rawPath string, opts StatOptions) (Stats, bool, error) {
+	return b.statOp(ctx, true, true, "lstatSync", rawPath, opts)
+}
+
+func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName, rawPath string, opts StatOptions) (Stats, bool, error) {
+	ctx = b.withActiveCWD(ctx)
+	if err := validateRawPath(rawPath, syscallName); err != nil {
+		return Stats{}, false, err
+	}
+	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSStat); err != nil {
+		return Stats{}, false, err
+	}
+
+	var (
+		absPath     string
+		displayPath string
+		hops        []string
+		err         error
+	)
+	if lstat {
+		absPath, displayPath, hops, err = b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	} else {
+		absPath, displayPath, hops, err = b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	}
+	if err != nil {
+		safe := b.redactText(ctx, rawPath)
+		mapped := mapOSError(err, syscallName, safe, "")
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		}
+		return Stats{}, false, mapped
+	}
+	safeDisplay := b.redactText(ctx, displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safeDisplay)
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, absPath, displayPath, hops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		return Stats{}, false, mapped
+	}
+
+	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: b.isOutOfWorkspace(absPath),
+		Target:         safeDisplay,
+		Detail:         syscallName,
+	}, rh); err != nil {
+		return Stats{}, false, err
+	}
+
+	rh.MarkStarted(nil)
+	var info fs.FileInfo
+	if lstat {
+		info, err = os.Lstat(absPath)
+	} else {
+		info, err = os.Stat(absPath)
+	}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+			if opts.ThrowIfNoEntry != nil && !*opts.ThrowIfNoEntry {
+				rh.MarkCompleted(nil, nil)
+				return Stats{}, false, nil
+			}
+		}
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return Stats{}, false, mapped
+	}
+
+	rh.MarkCompleted(nil, nil)
+	return statsFromFileInfo(info), true, nil
+}
+
+// Realpath resolves and verifies the canonical path within PathGuard boundaries.
+func (b *Backend) Realpath(ctx context.Context, rawPath string) (string, error) {
+	return b.realpathOp(ctx, false, "realpath", rawPath)
+}
+
+// RealpathSync is the synchronous counterpart of Realpath.
+func (b *Backend) RealpathSync(ctx context.Context, rawPath string) (string, error) {
+	return b.realpathOp(ctx, true, "realpathSync", rawPath)
+}
+
+func (b *Backend) realpathOp(ctx context.Context, syncCall bool, syscallName, rawPath string) (string, error) {
+	ctx = b.withActiveCWD(ctx)
+	if err := validateRawPath(rawPath, syscallName); err != nil {
+		return "", err
+	}
+	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSStat); err != nil {
+		return "", err
+	}
+	absPath, displayPath, hops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	if err != nil {
+		safe := b.redactText(ctx, rawPath)
+		mapped := mapOSError(err, syscallName, safe, "")
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		}
+		return "", mapped
+	}
+	safeDisplay := b.redactText(ctx, displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safeDisplay)
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, absPath, displayPath, hops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		return "", mapped
+	}
+	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: b.isOutOfWorkspace(absPath),
+		Target:         safeDisplay,
+		Detail:         syscallName,
+	}, rh); err != nil {
+		return "", err
+	}
+
+	rh.MarkStarted(nil)
+	if _, err := os.Stat(absPath); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return "", mapped
+	}
+	rh.MarkCompleted(nil, nil)
+	return absPath, nil
+}
+
+// Readlink reads a symbolic link's target after verifying both the link and its
+// resolved target remain permitted under PathGuard (never leaking protected/escaped targets).
+func (b *Backend) Readlink(ctx context.Context, rawPath string) (string, error) {
+	return b.readlinkOp(ctx, false, "readlink", rawPath)
+}
+
+// ReadlinkSync is the synchronous counterpart of Readlink.
+func (b *Backend) ReadlinkSync(ctx context.Context, rawPath string) (string, error) {
+	return b.readlinkOp(ctx, true, "readlinkSync", rawPath)
+}
+
+func (b *Backend) readlinkOp(ctx context.Context, syncCall bool, syscallName, rawPath string) (string, error) {
+	ctx = b.withActiveCWD(ctx)
+	if err := validateRawPath(rawPath, syscallName); err != nil {
+		return "", err
+	}
+	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSStat); err != nil {
+		return "", err
+	}
+	absPath, displayPath, hops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	if err != nil {
+		safe := b.redactText(ctx, rawPath)
+		mapped := mapOSError(err, syscallName, safe, "")
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		}
+		return "", mapped
+	}
+	safeDisplay := b.redactText(ctx, displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safeDisplay)
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, absPath, displayPath, hops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		return "", mapped
+	}
+	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: b.isOutOfWorkspace(absPath),
+		Target:         safeDisplay,
+		Detail:         syscallName,
+	}, rh); err != nil {
+		return "", err
+	}
+
+	rh.MarkStarted(nil)
+	target, err := os.Readlink(absPath)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return "", mapped
+	}
+
+	// Ensure reading the link cannot reveal an escaping or sensitive target.
+	if err := b.guard.CheckLinkTargetConfined(absPath, rawPath); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed("path_guard", mapped.Error(), nil)
+		return "", mapped
+	}
+	resolvedTarget := target
+	if !filepath.IsAbs(resolvedTarget) {
+		resolvedTarget = filepath.Join(filepath.Dir(absPath), resolvedTarget)
+	}
+	tAbs, tDisp, tHops, tErr := b.guard.ResolvePathFrom(filepath.Dir(absPath), resolvedTarget, true)
+	if tErr != nil {
+		mapped := mapOSError(tErr, syscallName, safeDisplay, "")
+		rh.MarkFailed("path_guard", mapped.Error(), nil)
+		return "", mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, tAbs, tDisp, tHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed("path_guard", mapped.Error(), nil)
+		return "", mapped
+	}
+	rh.MarkCompleted(nil, nil)
+	return target, nil
+}
+
+// Access tests user permissions and HostCaps/PathGuard access for rawPath.
+func (b *Backend) Access(ctx context.Context, rawPath string, modeMask int) error {
+	return b.accessOp(ctx, false, "access", rawPath, modeMask)
+}
+
+// AccessSync is the synchronous counterpart of Access.
+func (b *Backend) AccessSync(ctx context.Context, rawPath string, modeMask int) error {
+	return b.accessOp(ctx, true, "accessSync", rawPath, modeMask)
+}
+
+func (b *Backend) accessOp(ctx context.Context, syncCall bool, syscallName, rawPath string, modeMask int) error {
+	ctx = b.withActiveCWD(ctx)
+	if err := validateRawPath(rawPath, syscallName); err != nil {
+		return err
+	}
+	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSStat); err != nil {
+		return err
+	}
+	wantsWrite := modeMask&W_OK != 0
+	if wantsWrite && b.fsAccess < capstate.FSReadWrite {
+		safe := b.redactText(ctx, rawPath)
+		err := newFSError(CodeEROFS, syscallName, safe, "", "read-only filesystem capability (--cap fs:read)", pathguard.ErrPathGuardDenied)
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe); rh != nil {
+			rh.MarkDenied("readonly_capability", err.Error())
+		}
+		return err
+	}
+
+	absPath, displayPath, hops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	if err != nil {
+		safe := b.redactText(ctx, rawPath)
+		mapped := mapOSError(err, syscallName, safe, "")
+		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe); rh != nil {
+			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		}
+		return mapped
+	}
+	safeDisplay := b.redactText(ctx, displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safeDisplay)
+
+	op := pathguard.PathOpStat
+	if wantsWrite {
+		op = pathguard.PathOpWrite
+	} else if modeMask&R_OK != 0 {
+		op = pathguard.PathOpRead
+	}
+	if err := b.guard.CheckOperationWithHops(op, rawPath, absPath, displayPath, hops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+		return mapped
+	}
+	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+		Kind:           approval.ActionFSRead,
+		Mutating:       false,
+		OutOfWorkspace: b.isOutOfWorkspace(absPath),
+		Target:         safeDisplay,
+		Detail:         fmt.Sprintf("%s mode=%d", syscallName, modeMask),
+	}, rh); err != nil {
+		return err
+	}
+
+	rh.MarkStarted(nil)
+	if _, err := os.Stat(absPath); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return mapped
+	}
+	rh.MarkCompleted(nil, nil)
+	return nil
+}
+
+// Exists checks whether rawPath exists under PathGuard & Approval.
+func (b *Backend) Exists(ctx context.Context, rawPath string) (bool, error) {
+	noThrow := false
+	_, exists, err := b.statOp(ctx, false, false, "exists", rawPath, StatOptions{ThrowIfNoEntry: &noThrow})
+	return exists, err
+}
+
+// ExistsSync checks existence synchronously, returning (false, nil) on ENOENT
+// while propagating PathGuard and sync-approval errors.
+func (b *Backend) ExistsSync(ctx context.Context, rawPath string) (bool, error) {
+	noThrow := false
+	_, exists, err := b.statOp(ctx, true, false, "existsSync", rawPath, StatOptions{ThrowIfNoEntry: &noThrow})
+	return exists, err
+}
+
+// Glob matches files against one or more glob patterns (*, ?, **, {a,b}),
+// pre-resolving every distinct static root prefix before requesting approval.
+func (b *Backend) Glob(ctx context.Context, patterns []string, opts GlobOptions) ([]string, error) {
+	return b.globOp(ctx, false, "glob", patterns, opts)
+}
+
+// GlobSync is the synchronous counterpart of Glob.
+func (b *Backend) GlobSync(ctx context.Context, patterns []string, opts GlobOptions) ([]string, error) {
+	return b.globOp(ctx, true, "globSync", patterns, opts)
+}
+
+func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string, patterns []string, opts GlobOptions) ([]string, error) {
+	ctx = b.withActiveCWD(ctx)
+	if err := b.checkCapRead(ctx, syscallName, ".", receipts.KindFSGlob); err != nil {
+		return nil, err
+	}
+	if len(patterns) == 0 {
+		return []string{}, nil
+	}
+
+	windowCWD := b.activeCWD(ctx)
+	activeCWD := windowCWD
+	if strings.TrimSpace(opts.CWD) != "" {
+		if err := validateRawPath(opts.CWD, syscallName); err != nil {
+			return nil, err
+		}
+		resBase, dispBase, hops, err := b.guard.ResolvePathFrom(windowCWD, opts.CWD, true)
+		if err != nil {
+			safe := b.redactText(ctx, opts.CWD)
+			mapped := mapOSError(err, syscallName, safe, "")
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, safe); rh != nil {
+				rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+			}
+			return nil, mapped
+		}
+		if err := b.guard.CheckOperationWithHops(pathguard.PathOpList, opts.CWD, resBase, dispBase, hops); err != nil {
+			safe := b.redactText(ctx, dispBase)
+			mapped := mapOSError(err, syscallName, safe, "")
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, safe); rh != nil {
+				rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+			}
+			return nil, mapped
+		}
+		info, err := os.Stat(resBase)
+		if err != nil || !info.IsDir() {
+			return nil, newFSError(CodeENOTDIR, syscallName, b.redactText(ctx, dispBase), "", "glob cwd is not an existing directory", err)
+		}
+		activeCWD = resBase
+	}
+
+	type globPlan struct {
+		walkRoot string
+		pattern  string
+		prefix   string
+	}
+	type approvalTarget struct {
+		root           string
+		display        string
+		outOfWorkspace bool
+	}
+
+	var (
+		plans           []globPlan
+		approvalTargets []approvalTarget
+		seenRoots       = make(map[string]struct{})
+	)
+	addTarget := func(root string) {
+		if root == "" {
+			return
+		}
+		if _, dup := seenRoots[root]; dup {
+			return
+		}
+		seenRoots[root] = struct{}{}
+		disp := b.redactText(ctx, b.guard.DisplayPath(root, windowCWD))
+		approvalTargets = append(approvalTargets, approvalTarget{
+			root:           root,
+			display:        disp,
+			outOfWorkspace: b.isOutOfWorkspace(root),
+		})
+	}
+
+	for _, rawPat := range patterns {
+		if strings.IndexByte(rawPat, 0) >= 0 {
+			return nil, newFSError(CodeEINVAL, syscallName, "", "", "glob pattern contains NUL byte", pathguard.ErrPathGuardDenied)
+		}
+		expanded := expandGlobBraces(strings.TrimSpace(rawPat))
+		for _, pat := range expanded {
+			if pat == "" {
+				continue
+			}
+			staticPrefix, remainder := splitGlobStaticPrefix(pat)
+			walkRoot := activeCWD
+			if staticPrefix != "" {
+				resRoot, dispRoot, hops, err := b.guard.ResolvePathFrom(activeCWD, staticPrefix, true)
+				if err != nil {
+					safe := b.redactText(ctx, staticPrefix)
+					mapped := mapOSError(err, syscallName, safe, "")
+					if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, safe); rh != nil {
+						rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+					}
+					return nil, mapped
+				}
+				if err := b.guard.CheckOperationWithHops(pathguard.PathOpList, staticPrefix, resRoot, dispRoot, hops); err != nil {
+					safe := b.redactText(ctx, dispRoot)
+					mapped := mapOSError(err, syscallName, safe, "")
+					if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, safe); rh != nil {
+						rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+					}
+					return nil, mapped
+				}
+				walkRoot = resRoot
+			}
+			addTarget(walkRoot)
+			plans = append(plans, globPlan{
+				walkRoot: walkRoot,
+				pattern:  remainder,
+				prefix:   strings.TrimRight(filepath.ToSlash(staticPrefix), "/"),
+			})
+		}
+	}
+
+	if len(approvalTargets) == 0 {
+		addTarget(activeCWD)
+	}
+
+	handles := make([]*receipts.Handle, 0, len(approvalTargets))
+	for _, tgt := range approvalTargets {
+		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSGlob, false, tgt.display)
+		if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+			Kind:           approval.ActionFSRead,
+			Mutating:       false,
+			OutOfWorkspace: tgt.outOfWorkspace,
+			Target:         tgt.display,
+			Detail:         syscallName,
+		}, rh); err != nil {
+			return nil, err
+		}
+		rh.MarkStarted(nil)
+		handles = append(handles, rh)
+	}
+
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 || maxEntries > b.maxDirEntries {
+		maxEntries = b.maxDirEntries
+	}
+
+	seenMatches := make(map[string]struct{})
+	var matches []string
+	var walkFail error
+
+	for _, plan := range plans {
+		if plan.pattern == "" {
+			// Exact static path match (no wildcards).
+			if b.guard.IsSensitiveForTraversal(plan.walkRoot) {
+				continue
+			}
+			info, err := os.Stat(plan.walkRoot)
+			if err != nil {
+				continue
+			}
+			_ = info
+			rel, err := filepath.Rel(activeCWD, plan.walkRoot)
+			if err != nil {
+				rel = plan.prefix
+			}
+			relSlash := filepath.ToSlash(rel)
+			if isExcludedGlob(relSlash, opts.Exclude) {
+				continue
+			}
+			if _, dup := seenMatches[relSlash]; !dup {
+				seenMatches[relSlash] = struct{}{}
+				matches = append(matches, relSlash)
+			}
+			continue
+		}
+
+		info, err := os.Stat(plan.walkRoot)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		wErr := filepath.WalkDir(plan.walkRoot, func(cur string, d fs.DirEntry, err error) error {
+			if ctx != nil {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+			}
+			if err != nil {
+				return nil
+			}
+			if cur == plan.walkRoot {
+				return nil
+			}
+			if !b.guard.EntryAllowed(cur, d) || b.guard.IsSensitiveForTraversal(cur) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			relFromRoot, err := filepath.Rel(plan.walkRoot, cur)
+			if err != nil {
+				return nil
+			}
+			relFromRootSlash := filepath.ToSlash(relFromRoot)
+			if !matchGlobPattern(plan.pattern, relFromRootSlash) {
+				return nil
+			}
+			relFromCWD, err := filepath.Rel(activeCWD, cur)
+			if err != nil {
+				relFromCWD = relFromRootSlash
+			}
+			relSlash := filepath.ToSlash(relFromCWD)
+			if isExcludedGlob(relSlash, opts.Exclude) {
+				return nil
+			}
+			if _, dup := seenMatches[relSlash]; dup {
+				return nil
+			}
+			if len(matches) >= maxEntries {
+				return newFSError(CodeTooManyEntries, syscallName, b.redactText(ctx, b.guard.DisplayPath(plan.walkRoot, windowCWD)), "", fmt.Sprintf("glob exceeded maximum entry limit %d", maxEntries), ErrTooManyEntries)
+			}
+			seenMatches[relSlash] = struct{}{}
+			matches = append(matches, relSlash)
+			return nil
+		})
+		if wErr != nil {
+			walkFail = wErr
+			break
+		}
+	}
+
+	if walkFail != nil {
+		for _, rh := range handles {
+			rh.MarkFailed(receiptErrorCategory(walkFail, "io_error"), walkFail.Error(), nil)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, mapOSError(walkFail, syscallName, "", "")
+	}
+
+	slices.Sort(matches)
+	for _, rh := range handles {
+		rh.MarkCompleted(nil, nil)
+	}
+	return matches, nil
+}
+
+func syscallEISDIR() error {
+	return errors.New("is a directory")
+}
+
+func expandGlobBraces(pattern string) []string {
+	const maxExpansions = 64
+	out := []string{pattern}
+	for {
+		expanded := false
+		var next []string
+		for _, p := range out {
+			open := strings.IndexByte(p, '{')
+			if open < 0 {
+				next = append(next, p)
+				continue
+			}
+			depth := 0
+			closeIdx := -1
+			var alts []string
+			start := open + 1
+			for i := open; i < len(p); i++ {
+				switch p[i] {
+				case '{':
+					depth++
+				case '}':
+					depth--
+					if depth == 0 {
+						closeIdx = i
+						alts = append(alts, p[start:i])
+					}
+				case ',':
+					if depth == 1 {
+						alts = append(alts, p[start:i])
+						start = i + 1
+					}
+				}
+				if closeIdx >= 0 {
+					break
+				}
+			}
+			if closeIdx < 0 || len(alts) == 0 {
+				next = append(next, p)
+				continue
+			}
+			expanded = true
+			prefix := p[:open]
+			suffix := p[closeIdx+1:]
+			for _, alt := range alts {
+				if len(next) >= maxExpansions {
+					break
+				}
+				next = append(next, prefix+alt+suffix)
+			}
+		}
+		out = next
+		if !expanded || len(out) >= maxExpansions {
+			break
+		}
+	}
+	return out
+}
+
+func splitGlobStaticPrefix(pat string) (prefix, remainder string) {
+	norm := strings.ReplaceAll(pat, "\\", "/")
+	isAbs := strings.HasPrefix(norm, "/") || (len(norm) >= 3 && norm[1] == ':' && norm[2] == '/')
+	segs := strings.Split(norm, "/")
+	splitAt := 0
+	for i, seg := range segs {
+		if strings.ContainsAny(seg, "*?[{") {
+			break
+		}
+		splitAt = i + 1
+	}
+	if splitAt == 0 {
+		return "", norm
+	}
+	prefix = strings.Join(segs[:splitAt], "/")
+	if isAbs && prefix == "" {
+		prefix = "/"
+	}
+	remainder = strings.Join(segs[splitAt:], "/")
+	return prefix, remainder
+}
+
+func isExcludedGlob(rel string, excludes []string) bool {
+	for _, ex := range excludes {
+		if ex == "" {
+			continue
+		}
+		if matchGlobPattern(strings.ReplaceAll(ex, "\\", "/"), rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchGlobPattern matches slash-separated relative path against *, ?, and **.
+func matchGlobPattern(pattern, target string) bool {
+	patSegs := strings.Split(strings.Trim(pattern, "/"), "/")
+	tgtSegs := strings.Split(strings.Trim(target, "/"), "/")
+	return matchGlobSegments(patSegs, tgtSegs)
+}
+
+func matchGlobSegments(pat, tgt []string) bool {
+	if len(pat) == 0 {
+		return len(tgt) == 0
+	}
+	if pat[0] == "**" {
+		// Match 0 or more segments.
+		if matchGlobSegments(pat[1:], tgt) {
+			return true
+		}
+		if len(tgt) > 0 {
+			return matchGlobSegments(pat, tgt[1:])
+		}
+		return false
+	}
+	if len(tgt) == 0 {
+		return false
+	}
+	ok, err := path.Match(pat[0], tgt[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchGlobSegments(pat[1:], tgt[1:])
+}

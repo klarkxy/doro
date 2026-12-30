@@ -189,33 +189,26 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 	unlock := b.lockPaths(absPath)
 	defer unlock()
 
-	info, err := os.Stat(absPath)
+	origRaw, info, err := readRegularFileBounded(absPath, b.maxFileBytes)
 	if err != nil {
-		mapped := mapOSError(err, "edit", safeDisplay, "")
-		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-		return EditResult{}, mapped
-	}
-	if info.IsDir() {
-		dirErr := newFSError(CodeEISDIR, "edit", safeDisplay, "", "cannot edit a directory", nil)
-		rh.MarkFailed("is_dir", dirErr.Error(), nil)
-		return EditResult{}, dirErr
-	}
-	if info.Size() > b.maxFileBytes {
-		bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("file size %d exceeds maximum allowed %d bytes for edit", info.Size(), b.maxFileBytes), ErrFileTooLarge)
-		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
-		return EditResult{}, bigErr
-	}
-
-	origRaw, err := os.ReadFile(absPath)
-	if err != nil {
-		mapped := mapOSError(err, "edit", safeDisplay, "")
-		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-		return EditResult{}, mapped
-	}
-	if int64(len(origRaw)) > b.maxFileBytes {
-		bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("file size %d exceeds maximum allowed %d bytes for edit", len(origRaw), b.maxFileBytes), ErrFileTooLarge)
-		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
-		return EditResult{}, bigErr
+		switch {
+		case errors.Is(err, errFileExceededLimit):
+			bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("file exceeds maximum allowed %d bytes for edit", b.maxFileBytes), ErrFileTooLarge)
+			rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+			return EditResult{}, bigErr
+		case errors.Is(err, errNonRegularFile):
+			nrErr := newFSError(CodeEINVAL, "edit", safeDisplay, "", "cannot edit non-regular file", nil)
+			rh.MarkFailed("invalid_argument", nrErr.Error(), nil)
+			return EditResult{}, nrErr
+		case info != nil && info.IsDir():
+			dirErr := newFSError(CodeEISDIR, "edit", safeDisplay, "", "cannot edit a directory", nil)
+			rh.MarkFailed("is_dir", dirErr.Error(), nil)
+			return EditResult{}, dirErr
+		default:
+			mapped := mapOSError(err, "edit", safeDisplay, "")
+			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+			return EditResult{}, mapped
+		}
 	}
 	if filediff.IsBinary(origRaw) {
 		binErr := newFSError(CodeEINVAL, "edit", safeDisplay, "", "cannot edit binary file", nil)
@@ -233,12 +226,14 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 
 	// Validate & apply ALL hunks in memory before touching disk (all-or-nothing),
 	// enforcing MaxFileBytes BEFORE allocating each expansion (#442 f9ae9c36ae6a).
+	// Use filediff.NormalizeLineEndings consistently across content, target, and
+	// replacement so standalone CR characters are preserved (not mangled to LF).
 	normContent, meta := filediff.NormalizeToLF(origRaw)
 	updated := normContent
 	totalReplacements := 0
 	for i, h := range hunks {
-		normTarget := strings.ReplaceAll(strings.ReplaceAll(h.Target, "\r\n", "\n"), "\r", "\n")
-		normRepl := strings.ReplaceAll(strings.ReplaceAll(h.Replacement, "\r\n", "\n"), "\r", "\n")
+		normTarget := filediff.NormalizeLineEndings(h.Target)
+		normRepl := filediff.NormalizeLineEndings(h.Replacement)
 		count := strings.Count(updated, normTarget)
 		if count == 0 {
 			noMatch := newFSError(CodeEditNoMatch, "edit", safeDisplay, "", fmt.Sprintf("edit hunk %d target not found in file", i), ErrEditNoMatch)
@@ -512,7 +507,11 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 		if strings.IndexByte(opts.Glob, 0) >= 0 {
 			return GrepResult{}, newFSError(CodeEINVAL, "grep", b.redactText(ctx, searchPath), "", "grep glob contains NUL byte", pathguard.ErrPathGuardDenied)
 		}
-		globPatterns = expandGlobBraces(strings.TrimSpace(opts.Glob))
+		expanded, expErr := expandGlobBraces(strings.TrimSpace(opts.Glob))
+		if expErr != nil {
+			return GrepResult{}, newFSError(CodeEINVAL, "grep", b.redactText(ctx, searchPath), "", expErr.Error(), expErr)
+		}
+		globPatterns = expanded
 	}
 
 	absPath, displayPath, hops, err := b.guard.ResolvePathWithHopsCtx(ctx, searchPath, true)
@@ -597,6 +596,31 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 		return true
 	}
 
+	matchesGrepGlobs := func(relSlash, baseName string) (bool, error) {
+		if len(globPatterns) == 0 {
+			return true, nil
+		}
+		for _, gp := range globPatterns {
+			m1, err := matchGlobPatternCtx(ctx, gp, relSlash)
+			if err != nil {
+				return false, err
+			}
+			if m1 {
+				return true, nil
+			}
+			if baseName != "" && baseName != relSlash {
+				m2, err := matchGlobPatternCtx(ctx, gp, baseName)
+				if err != nil {
+					return false, err
+				}
+				if m2 {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	}
+
 	scanFile := func(fileAbs string, size int64) error {
 		if ctx != nil {
 			if cErr := ctx.Err(); cErr != nil {
@@ -620,12 +644,23 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 			return nil
 		}
 
-		f, err := os.Open(fileAbs)
+		f, fInfo, err := openRegularFileNoBlock(fileAbs)
 		if err != nil {
+			if errors.Is(err, errNonRegularFile) || (fInfo != nil && fInfo.IsDir()) {
+				return nil
+			}
 			res.IOError = true
 			return nil
 		}
 		defer f.Close()
+		if fInfo.Size() > maxFileBytes {
+			res.SkippedOversize++
+			res.Truncated = true
+			if res.TruncatedReason == "" {
+				res.TruncatedReason = "maxFileBytes"
+			}
+			return nil
+		}
 
 		// Sniff first 8 KiB for binary files.
 		var sniff [8192]byte
@@ -643,12 +678,26 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 			return nil
 		}
 
+		// Snapshot output/pagination state so a mid-file read/scan error rolls
+		// back partial hits from this file instead of emitting incomplete counts.
+		prevMatchesLen := len(res.Matches)
+		prevSeenItems := seenItems
+		prevOutputBytes := outputBytes
+		prevTruncated := res.Truncated
+		prevReason := res.TruncatedReason
+		prevTextTruncated := res.TextTruncated
+
 		dispFile := b.redactText(ctx, b.guard.DisplayPath(fileAbs, cwd))
 		// Stream-redact registered secrets (including multi-line secrets across
 		// chunk boundaries) BEFORE line splitting & matching (#442 aff337db0d90).
-		srcReader := newGrepRedactingReader(ctx, io.LimitReader(f, maxFileBytes), b.activeSecrets(ctx))
+		// Allow single lines up to the full file budget (+1 byte for EOF detection).
+		srcReader := newGrepRedactingReader(ctx, io.LimitReader(f, maxFileBytes+1), b.activeSecrets(ctx))
 		scanner := bufio.NewScanner(srcReader)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		maxTokenSize := int(maxFileBytes) + 1
+		if maxTokenSize < 64*1024 {
+			maxTokenSize = 64 * 1024
+		}
+		scanner.Buffer(make([]byte, 0, 64*1024), maxTokenSize)
 
 		useContext := grepMode == "content" && opts.Context > 0
 		type lineRec struct {
@@ -847,7 +896,20 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
 			}
+			// Roll back partial hits & pagination counters from this failed file
+			// and mark the result incomplete.
+			res.Matches = res.Matches[:prevMatchesLen]
+			seenItems = prevSeenItems
+			outputBytes = prevOutputBytes
+			res.TextTruncated = prevTextTruncated
 			res.IOError = true
+			res.Truncated = true
+			if prevReason != "" {
+				res.TruncatedReason = prevReason
+			} else if !prevTruncated {
+				res.TruncatedReason = "ioError"
+			}
+			return nil
 		}
 
 		if useContext && inHunk {
@@ -870,6 +932,26 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 	}
 
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			nrErr := newFSError(CodeEINVAL, "grep", safeDisplay, "", "cannot grep non-regular file", nil)
+			rh.MarkFailed("invalid_argument", nrErr.Error(), nil)
+			return GrepResult{}, nrErr
+		}
+		baseName := filepath.Base(absPath)
+		relTarget := filepath.ToSlash(b.guard.DisplayPath(absPath, cwd))
+		matchedGlob, gErr := matchesGrepGlobs(relTarget, baseName)
+		if gErr != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return GrepResult{}, ctx.Err()
+			}
+			mapped := mapOSError(gErr, "grep", safeDisplay, "")
+			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+			return GrepResult{}, mapped
+		}
+		if !matchedGlob {
+			rh.MarkCompleted(nil, nil)
+			return res, nil
+		}
 		if err := scanFile(absPath, info.Size()); err != nil && !errors.Is(err, stopErr) {
 			if ctx != nil && ctx.Err() != nil {
 				return GrepResult{}, ctx.Err()
@@ -941,7 +1023,7 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 				}
 				continue
 			}
-			if ent.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			if !ent.Type().IsRegular() {
 				continue
 			}
 			if len(globPatterns) > 0 {
@@ -949,25 +1031,9 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 				if err != nil {
 					continue
 				}
-				relSlash := filepath.ToSlash(rel)
-				matchedGlob := false
-				for _, gp := range globPatterns {
-					m1, err := matchGlobPatternCtx(ctx, gp, relSlash)
-					if err != nil {
-						return err
-					}
-					if m1 {
-						matchedGlob = true
-						break
-					}
-					m2, err := matchGlobPatternCtx(ctx, gp, name)
-					if err != nil {
-						return err
-					}
-					if m2 {
-						matchedGlob = true
-						break
-					}
+				matchedGlob, gErr := matchesGrepGlobs(filepath.ToSlash(rel), name)
+				if gErr != nil {
+					return gErr
 				}
 				if !matchedGlob {
 					continue
@@ -1236,7 +1302,11 @@ func BuildDoroGrepModule(b *Backend) map[string]any {
 				}
 				nextOff := 0
 				hint := "Narrow path/glob or pass higher limit."
-				if reason == "maxMatches" {
+				if res.IOError {
+					// When earlier files failed to read, pagination offsets are
+					// unstable after access is restored; disable NextOffset.
+					hint = "Some files could not be read; restore access and retry from offset 0 to replace partial results."
+				} else if reason == "maxMatches" {
 					nextOff = res.Offset + len(res.Matches)
 					hint = fmt.Sprintf("Retry with offset: %d or narrow path/glob.", nextOff)
 				}

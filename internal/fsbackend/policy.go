@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -313,10 +312,22 @@ func (b *Backend) detectGitState(ctx context.Context, absPath string) filediff.G
 func sameResolvedPath(a, b string) bool {
 	ca := filepath.Clean(a)
 	cb := filepath.Clean(b)
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		return strings.EqualFold(ca, cb)
+	if ca == cb {
+		return true
 	}
-	return ca == cb
+	// On Windows, volume prefixes (e.g. C: vs c:) are always case-insensitive,
+	// whereas directory entries can be case-sensitive (per-directory NTFS case
+	// sensitivity or APFS case-sensitive on macOS). Require strict path-segment
+	// equality so post-approval symlink swaps between case-distinct sibling
+	// directories are always rejected.
+	if runtime.GOOS == "windows" {
+		volA := filepath.VolumeName(ca)
+		volB := filepath.VolumeName(cb)
+		if volA != "" && strings.EqualFold(volA, volB) && ca[len(volA):] == cb[len(volB):] {
+			return true
+		}
+	}
+	return false
 }
 
 func validateRawPath(rawPath, syscallName string) error {
@@ -390,25 +401,43 @@ func (b *Backend) lockPaths(paths ...string) func() {
 	}
 }
 
+var errFileExceededLimit = errors.New("file exceeded size limit")
+
+func readRegularFileBounded(absPath string, maxBytes int64) ([]byte, fs.FileInfo, error) {
+	f, info, err := openRegularFileNoBlock(absPath)
+	if err != nil {
+		return nil, info, err
+	}
+	defer f.Close()
+	if info.Size() > maxBytes {
+		return nil, info, errFileExceededLimit
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, info, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, info, errFileExceededLimit
+	}
+	return data, info, nil
+}
+
 func computeStreamedFileVersion(absPath string) (string, error) {
-	f, err := os.Open(absPath)
+	f, _, err := openRegularFileNoBlock(absPath)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)[:12]), nil
+	return computeStreamedFileVersionReader(f)
 }
 
 func computeStreamedFileVersionReader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, r); err != nil {
+	n, err := io.Copy(h, r)
+	if err != nil {
 		return "", err
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)[:12]), nil
+	return fmt.Sprintf("v1:%s:%d", hex.EncodeToString(h.Sum(nil)[:8]), n), nil
 }
 
 func isPathSubtree(parent, candidate string) bool {

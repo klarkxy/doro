@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -109,43 +108,26 @@ func (b *Backend) readFileRaw(ctx context.Context, syncCall bool, syscallName, r
 	}
 
 	rh.MarkStarted(nil)
-	f, err := os.Open(absPath)
+	data, info, err := readRegularFileBounded(absPath, b.maxFileBytes)
 	if err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-		return nil, mapped
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-		return nil, mapped
-	}
-	if info.IsDir() {
-		dirErr := newFSError(CodeEISDIR, syscallName, safeDisplay, "", "illegal operation on a directory", syscallEISDIR())
-		rh.MarkFailed("is_dir", dirErr.Error(), nil)
-		return nil, dirErr
-	}
-	if info.Size() > b.maxFileBytes {
-		bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("file size %d exceeds maximum allowed %d bytes", info.Size(), b.maxFileBytes), ErrFileTooLarge)
-		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
-		return nil, bigErr
-	}
-
-	// Read up to maxFileBytes+1 so a file growing concurrently fails closed with EFBIG
-	// instead of returning silently truncated bytes as complete content.
-	data, err := io.ReadAll(io.LimitReader(f, b.maxFileBytes+1))
-	if err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-		return nil, mapped
-	}
-	if int64(len(data)) > b.maxFileBytes {
-		bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("file exceeded maximum allowed %d bytes while reading", b.maxFileBytes), ErrFileTooLarge)
-		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
-		return nil, bigErr
+		switch {
+		case info != nil && info.IsDir():
+			dirErr := newFSError(CodeEISDIR, syscallName, safeDisplay, "", "illegal operation on a directory", syscallEISDIR())
+			rh.MarkFailed("is_dir", dirErr.Error(), nil)
+			return nil, dirErr
+		case errors.Is(err, errNonRegularFile):
+			nrErr := newFSError(CodeEINVAL, syscallName, safeDisplay, "", "cannot read non-regular file", nil)
+			rh.MarkFailed("invalid_argument", nrErr.Error(), nil)
+			return nil, nrErr
+		case errors.Is(err, errFileExceededLimit):
+			bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("file exceeds maximum allowed %d bytes", b.maxFileBytes), ErrFileTooLarge)
+			rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+			return nil, bigErr
+		default:
+			mapped := mapOSError(err, syscallName, safeDisplay, "")
+			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+			return nil, mapped
+		}
 	}
 
 	ver := filediff.VersionOf(data)
@@ -248,7 +230,13 @@ func (b *Backend) readdir(ctx context.Context, syncCall bool, syscallName, rawPa
 		}
 		for _, ent := range entries {
 			childAbs := filepath.Join(absPath, ent.Name())
-			if !b.guard.EntryAllowed(childAbs, ent) || b.guard.IsSensitiveForTraversal(childAbs) {
+			allowed, cErr := b.guard.CheckEntry(childAbs, ent)
+			if cErr != nil {
+				mapped := mapOSError(cErr, syscallName, safeDisplay, "")
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return nil, mapped
+			}
+			if !allowed || b.guard.IsSensitiveForTraversal(childAbs) {
 				continue
 			}
 			if len(out) >= maxEntries {
@@ -270,15 +258,19 @@ func (b *Backend) readdir(ctx context.Context, syncCall bool, syscallName, rawPa
 			}
 		}
 		if wErr != nil {
-			if cur == absPath {
-				return wErr
+			if cur != absPath && b.guard.IsSensitiveForTraversal(cur) {
+				return filepath.SkipDir
 			}
-			return nil
+			return wErr
 		}
 		if cur == absPath {
 			return nil
 		}
-		if !b.guard.EntryAllowed(cur, d) || b.guard.IsSensitiveForTraversal(cur) {
+		allowed, cErr := b.guard.CheckEntry(cur, d)
+		if cErr != nil {
+			return cErr
+		}
+		if !allowed || b.guard.IsSensitiveForTraversal(cur) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -352,19 +344,33 @@ func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName,
 		return Stats{}, false, err
 	}
 
-	var (
-		absPath     string
-		displayPath string
-		hops        []string
-		err         error
-	)
-	if lstat {
-		absPath, displayPath, hops, err = b.guard.ResolveLeafStatPathWithHopsCtx(ctx, rawPath)
-	} else {
-		absPath, displayPath, hops, err = b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	resolveStatTarget := func() (string, string, []string, error) {
+		if lstat {
+			return b.guard.ResolveLeafStatPathWithHopsCtx(ctx, rawPath)
+		}
+		return b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
 	}
+	absPath, displayPath, hops, err := resolveStatTarget()
 	if err != nil {
 		safe := b.redactText(ctx, rawPath)
+		// Preserve capability, approval, and PathGuard denials; only convert
+		// genuine path-resolution ENOENT when throwIfNoEntry is false (e.g. existsSync).
+		if !errors.Is(err, pathguard.ErrPathGuardDenied) && (errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err)) &&
+			opts.ThrowIfNoEntry != nil && !*opts.ThrowIfNoEntry {
+			rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe)
+			if appErr := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
+				Kind:           approval.ActionFSRead,
+				Mutating:       false,
+				OutOfWorkspace: false,
+				Target:         safe,
+				Detail:         syscallName,
+			}, rh); appErr != nil {
+				return Stats{}, false, appErr
+			}
+			rh.MarkStarted(nil)
+			rh.MarkCompleted(nil, nil)
+			return Stats{}, false, nil
+		}
 		mapped := mapOSError(err, syscallName, safe, "")
 		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe); rh != nil {
 			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
@@ -387,6 +393,31 @@ func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName,
 		Detail:         syscallName,
 	}, rh); err != nil {
 		return Stats{}, false, err
+	}
+
+	// Post-approval TOCTOU re-verification: prevent ancestor symlink swaps
+	// during interactive approval from redirecting stat/lstat outside workspace.
+	reAbs, reDisp, reHops, err := resolveStatTarget()
+	if err != nil {
+		if !errors.Is(err, pathguard.ErrPathGuardDenied) && (errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err)) &&
+			opts.ThrowIfNoEntry != nil && !*opts.ThrowIfNoEntry {
+			rh.MarkStarted(nil)
+			rh.MarkCompleted(nil, nil)
+			return Stats{}, false, nil
+		}
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return Stats{}, false, mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, reAbs, reDisp, reHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return Stats{}, false, mapped
+	}
+	if !sameResolvedPath(absPath, reAbs) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during "+syscallName, filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return Stats{}, false, conflict
 	}
 
 	rh.MarkStarted(nil)
@@ -456,6 +487,23 @@ func (b *Backend) realpathOp(ctx context.Context, syncCall bool, syscallName, ra
 		return "", err
 	}
 
+	reAbs, reDisp, reHops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return "", mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, reAbs, reDisp, reHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return "", mapped
+	}
+	if !sameResolvedPath(absPath, reAbs) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during "+syscallName, filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return "", conflict
+	}
+
 	rh.MarkStarted(nil)
 	if _, err := os.Stat(absPath); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
@@ -496,7 +544,8 @@ func (b *Backend) readlinkOp(ctx context.Context, syncCall bool, syscallName, ra
 	}
 	safeDisplay := b.redactText(ctx, displayPath)
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safeDisplay)
-	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, absPath, displayPath, hops); err != nil {
+	// Use PathOpRead (not PathOpStat) so sensitive link paths and targets are blocked.
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
 		return "", mapped
@@ -511,6 +560,23 @@ func (b *Backend) readlinkOp(ctx context.Context, syncCall bool, syscallName, ra
 		return "", err
 	}
 
+	reAbs, reDisp, reHops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return "", mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, reAbs, reDisp, reHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return "", mapped
+	}
+	if !sameResolvedPath(absPath, reAbs) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during "+syscallName, filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return "", conflict
+	}
+
 	rh.MarkStarted(nil)
 	target, err := os.Readlink(absPath)
 	if err != nil {
@@ -519,9 +585,20 @@ func (b *Backend) readlinkOp(ctx context.Context, syncCall bool, syscallName, ra
 		return "", mapped
 	}
 
-	// Ensure reading the link cannot reveal an escaping or sensitive target.
+	// Ensure reading the link cannot reveal an escaping or sensitive target or hop.
 	if err := b.guard.CheckLinkTargetConfined(absPath, rawPath); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed("path_guard", mapped.Error(), nil)
+		return "", mapped
+	}
+	if fullAbs, fullDisp, fullHops, fullErr := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true); fullErr == nil {
+		if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, fullAbs, fullDisp, fullHops); err != nil {
+			mapped := mapOSError(err, syscallName, safeDisplay, "")
+			rh.MarkFailed("path_guard", mapped.Error(), nil)
+			return "", mapped
+		}
+	} else if errors.Is(fullErr, pathguard.ErrPathGuardDenied) {
+		mapped := mapOSError(fullErr, syscallName, safeDisplay, "")
 		rh.MarkFailed("path_guard", mapped.Error(), nil)
 		return "", mapped
 	}
@@ -535,13 +612,13 @@ func (b *Backend) readlinkOp(ctx context.Context, syncCall bool, syscallName, ra
 		rh.MarkFailed("path_guard", mapped.Error(), nil)
 		return "", mapped
 	}
-	if err := b.guard.CheckOperationWithHops(pathguard.PathOpStat, rawPath, tAbs, tDisp, tHops); err != nil {
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, tAbs, tDisp, tHops); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed("path_guard", mapped.Error(), nil)
 		return "", mapped
 	}
 	rh.MarkCompleted(nil, nil)
-	return target, nil
+	return b.redactText(ctx, target), nil
 }
 
 // Access tests user permissions and HostCaps/PathGuard access for rawPath.
@@ -738,7 +815,10 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 		if strings.IndexByte(rawPat, 0) >= 0 {
 			return nil, newFSError(CodeEINVAL, syscallName, "", "", "glob pattern contains NUL byte", pathguard.ErrPathGuardDenied)
 		}
-		expanded := expandGlobBraces(strings.TrimSpace(rawPat))
+		expanded, expErr := expandGlobBraces(strings.TrimSpace(rawPat))
+		if expErr != nil {
+			return nil, newFSError(CodeEINVAL, syscallName, "", "", expErr.Error(), expErr)
+		}
 		for _, pat := range expanded {
 			if pat == "" {
 				continue
@@ -789,10 +869,17 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 			Target:         tgt.display,
 			Detail:         syscallName,
 		}, rh); err != nil {
+			// Explicitly terminate earlier approved-but-not-started sibling handles
+			// so partial multi-root denial never leaves StatusUnknown receipts.
+			for _, prev := range handles {
+				prev.MarkDenied("canceled", "aborted after sibling glob root was denied")
+			}
 			return nil, err
 		}
-		rh.MarkStarted(nil)
 		handles = append(handles, rh)
+	}
+	for _, rh := range handles {
+		rh.MarkStarted(nil)
 	}
 
 	// Post-approval TOCTOU re-verification of base cwd and every static walk root
@@ -832,6 +919,37 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 	var matches []string
 	var walkFail error
 
+	globDisplayPath := func(absTarget string) string {
+		if rel, err := filepath.Rel(activeCWD, absTarget); err == nil {
+			return filepath.ToSlash(rel)
+		}
+		// Cross-volume match (e.g. C:\work vs D:\other on Windows): preserve
+		// workspace identity via DisplayPath when confined, or canonical abs path.
+		if b.guard != nil && b.guard.Confined() {
+			return filepath.ToSlash(b.guard.DisplayPath(absTarget, windowCWD))
+		}
+		return filepath.ToSlash(filepath.Clean(absTarget))
+	}
+	addGlobMatch := func(absTarget, errRoot string) error {
+		dispSlash := globDisplayPath(absTarget)
+		excluded, exErr := isExcludedGlobCtx(ctx, dispSlash, opts.Exclude)
+		if exErr != nil {
+			return exErr
+		}
+		if excluded {
+			return nil
+		}
+		if _, dup := seenMatches[dispSlash]; dup {
+			return nil
+		}
+		if len(matches) >= maxEntries {
+			return newFSError(CodeTooManyEntries, syscallName, b.redactText(ctx, b.guard.DisplayPath(errRoot, windowCWD)), "", fmt.Sprintf("glob exceeded maximum entry limit %d", maxEntries), ErrTooManyEntries)
+		}
+		seenMatches[dispSlash] = struct{}{}
+		matches = append(matches, dispSlash)
+		return nil
+	}
+
 	for _, plan := range plans {
 		checkRaw := plan.origPrefix
 		if checkRaw == "" {
@@ -856,33 +974,29 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 			if b.guard.IsSensitiveForTraversal(plan.walkRoot) {
 				continue
 			}
-			info, err := os.Stat(plan.walkRoot)
-			if err != nil {
-				continue
-			}
-			_ = info
-			rel, err := filepath.Rel(activeCWD, plan.walkRoot)
-			if err != nil {
-				rel = plan.prefix
-			}
-			relSlash := filepath.ToSlash(rel)
-			excluded, exErr := isExcludedGlobCtx(ctx, relSlash, opts.Exclude)
-			if exErr != nil {
-				walkFail = exErr
+			if _, err := os.Stat(plan.walkRoot); err != nil {
+				if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+					continue
+				}
+				walkFail = err
 				break
 			}
-			if excluded {
-				continue
-			}
-			if _, dup := seenMatches[relSlash]; !dup {
-				seenMatches[relSlash] = struct{}{}
-				matches = append(matches, relSlash)
+			if err := addGlobMatch(plan.walkRoot, plan.walkRoot); err != nil {
+				walkFail = err
+				break
 			}
 			continue
 		}
 
 		info, err := os.Stat(plan.walkRoot)
-		if err != nil || !info.IsDir() {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+				continue
+			}
+			walkFail = err
+			break
+		}
+		if !info.IsDir() {
 			continue
 		}
 		wErr := filepath.WalkDir(plan.walkRoot, func(cur string, d fs.DirEntry, err error) error {
@@ -892,12 +1006,22 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 				}
 			}
 			if err != nil {
-				return nil
+				if cur != plan.walkRoot && b.guard.IsSensitiveForTraversal(cur) {
+					return filepath.SkipDir
+				}
+				if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+					return nil
+				}
+				return err
 			}
 			if cur == plan.walkRoot {
 				return nil
 			}
-			if !b.guard.EntryAllowed(cur, d) || b.guard.IsSensitiveForTraversal(cur) {
+			allowed, cErr := b.guard.CheckEntry(cur, d)
+			if cErr != nil {
+				return cErr
+			}
+			if !allowed || b.guard.IsSensitiveForTraversal(cur) {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -915,27 +1039,7 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 			if !matched {
 				return nil
 			}
-			relFromCWD, err := filepath.Rel(activeCWD, cur)
-			if err != nil {
-				relFromCWD = relFromRootSlash
-			}
-			relSlash := filepath.ToSlash(relFromCWD)
-			excluded, exErr := isExcludedGlobCtx(ctx, relSlash, opts.Exclude)
-			if exErr != nil {
-				return exErr
-			}
-			if excluded {
-				return nil
-			}
-			if _, dup := seenMatches[relSlash]; dup {
-				return nil
-			}
-			if len(matches) >= maxEntries {
-				return newFSError(CodeTooManyEntries, syscallName, b.redactText(ctx, b.guard.DisplayPath(plan.walkRoot, windowCWD)), "", fmt.Sprintf("glob exceeded maximum entry limit %d", maxEntries), ErrTooManyEntries)
-			}
-			seenMatches[relSlash] = struct{}{}
-			matches = append(matches, relSlash)
-			return nil
+			return addGlobMatch(cur, plan.walkRoot)
 		})
 		if wErr != nil {
 			walkFail = wErr
@@ -964,7 +1068,7 @@ func syscallEISDIR() error {
 	return errors.New("is a directory")
 }
 
-func expandGlobBraces(pattern string) []string {
+func expandGlobBraces(pattern string) ([]string, error) {
 	const maxExpansions = 64
 	out := []string{pattern}
 	for {
@@ -1009,17 +1113,17 @@ func expandGlobBraces(pattern string) []string {
 			suffix := p[closeIdx+1:]
 			for _, alt := range alts {
 				if len(next) >= maxExpansions {
-					break
+					return nil, fmt.Errorf("glob brace expansion exceeded maximum %d patterns", maxExpansions)
 				}
 				next = append(next, prefix+alt+suffix)
 			}
 		}
 		out = next
-		if !expanded || len(out) >= maxExpansions {
+		if !expanded {
 			break
 		}
 	}
-	return out
+	return out, nil
 }
 
 func splitGlobStaticPrefix(pat string) (prefix, remainder string) {

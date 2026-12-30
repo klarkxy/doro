@@ -419,8 +419,8 @@ func TestMargo442_68b9d7d2_And_699aeb91_CustomLargeMaxSnapshotBytesNeverZeroFill
 		t.Fatalf("overwrite big.txt failed: %v", err)
 	}
 	fd, ok := tracker.GetDiff(bigPath)
-	if !ok || fd.CanUndo || !strings.HasPrefix(fd.OldVersion, "sha256:") {
-		t.Fatalf("expected non-undoable real streamed OldVersion, got ok=%v fd=%+v", ok, fd)
+	if !ok || fd.CanUndo || !strings.HasPrefix(fd.OldVersion, "v1:") || fd.OldVersion != filediff.VersionOf(bytes.Repeat([]byte("A"), 2048)) {
+		t.Fatalf("expected non-undoable real streamed v1 OldVersion, got ok=%v fd=%+v", ok, fd)
 	}
 	if _, err := tracker.Undo(ctx, bigPath); !errors.Is(err, filediff.ErrUndoSnapshotTooLarge) {
 		t.Fatalf("expected ErrUndoSnapshotTooLarge, got %v", err)

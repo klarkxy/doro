@@ -8,9 +8,12 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
+	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
@@ -174,11 +177,116 @@ Constants: fs.constants. Prefer node:fs/promises for async code; *Sync fails clo
 	return nil
 }
 
+// privateBridgeOverlay serves reserved internal fsbackend native bridge modules
+// privately for the JS wrappers while hiding them from ListNative, ListAvailable,
+// and help discovery.
+type privateBridgeOverlay struct {
+	base      mode.ModuleRegistry
+	internals map[string]map[string]any
+}
+
+func (o *privateBridgeOverlay) LookupNative(name string) (*mode.NativeModule, bool) {
+	if exports, ok := o.internals[name]; ok {
+		return &mode.NativeModule{
+			Name:    name,
+			Exports: exports,
+		}, true
+	}
+	if o.base != nil {
+		return o.base.LookupNative(name)
+	}
+	return nil, false
+}
+
+func (o *privateBridgeOverlay) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
+	if owner != o || IsReservedInternalModule(name) {
+		return nil
+	}
+	if p, ok := o.base.(interface {
+		CatalogNativeSource(mode.ModuleRegistry, string) mode.ModuleRegistry
+	}); ok {
+		return p.CatalogNativeSource(o.base, name)
+	}
+	return o.base
+}
+
+func (o *privateBridgeOverlay) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+func (o *privateBridgeOverlay) UnwrapInMemoryHelp() mode.ModuleRegistry  { return o.base }
+
+func (o *privateBridgeOverlay) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	return mode.LoadSourceWithOrigin(o.base, virtualPath)
+}
+
+func (o *privateBridgeOverlay) LoadSource(virtualPath string) ([]byte, error) {
+	if o.base != nil {
+		return o.base.LoadSource(virtualPath)
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (o *privateBridgeOverlay) ListNative() []string {
+	if o == nil || o.base == nil {
+		return nil
+	}
+	names := slices.DeleteFunc(slices.Clone(o.base.ListNative()), IsReservedInternalModule)
+	slices.Sort(names)
+	return names
+}
+
+func (o *privateBridgeOverlay) ListAvailable() []mode.ModuleInfo {
+	if o == nil || o.base == nil {
+		return nil
+	}
+	return slices.DeleteFunc(mode.ModuleCandidates(o.base), func(info mode.ModuleInfo) bool {
+		return IsReservedInternalModule(info.Name)
+	})
+}
+
+// MountNodeFSModules mounts the public node:fs / node:fs/promises JS wrappers
+// onto reg and returns a private overlay registry serving InternalBridgeModuleName
+// without exposing it in ListAvailable() or ListNative().
+func MountNodeFSModules(reg *mode.StaticRegistry, b *Backend) (mode.ModuleRegistry, error) {
+	if reg == nil {
+		return nil, fmt.Errorf("fsbackend: nil StaticRegistry")
+	}
+	if b == nil {
+		return nil, fmt.Errorf("fsbackend: nil Backend")
+	}
+	if err := RegisterNodeFSWrappers(reg, true); err != nil {
+		return nil, err
+	}
+	return NewPrivateBridgeOverlay(reg, b, true, false), nil
+}
+
+// NewPrivateBridgeOverlay wraps base so reserved internal fsbackend bridges
+// (doro/internal/fsbackend, doro/internal/grep, doro/internal/edit) resolve
+// privately without appearing in ListNative(), ListAvailable(), or help().
+func NewPrivateBridgeOverlay(base mode.ModuleRegistry, b *Backend, includeNodeFS, includeHelpers bool) mode.ModuleRegistry {
+	internals := make(map[string]map[string]any, 3)
+	if b != nil {
+		if includeNodeFS {
+			internals[InternalBridgeModuleName] = BuildNodeFSModule(b)
+		}
+		if includeHelpers {
+			if b.fsAccess >= capstate.FSRead {
+				internals[InternalGrepBridgeModuleName] = BuildDoroGrepModule(b)
+			}
+			if b.fsAccess >= capstate.FSReadWrite {
+				internals[InternalEditBridgeModuleName] = BuildDoroEditModule(b)
+			}
+		}
+	}
+	return &privateBridgeOverlay{
+		base:      base,
+		internals: internals,
+	}
+}
+
 // RegisterNodeFSModules mounts the governed internal bridge module plus full
 // Node-compatible JS wrapper packages for "fs" and "fs/promises" onto reg
-// without importing moejs. When the #430 unified resolver normalizes "node:fs"
-// and "node:fs/promises" to "fs" / "fs/promises", both bare and node: forms
-// share this exact same governed module instance.
+// without importing moejs. Standalone callers that want the internal bridge
+// hidden from ListAvailable() should prefer MountNodeFSModules(reg, b) or
+// RegisterNodeFSWrappers(reg, true) + NewPrivateBridgeOverlay(...).
 func RegisterNodeFSModules(reg *mode.StaticRegistry, b *Backend) error {
 	if reg == nil {
 		return fmt.Errorf("fsbackend: nil StaticRegistry")
@@ -415,9 +523,12 @@ func decodeJSWriteData(raw any, rest []any) ([]byte, bool, error) {
 			}
 			return dec, false, nil
 		case "latin1", "binary", "ascii":
-			out := make([]byte, 0, len(v))
-			for _, r := range v {
-				out = append(out, byte(r))
+			// Match Node.js single-byte encoding: truncate each UTF-16 code unit
+			// (including surrogate pairs for non-BMP characters) to its low 8 bits.
+			u16 := utf16.Encode([]rune(v))
+			out := make([]byte, len(u16))
+			for i, unit := range u16 {
+				out[i] = byte(unit)
 			}
 			return out, false, nil
 		default:
@@ -436,6 +547,64 @@ func decodeJSWriteData(raw any, rest []any) ([]byte, bool, error) {
 	return nil, false, newFSError(CodeInvalidArgType, "writeFile", "", "", "data must be a string or Buffer/Uint8Array", nil)
 }
 
+func parsePathEncoding(arg any, syscallName string) (string, error) {
+	if arg == nil {
+		return "utf8", nil
+	}
+	enc := ""
+	switch v := arg.(type) {
+	case string:
+		enc = strings.ToLower(strings.TrimSpace(v))
+	case map[string]any:
+		if rawEnc, exists := v["encoding"]; exists && rawEnc != nil {
+			s, ok := rawEnc.(string)
+			if !ok {
+				return "", newFSError(CodeInvalidArgType, syscallName, "", "", "encoding must be a string", nil)
+			}
+			enc = strings.ToLower(strings.TrimSpace(s))
+		}
+	default:
+		return "", newFSError(CodeInvalidArgType, syscallName, "", "", "options must be a string or object", nil)
+	}
+	switch enc {
+	case "", "utf8", "utf-8":
+		return "utf8", nil
+	case "buffer", "base64", "hex", "latin1", "binary", "ascii":
+		return enc, nil
+	default:
+		return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("unsupported encoding %q", enc), nil)
+	}
+}
+
+func encodePathOutput(val, encoding string) any {
+	switch encoding {
+	case "", "utf8", "utf-8":
+		return val
+	case "buffer":
+		return map[string]any{
+			"__doro_bytes": true,
+			"base64":       base64.StdEncoding.EncodeToString([]byte(val)),
+		}
+	case "base64":
+		return base64.StdEncoding.EncodeToString([]byte(val))
+	case "hex":
+		return hex.EncodeToString([]byte(val))
+	case "latin1", "binary", "ascii":
+		var sb strings.Builder
+		sb.Grow(len(val))
+		for i := 0; i < len(val); i++ {
+			bt := val[i]
+			if encoding == "ascii" {
+				bt &= 0x7f
+			}
+			sb.WriteRune(rune(bt))
+		}
+		return sb.String()
+	default:
+		return val
+	}
+}
+
 func (b *Backend) jsReaddir(sync bool) mode.HostFuncHandler {
 	return func(ctx context.Context, args []any) (any, error) {
 		if len(args) < 1 {
@@ -446,7 +615,13 @@ func (b *Backend) jsReaddir(sync bool) mode.HostFuncHandler {
 			return nil, newFSError(CodeInvalidArgType, "readdir", "", "", "path must be a string", nil)
 		}
 		var opts ReaddirOptions
+		encoding := "utf8"
 		if len(args) >= 2 && args[1] != nil {
+			var encErr error
+			encoding, encErr = parsePathEncoding(args[1], "readdir")
+			if encErr != nil {
+				return nil, encErr
+			}
 			if m, ok := args[1].(map[string]any); ok {
 				if v, ok := m["withFileTypes"].(bool); ok {
 					opts.WithFileTypes = v
@@ -471,9 +646,11 @@ func (b *Backend) jsReaddir(sync bool) mode.HostFuncHandler {
 		out := make([]any, 0, len(entries))
 		for _, ent := range entries {
 			if opts.WithFileTypes {
-				out = append(out, ent.toWireMap())
+				wm := ent.toWireMap()
+				wm["name"] = encodePathOutput(ent.Name, encoding)
+				out = append(out, wm)
 			} else {
-				out = append(out, ent.Name)
+				out = append(out, encodePathOutput(ent.Name, encoding))
 			}
 		}
 		return out, nil
@@ -531,10 +708,27 @@ func (b *Backend) jsRealpath(sync bool) mode.HostFuncHandler {
 		if !ok {
 			return nil, newFSError(CodeInvalidArgType, "realpath", "", "", "path must be a string", nil)
 		}
-		if sync {
-			return b.RealpathSync(ctx, rawPath)
+		encoding := "utf8"
+		if len(args) >= 2 && args[1] != nil {
+			var err error
+			encoding, err = parsePathEncoding(args[1], "realpath")
+			if err != nil {
+				return nil, err
+			}
 		}
-		return b.Realpath(ctx, rawPath)
+		var (
+			res string
+			err error
+		)
+		if sync {
+			res, err = b.RealpathSync(ctx, rawPath)
+		} else {
+			res, err = b.Realpath(ctx, rawPath)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return encodePathOutput(res, encoding), nil
 	}
 }
 
@@ -547,10 +741,27 @@ func (b *Backend) jsReadlink(sync bool) mode.HostFuncHandler {
 		if !ok {
 			return nil, newFSError(CodeInvalidArgType, "readlink", "", "", "path must be a string", nil)
 		}
-		if sync {
-			return b.ReadlinkSync(ctx, rawPath)
+		encoding := "utf8"
+		if len(args) >= 2 && args[1] != nil {
+			var err error
+			encoding, err = parsePathEncoding(args[1], "readlink")
+			if err != nil {
+				return nil, err
+			}
 		}
-		return b.Readlink(ctx, rawPath)
+		var (
+			res string
+			err error
+		)
+		if sync {
+			res, err = b.ReadlinkSync(ctx, rawPath)
+		} else {
+			res, err = b.Readlink(ctx, rawPath)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return encodePathOutput(res, encoding), nil
 	}
 }
 
@@ -1052,7 +1263,7 @@ class Stats {
 
 class Dirent {
   constructor(m) {
-    this.name = m.name;
+    this.name = decodeReadResult(m.name);
     this.parentPath = m.parentPath;
     this.path = m.path;
     this._m = m;
@@ -1070,12 +1281,65 @@ function wrapStats(m) {
   return m == null ? undefined : new Stats(m);
 }
 
-function wrapDirents(arr, opts) {
+function snapshotReaddirOpts(opts) {
+  if (opts == null) return { wireOpts: null, withFileTypes: false };
+  if (typeof opts === "string") return { wireOpts: opts, withFileTypes: false };
+  if (typeof opts === "object") {
+    const withFileTypes = !!opts.withFileTypes;
+    const wire = { withFileTypes };
+    if (opts.recursive !== undefined) wire.recursive = !!opts.recursive;
+    if (opts.encoding !== undefined) wire.encoding = opts.encoding;
+    return { wireOpts: wire, withFileTypes };
+  }
+  return { wireOpts: opts, withFileTypes: false };
+}
+
+function wrapDirents(arr, withFileTypes) {
   if (!Array.isArray(arr)) return arr;
-  if (opts && typeof opts === "object" && opts.withFileTypes) {
+  if (withFileTypes) {
     return arr.map(m => new Dirent(m));
   }
-  return arr;
+  return arr.map(decodeReadResult);
+}
+
+function makeNotImplementedError(method) {
+  const e = new Error("ERR_METHOD_NOT_IMPLEMENTED: fs." + method + " is not supported in doro's governed node:fs");
+  e.code = "ERR_METHOD_NOT_IMPLEMENTED";
+  e.syscall = method;
+  return e;
+}
+
+function makeLegacyCollisionError(method, suggestion) {
+  const e = new TypeError("ERR_INVALID_ARG_TYPE: fs." + method + "(path, ...) looks like legacy doro fs." + method + "; in Node.js node:fs, " + suggestion);
+  e.code = "ERR_INVALID_ARG_TYPE";
+  e.syscall = method;
+  return e;
+}
+
+function makeUnsupportedHandler(method, isSync) {
+  return function () {
+    const err = makeNotImplementedError(method);
+    if (!isSync && arguments.length > 0 && typeof arguments[arguments.length - 1] === "function") {
+      const cb = arguments[arguments.length - 1];
+      Promise.resolve().then(() => cb(err));
+      return;
+    }
+    throw err;
+  };
+}
+
+function makeCollisionHandler(method, suggestion, isSync) {
+  return function () {
+    const err = (arguments.length > 0 && typeof arguments[0] === "string")
+      ? makeLegacyCollisionError(method, suggestion)
+      : makeNotImplementedError(method);
+    if (!isSync && arguments.length > 0 && typeof arguments[arguments.length - 1] === "function") {
+      const cb = arguments[arguments.length - 1];
+      Promise.resolve().then(() => cb(err));
+      return;
+    }
+    throw err;
+  };
 }
 
 const rp = raw.promises;
@@ -1084,11 +1348,14 @@ const promises = {
   readFile: async (p, opts) => decodeReadResult(await wrapAsync(rp.readFile)(p, opts)),
   writeFile: async (p, data, opts) => { await wrapAsync(rp.writeFile)(p, encodeWriteData(data), opts); },
   appendFile: async (p, data, opts) => { await wrapAsync(rp.appendFile)(p, encodeWriteData(data), opts); },
-  readdir: async (p, opts) => wrapDirents(await wrapAsync(rp.readdir)(p, opts), opts),
+  readdir: async (p, opts) => {
+    const snap = snapshotReaddirOpts(opts);
+    return wrapDirents(await wrapAsync(rp.readdir)(p, snap.wireOpts), snap.withFileTypes);
+  },
   stat: async (p, opts) => wrapStats(await wrapAsync(rp.stat)(p, opts)),
   lstat: async (p, opts) => wrapStats(await wrapAsync(rp.lstat)(p, opts)),
-  realpath: wrapAsync(rp.realpath),
-  readlink: wrapAsync(rp.readlink),
+  realpath: async (p, opts) => decodeReadResult(await wrapAsync(rp.realpath)(p, opts)),
+  readlink: async (p, opts) => decodeReadResult(await wrapAsync(rp.readlink)(p, opts)),
   access: async (p, mode) => { await wrapAsync(rp.access)(p, mode); },
   unlink: async (p) => { await wrapAsync(rp.unlink)(p); },
   rm: async (p, opts) => { await wrapAsync(rp.rm)(p, opts); },
@@ -1107,7 +1374,10 @@ const promises = {
 };
 
 for (const k of Object.keys(rp)) {
-  if (!(k in promises)) promises[k] = wrapAsync(rp[k]);
+  if (!(k in promises)) {
+    const method = "promises." + k;
+    promises[k] = async function () { throw makeNotImplementedError(method); };
+  }
 }
 
 function makeCallback(promiseFn) {
@@ -1161,11 +1431,14 @@ const api = {
   readFileSync: (p, opts) => decodeReadResult(wrapSync(raw.readFileSync)(p, opts)),
   writeFileSync: (p, data, opts) => { wrapSync(raw.writeFileSync)(p, encodeWriteData(data), opts); },
   appendFileSync: (p, data, opts) => { wrapSync(raw.appendFileSync)(p, encodeWriteData(data), opts); },
-  readdirSync: (p, opts) => wrapDirents(wrapSync(raw.readdirSync)(p, opts), opts),
+  readdirSync: (p, opts) => {
+    const snap = snapshotReaddirOpts(opts);
+    return wrapDirents(wrapSync(raw.readdirSync)(p, snap.wireOpts), snap.withFileTypes);
+  },
   statSync: (p, opts) => wrapStats(wrapSync(raw.statSync)(p, opts)),
   lstatSync: (p, opts) => wrapStats(wrapSync(raw.lstatSync)(p, opts)),
-  realpathSync: wrapSync(raw.realpathSync),
-  readlinkSync: wrapSync(raw.readlinkSync),
+  realpathSync: (p, opts) => decodeReadResult(wrapSync(raw.realpathSync)(p, opts)),
+  readlinkSync: (p, opts) => decodeReadResult(wrapSync(raw.readlinkSync)(p, opts)),
   accessSync: (p, mode) => { wrapSync(raw.accessSync)(p, mode); },
   existsSync: wrapSync(raw.existsSync),
   globSync: wrapSync(raw.globSync),
@@ -1180,14 +1453,17 @@ const api = {
   copyFileSync: (s, d, f) => { wrapSync(raw.copyFileSync)(s, d, f); },
   cpSync: (s, d, opts) => { wrapSync(raw.cpSync)(s, d, opts); },
 
-  read: wrapSync(raw.read),
-  readSync: wrapSync(raw.readSync),
-  write: wrapSync(raw.write),
-  writeSync: wrapSync(raw.writeSync),
+  read: makeCollisionHandler("read", "use await fs.promises.readFile(path, \"utf8\")", false),
+  readSync: makeCollisionHandler("readSync", "use fs.readFileSync(path, \"utf8\")", true),
+  write: makeCollisionHandler("write", "use await fs.promises.writeFile(path, data)", false),
+  writeSync: makeCollisionHandler("writeSync", "use fs.writeFileSync(path, data)", true),
 };
 
 for (const k of Object.keys(raw)) {
-  if (!(k in api)) api[k] = wrapSync(raw[k]);
+  if (!(k in api)) {
+    const isSync = k.endsWith("Sync") || k === "createReadStream" || k === "createWriteStream" || k === "openAsBlob" || k === "unwatchFile" || k === "watch" || k === "watchFile";
+    api[k] = makeUnsupportedHandler(k, isSync);
+  }
 }
 
 module.exports = api;

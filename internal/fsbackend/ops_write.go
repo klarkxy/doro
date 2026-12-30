@@ -187,18 +187,44 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			rh.MarkFailed("is_dir", dirErr.Error(), nil)
 			return dirErr
 		}
+		if !info.Mode().IsRegular() {
+			nrErr := newFSError(CodeEINVAL, syscallName, safeDisplay, "", "cannot write to non-regular file", nil)
+			rh.MarkFailed("invalid_argument", nrErr.Error(), nil)
+			return nrErr
+		}
 		existed = true
 		existingInfo = info
 		perm = info.Mode().Perm()
 		if info.Size() <= b.maxFileBytes {
-			raw, rErr := os.ReadFile(approvedAbs)
+			raw, _, rErr := readRegularFileBounded(approvedAbs, b.maxFileBytes)
 			if rErr != nil {
-				mapped := mapOSError(rErr, syscallName, safeDisplay, "")
-				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-				return mapped
+				if errors.Is(rErr, errFileExceededLimit) {
+					if appendMode {
+						bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("existing file exceeds maximum allowed %d bytes for governed append", b.maxFileBytes), ErrFileTooLarge)
+						rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+						return bigErr
+					}
+					existingOversized = true
+					ver, vErr := computeStreamedFileVersion(approvedAbs)
+					if vErr != nil {
+						mapped := mapOSError(vErr, syscallName, safeDisplay, "")
+						rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+						return mapped
+					}
+					existingVer = ver
+				} else if errors.Is(rErr, errNonRegularFile) {
+					nrErr := newFSError(CodeEINVAL, syscallName, safeDisplay, "", "cannot write to non-regular file", nil)
+					rh.MarkFailed("invalid_argument", nrErr.Error(), nil)
+					return nrErr
+				} else {
+					mapped := mapOSError(rErr, syscallName, safeDisplay, "")
+					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+					return mapped
+				}
+			} else {
+				existingRaw = raw
+				existingVer = filediff.VersionOf(raw)
 			}
-			existingRaw = raw
-			existingVer = filediff.VersionOf(raw)
 		} else {
 			if appendMode {
 				bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("existing file size %d exceeds maximum allowed %d bytes for governed append", info.Size(), b.maxFileBytes), ErrFileTooLarge)
@@ -256,6 +282,11 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			}
 		}
 	}
+	if int64(len(finalBytes)) > b.maxFileBytes {
+		bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("final write payload %d exceeds maximum allowed %d bytes", len(finalBytes), b.maxFileBytes), ErrFileTooLarge)
+		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+		return bigErr
+	}
 
 	changeType := "created"
 	if existed {
@@ -301,7 +332,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			rh.MarkFailed("conflict", conflict.Error(), nil)
 			return conflict
 		}
-		if curInfo.IsDir() || !os.SameFile(existingInfo, curInfo) {
+		if curInfo.IsDir() || !curInfo.Mode().IsRegular() || !os.SameFile(existingInfo, curInfo) {
 			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file changed before write", filediff.ErrConcurrentModification)
 			rh.MarkFailed("conflict", conflict.Error(), nil)
 			return conflict
@@ -316,8 +347,13 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			}
 			curVer = v
 		} else {
-			curRaw, rErr := os.ReadFile(approvedAbs)
+			curRaw, _, rErr := readRegularFileBounded(approvedAbs, b.maxFileBytes)
 			if rErr != nil {
+				if errors.Is(rErr, errFileExceededLimit) {
+					conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file changed before write", filediff.ErrConcurrentModification)
+					rh.MarkFailed("conflict", conflict.Error(), nil)
+					return conflict
+				}
 				mapped := mapOSError(rErr, syscallName, safeDisplay, "")
 				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 				return mapped
@@ -1603,9 +1639,17 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 			return symErr
 		}
 		dstInfo = dInfo
+		if !oldInfo.Mode().IsRegular() && !oldInfo.IsDir() && dInfo.Mode().IsRegular() && !sameResolvedPath(oldAbs, newAbs) && !os.SameFile(oldInfo, dInfo) {
+			// Refuse silently overwriting a tracked/existing regular file with a
+			// symlink or special file whose overwrite cannot be represented cleanly
+			// in filediff/undo tracking.
+			ovErr := newFSError(CodeEPERM, syscallName, safeOld, safeNew, "cannot overwrite existing regular file with non-regular source via rename", pathguard.ErrPathGuardDenied)
+			rh.MarkFailed("path_guard", ovErr.Error(), nil)
+			return ovErr
+		}
 		if dInfo.Mode().IsRegular() && tracker != nil {
 			if dInfo.Size() <= b.maxFileBytes {
-				raw, rErr := os.ReadFile(newAbs)
+				raw, _, rErr := readRegularFileBounded(newAbs, b.maxFileBytes)
 				if rErr != nil {
 					mapped := mapOSError(rErr, syscallName, safeOld, safeNew)
 					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
@@ -1641,16 +1685,30 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		mapped := mapOSError(sErr, syscallName, safeOld, safeNew)
 		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 		return mapped
-	} else if srcTracked {
-		dstTracked = true
-		dstPerm = oldInfo.Mode().Perm()
+	} else {
+		// Destination does not currently exist: still check tracker precondition
+		// so an externally deleted destination triggers ERR_DORO_CONFLICT instead
+		// of being silently recreated.
+		if tracker != nil && !sameResolvedPath(oldAbs, newAbs) {
+			if err := tracker.CheckPrecondition(newAbs, "", nil, false); err != nil {
+				mapped := mapOSError(err, syscallName, safeOld, safeNew)
+				rh.MarkFailed("conflict", mapped.Error(), nil)
+				return mapped
+			}
+		}
+		if srcTracked {
+			dstTracked = true
+			dstPerm = oldInfo.Mode().Perm()
+		}
 	}
+
+	isSameTarget := sameResolvedPath(oldAbs, newAbs) || (dstInfo != nil && os.SameFile(oldInfo, dstInfo))
 
 	var srcGitState, dstGitState filediff.GitState
 	if srcTracked {
 		srcGitState = b.detectGitState(ctx, oldAbs)
 	}
-	if dstTracked && !sameResolvedPath(oldAbs, newAbs) {
+	if dstTracked && !isSameTarget {
 		dstGitState = b.detectGitState(ctx, newAbs)
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -1746,7 +1804,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 			tracker.CaptureBaselineOnce(oldAbs, safeOld, srcRaw, oldInfo.Mode().Perm(), true, srcGitState)
 		}
 	}
-	if dstTracked && !sameResolvedPath(oldAbs, newAbs) {
+	if dstTracked && !isSameTarget {
 		if dstOversized {
 			tracker.CaptureBaselineWithoutSnapshot(newAbs, safeNew, dstVer, dstPerm, dstGitState)
 		} else {
@@ -1759,7 +1817,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		if srcTracked {
 			tracker.DiscardPendingBaseline(oldAbs)
 		}
-		if dstTracked && !sameResolvedPath(oldAbs, newAbs) {
+		if dstTracked && !isSameTarget {
 			tracker.DiscardPendingBaseline(newAbs)
 		}
 		mapped := mapOSError(err, syscallName, safeOld, safeNew)
@@ -1768,7 +1826,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 	}
 
 	var diffStat *receipts.DiffStat
-	if srcTracked && !sameResolvedPath(oldAbs, newAbs) {
+	if srcTracked && !isSameTarget {
 		tracker.RecordMutation(oldAbs, safeOld, "deleted", srcRaw, nil, "")
 		changeType := "created"
 		if dstExisted {
@@ -1785,6 +1843,8 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		}
 	} else if oldInfo.IsDir() {
 		diffStat = &receipts.DiffStat{ChangeType: "renamed_dir_non_undoable"}
+	} else if !isSameTarget {
+		diffStat = &receipts.DiffStat{ChangeType: "renamed_non_undoable"}
 	}
 	rh.MarkCompleted(diffStat, nil)
 	return nil
@@ -1827,6 +1887,11 @@ func (b *Backend) CopyFileSync(ctx context.Context, src, dest string, modeFlags 
 }
 
 func (b *Backend) copyFileOp(ctx context.Context, syncCall bool, syscallName, src, dest string, modeFlags int) error {
+	_, err := b.copyFileOpWithBudget(ctx, syncCall, syscallName, src, dest, modeFlags, -1)
+	return err
+}
+
+func (b *Backend) copyFileOpWithBudget(ctx context.Context, syncCall bool, syscallName, src, dest string, modeFlags int, maxRemaining int64) (int64, error) {
 	readName := "readFile"
 	writeName := "writeFile"
 	if syncCall {
@@ -1837,16 +1902,22 @@ func (b *Backend) copyFileOp(ctx context.Context, syncCall bool, syscallName, sr
 	// bytes without substituting secret redaction placeholders (#442 dccc5baf764a).
 	data, err := b.readFileRaw(ctx, syncCall, readName, src, ReadFileOptions{})
 	if err != nil {
-		return err
+		return 0, err
+	}
+	if maxRemaining >= 0 && int64(len(data)) > maxRemaining {
+		return 0, newFSError(CodeEFBIG, syscallName, b.redactText(ctx, src), b.redactText(ctx, dest), fmt.Sprintf("recursive cp exceeded maximum batch byte limit %d", b.maxBatchBytes), ErrFileTooLarge)
 	}
 	flag := "w"
 	if modeFlags&COPYFILE_EXCL != 0 {
 		flag = "wx"
 	}
-	return b.writeFile(ctx, syncCall, writeName, dest, data, WriteFileOptions{
+	if err := b.writeFile(ctx, syncCall, writeName, dest, data, WriteFileOptions{
 		Flag:   flag,
 		IsText: false,
-	})
+	}); err != nil {
+		return 0, err
+	}
+	return int64(len(data)), nil
 }
 
 // Cp copies files or directory trees (with Recursive, Force, ErrorOnExist).
@@ -1878,6 +1949,21 @@ func (b *Backend) cpOp(ctx context.Context, syncCall bool, syscallName, srcRaw, 
 	copyFlags := 0
 	if !force && opts.ErrorOnExist {
 		copyFlags = COPYFILE_EXCL
+	}
+
+	// Preserve leaf symlink detection on top-level source so dereference: false
+	// rejects top-level symlinks consistently with recursive traversal.
+	if !opts.Dereference {
+		leafAbs, leafDisp, leafHops, lErr := b.guard.ResolveLeafPathWithHopsCtx(ctx, srcRaw)
+		if lErr != nil {
+			return mapOSError(lErr, syscallName, b.redactText(ctx, srcRaw), b.redactText(ctx, destRaw))
+		}
+		if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, srcRaw, leafAbs, leafDisp, leafHops); err != nil {
+			return mapOSError(err, syscallName, b.redactText(ctx, leafDisp), b.redactText(ctx, destRaw))
+		}
+		if lInfo, statErr := os.Lstat(leafAbs); statErr == nil && lInfo.Mode()&fs.ModeSymlink != 0 {
+			return newFSError(CodeEPERM, syscallName, b.redactText(ctx, leafDisp), b.redactText(ctx, destRaw), "copying symbolic links without dereference is not permitted", ErrMethodNotImplemented)
+		}
 	}
 
 	srcAbs, srcDisp, srcHops, err := b.guard.ResolvePathWithHopsCtx(ctx, srcRaw, true)
@@ -1943,11 +2029,18 @@ func (b *Backend) cpOp(ctx context.Context, syncCall bool, syscallName, srcRaw, 
 		if cur == srcAbs {
 			return nil
 		}
-		if !b.guard.EntryAllowed(cur, d) || b.guard.IsSensitiveForTraversal(cur) {
-			if d.IsDir() {
-				return filepath.SkipDir
+		allowed, cErr := b.guard.CheckEntry(cur, d)
+		if cErr != nil {
+			return mapOSError(cErr, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp))
+		}
+		if !allowed || b.guard.IsSensitiveForTraversal(cur) {
+			// Never silently report success while omitting protected/disallowed files.
+			// Use only srcDisp/dstDisp in error text so protected child names are not disclosed.
+			denyErr := newFSError(CodeEACCES, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp), "recursive copy cannot include protected or disallowed entry", pathguard.ErrPathGuardDenied)
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, b.redactText(ctx, dstDisp)); rh != nil {
+				rh.MarkDenied("path_guard", denyErr.Error())
 			}
-			return nil
+			return denyErr
 		}
 		rel, err := filepath.Rel(srcAbs, cur)
 		if err != nil {
@@ -1959,23 +2052,50 @@ func (b *Backend) cpOp(ctx context.Context, syncCall bool, syscallName, srcRaw, 
 			return err
 		}
 		if d.Type()&fs.ModeIrregular != 0 {
-			return nil
+			return newFSError(CodeEINVAL, syscallName, b.redactText(ctx, cur), b.redactText(ctx, targetPath), "cannot copy irregular file", nil)
 		}
-		if d.Type()&fs.ModeSymlink != 0 && !opts.Dereference {
-			return newFSError(CodeEPERM, syscallName, b.redactText(ctx, cur), b.redactText(ctx, targetPath), "copying symbolic links without dereference is not permitted", ErrMethodNotImplemented)
+		if d.Type()&fs.ModeSymlink != 0 {
+			if !opts.Dereference {
+				return newFSError(CodeEPERM, syscallName, b.redactText(ctx, cur), b.redactText(ctx, targetPath), "copying symbolic links without dereference is not permitted", ErrMethodNotImplemented)
+			}
+			// Dereferencing symlink: resolve and verify the real target first and
+			// bill its actual target size against the batch byte budget.
+			tAbs, tDisp, tHops, tErr := b.guard.ResolvePathWithHopsCtx(ctx, cur, true)
+			if tErr != nil {
+				return mapOSError(tErr, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp))
+			}
+			if err := b.guard.CheckOperationWithHops(pathguard.PathOpRead, cur, tAbs, tDisp, tHops); err != nil {
+				return mapOSError(err, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp))
+			}
+			tInfo, sErr := os.Stat(tAbs)
+			if sErr != nil {
+				return mapOSError(sErr, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp))
+			}
+			if !tInfo.Mode().IsRegular() {
+				return newFSError(CodeEINVAL, syscallName, b.redactText(ctx, cur), b.redactText(ctx, targetPath), "cannot dereference non-regular symlink target during copy", nil)
+			}
+			if copiedBytes+tInfo.Size() > b.maxBatchBytes {
+				return newFSError(CodeEFBIG, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp), fmt.Sprintf("recursive cp exceeded maximum batch byte limit %d", b.maxBatchBytes), ErrFileTooLarge)
+			}
+		} else {
+			fi, fErr := d.Info()
+			if fErr != nil {
+				return mapOSError(fErr, syscallName, b.redactText(ctx, cur), b.redactText(ctx, targetPath))
+			}
+			if !fi.Mode().IsRegular() {
+				return newFSError(CodeEINVAL, syscallName, b.redactText(ctx, cur), b.redactText(ctx, targetPath), "cannot copy non-regular file", nil)
+			}
+			if copiedBytes+fi.Size() > b.maxBatchBytes {
+				return newFSError(CodeEFBIG, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp), fmt.Sprintf("recursive cp exceeded maximum batch byte limit %d", b.maxBatchBytes), ErrFileTooLarge)
+			}
 		}
 		copiedFiles++
 		if copiedFiles > b.maxBatchFiles {
 			return newFSError(CodeTooManyEntries, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp), fmt.Sprintf("recursive cp exceeded maximum file limit %d", b.maxBatchFiles), ErrTooManyEntries)
 		}
-		if fi, fErr := d.Info(); fErr == nil {
-			copiedBytes += fi.Size()
-			if copiedBytes > b.maxBatchBytes {
-				return newFSError(CodeEFBIG, syscallName, b.redactText(ctx, srcDisp), b.redactText(ctx, dstDisp), fmt.Sprintf("recursive cp exceeded maximum batch byte limit %d", b.maxBatchBytes), ErrFileTooLarge)
-			}
-		}
+		remaining := b.maxBatchBytes - copiedBytes
 		if !force {
-			err := b.copyFileOp(ctx, syncCall, syscallName, cur, targetPath, COPYFILE_EXCL)
+			n, err := b.copyFileOpWithBudget(ctx, syncCall, syscallName, cur, targetPath, COPYFILE_EXCL, remaining)
 			if err != nil {
 				var fsErr *FSError
 				if !opts.ErrorOnExist && errors.As(err, &fsErr) && fsErr.Code == CodeEEXIST {
@@ -1983,8 +2103,14 @@ func (b *Backend) cpOp(ctx context.Context, syncCall bool, syscallName, srcRaw, 
 				}
 				return err
 			}
+			copiedBytes += n
 			return nil
 		}
-		return b.copyFileOp(ctx, syncCall, syscallName, cur, targetPath, copyFlags)
+		n, err := b.copyFileOpWithBudget(ctx, syncCall, syscallName, cur, targetPath, copyFlags, remaining)
+		if err != nil {
+			return err
+		}
+		copiedBytes += n
+		return nil
 	})
 }

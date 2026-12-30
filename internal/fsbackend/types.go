@@ -153,20 +153,52 @@ type Stats struct {
 	mtimeTime time.Time
 }
 
+func posixFileMode(m fs.FileMode) uint32 {
+	out := uint32(m.Perm())
+	if m&fs.ModeSetuid != 0 {
+		out |= 0o4000
+	}
+	if m&fs.ModeSetgid != 0 {
+		out |= 0o2000
+	}
+	if m&fs.ModeSticky != 0 {
+		out |= 0o1000
+	}
+	switch {
+	case m.IsRegular():
+		out |= 0o100000 // S_IFREG
+	case m.IsDir():
+		out |= 0o040000 // S_IFDIR
+	case m&fs.ModeSymlink != 0:
+		out |= 0o120000 // S_IFLNK
+	case m&fs.ModeNamedPipe != 0:
+		out |= 0o010000 // S_IFIFO
+	case m&fs.ModeSocket != 0:
+		out |= 0o140000 // S_IFSOCK
+	case m&fs.ModeCharDevice != 0:
+		out |= 0o020000 // S_IFCHR
+	case m&fs.ModeDevice != 0:
+		out |= 0o060000 // S_IFBLK
+	}
+	return out
+}
+
 func statsFromFileInfo(info fs.FileInfo) Stats {
 	m := info.Mode()
-	mt := info.ModTime().UTC()
-	ms := float64(mt.UnixNano()) / 1e6
+	atime, mtime, ctime, birthtime := extractFileTimes(info)
+	toMs := func(t time.Time) float64 {
+		return float64(t.UTC().UnixNano()) / 1e6
+	}
 	isChar := m&fs.ModeCharDevice != 0
 	isDev := m&fs.ModeDevice != 0
 	isBlock := isDev && !isChar
 	return Stats{
 		Size:        info.Size(),
-		Mode:        uint32(m),
-		AtimeMs:     ms,
-		MtimeMs:     ms,
-		CtimeMs:     ms,
-		BirthtimeMs: ms,
+		Mode:        posixFileMode(m),
+		AtimeMs:     toMs(atime),
+		MtimeMs:     toMs(mtime),
+		CtimeMs:     toMs(ctime),
+		BirthtimeMs: toMs(birthtime),
 		file:        m.IsRegular(),
 		dir:         m.IsDir(),
 		symlink:     m&fs.ModeSymlink != 0,
@@ -174,7 +206,7 @@ func statsFromFileInfo(info fs.FileInfo) Stats {
 		charDev:     isChar,
 		fifo:        m&fs.ModeNamedPipe != 0,
 		socket:      m&fs.ModeSocket != 0,
-		mtimeTime:   mt,
+		mtimeTime:   mtime,
 	}
 }
 

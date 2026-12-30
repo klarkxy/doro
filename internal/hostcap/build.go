@@ -817,6 +817,10 @@ func (o *processOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry {
 	return o.base
 }
 
+func (o *processOverlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry {
+	return o.base
+}
+
 func (o *processOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(o.base, virtualPath)
 }

@@ -66,6 +66,7 @@ func (o *runUserOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, 
 }
 
 func (o *runUserOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+func (o *runUserOverlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry  { return o.base }
 
 func (o *runUserOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(o.base, virtualPath)

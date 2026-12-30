@@ -666,7 +666,15 @@ type sheet struct {
 	activeQuestion             *row
 	activeQuestionToolReceipts bool
 	turnStartCWD               string
-	cachedRows                 []*row
+	rowGen                     uint64
+	cachedRowGen               uint64
+	lastManagedRows            []*row
+	tailRowStart               int
+	tailItemStart              int
+	tailFailureStart           int
+	tailGroupID                string
+	tailDirtyFrom              int
+	tailIncrementalOK          bool
 	cachedTraceRev             int
 	cachedItems                []docItem
 	cachedGroups               map[string]*traceGroup
@@ -1269,7 +1277,7 @@ func (a *workspace) cancelSearchRefresh() {
 
 func (s *sheet) append(kind, caption, text string) {
 	s.number++
-	s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: kind, caption: caption, text: text}))
+	s.appendRow(&row{id: s.number, kind: kind, caption: caption, text: text})
 	if kind != "prompt" && kind != "busy" && s.ws != nil {
 		s.ws.bumpSearchRevIfActive()
 	}
@@ -1321,14 +1329,11 @@ func (a *workspace) submit(s *sheet) {
 	s.saved = ""
 	s.draft.Reset("")
 	// Replace the live prompt with immutable input before starting the worker.
-	rs := s.rows.Peek()
-	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
-		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-	}
+	s.popTailKind("prompt")
 	if s.ai.Peek() {
 		s.number++
 		q := &row{id: s.number, kind: "question", caption: "user", text: text}
-		s.rows.Set(append(s.rows.Peek(), q))
+		s.appendRow(q)
 		a.bumpSearchRevIfActive()
 		s.activeQuestion = q
 		s.activeQuestionToolReceipts = false
@@ -1347,7 +1352,7 @@ func (a *workspace) submit(s *sheet) {
 			startedAt: time.Now(),
 		}
 		s.activeHumanExec = r
-		s.rows.Set(append(s.rows.Peek(), r))
+		s.appendRow(r)
 		a.bumpSearchRevIfActive()
 	}
 	s.append("busy", "", "")
@@ -1526,14 +1531,11 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.refreshStatus()
 		s.syncFileDiffsFromTracker()
 	}
-	rs := s.rows.Peek()
-	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
-		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-	}
+	s.popTailKind("busy")
 	if err != nil && !errors.Is(err, context.Canceled) {
 		safeErr := s.safeErrorMessage(err.Error())
 		s.number++
-		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true}))
+		s.appendRow(&row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true})
 		if s.ws != nil {
 			s.ws.bumpSearchRevIfActive()
 		}
@@ -1653,7 +1655,7 @@ func (s *sheet) noteRebuild(generation int) {
 	}
 	note := &row{id: s.number, kind: "note", caption: "重建", text: "已创建新的执行环境。"}
 	next := append(rs[:i:i], note)
-	s.rows.Set(append(next, rs[i:]...))
+	s.commitFullMutation(append(next, rs[i:]...))
 	if s.ws != nil {
 		s.ws.bumpSearchRevIfActive()
 	}
@@ -1984,13 +1986,56 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		}
 	}
 }
+func (s *sheet) commitTailMutation(oldRows, nextRows []*row, dirtyIdx int) {
+	if !sameSliceHeader(oldRows, s.lastManagedRows) {
+		s.tailIncrementalOK = false
+	}
+	s.rowGen++
+	s.lastManagedRows = nextRows
+	if s.tailIncrementalOK {
+		if dirtyIdx < s.tailDirtyFrom {
+			s.tailDirtyFrom = dirtyIdx
+		}
+		if s.tailDirtyFrom < s.tailRowStart {
+			s.tailIncrementalOK = false
+		}
+	}
+	s.rows.Set(nextRows)
+}
+
+func (s *sheet) commitFullMutation(nextRows []*row) {
+	s.rowGen++
+	s.lastManagedRows = nextRows
+	s.tailIncrementalOK = false
+	s.rows.Set(nextRows)
+}
+
+func (s *sheet) appendRow(r *row) {
+	oldRows := s.rows.Peek()
+	next := append(oldRows, r)
+	s.commitTailMutation(oldRows, next, len(oldRows))
+}
+
+func (s *sheet) popTailKind(kind string) {
+	oldRows := s.rows.Peek()
+	if len(oldRows) == 0 || oldRows[len(oldRows)-1].kind != kind {
+		return
+	}
+	oldRows[len(oldRows)-1] = nil
+	next := oldRows[:len(oldRows)-1]
+	s.commitTailMutation(oldRows, next, len(next))
+}
+
 func (s *sheet) beforeBusy(r *row) {
-	rows := s.rows.Peek()
-	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
-		tail := rows[len(rows)-1]
-		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	oldRows := s.rows.Peek()
+	if len(oldRows) > 0 && oldRows[len(oldRows)-1].kind == "busy" {
+		tail := oldRows[len(oldRows)-1]
+		next := append(oldRows, tail)
+		next[len(next)-2] = r
+		s.commitTailMutation(oldRows, next, len(next)-2)
 	} else {
-		s.rows.Set(append(rows, r))
+		next := append(oldRows, r)
+		s.commitTailMutation(oldRows, next, len(oldRows))
 	}
 	if r != nil && r != s.stream && r.kind != "prompt" && r.kind != "busy" && s.ws != nil {
 		s.ws.bumpSearchRevIfActive()
@@ -2000,12 +2045,15 @@ func (s *sheet) beforeBusy(r *row) {
 // beforeTail keeps trailing active rows (busy indicator or active prompt) at
 // the end when asynchronous show_view or settled form rows arrive.
 func (s *sheet) beforeTail(r *row) {
-	rows := s.rows.Peek()
-	if len(rows) > 0 && (rows[len(rows)-1].kind == "busy" || rows[len(rows)-1].kind == "prompt") {
-		tail := rows[len(rows)-1]
-		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	oldRows := s.rows.Peek()
+	if len(oldRows) > 0 && (oldRows[len(oldRows)-1].kind == "busy" || oldRows[len(oldRows)-1].kind == "prompt") {
+		tail := oldRows[len(oldRows)-1]
+		next := append(oldRows, tail)
+		next[len(next)-2] = r
+		s.commitTailMutation(oldRows, next, len(next)-2)
 	} else {
-		s.rows.Set(append(rows, r))
+		next := append(oldRows, r)
+		s.commitTailMutation(oldRows, next, len(oldRows))
 	}
 	if r != nil && r.kind != "prompt" && r.kind != "busy" && s.ws != nil {
 		s.ws.bumpSearchRevIfActive()

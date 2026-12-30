@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -553,5 +554,194 @@ func TestTrace10000RowsProjectionAndRendering(t *testing.T) {
 	tt.Frame()
 	if frameDur := time.Since(frameStart); frameDur > 2*time.Second {
 		t.Fatalf("10k-row load + first frame too slow: %v", frameDur)
+	}
+}
+
+func assertProjectionMatchesFresh(t *testing.T, p *sheet, step string) {
+	t.Helper()
+	gotItems := p.projectedItems()
+	gotGroups := p.cachedGroups
+	gotFailures := p.cachedFailures
+
+	wantItems, wantGroups, wantFailures := projectDocumentItems(p.rows.Peek(), p.traceExpanded)
+	if !reflect.DeepEqual(gotItems, wantItems) {
+		t.Fatalf("%s: projectedItems mismatch:\ngot  (%d): %+v\nwant (%d): %+v", step, len(gotItems), gotItems, len(wantItems), wantItems)
+	}
+	if !reflect.DeepEqual(gotGroups, wantGroups) {
+		t.Fatalf("%s: cachedGroups mismatch:\ngot  (%d keys): %+v\nwant (%d keys): %+v", step, len(gotGroups), gotGroups, len(wantGroups), wantGroups)
+	}
+	if len(gotFailures) != len(wantFailures) || (len(gotFailures) > 0 && !reflect.DeepEqual(gotFailures, wantFailures)) {
+		t.Fatalf("%s: cachedFailures mismatch:\ngot:  %+v\nwant: %+v", step, gotFailures, wantFailures)
+	}
+}
+
+func TestIncrementalProjectionEquivalence(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+	nextID := p.number
+	newRow := func(r *row) *row {
+		nextID++
+		r.id = nextID
+		p.number = nextID
+		return r
+	}
+
+	assertProjectionMatchesFresh(t, p, "initial")
+
+	// Start a turn via real submit so prompt pop + input + busy are exercised.
+	p.draft.Set("1 + 1")
+	a.submit(p)
+	assertProjectionMatchesFresh(t, p, "after submit")
+	waitIdle(t, tt, p)
+	assertProjectionMatchesFresh(t, p, "after finish")
+
+	// Simulate an active run with busy tail and mixed beforeBusy / beforeTail mutations.
+	p.popTailKind("prompt")
+	assertProjectionMatchesFresh(t, p, "pop prompt")
+	p.append("question", "user", "run multi-step tools")
+	assertProjectionMatchesFresh(t, p, "append question")
+	p.append("busy", "", "")
+	assertProjectionMatchesFresh(t, p, "append busy")
+
+	// Single tool step (renders raw) -> outcome -> second tool step (collapses into traceGroup)
+	// -> failure outcome -> third tool step -> detached log (breaks span) -> markdown.
+	p.beforeBusy(newRow(&row{kind: "tool", caption: "doro", text: "step1()", eventID: "call:eq1", callID: "eq1", status: traceStatusRunning}))
+	assertProjectionMatchesFresh(t, p, "beforeBusy tool1")
+
+	p.beforeBusy(newRow(&row{kind: "result", caption: "_1", text: "ok1", callID: "eq1", turn: 1}))
+	assertProjectionMatchesFresh(t, p, "beforeBusy result1")
+
+	p.beforeBusy(newRow(&row{kind: "tool", caption: "doro", text: "step2()", eventID: "call:eq2", callID: "eq2", status: traceStatusFailed}))
+	assertProjectionMatchesFresh(t, p, "beforeBusy tool2 (group collapse)")
+
+	// Batch two beforeBusy mutations before projecting.
+	p.beforeBusy(newRow(&row{kind: "error", caption: "错误", text: "boom", callID: "eq2"}))
+	p.beforeBusy(newRow(&row{kind: "tool", caption: "doro", text: "step3()", eventID: "call:eq3", callID: "eq3", status: traceStatusDone}))
+	assertProjectionMatchesFresh(t, p, "batched beforeBusy error+tool3")
+
+	// Asynchronous view row via beforeTail breaks the trace span.
+	p.beforeTail(newRow(&row{kind: "view", caption: "视图", text: "async view"}))
+	assertProjectionMatchesFresh(t, p, "beforeTail view")
+
+	// Another standalone error and markdown row.
+	p.beforeBusy(newRow(&row{kind: "error", caption: "错误", text: "turn err", detached: true}))
+	assertProjectionMatchesFresh(t, p, "beforeBusy detached error")
+	p.beforeBusy(newRow(&row{kind: "markdown", caption: "doro", live: ui.NewSignal("done"), done: ui.NewSignal(true)}))
+	assertProjectionMatchesFresh(t, p, "beforeBusy markdown")
+
+	// Toggle trace group open/closed (traceRev bump -> full rebuild).
+	p.toggleTraceOpen("group:call:eq1", true)
+	assertProjectionMatchesFresh(t, p, "toggleTraceOpen true")
+	p.toggleTraceOpen("group:call:eq1", false)
+	assertProjectionMatchesFresh(t, p, "toggleTraceOpen false")
+
+	// Jump to failed step uses projectedItems cache cleanly.
+	if !a.jumpToFailedStep(p, "") {
+		t.Fatal("expected jumpToFailedStep to locate failure")
+	}
+	assertProjectionMatchesFresh(t, p, "after jumpToFailedStep")
+
+	// Environment rebuild (noteRebuild -> full rebuild fallback).
+	p.noteRebuild(2)
+	assertProjectionMatchesFresh(t, p, "after noteRebuild")
+
+	// Simulate finish (pop busy, append prompt) and insertNoteBeforePrompt.
+	p.run.Set(&execution{done: make(chan struct{}), stopping: ui.NewSignal(false)})
+	p.finish(console.SubmitOutcome{}, nil)
+	assertProjectionMatchesFresh(t, p, "after explicit finish")
+
+	p.insertNoteBeforePrompt("恢复", "restored note")
+	assertProjectionMatchesFresh(t, p, "after insertNoteBeforePrompt")
+
+	p.beforeTail(newRow(&row{kind: "form", caption: "表单", text: "settled form"}))
+	assertProjectionMatchesFresh(t, p, "after beforeTail form before prompt")
+
+	// Direct p.rows.Set replacement (must fall back to full rebuild).
+	directRows := []*row{
+		newRow(&row{kind: "tool", caption: "doro", text: "d1()", eventID: "call:d1", callID: "d1", status: traceStatusDone}),
+		newRow(&row{kind: "tool", caption: "doro", text: "d2()", eventID: "call:d2", callID: "d2", status: traceStatusFailed}),
+		newRow(&row{kind: "error", caption: "错误", text: "d2 err", callID: "d2"}),
+		newRow(&row{kind: "busy"}),
+	}
+	p.rows.Set(directRows)
+	assertProjectionMatchesFresh(t, p, "after direct rows.Set")
+
+	// Direct p.rows.Set followed immediately by beforeBusy (without intermediate projectedItems).
+	otherDirect := []*row{
+		newRow(&row{kind: "note", caption: "提示", text: "replaced"}),
+		newRow(&row{kind: "busy"}),
+	}
+	p.rows.Set(otherDirect)
+	p.beforeBusy(newRow(&row{kind: "tool", caption: "doro", text: "afterReplace()", eventID: "call:ar1", callID: "ar1", status: traceStatusDone}))
+	assertProjectionMatchesFresh(t, p, "direct rows.Set + beforeBusy")
+
+	// Direct truncation via p.rows.Set.
+	cur := p.rows.Peek()
+	p.rows.Set(cur[:1])
+	assertProjectionMatchesFresh(t, p, "after direct truncation")
+
+	// Direct nil clear via p.rows.Set(nil).
+	p.rows.Set(nil)
+	assertProjectionMatchesFresh(t, p, "after direct rows.Set(nil)")
+}
+
+func TestTailInsertionAmortizedReallocation(t *testing.T) {
+	const count = 1000
+	const maxReallocs = 25 // O(log N) growth; capacity clamping would cause ~1000 reallocations.
+
+	checkReallocs := func(name, tailKind string, insert func(p *sheet, id int)) {
+		t.Helper()
+		p := newSheetShell("realloc-"+name, nil, "realloc", titleDefault, stateHot)
+		p.rows.Set([]*row{{id: 1, kind: tailKind}})
+		p.number = 1
+
+		var prevPtr **row
+		reallocs := 0
+		for i := range count {
+			insert(p, i+2)
+			rs := p.rows.Peek()
+			if len(rs) != i+2 {
+				t.Fatalf("%s: expected len %d, got %d", name, i+2, len(rs))
+			}
+			if rs[len(rs)-1].kind != tailKind {
+				t.Fatalf("%s: trailing row kind changed to %q", name, rs[len(rs)-1].kind)
+			}
+			if prevPtr != nil && &rs[0] != prevPtr {
+				reallocs++
+			}
+			prevPtr = &rs[0]
+		}
+		if reallocs > maxReallocs {
+			t.Fatalf("%s: expected O(log N) (<= %d) backing-array reallocations for %d inserts, got %d", name, maxReallocs, count, reallocs)
+		}
+	}
+
+	checkReallocs("beforeBusy", "busy", func(p *sheet, id int) {
+		p.beforeBusy(&row{id: id, kind: "log", caption: "日志", text: "line"})
+	})
+	checkReallocs("beforeTail", "prompt", func(p *sheet, id int) {
+		p.beforeTail(&row{id: id, kind: "note", caption: "提示", text: "note"})
+	})
+	checkReallocs("insertNoteBeforePrompt", "prompt", func(p *sheet, _ int) {
+		p.insertNoteBeforePrompt("恢复", "restored")
+	})
+
+	// Verify popping the trailing indicator preserves spare capacity and clears the popped slot for GC.
+	p := newSheetShell("pop-gc", nil, "pop", titleDefault, stateHot)
+	backing := make([]*row, 3, 16)
+	backing[0] = &row{id: 1, kind: "note", text: "a"}
+	backing[1] = &row{id: 2, kind: "note", text: "b"}
+	backing[2] = &row{id: 3, kind: "prompt"}
+	p.rows.Set(backing)
+	p.popTailKind("prompt")
+	after := p.rows.Peek()
+	if len(after) != 2 {
+		t.Fatalf("expected len 2 after popTailKind, got %d", len(after))
+	}
+	if cap(after) != 16 {
+		t.Fatalf("expected popTailKind to preserve capacity 16, got %d", cap(after))
+	}
+	if backing[2] != nil {
+		t.Fatalf("expected popped pointer slot to be cleared to nil for GC")
 	}
 }

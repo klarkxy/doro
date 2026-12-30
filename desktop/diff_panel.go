@@ -661,10 +661,7 @@ func (a *workspace) runNoDraftJS(s *sheet, caption, code string, onDone func(err
 	s.comment = false
 	s.answerDisplayed = false
 
-	rs := s.rows.Peek()
-	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
-		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-	}
+	s.popTailKind("prompt")
 	s.number++
 	r := &row{
 		id:        s.number,
@@ -676,7 +673,7 @@ func (a *workspace) runNoDraftJS(s *sheet, caption, code string, onDone func(err
 		startedAt: time.Now(),
 	}
 	s.activeHumanExec = r
-	s.rows.Set(append(s.rows.Peek(), r))
+	s.appendRow(r)
 	s.append("busy", "", "")
 
 	ctx, cancel := context.WithCancel(context.Background())

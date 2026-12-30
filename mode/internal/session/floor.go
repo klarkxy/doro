@@ -170,6 +170,55 @@ func (s *Session) FloorDepth() int {
 	return len(s.floor)
 }
 
+// WaitFloorIdle blocks until the floor stack becomes completely empty (depth 0),
+// the session closes, or ctx is canceled. It NEVER forcibly unlocks or mutates
+// a still-busy floor frame on timeout; callers inspect ctx.Err() to keep showing
+// a stopping/waiting state until the VM actually releases or is explicitly closed.
+func (s *Session) WaitFloorIdle(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		s.mu.Lock()
+		if len(s.floor) == 0 {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return ErrClosed
+		}
+		// Wait on the bottom-most active frame; LIFO unwinding guarantees every
+		// nested child frame has already popped once the root frame pops.
+		waitCh := s.floor[0].poppedCh
+		closedCh := s.closedCh
+		s.mu.Unlock()
+
+		if waitCh == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+
+		select {
+		case <-waitCh:
+			continue
+		case <-closedCh:
+			s.mu.Lock()
+			idle := len(s.floor) == 0
+			s.mu.Unlock()
+			if idle {
+				return nil
+			}
+			return ErrClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // BorrowFloor lends the session floor from the currently executing top turn to opts.TargetActor
 // for the duration of fn. While fn executes, only opts.TargetActor may Submit nested turns
 // into this Session; submissions from any other actor (or concurrent submissions while a turn
@@ -268,8 +317,9 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 	if !s.isActorReentrantLocked(target) {
 		for _, f := range s.floor {
 			if f.actor == target {
+				chain := s.formatFloorChainLocked(target)
 				s.mu.Unlock()
-				return nil, fmt.Errorf("%w: actor %q is already active on floor stack", ErrAskCycle, target)
+				return nil, fmt.Errorf("%w: actor %q is already active on floor stack (%s)", ErrAskCycle, target, chain)
 			}
 		}
 	}
@@ -322,6 +372,21 @@ func (s *Session) isActorReentrantLocked(actor string) bool {
 	}
 	_, ok := s.reentrantActors[actor]
 	return ok
+}
+
+func (s *Session) formatFloorChainLocked(nextTarget string) string {
+	parts := make([]string, 0, len(s.floor)+1)
+	for _, f := range s.floor {
+		name := f.actor
+		if name == "" {
+			name = "anonymous"
+		}
+		parts = append(parts, name)
+	}
+	if nextTarget != "" {
+		parts = append(parts, nextTarget)
+	}
+	return strings.Join(parts, " -> ")
 }
 
 // InterruptTop soft-interrupts ONLY the top frame on the floor stack:

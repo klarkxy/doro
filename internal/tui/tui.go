@@ -91,6 +91,13 @@ type Config struct {
 	// implements DiscoverySnapshot() *catalog.DiscoverySnapshot, TUI derives a
 	// dynamic provider automatically.
 	CompleterProvider func() *Completer
+	// Participants optionally overrides the in-session multi-participant
+	// controller (automatically derived from Backend when it implements
+	// ParticipantController, such as *window.Window).
+	Participants ParticipantController
+	// Takeover optionally overrides the safe human takeover controller
+	// (automatically derived from Backend when it implements TakeoverController).
+	Takeover TakeoverController
 }
 
 type tuiDraftState struct {
@@ -292,6 +299,9 @@ func (t *TUI) SetRecipient(name string) error {
 		return fmt.Errorf("recipient %q unavailable: %s", target, reason)
 	}
 	t.recipient = target
+	if pc := t.participantController(); pc != nil {
+		_ = pc.SetDefaultRecipient(target)
+	}
 	return nil
 }
 
@@ -348,10 +358,10 @@ func (t *TUI) validateRecipientLocked(recipient string) (bool, string) {
 	if name == "" {
 		return false, "未指定收件人"
 	}
-	if !t.cfg.HasModel {
-		return false, "未配置模型"
-	}
 	if t.cfg.RecipientValidator != nil {
+		if !t.cfg.HasModel {
+			return false, "未配置模型"
+		}
 		ok, reason := t.cfg.RecipientValidator(name)
 		if !ok && strings.TrimSpace(reason) == "" {
 			reason = "收件人不可用"
@@ -359,11 +369,20 @@ func (t *TUI) validateRecipientLocked(recipient string) (bool, string) {
 		return ok, reason
 	}
 	if t.cfg.AvailableRecipients != nil {
+		if !t.cfg.HasModel {
+			return false, "未配置模型"
+		}
 		avail := t.cfg.AvailableRecipients()
 		if !slices.Contains(avail, name) {
 			return false, "不在当前可用收件人列表中"
 		}
 		return true, ""
+	}
+	if pc := t.participantController(); pc != nil {
+		return pc.ValidateRecipient(name)
+	}
+	if !t.cfg.HasModel {
+		return false, "未配置模型"
 	}
 	if name != console.DefaultAgentRecipient {
 		return false, "未找到该收件人"
@@ -534,9 +553,17 @@ func (t *TUI) Run(ctx context.Context) error {
 				Notice: notice,
 			})
 		} else if intOutcome.SoftInterrupted {
+			notice := "interrupted (Ctrl+C): window and variables preserved"
+			if diffs := t.currentDiffs(); len(diffs) > 0 {
+				var paths []string
+				for _, d := range diffs {
+					paths = append(paths, fmt.Sprintf("%s (%s)", d.Path, d.ChangeType))
+				}
+				notice += "；中断前已发生外部变更：" + strings.Join(paths, ", ")
+			}
 			_ = t.consumer.Consume(console.WindowEvent{
 				Type:   console.EventSystemNotice,
-				Notice: "interrupted (Ctrl+C): window and variables preserved",
+				Notice: notice,
 			})
 		}
 

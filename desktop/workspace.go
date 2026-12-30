@@ -643,6 +643,13 @@ type sheet struct {
 	availableRecipients        *ui.Signal[[]string]
 	recipientValidator         func(string) (bool, string)
 	recipientDrafts            map[string]*recipientDraftSlot
+	participantPanelOpen       *ui.Signal[bool]
+	inviteNameInput            *ui.Signal[string]
+	inviteModelInput           *ui.Signal[string]
+	inviteProviderInput        *ui.Signal[string]
+	inviteScopeInput           *ui.Signal[window.HistoryScope]
+	inviteError                *ui.Signal[string]
+	participantsRev            *ui.Signal[int]
 	promptNotice               *ui.Signal[string]
 	speakerTracker             console.SpeakerSegmentTracker
 	activeSessionID            string
@@ -718,57 +725,64 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		src = titleDefault
 	}
 	return &sheet{
-		id:                  id,
-		projectID:           projID,
-		project:             dir,
-		title:               ui.NewSignal(title),
-		titleSource:         src,
-		state:               ui.NewSignal(st),
-		unread:              ui.NewSignal(0),
-		boundary:            boundary,
-		boundaryChanged:     ui.NewSignal(false),
-		recovery:            ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
-		editors:             make(map[*editor.Buffer]*editor.State),
-		live:                ui.NewSignal(st == stateHot),
-		model:               ui.NewSignal(""),
-		modelRevision:       ui.NewSignal(0),
-		modelInfo:           ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
-		modelState:          ui.NewSignal(modelStateMissing),
-		modelError:          ui.NewSignal(""),
-		pendingModel:        ui.NewSignal(""),
-		pendingEffort:       ui.NewSignal(llm.ReasoningEffort("")),
-		pendingEffortSet:    ui.NewSignal(false),
-		ai:                  ui.NewSignal(false),
-		recipient:           ui.NewSignal(console.DefaultAgentRecipient),
-		availableRecipients: ui.NewSignalFunc([]string(nil), slices.Equal),
-		recipientDrafts:     make(map[string]*recipientDraftSlot),
-		promptNotice:        ui.NewSignal(""),
-		waiting:             ui.NewSignal[*interaction](nil),
-		forms:               map[string]*formState{},
-		pendingFollowups:    ui.NewSignalFunc([]string(nil), slices.Equal),
-		alternate:           editor.NewBuffer(""),
-		cwd:                 ui.NewSignal(dir),
-		snapshot:            ui.NewSignal[*snapshot](nil),
-		historical:          ui.NewSignal[*row](nil),
-		rows:                ui.NewSignalFunc([]*row{}, nil),
-		draft:               editor.NewBuffer(""),
-		run:                 ui.NewSignal[*execution](nil),
-		generation:          ui.NewSignal(1),
-		ended:               ui.NewSignal(st == stateClosed),
-		lastActiveAt:        time.Now(),
-		traceExpanded:       map[string]bool{},
-		traceRev:            ui.NewSignal(0),
-		focusedFailure:      ui.NewSignal(""),
-		activeExecs:         map[string]*row{},
-		fileDiffs:           ui.NewSignalFunc([]filediff.FileDiff(nil), nil),
-		diffRev:             ui.NewSignal(0),
-		diffTargets:         map[string]diffTargetInfo{},
-		diffSelectedPath:    ui.NewSignal(""),
-		diffUndoStatus:      ui.NewSignal(""),
-		diffUndoErr:         ui.NewSignal(""),
-		diffUndoing:         ui.NewSignal(false),
-		projectCtxSummary:   ui.NewSignal(""),
-		approvalSummary:     ui.NewSignal(""),
+		id:                   id,
+		projectID:            projID,
+		project:              dir,
+		title:                ui.NewSignal(title),
+		titleSource:          src,
+		state:                ui.NewSignal(st),
+		unread:               ui.NewSignal(0),
+		boundary:             boundary,
+		boundaryChanged:      ui.NewSignal(false),
+		recovery:             ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
+		editors:              make(map[*editor.Buffer]*editor.State),
+		live:                 ui.NewSignal(st == stateHot),
+		model:                ui.NewSignal(""),
+		modelRevision:        ui.NewSignal(0),
+		modelInfo:            ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
+		modelState:           ui.NewSignal(modelStateMissing),
+		modelError:           ui.NewSignal(""),
+		pendingModel:         ui.NewSignal(""),
+		pendingEffort:        ui.NewSignal(llm.ReasoningEffort("")),
+		pendingEffortSet:     ui.NewSignal(false),
+		ai:                   ui.NewSignal(false),
+		recipient:            ui.NewSignal(console.DefaultAgentRecipient),
+		availableRecipients:  ui.NewSignalFunc([]string(nil), slices.Equal),
+		recipientDrafts:      make(map[string]*recipientDraftSlot),
+		participantPanelOpen: ui.NewSignal(false),
+		inviteNameInput:      ui.NewSignal(""),
+		inviteModelInput:     ui.NewSignal(""),
+		inviteProviderInput:  ui.NewSignal(""),
+		inviteScopeInput:     ui.NewSignal(window.HistoryScopeFromJoin),
+		inviteError:          ui.NewSignal(""),
+		participantsRev:      ui.NewSignal(0),
+		promptNotice:         ui.NewSignal(""),
+		waiting:              ui.NewSignal[*interaction](nil),
+		forms:                map[string]*formState{},
+		pendingFollowups:     ui.NewSignalFunc([]string(nil), slices.Equal),
+		alternate:            editor.NewBuffer(""),
+		cwd:                  ui.NewSignal(dir),
+		snapshot:             ui.NewSignal[*snapshot](nil),
+		historical:           ui.NewSignal[*row](nil),
+		rows:                 ui.NewSignalFunc([]*row{}, nil),
+		draft:                editor.NewBuffer(""),
+		run:                  ui.NewSignal[*execution](nil),
+		generation:           ui.NewSignal(1),
+		ended:                ui.NewSignal(st == stateClosed),
+		lastActiveAt:         time.Now(),
+		traceExpanded:        map[string]bool{},
+		traceRev:             ui.NewSignal(0),
+		focusedFailure:       ui.NewSignal(""),
+		activeExecs:          map[string]*row{},
+		fileDiffs:            ui.NewSignalFunc([]filediff.FileDiff(nil), nil),
+		diffRev:              ui.NewSignal(0),
+		diffTargets:          map[string]diffTargetInfo{},
+		diffSelectedPath:     ui.NewSignal(""),
+		diffUndoStatus:       ui.NewSignal(""),
+		diffUndoErr:          ui.NewSignal(""),
+		diffUndoing:          ui.NewSignal(false),
+		projectCtxSummary:    ui.NewSignal(""),
+		approvalSummary:      ui.NewSignal(""),
 	}
 }
 
@@ -1060,6 +1074,7 @@ func (a *workspace) addSheetInProject(projectID string) error {
 	s.win.Renderer().LockColorOff()
 	s.snapshot.Set(takeSnapshot(context.Background(), s.win))
 	s.setRedact(s.win.DisplayRedactor())
+	s.syncParticipantsFromWindow()
 	if s.ai.Peek() {
 		s.alternate.SetLanguage(editorLanguageJS())
 	} else {
@@ -1328,19 +1343,41 @@ func (a *workspace) submit(s *sheet) {
 	if cls.Kind == console.InputEmpty {
 		return
 	}
+	runningRecipient := s.activeRecipient()
 	if s.ai.Peek() {
-		if ok, reason := s.validateActiveRecipient(); !ok {
-			if s.promptNotice != nil {
-				s.promptNotice.Set(fmt.Sprintf("收件人 %s 当前不可用（%s），未自动改投其他收件人，草稿已保留。", s.activeRecipient(), reason))
+		if mentionTarget, mentionBody, hasMention := window.ParseAtMention(text); hasMention {
+			if strings.TrimSpace(mentionBody) == "" {
+				if s.promptNotice != nil {
+					s.promptNotice.Set(fmt.Sprintf("@%s 需要附带提问内容，未自动改投其他收件人，草稿已保留。", mentionTarget))
+				}
+				return
 			}
-			return
+			if ok, reason := s.validateRecipient(mentionTarget); !ok {
+				if s.promptNotice != nil {
+					s.promptNotice.Set(fmt.Sprintf("收件人 %s 当前不可用（%s），未自动改投其他收件人，草稿已保留。", mentionTarget, reason))
+				}
+				return
+			}
+			runningRecipient = mentionTarget
+		} else {
+			if ok, reason := s.validateActiveRecipient(); !ok {
+				if s.promptNotice != nil {
+					s.promptNotice.Set(fmt.Sprintf("收件人 %s 当前不可用（%s），未自动改投其他收件人，草稿已保留。", s.activeRecipient(), reason))
+				}
+				return
+			}
+			if s.win != nil {
+				if _, exists := s.win.Participant(runningRecipient); exists {
+					_ = s.win.SetDefaultRecipient(runningRecipient)
+				}
+			}
 		}
 	}
 	if s.promptNotice != nil {
 		s.promptNotice.Set("")
 	}
 	s.runningAI = s.ai.Peek()
-	s.runningRecipient = s.activeRecipient()
+	s.runningRecipient = runningRecipient
 	a.ownedWindows[s.id] = true
 	s.totalTurns++
 	a.applyAutoTitle(s, text, s.ai.Peek())
@@ -1413,13 +1450,15 @@ func (a *workspace) submit(s *sheet) {
 				return
 			case <-ctx.Done():
 			}
-			timer := time.NewTimer(mode.DefaultInterruptGrace)
-			defer timer.Stop()
+			// Safe Human Takeover (#455): NEVER forcibly close/unlock a still-busy
+			// VM on a short timer! Wait for cooperative safe floor release unless
+			// the user explicitly requests hard-reset (second stop -> escalate) or
+			// the workspace itself is shutting down.
 			select {
 			case <-finished:
 				return
-			case <-timer.C:
 			case <-e.escalate:
+			case <-a.closeCtx.Done():
 			}
 			if original := target.Load(); original != nil && resolved.CompareAndSwap(false, true) {
 				_ = original.Close()
@@ -1544,6 +1583,13 @@ func (s *sheet) stop() {
 	if e := s.run.Peek(); e != nil {
 		if !e.stopping.Peek() {
 			e.stopping.Set(true)
+			// Safe Human Takeover (#455): immediately revoke any pending GUI
+			// approvals/interactions, stop subsequent Agent dispatches, and
+			// unwind the floor cleanly without touching user drafts.
+			s.clearAllInteractions()
+			if s.win != nil {
+				s.win.RequestTakeover()
+			}
 			e.cancel()
 			return
 		}
@@ -1652,7 +1698,15 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 	case out.VMGeneration > s.generation.Peek():
 		s.append("note", "重置", "已切换到新的执行环境。")
 	case stopping:
-		s.append("note", "停止", "已请求停止，部分操作可能已经生效。")
+		msg := "已安全接管，执行环境与已有变量已保留。"
+		if diffs := s.fileDiffs.Peek(); len(diffs) > 0 {
+			var paths []string
+			for _, d := range diffs {
+				paths = append(paths, fmt.Sprintf("%s (%s)", d.Path, d.ChangeType))
+			}
+			msg += " 中断前已发生外部文件变更：" + strings.Join(paths, "、")
+		}
+		s.append("note", "停止", msg)
 	}
 	if out.VMGeneration > 0 {
 		s.generation.Set(out.VMGeneration)
@@ -1730,6 +1784,7 @@ func (s *sheet) refreshStatus() {
 			s.modelRevision.Update(func(n int) int { return n + 1 })
 		}
 	}
+	s.syncParticipantsFromWindow()
 }
 
 func (s *sheet) endStream() {

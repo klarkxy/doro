@@ -142,6 +142,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       full_commit: ${{ steps.meta.outputs.full_commit }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -185,11 +186,13 @@ jobs:
             exit 1
           fi
 
+          artifact_name="doro-cli-artifacts-${GITHUB_RUN_ATTEMPT}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "full_commit=${full_commit}" >> "$GITHUB_OUTPUT"
           echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release metadata: version=${version} commit=${commit} (${full_commit}) build_date=${build_date}"
+          echo "artifact_name=${artifact_name}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: version=${version} commit=${commit} (${full_commit}) build_date=${build_date} artifact_name=${artifact_name}"
 
       - name: Cross-compile static single-file binaries (CGO_ENABLED=0)
         env:
@@ -252,7 +255,7 @@ jobs:
       - name: Upload CLI release binaries
         uses: actions/upload-artifact@v4
         with:
-          name: doro-cli-artifacts-${{ github.run_attempt }}
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -262,6 +265,8 @@ jobs:
     needs: [verify, build]
     runs-on: windows-latest
     timeout-minutes: 25
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -290,6 +295,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package and verify Windows x64 Desktop portable ZIP
+        id: package
         shell: pwsh
         env:
           VERSION: ${{ needs.build.outputs.version }}
@@ -329,26 +335,90 @@ jobs:
             }
           }
 
-          # Verify every hash recorded in inner bundle SHA256SUMS.
-          $sumLines = Get-Content -LiteralPath (Join-Path $bundleDir.FullName 'SHA256SUMS') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-          if ($sumLines.Count -lt ($requiredFiles.Count - 1)) {
-            throw "Unexpectedly few entries in bundle SHA256SUMS: $($sumLines.Count)"
+          # Helper: normalize and strictly validate relative paths from SHA256SUMS.
+          function ConvertTo-SafeRelativePath {
+            param([Parameter(Mandatory)][string]$RelPath)
+            $norm = $RelPath -replace '\\', '/'
+            if ([string]::IsNullOrWhiteSpace($norm) -or $norm.StartsWith('/') -or $norm -match '^[A-Za-z]:') {
+              throw "Invalid or non-relative path in SHA256SUMS: $RelPath"
+            }
+            $segments = $norm.Split('/')
+            foreach ($seg in $segments) {
+              if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                throw "Path traversal or malformed segment in SHA256SUMS: $RelPath"
+              }
+            }
+            if ($norm -ieq 'SHA256SUMS') {
+              throw "SHA256SUMS must not reference itself"
+            }
+            return $norm
           }
-          foreach ($line in $sumLines) {
-            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
-              throw "Malformed bundle SHA256SUMS line: $line"
+
+          function Read-VerifiedManifest {
+            param(
+              [Parameter(Mandatory)][string]$RootDir,
+              [Parameter(Mandatory)][string]$SumsPath,
+              [Parameter(Mandatory)][string]$Label
+            )
+            $lines = @(Get-Content -LiteralPath $SumsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $map = @{}
+            foreach ($line in $lines) {
+              if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+                throw "Malformed ${Label} SHA256SUMS line: $line"
+              }
+              $expectedHash = $Matches[1]
+              $relNorm = ConvertTo-SafeRelativePath -RelPath $Matches[2]
+              if ($map.ContainsKey($relNorm)) {
+                throw "Duplicate entry in ${Label} SHA256SUMS: $relNorm"
+              }
+              $targetPath = Join-Path $RootDir ($relNorm -replace '/', [IO.Path]::DirectorySeparatorChar)
+              $fullRoot = [IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+              $fullTarget = [IO.Path]::GetFullPath($targetPath)
+              if (-not $fullTarget.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "${Label} SHA256SUMS path escapes bundle root: $relNorm"
+              }
+              if (-not (Test-Path -LiteralPath $fullTarget -PathType Leaf)) {
+                throw "${Label} SHA256SUMS references missing file: $relNorm"
+              }
+              $actualHash = (Get-FileHash -LiteralPath $fullTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "${Label} checksum mismatch for ${relNorm}: got $actualHash, want $expectedHash"
+              }
+              $map[$relNorm] = $expectedHash
             }
-            $expectedHash = $Matches[1]
-            $relPath = $Matches[2]
-            $targetPath = Join-Path $bundleDir.FullName $relPath
-            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
-              throw "SHA256SUMS references missing file: $relPath"
-            }
-            $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actualHash -ne $expectedHash) {
-              throw "Bundle checksum mismatch for ${relPath}: got $actualHash, want $expectedHash"
-            }
+            return $map
           }
+
+          function Get-RelativeFileSet {
+            param([Parameter(Mandatory)][string]$RootDir)
+            $fullRoot = [IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+            $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($f in Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force) {
+              $full = [IO.Path]::GetFullPath($f.FullName)
+              if (-not $full.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "File escapes directory root: $full"
+              }
+              $rel = $full.Substring($fullRoot.Length) -replace '\\', '/'
+              if ($rel -ne 'SHA256SUMS') {
+                [void]$set.Add($rel)
+              }
+            }
+            return ,$set
+          }
+
+          # Verify every hash recorded in staged bundle SHA256SUMS AND exact file set coverage.
+          $stagedSumsPath = Join-Path $bundleDir.FullName 'SHA256SUMS'
+          $stagedManifest = Read-VerifiedManifest -RootDir $bundleDir.FullName -SumsPath $stagedSumsPath -Label 'staged bundle'
+          if ($stagedManifest.Count -lt ($requiredFiles.Count - 1)) {
+            throw "Unexpectedly few unique entries in staged bundle SHA256SUMS: $($stagedManifest.Count)"
+          }
+          $stagedFiles = Get-RelativeFileSet -RootDir $bundleDir.FullName
+          if (-not $stagedFiles.SetEquals([string[]]$stagedManifest.Keys)) {
+            $missingFromSums = @($stagedFiles | Where-Object { -not $stagedManifest.ContainsKey($_) })
+            $extraInSums = @($stagedManifest.Keys | Where-Object { -not $stagedFiles.Contains($_) })
+            throw "Staged bundle file set mismatch with SHA256SUMS (unlisted: $($missingFromSums -join ', '); missing: $($extraInSums -join ', '))"
+          }
+          $stagedSumsHash = (Get-FileHash -LiteralPath $stagedSumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
           $sourceZip = Join-Path $stageDir ($bundleDir.Name + '.zip')
           if (-not (Test-Path -LiteralPath $sourceZip -PathType Leaf)) {
@@ -363,26 +433,60 @@ jobs:
           $zipHash = (Get-FileHash -LiteralPath $releaseZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText($releaseSumPath, "$zipHash  $releaseZipName`n", [System.Text.UTF8Encoding]::new($false))
 
-          # Verify the copied ZIP can be extracted cleanly and contains the executable and notices.
+          # Verify the copied ZIP extracts strictly under the expected bundle root directory,
+          # has zero unexpected files outside it, carries the exact staged SHA256SUMS manifest,
+          # and every extracted file matches the verified staged file set and SHA-256 hashes.
           $verifyDir = Join-Path $env:RUNNER_TEMP 'doro-desktop-unzip-verify'
           if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
           Expand-Archive -LiteralPath $releaseZipPath -DestinationPath $verifyDir -Force
-          $extractedExe = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'doro Desktop.exe' | Select-Object -First 1
-          if ($null -eq $extractedExe) {
-            throw "Extracted ZIP does not contain doro Desktop.exe"
+
+          $extractedRoot = Join-Path $verifyDir $bundleDir.Name
+          if (-not (Test-Path -LiteralPath $extractedRoot -PathType Container)) {
+            throw "Extracted ZIP missing expected root directory: $($bundleDir.Name)"
           }
-          $extractedNotices = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'NOTICES.md' | Select-Object -First 1
-          if ($null -eq $extractedNotices) {
-            throw "Extracted ZIP does not contain desktop/NOTICES.md"
+          $topEntries = @(Get-ChildItem -LiteralPath $verifyDir -Force)
+          if ($topEntries.Count -ne 1 -or $topEntries[0].Name -ne $bundleDir.Name) {
+            throw "Extracted ZIP contains unexpected top-level entries: $(($topEntries | ForEach-Object Name) -join ', ')"
           }
 
+          $extractedSumsPath = Join-Path $extractedRoot 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $extractedSumsPath -PathType Leaf)) {
+            throw "Extracted ZIP does not contain SHA256SUMS at expected root"
+          }
+          $extractedSumsHash = (Get-FileHash -LiteralPath $extractedSumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($extractedSumsHash -ne $stagedSumsHash) {
+            throw "Extracted SHA256SUMS differs from staged SHA256SUMS (got $extractedSumsHash, want $stagedSumsHash)"
+          }
+
+          foreach ($rel in $requiredFiles) {
+            $p = Join-Path $extractedRoot $rel
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              throw "Extracted ZIP missing required file: $rel"
+            }
+          }
+
+          $extractedManifest = Read-VerifiedManifest -RootDir $extractedRoot -SumsPath $extractedSumsPath -Label 'extracted ZIP'
+          $extractedFiles = Get-RelativeFileSet -RootDir $extractedRoot
+          if (-not $extractedFiles.SetEquals([string[]]$stagedManifest.Keys)) {
+            $extraFiles = @($extractedFiles | Where-Object { -not $stagedManifest.ContainsKey($_) })
+            $missingFiles = @($stagedManifest.Keys | Where-Object { -not $extractedFiles.Contains($_) })
+            throw "Extracted ZIP file set differs from staged bundle (extra: $($extraFiles -join ', '); missing: $($missingFiles -join ', '))"
+          }
+          foreach ($rel in $stagedManifest.Keys) {
+            if ($extractedManifest[$rel] -ne $stagedManifest[$rel]) {
+              throw "Extracted manifest hash for ${rel} differs from staged hash"
+            }
+          }
+
+          $desktopArtifactName = "doro-desktop-windows-artifacts-$($env:GITHUB_RUN_ATTEMPT)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "artifact_name=$desktopArtifactName"
           Get-ChildItem -LiteralPath $outDir | Format-Table Name, Length
           Get-Content -LiteralPath $releaseSumPath
 
       - name: Upload Windows Desktop portable ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: doro-desktop-windows-artifacts-${{ github.run_attempt }}
+          name: ${{ steps.package.outputs.artifact_name }}
           path: dist-desktop/*
           if-no-files-found: error
           retention-days: 14
@@ -392,6 +496,8 @@ jobs:
     needs: [build, build-desktop-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      artifact_name: ${{ steps.bundle.outputs.artifact_name }}
     steps:
       - name: Checkout (for release license files)
         uses: actions/checkout@v4
@@ -401,16 +507,17 @@ jobs:
       - name: Download CLI release binaries
         uses: actions/download-artifact@v4
         with:
-          name: doro-cli-artifacts-${{ github.run_attempt }}
+          name: ${{ needs.build.outputs.artifact_name }}
           path: dist
 
       - name: Download Windows Desktop portable ZIP
         uses: actions/download-artifact@v4
         with:
-          name: doro-desktop-windows-artifacts-${{ github.run_attempt }}
+          name: ${{ needs.build-desktop-windows.outputs.artifact_name }}
           path: dist
 
       - name: Copy license files and generate unified SHA256SUMS.txt
+        id: bundle
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
@@ -436,13 +543,14 @@ jobs:
             sha256sum -c SHA256SUMS.txt
           )
 
+          echo "artifact_name=doro-release-artifacts-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
       - name: Upload unified release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: doro-release-artifacts-${{ github.run_attempt }}
+          name: ${{ steps.bundle.outputs.artifact_name }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -461,7 +569,7 @@ jobs:
       - name: Download unified release bundle
         uses: actions/download-artifact@v4
         with:
-          name: doro-release-artifacts-${{ github.run_attempt }}
+          name: ${{ needs.assemble.outputs.artifact_name }}
           path: dist
 
       - name: Re-verify checksums and license files

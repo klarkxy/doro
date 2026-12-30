@@ -514,10 +514,15 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 	}()
 
-	var initialBootScripts []string
+	var (
+		bootScriptsMu      sync.Mutex
+		latestBootScripts  []string
+		initialBootScripts []string
+	)
 	initialBuildMu.Lock()
 	if initialBuild != nil {
 		initialBootScripts = slices.Clone(initialBuild.BootstrapScripts)
+		latestBootScripts = slices.Clone(initialBuild.BootstrapScripts)
 	}
 	initialBuildMu.Unlock()
 
@@ -659,6 +664,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				genRes.AddCleanup(buildRes.Close)
 				buildRes = genRes
 			}
+			if buildRes != nil && len(buildRes.BootstrapScripts) > 0 {
+				bootScriptsMu.Lock()
+				latestBootScripts = slices.Clone(buildRes.BootstrapScripts)
+				bootScriptsMu.Unlock()
+			}
 			mOpts := a.buildModeOptionsWithNPM(genCommon, buildRes, npmAtt, secretValues...)
 			// When no hostcap modules are mounted, attach this generation's WindowState
 			// so HostBridge tracks the live per-generation Vault across session.reset().
@@ -720,13 +730,23 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return ExitRuntimeError
 	}
 
-	bootScripts := initialBootScripts
-	if len(bootScripts) == 0 {
-		if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
-			bootScripts = []string{script}
+	onSessionReady := func(readyCtx context.Context, sess *mode.Session) error {
+		bootScriptsMu.Lock()
+		scripts := slices.Clone(latestBootScripts)
+		bootScriptsMu.Unlock()
+		if len(scripts) == 0 {
+			scripts = slices.Clone(initialBootScripts)
 		}
+		if len(scripts) == 0 {
+			if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
+				scripts = []string{script}
+			}
+		}
+		if len(scripts) == 0 {
+			return nil
+		}
+		return makeBootstrapSessionHook(scripts)(readyCtx, sess)
 	}
-	onSessionReady := makeBootstrapSessionHook(bootScripts)
 
 	// Single shared *console.Renderer passed to BOTH *window.Window and *tui.TUI so
 	// `session.set({ fold, result_fold, agent_code_fold, color })` updates both

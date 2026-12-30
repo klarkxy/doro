@@ -1498,8 +1498,20 @@ func (a *App) runMCP(args []string) int {
 	mcpScrubber := a.buildSecretScrubberForFlags(common)
 	mcpApproval := a.approvalEngineForFlags(common, nil)
 	var npmBridgeFactory func(context.Context, host.VMSpec) (*npmpkg.Bridge, *mode.PackageContext, error)
+	var mcpStartupPkgCtx *mode.PackageContext
 	if common.NPM.Enabled() {
 		npmCfgCopy := common.NPM.Clone()
+		if lockRaw := npmCfgCopy.PinnedLockfileRaw; len(lockRaw) > 0 {
+			if lf, lErr := npmpkg.ParseLockfile(lockRaw); lErr == nil {
+				mcpStartupPkgCtx = BridgePackageContext(lf)
+			}
+		} else if lfPath := strings.TrimSpace(npmCfgCopy.Lockfile); lfPath != "" {
+			if data, rErr := os.ReadFile(lfPath); rErr == nil {
+				if lf, lErr := npmpkg.ParseLockfile(data); lErr == nil {
+					mcpStartupPkgCtx = BridgePackageContext(lf)
+				}
+			}
+		}
 		npmBridgeFactory = func(vmCtx context.Context, _ host.VMSpec) (*npmpkg.Bridge, *mode.PackageContext, error) {
 			return BuildNPMBridge(vmCtx, npmCfgCopy, NPMBridgeBuildOptions{
 				Getenv:   a.getenv,
@@ -1544,6 +1556,7 @@ func (a *App) runMCP(args []string) int {
 		Secrets:                 mcpScrubber,
 		Approval:                mcpApproval,
 		NPMBridgeFactory:        npmBridgeFactory,
+		NPMPackageContext:       mcpStartupPkgCtx,
 		NPMBoundaryDigest:       NPMBoundaryDigest(common.NPM, a.getenv),
 		CompatLegacyFS:          common.CompatLegacyFS,
 		DebugRecorder:           debugRec,

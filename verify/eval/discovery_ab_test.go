@@ -1036,6 +1036,46 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 			return evalSessionDiff(callCtx, ws.Tracker(), guard, obs, args)
 		})
 	}
+	if task.Caps.HasFSWrite() {
+		sessionExports["undo"] = mode.NewHostFunc(mode.HostFuncOptions{
+			Name:           "session.undo",
+			CaptureContext: pathguard.CaptureCWD,
+		}, func(callCtx context.Context, args []any) (any, error) {
+			if pathguard.CWDFromContext(callCtx) == "" {
+				if dir := strings.TrimSpace(ws.EffectiveCWD(callCtx)); dir != "" {
+					callCtx = pathguard.WithCWD(callCtx, dir)
+				}
+			}
+			if len(args) == 0 || args[0] == nil {
+				changes := ws.Tracker().ListChanges()
+				undone := 0
+				for i := len(changes) - 1; i >= 0; i-- {
+					absPath, ok := ws.Tracker().AbsPathByID(changes[i].ID)
+					if !ok {
+						continue
+					}
+					if _, err := ws.Tracker().UndoExpected(callCtx, absPath, changes[i].ID); err != nil {
+						return nil, err
+					}
+					undone++
+				}
+				return map[string]any{"undone": undone}, nil
+			}
+			rawPath, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: session.undo path must be a string", mode.ErrInvalidArgument)
+			}
+			absPath, displayPath, err := guard.ResolvePathCtx(callCtx, rawPath, true)
+			if err != nil {
+				return nil, err
+			}
+			res, err := ws.Tracker().Undo(callCtx, absPath)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"path": displayPath, "action": res.Action}, nil
+		})
+	}
 	if err := static.RegisterModule(mode.NativeModule{
 		Name:        "session",
 		Description: "Session diff and undo controls",
@@ -1266,9 +1306,12 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 	leg, card := byArm["legacy"], byArm["card_439"]
 	avgFirst := func(a *agg) string {
 		if a.firstEffN == 0 {
-			return "n/a"
+			return fmt.Sprintf("n/a (0/%d)", a.n)
 		}
-		return fmt.Sprintf("%.2f", float64(a.firstEffSum)/float64(a.firstEffN))
+		if a.firstEffN < a.n {
+			return fmt.Sprintf("%.2f (%d/%d; %d none)", float64(a.firstEffSum)/float64(a.firstEffN), a.firstEffN, a.n, a.n-a.firstEffN)
+		}
+		return fmt.Sprintf("%.2f (%d/%d)", float64(a.firstEffSum)/float64(a.firstEffN), a.firstEffN, a.n)
 	}
 	fmtAggInputTokens := func(a *agg) string {
 		if a.inTokReportedN == 0 {

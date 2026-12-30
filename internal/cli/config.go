@@ -960,6 +960,12 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.Ho
 			Reason:   "downstream --mcp-server endpoints require --trust-mode before approval (#17) is implemented",
 		}
 	}
+	if !policy.Required && flags.NPM.Enabled() && !flags.NPM.Offline {
+		policy = TrustPolicy{
+			Required: true,
+			Reason:   "online npm registry access requires --trust-mode (use --npm-offline for zero-network lockfile replay)",
+		}
+	}
 	nesting := DetectNesting(a.getenv)
 
 	workDirs := flags.EffectiveWorkDirs(a.workDir())

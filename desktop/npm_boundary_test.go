@@ -108,3 +108,31 @@ func TestDesktopStartupArgsPropagateNPMAndCompatLegacyFS(t *testing.T) {
 		t.Fatalf("expected live Desktop window to honor --compat-legacy-fs and --npm-offline startup args, texts=%v", tt.Texts())
 	}
 }
+
+// Regression test for #443 Round-2 warning 211e990c1f5c:
+// When Desktop is launched with --config <path>, resolveUserConfigTarget must
+// target the same custom config file instead of ~/.doro/config.json.
+func TestDesktopStartupConfigFlagTargetsOnboardingWizard(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	customCfg := filepath.Join(root, "custom-doro-config.json")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := &workspace{
+		dir:          proj,
+		extraCLIArgs: parseDesktopStartupCLIArgs([]string{"--config", customCfg}),
+		configGetenv: func(k string) string { return "" },
+	}
+	got, explicit, unsafe := w.resolveUserConfigTarget()
+	if got != customCfg || !explicit || unsafe != "" {
+		t.Fatalf("resolveUserConfigTarget() = (%q, explicit=%v, unsafe=%q), want (%q, true, \"\")", got, explicit, unsafe, customCfg)
+	}
+	// Workspace-local --config must be flagged as unsafe rather than overwritten.
+	wsCfg := filepath.Join(proj, ".doro.json")
+	w.extraCLIArgs = parseDesktopStartupCLIArgs([]string{"--config=" + wsCfg})
+	_, _, unsafeWS := w.resolveUserConfigTarget()
+	if unsafeWS != wsCfg {
+		t.Fatalf("expected workspace --config to be reported unsafe, got %q", unsafeWS)
+	}
+}

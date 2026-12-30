@@ -218,6 +218,27 @@ func parseDesktopStartupCLIArgs(args []string) []string {
 	return out
 }
 
+// extractExtraCLIArgValue returns the last value passed for --<flagName> in args.
+func extractExtraCLIArgValue(args []string, flagName string) string {
+	var found string
+	prefix := "--" + flagName
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == prefix && i+1 < len(args) {
+			found = args[i+1]
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, prefix+"="); ok {
+			found = v
+		}
+	}
+	return strings.TrimSpace(found)
+}
+
 func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptions) (*workspace, error) {
 	l := loadLayout(path)
 	var store host.ArchiveStore

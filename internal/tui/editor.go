@@ -221,7 +221,43 @@ func (e *ReadlineEditor) completeCapability(_ context.Context, b *readline.Buffe
 	if len(matches) == 0 {
 		return readline.CONTINUE
 	}
-	startCell := byteOffsetToCell(b, startByte)
+	startCell, aligned := byteOffsetToCellExact(b, startByte)
+	if !aligned {
+		// startByte fell inside a multi-rune cell (e.g. ZWJ sequence); align to
+		// the enclosing cell boundary only if that whole-cell token still matches,
+		// otherwise abort completion rather than appending after the token.
+		if startCell < 0 || startCell >= b.Cursor {
+			return readline.CONTINUE
+		}
+		cellToken := b.SubString(startCell, b.Cursor)
+		matches = comp.Complete(cellToken)
+		if len(matches) == 0 {
+			return readline.CONTINUE
+		}
+		token := cellToken
+		if len(matches) == 1 {
+			replaceCompletionRange(b, startCell, matches[0].Label)
+			return readline.CONTINUE
+		}
+		lcp := longestCommonCompletionPrefix(matches)
+		if len(lcp) > len(token) && strings.HasPrefix(strings.ToLower(lcp), strings.ToLower(token)) {
+			replaceCompletionRange(b, startCell, lcp)
+			return readline.CONTINUE
+		}
+		idx := 0
+		if strings.EqualFold(matches[0].Label, token) {
+			idx = 1
+		}
+		replaceCompletionRange(b, startCell, matches[idx].Label)
+		e.tabState = tabCompletionState{
+			line:      b.String(),
+			cursor:    b.Cursor,
+			startCell: startCell,
+			matches:   matches,
+			index:     idx,
+		}
+		return readline.CONTINUE
+	}
 	token := line[startByte:cursorByte]
 
 	if len(matches) == 1 {
@@ -250,18 +286,25 @@ func (e *ReadlineEditor) completeCapability(_ context.Context, b *readline.Buffe
 	return readline.CONTINUE
 }
 
-func byteOffsetToCell(b *readline.Buffer, targetByte int) int {
+func byteOffsetToCellExact(b *readline.Buffer, targetByte int) (int, bool) {
 	if targetByte <= 0 {
-		return 0
+		return 0, targetByte == 0
 	}
 	acc := 0
 	for i := 0; i < b.Cursor && i < len(b.Buffer); i++ {
-		if acc >= targetByte {
-			return i
+		if acc == targetByte {
+			return i, true
 		}
-		acc += len(b.SubString(i, i+1))
+		cellLen := len(b.SubString(i, i+1))
+		if targetByte < acc+cellLen {
+			return i, false
+		}
+		acc += cellLen
 	}
-	return b.Cursor
+	if acc == targetByte {
+		return b.Cursor, true
+	}
+	return b.Cursor, false
 }
 
 func replaceCompletionRange(b *readline.Buffer, startCell int, replacement string) {

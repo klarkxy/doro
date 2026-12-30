@@ -426,17 +426,21 @@ func parseNPMUserConfigJSON(raw json.RawMessage, cfgPath, cfgDir string) (NPMCon
 		return NPMConfig{}, fmt.Errorf("config %q: field \"npm\": %s", cfgPath, redactSecretErrorText(err.Error()))
 	}
 	hasField := func(k string) bool {
-		v, ok := rawFields[k]
-		return ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+		for rawKey, v := range rawFields {
+			if strings.EqualFold(rawKey, k) {
+				return !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+			}
+		}
+		return false
 	}
 	cfg := NPMConfig{
 		Configured:         true,
 		RegistryURL:        strings.TrimSpace(parsed.Registry),
-		RegistryURLSet:     hasField("registry") && strings.TrimSpace(parsed.Registry) != "",
+		RegistryURLSet:     hasField("registry"),
 		PrivatePatterns:    appendUniqueStrings(nil, parsed.PrivatePatterns...),
 		PrivatePatternsSet: hasField("private_patterns"),
 		AutoFetch:          strings.TrimSpace(parsed.AutoFetch),
-		AutoFetchSet:       hasField("auto_fetch") && strings.TrimSpace(parsed.AutoFetch) != "",
+		AutoFetchSet:       hasField("auto_fetch"),
 		AllowPackages:      appendUniqueStrings(nil, parsed.AllowPackages...),
 		AllowPackagesSet:   hasField("allow_packages"),
 		DenyPackages:       appendUniqueStrings(nil, parsed.DenyPackages...),
@@ -624,46 +628,57 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 	cacheDir := ResolveNPMCacheDir(cfg, getenv)
 	cache := npmpkg.NewCache(cacheDir, npmpkg.DefaultUnpackLimits())
 
+	type npmReceiptKey struct {
+		col    *receipts.Collector
+		action string
+		pkg    string
+	}
 	var activePrepare atomic.Int32
 	var receiptMu sync.Mutex
-	activeHandles := make(map[*receipts.Collector][]*receipts.Handle)
+	activeHandles := make(map[npmReceiptKey][]*receipts.Handle)
 
-	peekActiveHandle := func(col *receipts.Collector) *receipts.Handle {
+	peekActiveHandle := func(col *receipts.Collector, action, pkg string) *receipts.Handle {
 		if col == nil {
 			return nil
 		}
 		receiptMu.Lock()
 		defer receiptMu.Unlock()
-		stack := activeHandles[col]
-		if len(stack) == 0 {
-			return nil
+		if q := activeHandles[npmReceiptKey{col: col, action: action, pkg: pkg}]; len(q) > 0 {
+			return q[0]
 		}
-		return stack[len(stack)-1]
+		// Match multi-spec or transitive installs for the active action on this collector.
+		for k, q := range activeHandles {
+			if k.col == col && k.action == action && len(q) > 0 {
+				return q[0]
+			}
+		}
+		return nil
 	}
-	pushActiveHandle := func(col *receipts.Collector, h *receipts.Handle) {
+	pushActiveHandle := func(col *receipts.Collector, action, pkg string, h *receipts.Handle) {
 		if col == nil || h == nil {
 			return
 		}
+		key := npmReceiptKey{col: col, action: action, pkg: pkg}
 		receiptMu.Lock()
-		activeHandles[col] = append(activeHandles[col], h)
+		activeHandles[key] = append(activeHandles[key], h)
 		receiptMu.Unlock()
 	}
-	popActiveHandle := func(col *receipts.Collector) *receipts.Handle {
+	popActiveHandle := func(col *receipts.Collector, action, pkg string) *receipts.Handle {
 		if col == nil {
 			return nil
 		}
+		key := npmReceiptKey{col: col, action: action, pkg: pkg}
 		receiptMu.Lock()
 		defer receiptMu.Unlock()
-		stack := activeHandles[col]
-		if len(stack) == 0 {
+		q := activeHandles[key]
+		if len(q) == 0 {
 			return nil
 		}
-		h := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if len(stack) == 0 {
-			delete(activeHandles, col)
+		h := q[0]
+		if len(q) == 1 {
+			delete(activeHandles, key)
 		} else {
-			activeHandles[col] = stack
+			activeHandles[key] = q[1:]
 		}
 		return h
 	}
@@ -695,7 +710,7 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 			Target:   req.Package + "@" + req.Version,
 			Detail:   detail,
 		}
-		rh := peekActiveHandle(receipts.FromContext(aCtx))
+		rh := peekActiveHandle(receipts.FromContext(aCtx), req.Phase, req.Package)
 		return eng.Check(aCtx, act, rh)
 	}
 
@@ -723,10 +738,10 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 		if ev.Status == "started" {
 			h := col.Attempt(kind, mutating, target)
 			h.MarkStarted(nil)
-			pushActiveHandle(col, h)
+			pushActiveHandle(col, ev.Action, ev.Package, h)
 			return
 		}
-		h := popActiveHandle(col)
+		h := popActiveHandle(col, ev.Action, ev.Package)
 		if h == nil {
 			h = col.Attempt(kind, mutating, target)
 		}
@@ -999,15 +1014,23 @@ func (c *compositeNPMSourceLoader) localOwnsRootPackage(virtualPath string) bool
 		return false
 	}
 	rest := strings.TrimPrefix(clean, "/node_modules/")
-	if strings.Contains(rest, "/node_modules/") {
-		return false
+	firstSeg := rest
+	if idx := strings.Index(rest, "/node_modules/"); idx >= 0 {
+		firstSeg = rest[:idx]
 	}
-	pkgName, _, ok := splitNPMNodeModulesRel(rest)
+	pkgName, _, ok := splitNPMNodeModulesRel(firstSeg)
+	if !ok {
+		if npmpkg.ValidatePackageName(firstSeg) == nil {
+			pkgName = firstSeg
+			ok = true
+		}
+	}
 	if !ok || pkgName == "" {
 		return false
 	}
 	// Check whether c.local provides a package manifest or lists this package so
-	// a local package's manifest can never be mixed with files from a same-named npm package.
+	// a local package's manifest or nested /node_modules/ probes can never mix
+	// with files or dependencies from a same-named npm package.
 	if _, err := c.local.Load("/node_modules/" + pkgName + "/package.json"); err == nil {
 		return true
 	}

@@ -95,6 +95,14 @@ func BoundaryMetadataForRegistry(reg mode.ModuleRegistry) (BoundaryMetadata, boo
 		}); ok {
 			return cloneBoundaryMetadata(provider.HostCapBoundary()), true
 		}
+		if optProvider, ok := cur.(interface {
+			HostCapBoundaryOptional() (BoundaryMetadata, bool)
+		}); ok {
+			if meta, found := optProvider.HostCapBoundaryOptional(); found {
+				return cloneBoundaryMetadata(meta), true
+			}
+			return BoundaryMetadata{}, false
+		}
 		if isComparableRegistry(cur) {
 			if raw, ok := boundaryMetaStore.Load(cur); ok {
 				if entry, ok := raw.(boundaryMetaEntry); ok {

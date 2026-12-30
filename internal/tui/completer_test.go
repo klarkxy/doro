@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"unicode/utf8"
@@ -265,5 +266,11 @@ func TestReadlineEditorTabCompletion_ProductionWiringAndDynamicRefresh(t *testin
 	_ = New(Config{Backend: backend, Editor: wiredEd})
 	if got := readWithKeys(wiredEd, jsInput, `session.di`, keys.CtrlI, keys.Enter); got != `session.diff` {
 		t.Fatalf("tui.New auto-wired Backend DiscoverySnapshot completion = %q, want %q", got, `session.diff`)
+	}
+
+	// 8. 0acc3dee23ce: ZWJ multi-rune cell must never corrupt the buffer by appending completion text.
+	zwjLine := "x\u200dsession.di"
+	if got := readWithKeys(ed, jsInput, zwjLine, keys.CtrlI, keys.Enter); strings.Contains(got, "session.disession.diff") {
+		t.Fatalf("ZWJ multi-rune cell Tab corrupted line by appending completion: %q", got)
 	}
 }

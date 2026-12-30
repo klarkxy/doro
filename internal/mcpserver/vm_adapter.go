@@ -1100,22 +1100,22 @@ const mcpSessionGlobalWithDiffUndoBootstrapJS = `{
       archive: function() { return __getSess().archive(); },
       restore: function() {
         const s = __getSess();
-        return arguments.length === 0 ? s.restore() : s.restore(arguments[0]);
+        return s.restore.apply(s, arguments);
       },
       history: function() {
         const s = __getSess();
-        return arguments.length === 0 ? s.history() : s.history(arguments[0]);
+        return s.history.apply(s, arguments);
       },
       status: function() { return __getSess().status(); },
       reset: function() { return __getSess().reset(); },
       close: function() { return __getSess().close(); },
       diff: function() {
         const s = __getSess();
-        return arguments.length === 0 ? s.diff() : s.diff(arguments[0]);
+        return s.diff.apply(s, arguments);
       },
       undo: function() {
         const s = __getSess();
-        return arguments.length === 0 ? s.undo() : s.undo(arguments[0]);
+        return s.undo.apply(s, arguments);
       }
     };
     Object.defineProperty(globalThis, "session", {

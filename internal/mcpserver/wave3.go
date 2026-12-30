@@ -116,6 +116,7 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 
 	idxByKey := make(map[string]int)
 	revertedByPath := make(map[string]int)
+	revertedKeyByPath := make(map[string]string)
 	seenMutatedPaths := make(map[string]struct{})
 	seenNoOpMutationPaths := make(map[string]struct{})
 	files := make([]DiffFileSummary, 0, len(summary.MutatedPaths))
@@ -135,12 +136,15 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			continue
 		}
 		changeType := "modified"
+		isUndoReceipt := false
 		if item.Diff != nil && item.Diff.ChangeType != "" {
 			switch item.Diff.ChangeType {
 			case "removed_created_file":
 				changeType = "deleted"
+				isUndoReceipt = true
 			case "restored":
 				changeType = "modified"
+				isUndoReceipt = true
 			default:
 				changeType = item.Diff.ChangeType
 			}
@@ -168,8 +172,7 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			key = "id:" + entry.DiffID
 		}
 		seenMutatedPaths[path] = struct{}{}
-		isRevertedEntry := entry.Additions == 0 && entry.Deletions == 0 && !entry.Binary &&
-			(entry.ChangeType == "deleted" || entry.ChangeType == "modified")
+		isRevertedEntry := isUndoReceipt || (item.Diff != nil && item.Diff.Reverted)
 
 		if existingIdx, ok := idxByKey[key]; ok {
 			cur := files[existingIdx]
@@ -188,8 +191,10 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			files[existingIdx] = cur
 			if isRevertedEntry {
 				revertedByPath[path] = existingIdx
+				revertedKeyByPath[path] = key
 			} else {
 				delete(revertedByPath, path)
+				delete(revertedKeyByPath, path)
 			}
 			continue
 		}
@@ -197,10 +202,16 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 		// with a fresh DiffID, replace the reverted slot in place so the same file
 		// is never double-counted or left with stale stats.
 		if revIdx, ok := revertedByPath[path]; ok {
+			if oldKey, hasOld := revertedKeyByPath[path]; hasOld && oldKey != key {
+				delete(idxByKey, oldKey)
+			}
 			files[revIdx] = entry
 			idxByKey[key] = revIdx
-			if !isRevertedEntry {
+			if isRevertedEntry {
+				revertedKeyByPath[path] = key
+			} else {
 				delete(revertedByPath, path)
+				delete(revertedKeyByPath, path)
 			}
 			continue
 		}
@@ -209,6 +220,7 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 		files = append(files, entry)
 		if isRevertedEntry {
 			revertedByPath[path] = idx
+			revertedKeyByPath[path] = key
 		}
 	}
 

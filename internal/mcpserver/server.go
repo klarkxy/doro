@@ -1102,6 +1102,22 @@ func New(cfg Config) (server *Server, err error) {
 				vmModeOpts.PackageContextProvider = mcpLivePackageContextProvider(vmBridge, vmPkgCtx)
 				vmModeOpts.PrepareDynamicImport = mcpPrepareDynamicImportHook(vmBridge)
 			}
+		} else if cfg.NPMBridge != nil && cfg.ModuleFactory != nil {
+			// When ModuleFactory replaces baseReg while a direct Config.NPMBridge is
+			// configured, overlay the bridge onto perVMReg so runtime mounting matches
+			// the derived ArchiveBoundary (which declares native:npm).
+			baseReg = &mcpNPMOverlayRegistry{
+				base:   baseReg,
+				bridge: cfg.NPMBridge,
+				mod:    npmpkg.BuildNPMModule(cfg.NPMBridge),
+			}
+			vmPkgCtx := cfg.NPMPackageContext
+			if vmPkgCtx == nil {
+				vmPkgCtx = npmPackageContextFromLockfile(cfg.NPMBridge.Lockfile())
+			}
+			vmModeOpts.PackageContext = vmPkgCtx
+			vmModeOpts.PackageContextProvider = mcpLivePackageContextProvider(cfg.NPMBridge, vmPkgCtx)
+			vmModeOpts.PrepareDynamicImport = mcpPrepareDynamicImportHook(cfg.NPMBridge)
 		}
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
 			ModeOpts:         vmModeOpts,
@@ -1944,6 +1960,46 @@ type mcpNPMSourceLoader struct {
 	bridge *npmpkg.Bridge
 }
 
+func mcpLocalOwnsRootPackage(loadFn func(string) ([]byte, error), listFn func() []string, virtualPath string) bool {
+	if loadFn == nil && listFn == nil {
+		return false
+	}
+	clean := path.Clean(virtualPath)
+	if !strings.HasPrefix(clean, "/node_modules/") {
+		return false
+	}
+	rest := strings.TrimPrefix(clean, "/node_modules/")
+	firstSeg := rest
+	if idx := strings.Index(rest, "/node_modules/"); idx >= 0 {
+		firstSeg = rest[:idx]
+	}
+	pkgName := ""
+	if strings.HasPrefix(firstSeg, "@") {
+		parts := strings.SplitN(firstSeg, "/", 3)
+		if len(parts) >= 2 && parts[0] != "@" && parts[1] != "" {
+			pkgName = parts[0] + "/" + parts[1]
+		}
+	} else {
+		if idx := strings.IndexByte(firstSeg, '/'); idx > 0 {
+			pkgName = firstSeg[:idx]
+		} else if firstSeg != "" {
+			pkgName = firstSeg
+		}
+	}
+	if pkgName == "" || npmpkg.ValidatePackageName(pkgName) != nil {
+		return false
+	}
+	if loadFn != nil {
+		if _, err := loadFn("/node_modules/" + pkgName + "/package.json"); err == nil {
+			return true
+		}
+	}
+	if listFn != nil && slices.Contains(listFn(), pkgName) {
+		return true
+	}
+	return false
+}
+
 func (l *mcpNPMSourceLoader) Load(virtualPath string) ([]byte, error) {
 	if err := validateMCPVirtualPath(virtualPath); err != nil {
 		return nil, err
@@ -1956,6 +2012,13 @@ func (l *mcpNPMSourceLoader) Load(virtualPath string) ([]byte, error) {
 		data, err := l.local.Load(virtualPath)
 		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
 			return data, err
+		}
+		var listFn func() []string
+		if pl, ok := l.local.(mode.PackageLister); ok {
+			listFn = pl.ListPackages
+		}
+		if mcpLocalOwnsRootPackage(l.local.Load, listFn, clean) {
+			return nil, mode.ErrModuleNotFound
 		}
 	}
 	return loadNPMBridgeWithNested(l.bridge, clean)
@@ -1983,6 +2046,13 @@ func (l *mcpNPMSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, s
 			if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
 				return data, "", err
 			}
+		}
+		var listFn func() []string
+		if pl, ok := l.local.(mode.PackageLister); ok {
+			listFn = pl.ListPackages
+		}
+		if mcpLocalOwnsRootPackage(l.local.Load, listFn, clean) {
+			return nil, "", mode.ErrModuleNotFound
 		}
 	}
 	data, err := loadNPMBridgeWithNested(l.bridge, clean)
@@ -2060,11 +2130,56 @@ func (r *mcpDiscoveryNPMRegistry) LoadSource(virtualPath string) ([]byte, error)
 	return nil, mode.ErrModuleNotFound
 }
 
+func (r *mcpDiscoveryNPMRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
+	if r == nil || owner != r || name == "npm" {
+		return nil
+	}
+	return r.base
+}
+
+func (r *mcpDiscoveryNPMRegistry) LookupBuiltinSource(bareName string) ([]byte, bool) {
+	if r == nil {
+		return nil, false
+	}
+	cur := r.base
+	for range 16 {
+		if cur == nil {
+			return nil, false
+		}
+		if bl, ok := cur.(interface {
+			LookupBuiltinSource(string) ([]byte, bool)
+		}); ok {
+			if src, found := bl.LookupBuiltinSource(bareName); found {
+				return src, true
+			}
+		}
+		u, ok := cur.(interface {
+			UnwrapModuleSources() mode.ModuleRegistry
+		})
+		if !ok {
+			return nil, false
+		}
+		next := u.UnwrapModuleSources()
+		if next == cur {
+			return nil, false
+		}
+		cur = next
+	}
+	return nil, false
+}
+
 func (r *mcpDiscoveryNPMRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry {
 	if r == nil {
 		return nil
 	}
 	return r.base
+}
+
+func (r *mcpDiscoveryNPMRegistry) HostCapBoundaryOptional() (hostcap.BoundaryMetadata, bool) {
+	if r == nil {
+		return hostcap.BoundaryMetadata{}, false
+	}
+	return hostcap.BoundaryMetadataForRegistry(r.base)
 }
 
 func mcpInstalledPackagesForDiscovery(bridge *npmpkg.Bridge, pkgCtx *mode.PackageContext) []catalog.InstalledPackage {
@@ -2192,6 +2307,13 @@ func (r *mcpNPMOverlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry {
 	return r.base
 }
 
+func (r *mcpNPMOverlayRegistry) HostCapBoundaryOptional() (hostcap.BoundaryMetadata, bool) {
+	if r == nil {
+		return hostcap.BoundaryMetadata{}, false
+	}
+	return hostcap.BoundaryMetadataForRegistry(r.base)
+}
+
 func (r *mcpNPMOverlayRegistry) LookupBuiltinSource(bareName string) ([]byte, bool) {
 	cur := r.base
 	for range 16 {
@@ -2233,6 +2355,13 @@ func (r *mcpNPMOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
 		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
 			return data, err
 		}
+		var listFn func() []string
+		if sp, ok := unwrapHostBaseRegistry(r.base).(interface{ ListSourcePackages() []string }); ok {
+			listFn = sp.ListSourcePackages
+		}
+		if mcpLocalOwnsRootPackage(r.base.LoadSource, listFn, clean) {
+			return nil, mode.ErrModuleNotFound
+		}
 	}
 	return loadNPMBridgeWithNested(r.bridge, clean)
 }
@@ -2250,6 +2379,13 @@ func (r *mcpNPMOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte
 		data, origin, err := mode.LoadSourceWithOrigin(r.base, virtualPath)
 		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
 			return data, origin, err
+		}
+		var listFn func() []string
+		if sp, ok := unwrapHostBaseRegistry(r.base).(interface{ ListSourcePackages() []string }); ok {
+			listFn = sp.ListSourcePackages
+		}
+		if mcpLocalOwnsRootPackage(r.base.LoadSource, listFn, clean) {
+			return nil, "", mode.ErrModuleNotFound
 		}
 	}
 	data, err := loadNPMBridgeWithNested(r.bridge, clean)

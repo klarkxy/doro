@@ -302,6 +302,15 @@ func (a *workspace) resolveUserConfigTarget() (cfgPath string, explicitOnly bool
 			return p, true, ""
 		}
 	}
+	if p := extractExtraCLIArgValue(a.extraCLIArgs, "config"); p != "" {
+		if isWorkspaceConfigPathTarget(p, wsDirs) {
+			if a.configGetenv != nil {
+				return cli.UserDoroConfigPath(a.configGetenv, true), false, p
+			}
+			return cli.UserDoroConfigPath(os.Getenv, false), false, p
+		}
+		return p, true, ""
+	}
 	if a.configGetenv != nil {
 		if p := strings.TrimSpace(a.configGetenv(cli.EnvConfigFile)); p != "" {
 			if isWorkspaceConfigPathTarget(p, wsDirs) {

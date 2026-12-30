@@ -368,6 +368,7 @@ func UndoReceiptDiffStat(diffID string, res filediff.UndoResult) *receipts.DiffS
 		ChangeType: changeType,
 		Additions:  0,
 		Deletions:  0,
+		Reverted:   true,
 		Version:    res.NewVersion,
 	}
 }

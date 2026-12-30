@@ -710,8 +710,12 @@ func buildDiscoveryCardForEffectiveConfig(eff EffectiveConfig, caps hostcap.Host
 			RunMode:        eff.Mode == ModeRun,
 		},
 	}
+	summaryBudget := eff.MaxSummaryBytes
+	if summaryBudget <= 0 {
+		summaryBudget = catalog.DefaultDiscoverySummaryBytes
+	}
 	discOpts := catalog.DiscoveryOptions{
-		SummaryBytes:   catalog.DefaultDiscoverySummaryBytes,
+		SummaryBytes:   summaryBudget,
 		HasOtherCaps:   hasOtherCaps,
 		DynamicWorkDir: eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
 	}

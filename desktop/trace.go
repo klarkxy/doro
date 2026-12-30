@@ -532,17 +532,27 @@ func projectDocumentItemsInto(
 	return items, failures, tailRowStart, tailItemStart, tailFailureStart, tailGroupID
 }
 
+// projectedItems returns a UI-thread-owned view of the projected document items
+// backed by p.cachedItems. Incremental updates mutate p.cachedItems in place,
+// so callers must consume the returned slice synchronously and never retain it
+// across subsequent projectedItems() calls or row mutations.
 func (p *sheet) projectedItems() []docItem {
 	rows := p.rows.Get()
 	rev := 0
 	if p.traceRev != nil {
 		rev = p.traceRev.Get()
 	}
+	var lastRow *row
+	if len(rows) > 0 {
+		lastRow = rows[len(rows)-1]
+	}
 	sameHeader := sameSliceHeader(rows, p.lastManagedRows)
-	if p.cachedItems != nil && p.cachedTraceRev == rev && p.cachedRowGen == p.rowGen && sameHeader {
+	sameLastRow := len(rows) == 0 || lastRow == p.cachedLastRow
+	if p.cachedItems != nil && p.cachedTraceRev == rev && p.cachedRowGen == p.rowGen && sameHeader && sameLastRow {
 		return p.cachedItems
 	}
-	if p.cachedItems != nil && p.cachedTraceRev == rev && p.tailIncrementalOK && sameHeader &&
+	if p.cachedItems != nil && p.cachedTraceRev == rev && p.cachedRowGen != p.rowGen &&
+		p.tailIncrementalOK && sameHeader &&
 		p.tailRowStart <= len(rows) && p.tailRowStart <= p.tailDirtyFrom {
 		clear(p.cachedItems[p.tailItemStart:])
 		p.cachedItems = p.cachedItems[:p.tailItemStart]
@@ -554,6 +564,7 @@ func (p *sheet) projectedItems() []docItem {
 		p.cachedItems, p.cachedFailures, p.tailRowStart, p.tailItemStart, p.tailFailureStart, p.tailGroupID =
 			projectDocumentItemsInto(rows, p.tailRowStart, p.traceExpanded, p.cachedItems, p.cachedGroups, p.cachedFailures)
 		p.cachedRowGen = p.rowGen
+		p.cachedLastRow = lastRow
 		p.tailDirtyFrom = len(rows)
 		p.tailIncrementalOK = true
 		return p.cachedItems
@@ -564,6 +575,7 @@ func (p *sheet) projectedItems() []docItem {
 	p.cachedGroups = groups
 	p.lastManagedRows = rows
 	p.cachedRowGen = p.rowGen
+	p.cachedLastRow = lastRow
 	p.cachedTraceRev = rev
 	p.tailDirtyFrom = len(rows)
 	p.tailIncrementalOK = true

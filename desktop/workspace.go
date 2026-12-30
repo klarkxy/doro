@@ -577,77 +577,82 @@ type row struct {
 }
 
 type sheet struct {
-	ws                         *workspace
-	id                         string
-	projectID                  string
-	title                      *ui.Signal[string]
-	titleSource                titleSource
-	state                      *ui.Signal[windowState]
-	unread                     *ui.Signal[int]
-	sessionKey                 host.SessionKey
-	legacyArchiveKey           host.SessionKey
-	legacyPresets              []string
-	boundary                   capabilityBoundary
-	boundaryChanged            *ui.Signal[bool]
-	boundaryDiff               []string
-	identityCorrupt            bool
-	wokeFromArchive            bool
-	wokeArchive                *host.ArchiveRecord
-	wokeHistory                []host.TurnRecord
-	wokeReconcile              *host.ReconcileReport
-	reopenCWDNotice            string
-	probeOnly                  bool
-	reopening                  bool
-	mgr                        *host.Manager
-	ctrl                       *host.SessionControl
-	sessionLease               *sessionLease
-	legacySessionLease         *sessionLease
-	archiveHook                func(host.ArchiveReason) (bool, error)
-	closeHook                  func() error
-	recovery                   *ui.Signal[*archiveRecoveryState]
-	totalTurns                 int
-	streamUnread               bool
-	archiveSaveFailed          bool
-	lastActiveAt               time.Time
-	archivedAt                 time.Time
-	archiveReason              host.ArchiveReason
-	archivedBindings           []host.BindingSummary
-	filteredEnvKeys            []string
-	archivedHistory            []host.TurnRecord
-	win                        *window.Window
-	snapshot                   *ui.Signal[*snapshot]
-	historical                 *ui.Signal[*row]
-	redact                     func(string) string
-	redactRev                  uint64
-	backend                    console.WindowBackend
-	release                    func()
-	model                      *ui.Signal[string]
-	modelRevision              *ui.Signal[int]
-	modelInfo                  *ui.Signal[cli.WindowModelInfo]
-	modelState                 *ui.Signal[modelAvailability]
-	modelError                 *ui.Signal[string]
-	pendingModel               *ui.Signal[string]
-	pendingEffort              *ui.Signal[llm.ReasoningEffort]
-	pendingEffortSet           *ui.Signal[bool]
-	pendingEffortTarget        string
-	ai                         *ui.Signal[bool]
-	alternate                  *editor.Buffer
-	otherHistory               []string
-	otherPos                   int
-	otherSaved                 string
-	project                    string
-	cwd                        *ui.Signal[string]
-	lastEnd                    *agent.TurnEndEvent
-	answerDisplayed            bool
-	comment                    bool
-	waiting                    *ui.Signal[*interaction]
-	waitingQueue               []*interaction
-	forms                      map[string]*formState
-	pendingFollowups           *ui.Signal[[]string]
-	stream                     *row
-	editors                    map[*editor.Buffer]*editor.State
-	live                       *ui.Signal[bool]
-	list                       *ui.ListElement[docItem, string]
+	ws                  *workspace
+	id                  string
+	projectID           string
+	title               *ui.Signal[string]
+	titleSource         titleSource
+	state               *ui.Signal[windowState]
+	unread              *ui.Signal[int]
+	sessionKey          host.SessionKey
+	legacyArchiveKey    host.SessionKey
+	legacyPresets       []string
+	boundary            capabilityBoundary
+	boundaryChanged     *ui.Signal[bool]
+	boundaryDiff        []string
+	identityCorrupt     bool
+	wokeFromArchive     bool
+	wokeArchive         *host.ArchiveRecord
+	wokeHistory         []host.TurnRecord
+	wokeReconcile       *host.ReconcileReport
+	reopenCWDNotice     string
+	probeOnly           bool
+	reopening           bool
+	mgr                 *host.Manager
+	ctrl                *host.SessionControl
+	sessionLease        *sessionLease
+	legacySessionLease  *sessionLease
+	archiveHook         func(host.ArchiveReason) (bool, error)
+	closeHook           func() error
+	recovery            *ui.Signal[*archiveRecoveryState]
+	totalTurns          int
+	streamUnread        bool
+	archiveSaveFailed   bool
+	lastActiveAt        time.Time
+	archivedAt          time.Time
+	archiveReason       host.ArchiveReason
+	archivedBindings    []host.BindingSummary
+	filteredEnvKeys     []string
+	archivedHistory     []host.TurnRecord
+	win                 *window.Window
+	snapshot            *ui.Signal[*snapshot]
+	historical          *ui.Signal[*row]
+	redact              func(string) string
+	redactRev           uint64
+	backend             console.WindowBackend
+	release             func()
+	model               *ui.Signal[string]
+	modelRevision       *ui.Signal[int]
+	modelInfo           *ui.Signal[cli.WindowModelInfo]
+	modelState          *ui.Signal[modelAvailability]
+	modelError          *ui.Signal[string]
+	pendingModel        *ui.Signal[string]
+	pendingEffort       *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet    *ui.Signal[bool]
+	pendingEffortTarget string
+	ai                  *ui.Signal[bool]
+	alternate           *editor.Buffer
+	otherHistory        []string
+	otherPos            int
+	otherSaved          string
+	project             string
+	cwd                 *ui.Signal[string]
+	lastEnd             *agent.TurnEndEvent
+	answerDisplayed     bool
+	comment             bool
+	waiting             *ui.Signal[*interaction]
+	waitingQueue        []*interaction
+	forms               map[string]*formState
+	pendingFollowups    *ui.Signal[[]string]
+	stream              *row
+	editors             map[*editor.Buffer]*editor.State
+	live                *ui.Signal[bool]
+	list                *ui.ListElement[docItem, string]
+	// rows is owned exclusively by the single-threaded UI loop. Managed tail
+	// helpers (beforeBusy, beforeTail, insertNoteBeforePrompt, popTailKind)
+	// mutate the backing array in place for amortized O(1) growth and GC slot
+	// clearing, so readers must consume slices from rows.Get()/rows.Peek()
+	// synchronously and never retain a snapshot across subsequent mutations.
 	rows                       *ui.Signal[[]*row]
 	draft                      *editor.Buffer
 	field                      ui.Element
@@ -669,6 +674,7 @@ type sheet struct {
 	rowGen                     uint64
 	cachedRowGen               uint64
 	lastManagedRows            []*row
+	cachedLastRow              *row
 	tailRowStart               int
 	tailItemStart              int
 	tailFailureStart           int
@@ -2018,7 +2024,7 @@ func (s *sheet) appendRow(r *row) {
 
 func (s *sheet) popTailKind(kind string) {
 	oldRows := s.rows.Peek()
-	if len(oldRows) == 0 || oldRows[len(oldRows)-1].kind != kind {
+	if len(oldRows) == 0 || oldRows[len(oldRows)-1] == nil || oldRows[len(oldRows)-1].kind != kind {
 		return
 	}
 	oldRows[len(oldRows)-1] = nil
@@ -2028,7 +2034,7 @@ func (s *sheet) popTailKind(kind string) {
 
 func (s *sheet) beforeBusy(r *row) {
 	oldRows := s.rows.Peek()
-	if len(oldRows) > 0 && oldRows[len(oldRows)-1].kind == "busy" {
+	if len(oldRows) > 0 && oldRows[len(oldRows)-1] != nil && oldRows[len(oldRows)-1].kind == "busy" {
 		tail := oldRows[len(oldRows)-1]
 		next := append(oldRows, tail)
 		next[len(next)-2] = r
@@ -2046,7 +2052,7 @@ func (s *sheet) beforeBusy(r *row) {
 // the end when asynchronous show_view or settled form rows arrive.
 func (s *sheet) beforeTail(r *row) {
 	oldRows := s.rows.Peek()
-	if len(oldRows) > 0 && (oldRows[len(oldRows)-1].kind == "busy" || oldRows[len(oldRows)-1].kind == "prompt") {
+	if len(oldRows) > 0 && isTrailingIndicatorRow(oldRows[len(oldRows)-1]) {
 		tail := oldRows[len(oldRows)-1]
 		next := append(oldRows, tail)
 		next[len(next)-2] = r

@@ -591,7 +591,7 @@ func (p *sheet) insertNoteBeforePrompt(caption, text string) {
 	oldRows := p.rows.Peek()
 	p.number++
 	note := &row{id: p.number, kind: "note", caption: caption, text: text}
-	if len(oldRows) > 0 && oldRows[len(oldRows)-1].kind == "prompt" {
+	if len(oldRows) > 0 && oldRows[len(oldRows)-1] != nil && oldRows[len(oldRows)-1].kind == "prompt" {
 		tail := oldRows[len(oldRows)-1]
 		next := append(oldRows, tail)
 		next[len(next)-2] = note

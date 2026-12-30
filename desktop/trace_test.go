@@ -675,6 +675,13 @@ func TestIncrementalProjectionEquivalence(t *testing.T) {
 	p.beforeBusy(newRow(&row{kind: "tool", caption: "doro", text: "afterReplace()", eventID: "call:ar1", callID: "ar1", status: traceStatusDone}))
 	assertProjectionMatchesFresh(t, p, "direct rows.Set + beforeBusy")
 
+	// Direct in-place overwrite of the trailing element followed by p.rows.Set(rows)
+	// must invalidate the cache and rebuild instead of returning a stale slice.
+	inPlace := p.rows.Peek()
+	inPlace[len(inPlace)-1] = newRow(&row{kind: "error", caption: "错误", text: "in-place tail overwrite"})
+	p.rows.Set(inPlace)
+	assertProjectionMatchesFresh(t, p, "after direct in-place tail overwrite")
+
 	// Direct truncation via p.rows.Set.
 	cur := p.rows.Peek()
 	p.rows.Set(cur[:1])

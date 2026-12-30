@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ELY-Open-Source/CrychicUI/icon"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/syntax"
 
 	"github.com/klarkxy/doro/internal/console"
 )
@@ -41,7 +43,7 @@ func (a *workspace) document(p *sheet) {
 						}
 					}
 				})
-			}).Label("交互记录").FollowEnd().EstimatedRowHeight(52).
+			}).Label("交互记录").FollowEnd().EstimatedRowHeight(28).
 				RowStyle(s.Of(s.Padding(0), s.Background(surface))).
 				Style(flex, s.Width(s.Fill), s.Background(surface), s.BorderWidth(0), s.Radius(0))
 		})
@@ -63,38 +65,392 @@ func (a *workspace) document(p *sheet) {
 	ui.OnCleanup(func() { p.list = nil; p.field = ui.Element{} })
 }
 
-func (a *workspace) line(p *sheet, r *row) {
-	color := quiet
-	pad := float32(4)
-	if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
-		pad = 18
-		color = ink
+const maxMultilineContinuationRows = 64
+
+func rowAction(glyph, label string, click func(), onFocus func(bool)) ui.Element {
+	b := ui.ButtonBase().KeepFocus().Unselectable().Label(label).Tooltip(label).OnClick(click).OnFocus(onFocus).Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+		s.Width(20), s.Height(20), s.Radius(4),
+		s.TextColor(quiet),
+		s.Hover(s.Of(s.Background(s.Palette.SurfaceHover), s.TextColor(ink))),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+	)
+	b.Children(func() {
+		ui.Icon(icon.Must(glyph)).Style(s.Width(13), s.Height(13))
+	})
+	return b
+}
+
+func (a *workspace) inspectRow(p *sheet, r *row) {
+	if p == nil || r == nil {
+		return
 	}
-	if r.kind == "result" {
-		color = pink
+	if st := p.editors[p.draft]; st != nil && st.Composing() {
+		return
 	}
-	if r.kind == "error" {
-		color = s.Palette.Danger
+	target := r
+	if r.kind == "input" || r.kind == "tool" {
+		if paired := findPairedResultRow(p.rows.Peek(), r); paired != nil && paired.turn > 0 {
+			target = paired
+		}
 	}
-	ui.Row().Style(s.Width(s.Fill), s.Padding(pad, 0, 5, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		caption := r.caption
+	p.historical.Set(target)
+	a.showInspector()
+}
+
+func (a *workspace) buildRowContextMenu(p *sheet, r *row, m *ui.Menu) {
+	if p == nil || r == nil || m == nil {
+		return
+	}
+	switch r.kind {
+	case "input", "tool":
+		code := strings.ReplaceAll(r.display(p), "\x1b", "\\x1b")
+		m.Item("复制代码").OnClick(func() { a.c.WriteClipboard(code) })
+		m.Item("回填到提示符").Disabled(p.run.Peek() != nil || p.ended.Peek()).OnClick(func() {
+			a.copyRowToDraft(p, r)
+		})
+		paired := findPairedResultRow(p.rows.Peek(), r)
+		if paired != nil && paired.turn > 0 {
+			lbl := "检查结果"
+			if paired.caption != "" {
+				lbl += " " + paired.caption
+			}
+			m.Item(lbl).OnClick(func() { a.inspectRow(p, paired) })
+		} else {
+			m.Item("查看执行详情").OnClick(func() { a.inspectRow(p, r) })
+		}
+		if r.turnLabel != "" && strings.HasPrefix(r.turnLabel, "_") {
+			if snap := p.snapshot.Peek(); snap != nil && !p.ended.Peek() && p.live.Peek() {
+				refName := r.turnLabel
+				m.Item("引用结果 " + refName).Disabled(p.run.Peek() != nil).OnClick(func() {
+					a.insertReference(p, snap, refName)
+				})
+			}
+		}
+		var meta []string
+		if r.turnLabel != "" {
+			meta = append(meta, "编号 "+r.turnLabel)
+		}
+		if dur := formatTraceDuration(r.duration); dur != "" {
+			meta = append(meta, "耗时 "+dur)
+		}
+		if len(meta) > 0 {
+			m.Separator()
+			m.Item(strings.Join(meta, " · ")).Disabled(true)
+		}
+	case "question":
+		m.Item("复制问题").OnClick(func() { a.c.WriteClipboard(r.display(p)) })
+		m.Item("回填到提示符").Disabled(p.run.Peek() != nil || p.ended.Peek()).OnClick(func() {
+			a.copyRowToDraft(p, r)
+		})
+	case "result":
+		m.Item("复制输出").OnClick(func() { a.c.WriteClipboard(r.display(p)) })
+		if r.turn > 0 {
+			m.Item("在检查器中查看").OnClick(func() { a.inspectRow(p, r) })
+		}
+		if r.turn > 0 && strings.HasPrefix(r.caption, "_") && !r.expired(p) {
+			if snap := p.snapshot.Peek(); snap != nil && !p.ended.Peek() && p.live.Peek() {
+				refName := r.caption
+				m.Item("插入引用 " + refName).Disabled(p.run.Peek() != nil).OnClick(func() {
+					a.insertReference(p, snap, refName)
+				})
+			}
+		}
+		if pairedIn := findPairedInputRow(p.rows.Peek(), r); pairedIn != nil {
+			m.Item("回填对应代码到提示符").Disabled(p.run.Peek() != nil || p.ended.Peek()).OnClick(func() {
+				a.copyRowToDraft(p, pairedIn)
+			})
+		}
+		var meta []string
+		if r.caption != "" {
+			lbl := r.caption
+			if r.expired(p) {
+				lbl = "历史"
+			}
+			meta = append(meta, lbl)
+		}
+		if dur := formatTraceDuration(r.duration); dur != "" {
+			meta = append(meta, "耗时 "+dur)
+		}
+		if len(meta) > 0 {
+			m.Separator()
+			m.Item(strings.Join(meta, " · ")).Disabled(true)
+		}
+	case "error":
+		m.Item("复制错误").OnClick(func() { a.c.WriteClipboard(r.display(p)) })
+		if pairedIn := findPairedInputRow(p.rows.Peek(), r); pairedIn != nil {
+			m.Item("回填对应代码到提示符").Disabled(p.run.Peek() != nil || p.ended.Peek()).OnClick(func() {
+				a.copyRowToDraft(p, pairedIn)
+			})
+		}
+		if dur := formatTraceDuration(r.duration); dur != "" {
+			m.Separator()
+			m.Item("耗时 " + dur).Disabled(true)
+		}
+	case "log":
+		m.Item("复制完整日志").OnClick(func() { a.c.WriteClipboard(r.display(p)) })
+	default:
+		m.Item("复制内容").OnClick(func() { a.c.WriteClipboard(r.display(p)) })
+	}
+	m.Separator()
+	m.EditItems()
+}
+
+func (a *workspace) renderRowHoverOverlay(p *sheet, r *row, topPad float32, hovered, focused *ui.Signal[bool]) {
+	show := func() bool { return hovered.Get() || focused.Get() }
+	onFocus := func(in bool) { focused.Set(in) }
+	overlayTop := max(float32(0), topPad-2)
+	ui.Row().Unselectable().Style(
+		s.Position(s.Absolute), s.Top(overlayTop), s.Right(0),
+		s.Align(s.Center), s.Gap(2),
+		s.Padding(0, 4), s.Radius(6),
+		s.Background(side.Alpha(0.94)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Opacity(func() float32 {
+			if show() {
+				return 1
+			}
+			return 0
+		}),
+	).Children(func() {
+		// Metadata tags (_n, duration) only mount while hovered or keyboard-focused
+		// so idle rows have zero metadata clutter in layout, text, or accessibility.
+		ui.Show(show, func() {
+			switch r.kind {
+			case "input", "tool":
+				ui.DynamicOn(func() [2]string {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					return [2]string{r.turnLabel, formatTraceDuration(r.duration)}
+				}, func(meta [2]string) {
+					if meta[0] != "" {
+						ui.Text(meta[0]).Style(s.Font(mono), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pink), s.NoWrap(true), s.Padding(0, 2))
+					}
+					if meta[1] != "" {
+						ui.Text(meta[1]).Style(s.Font(mono), s.FontSize(11), muted, s.NoWrap(true), s.Padding(0, 2))
+					}
+				})
+			case "result":
+				ui.DynamicOn(func() [2]string {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					lbl := r.caption
+					if r.expired(p) {
+						lbl = "历史"
+					}
+					return [2]string{lbl, formatTraceDuration(r.duration)}
+				}, func(meta [2]string) {
+					if meta[0] != "" && meta[0] != "结果" {
+						ui.Text(meta[0]).Style(s.Font(mono), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pink), s.NoWrap(true), s.Padding(0, 2))
+					}
+					if meta[1] != "" {
+						ui.Text(meta[1]).Style(s.Font(mono), s.FontSize(11), muted, s.NoWrap(true), s.Padding(0, 2))
+					}
+				})
+			case "error":
+				if dur := formatTraceDuration(r.duration); dur != "" {
+					ui.Text(dur).Style(s.Font(mono), s.FontSize(11), muted, s.NoWrap(true), s.Padding(0, 2))
+				}
+			}
+		})
+
 		switch r.kind {
 		case "input", "tool":
-			caption += "  JS ›"
+			rowAction("copy", "复制代码", func() {
+				a.c.WriteClipboard(strings.ReplaceAll(r.display(p), "\x1b", "\\x1b"))
+			}, onFocus)
+			rowAction("pencil-line", "复制到提示符", func() {
+				a.copyRowToDraft(p, r)
+			}, onFocus)
+			rowAction("braces", "查看执行详情", func() {
+				a.inspectRow(p, r)
+			}, onFocus)
 		case "question":
-			caption += "  AI ›"
-		}
-		ui.Text(func() string {
-			if r.expired(p) {
-				return "历史"
+			rowAction("copy", "复制问题", func() {
+				a.c.WriteClipboard(r.display(p))
+			}, onFocus)
+			rowAction("pencil-line", "复制到提示符", func() {
+				a.copyRowToDraft(p, r)
+			}, onFocus)
+		case "result":
+			if r.turn > 0 {
+				rowAction("braces", "检查历史结果 "+r.caption, func() {
+					a.inspectRow(p, r)
+				}, onFocus)
 			}
-			return caption
-		}).Unselectable().Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(color), s.TextAlign(s.End))
+			rowAction("copy", "复制输出", func() {
+				a.c.WriteClipboard(r.display(p))
+			}, onFocus)
+		case "error":
+			rowAction("copy", "复制错误", func() {
+				a.c.WriteClipboard(r.display(p))
+			}, onFocus)
+		case "log":
+			rowAction("copy", "复制日志", func() {
+				a.c.WriteClipboard(r.display(p))
+			}, onFocus)
+		default:
+			rowAction("copy", "复制输出", func() {
+				a.c.WriteClipboard(r.display(p))
+			}, onFocus)
+		}
+	})
+}
+
+func (a *workspace) renderLightweightJSCode(r *row, p *sheet, glyph string, glyphColor s.Color, speaker string) {
+	code := strings.ReplaceAll(r.display(p), "\x1b", "\\x1b")
+	lines := strings.Split(code, "\n")
+	fontSize := func() float32 { return float32(a.font.Get()) }
+	const lh = 1.4
+
+	if len(lines) <= maxMultilineContinuationRows {
+		toksByLine := tokenizeJSLines(lines)
+		ui.Column().Style(s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+			for idx, rawLine := range lines {
+				lineStr := rawLine
+				var lineToks []syntax.Token
+				if idx < len(toksByLine) {
+					lineToks = toksByLine[idx]
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
+					if idx == 0 {
+						if speaker != "" {
+							ui.Text(speaker).Unselectable().Style(s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.TextColor(quiet), s.NoWrap(true))
+						}
+						ui.Text(glyph).Unselectable().Style(s.Width(12), s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.FontWeight(s.Semibold), s.TextColor(glyphColor), s.NoWrap(true))
+					} else {
+						if speaker != "" {
+							ui.Text(strings.Repeat(" ", len([]rune(speaker)))).Unselectable().Style(s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.NoWrap(true))
+						}
+						ui.Text("·").Unselectable().Style(s.Width(12), s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.TextColor(quiet), s.NoWrap(true))
+					}
+					if lineStr == "" {
+						ui.Text("").Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.MinHeight(func() float32 { return float32(a.font.Get()) * lh }))
+					} else {
+						ui.Spans(func() []ui.Span {
+							return colorizeLineTokens(lineStr, lineToks, editor.DefaultTheme(a.c.Theme()))
+						}).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh))
+					}
+				})
+			}
+		})
+		return
+	}
+
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
+		if speaker != "" {
+			ui.Text(speaker).Unselectable().Style(s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.TextColor(quiet), s.NoWrap(true))
+		}
+		ui.Text(glyph).Unselectable().Style(s.Width(12), s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh), s.FontWeight(s.Semibold), s.TextColor(glyphColor), s.NoWrap(true))
+		ui.Text(code).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(lh))
+	})
+}
+
+func (a *workspace) line(p *sheet, r *row) {
+	hovered := ui.NewSignal(false)
+	focused := ui.NewSignal(false)
+	fontSize := func() float32 { return float32(a.font.Get()) }
+
+	var topPad, botPad float32
+	switch r.kind {
+	case "input":
+		topPad, botPad = 6, 1
+	case "tool":
+		topPad, botPad = 5, 1
+	case "question":
+		topPad, botPad = 10, 3
+	case "result":
 		if r.card != nil {
-			ui.Column().Style(s.MinWidth(0), s.Grow(1)).Children(func() {
-				a.drawCard(p, r.card, func() string { return r.display(p) })
+			topPad, botPad = 4, 6
+		} else {
+			topPad, botPad = 0, 2
+		}
+	case "error":
+		topPad, botPad = 3, 4
+	case "log":
+		topPad, botPad = 1, 2
+	case "view":
+		topPad, botPad = 4, 6
+	default:
+		topPad, botPad = 3, 3
+	}
+
+	box := ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative), s.Padding(topPad, 0, botPad, 0)).
+		OnHover(hovered.Set).
+		ContextMenu(func(m *ui.Menu) { a.buildRowContextMenu(p, r, m) })
+
+	box.Children(func() {
+		switch r.kind {
+		case "input":
+			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(2)).Children(func() {
+				a.renderLightweightJSCode(r, p, "›", pink, "")
+				ui.DynamicOn(func() receiptCounts {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					return summarizeReceiptTurn(r.receipts)
+				}, func(rc receiptCounts) {
+					if !rc.empty() {
+						ui.Row().Unselectable().Style(s.Padding(2, 0, 0, 18)).Children(func() {
+							a.renderReceiptBadges(p, rc)
+						})
+					}
+				})
 			})
-		} else if r.kind == "log" {
+		case "tool":
+			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(2)).Children(func() {
+				speaker := r.caption
+				if speaker == "user" {
+					speaker = ""
+				}
+				a.renderLightweightJSCode(r, p, "›", ink, speaker)
+				ui.DynamicOn(func() receiptCounts {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					return summarizeReceiptTurn(r.receipts)
+				}, func(rc receiptCounts) {
+					if !rc.empty() {
+						ui.Row().Unselectable().Style(s.Padding(2, 0, 0, 18)).Children(func() {
+							a.renderReceiptBadges(p, rc)
+						})
+					}
+				})
+			})
+		case "question":
+			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
+					ui.Text("?").Unselectable().Style(s.Width(12), s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(1.45), s.FontWeight(s.Semibold), s.TextColor(ink), s.NoWrap(true))
+					ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(fontSize), s.LineHeight(1.45))
+				})
+				ui.DynamicOn(func() receiptCounts {
+					if p.traceRev != nil {
+						p.traceRev.Get()
+					}
+					return summarizeReceiptTurn(r.receipts)
+				}, func(rc receiptCounts) {
+					if !rc.empty() {
+						ui.Row().Unselectable().Style(s.Padding(2, 0, 0, 18)).Children(func() {
+							a.renderReceiptBadges(p, rc)
+						})
+					}
+				})
+			})
+		case "result":
+			if r.card != nil {
+				ui.Column().Style(s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+					a.drawCard(p, r.card, func() string { return r.display(p) })
+				})
+			} else {
+				ui.Spans(func() []ui.Span {
+					text := strings.ReplaceAll(r.display(p), "\x1b", "\\x1b")
+					return highlightValueSpans(text, editor.DefaultTheme(a.c.Theme()))
+				}).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(mono), s.LineHeight(1.4), s.FontSize(fontSize))
+			}
+		case "log":
 			logKey := fmt.Sprintf("log:row:%d", r.id)
 			ui.DynamicOn(func() bool {
 				if p.traceRev != nil {
@@ -103,8 +459,13 @@ func (a *workspace) line(p *sheet, r *row) {
 				return p.traceExpanded != nil && p.traceExpanded[logKey]
 			}, func(expanded bool) {
 				bounded, totalLines, truncated, canExpandMore := boundLogText(r.display(p), expanded)
-				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-					ui.Text(bounded).Style(s.Width(s.Fill), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }), s.TextColor(color))
+				ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(3)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
+						if r.caption == "后台" || r.detached {
+							ui.Text("后台").Unselectable().Style(s.Shrink(0), s.Font(mono), s.FontSize(11), s.FontWeight(s.Semibold), muted, s.Padding(1, 5), s.Radius(4), s.Background(side), s.NoWrap(true))
+						}
+						ui.Text(bounded).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.4), s.FontSize(fontSize), s.TextColor(quiet))
+					})
 					if truncated {
 						ui.Row().Unselectable().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 							msg := fmt.Sprintf("日志已按上限截断展示（共 %d 行）", totalLines)
@@ -121,39 +482,55 @@ func (a *workspace) line(p *sheet, r *row) {
 					}
 				})
 			})
-		} else {
-			text := ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(func() float32 { return float32(a.font.Get()) }))
-			if r.kind == "error" || r.kind == "note" {
-				text.Style(s.TextColor(color))
+		case "error":
+			errColor := s.Palette.Danger
+			if r.canceled {
+				errColor = s.Palette.Warning
 			}
-			if r.kind == "error" {
-				rowKey := fmt.Sprintf("row:%d", r.id)
-				text.Style(s.When(func() bool { return p.focusedFailure.Get() == rowKey }, s.Of(s.Background(s.Palette.Danger.Alpha(0.10)), s.Radius(6), s.Padding(4, 8))))
-			}
-		}
-		if r.kind == "input" || r.kind == "question" || r.kind == "tool" {
-			ui.DynamicOn(func() receiptCounts {
-				if p.traceRev != nil {
-					p.traceRev.Get()
-				}
-				return summarizeReceiptTurn(r.receipts)
-			}, func(rc receiptCounts) {
-				a.renderReceiptBadges(p, rc)
+			rowKey := fmt.Sprintf("row:%d", r.id)
+			isFocused := func() bool { return p.focusedFailure != nil && p.focusedFailure.Get() == rowKey }
+			ui.Row().Style(
+				s.Width(s.Fill), s.Align(s.Start), s.Gap(8),
+				s.Padding(3, 8), s.Radius(5),
+				s.Background(errColor.Alpha(0.06)),
+				s.When(isFocused, s.Of(s.Background(s.Palette.Danger.Alpha(0.14)), s.BorderWidth(1), s.BorderColor(s.Palette.Danger))),
+			).Children(func() {
+				ui.Box().Unselectable().Style(s.Width(2), s.AlignSelf(s.Stretch), s.Background(errColor), s.Radius(1), s.Shrink(0))
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+					Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.45), s.FontSize(fontSize), s.TextColor(errColor))
 			})
-			action("pencil-line", "复制到提示符", "", func() {
-				a.copyRowToDraft(p, r)
-			}).KeepFocus().Unselectable()
-		} else {
-			if r.kind == "result" && r.turn > 0 {
-				action("braces", "检查历史结果 "+r.caption, "", func() {
-					if st := p.editors[p.draft]; st != nil && st.Composing() {
-						return
-					}
-					p.historical.Set(r)
-					a.showInspector()
-				}).KeepFocus().Unselectable()
+		case "view":
+			if r.card != nil {
+				ui.Column().Style(s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+					a.drawCard(p, r.card, func() string { return r.display(p) })
+				})
+			} else {
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+					Style(s.Width(s.Fill), s.MinWidth(0), s.Font(mono), s.LineHeight(1.4), s.FontSize(fontSize))
 			}
-			action("copy", "复制输出", "", func() { a.c.WriteClipboard(r.display(p)) }).KeepFocus().Unselectable()
+		case "reply":
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
+				if r.caption != "" {
+					ui.Text(r.caption+" ›").Unselectable().Style(s.Shrink(0), s.Font(mono), s.FontSize(fontSize), s.LineHeight(1.45), s.FontWeight(s.Semibold), s.TextColor(quiet), s.NoWrap(true))
+				}
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+					Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.45), s.FontSize(fontSize))
+			})
+		default:
+			// System notices ("note") and any other lightweight rows.
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
+				if r.caption != "" {
+					ui.Text(r.caption).Unselectable().Style(s.Shrink(0), s.Font(mono), s.FontSize(12), s.LineHeight(1.5), s.FontWeight(s.Semibold), muted, s.NoWrap(true))
+				}
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).
+					Style(s.Grow(1), s.MinWidth(0), s.Font(mono), s.LineHeight(1.5), s.FontSize(13), muted)
+			})
+		}
+
+		// Render zero-height floating hover/focus actions on interactive rows
+		// (omitted on Deep View cards which carry their own inline toolbar).
+		if r.card == nil {
+			a.renderRowHoverOverlay(p, r, topPad, hovered, focused)
 		}
 	})
 }

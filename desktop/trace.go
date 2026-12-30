@@ -12,6 +12,8 @@ import (
 	"github.com/ELY-Open-Source/CrychicUI/kit"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/syntax"
 
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/receipts"
@@ -190,8 +192,21 @@ func rowEventID(r *row) string {
 	return fmt.Sprintf("exec:%d", r.id)
 }
 
-func isExecStartRow(r *row) bool {
-	return r != nil && (r.kind == "input" || r.kind == "tool")
+func isAgentExecStartRow(r *row) bool {
+	return r != nil && r.kind == "tool" && !r.detached
+}
+
+func stepActorForRow(r *row) string {
+	if r == nil {
+		return ""
+	}
+	if r.caption != "" {
+		return r.caption
+	}
+	if r.kind == "tool" {
+		return "doro"
+	}
+	return "user"
 }
 
 func isExecOutcomeKind(r *row) bool {
@@ -300,7 +315,7 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 	}
 	actorCounts := map[string]int{}
 	var actorOrder []string
-	var anyRunning, anyFailed, anyCanceled, anyHuman, anyCard bool
+	var anyRunning, anyFailed, anyCanceled bool
 	for i, st := range steps {
 		g.stepByID[st.eventID] = st
 		g.stepOrder[st.eventID] = i + 1
@@ -308,12 +323,6 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 			actorOrder = append(actorOrder, st.actor)
 		}
 		actorCounts[st.actor]++
-		if st.startRow != nil && st.startRow.kind == "input" {
-			anyHuman = true
-		}
-		if st.hasCard {
-			anyCard = true
-		}
 		g.totalDuration += st.duration
 		g.receiptCounts = g.receiptCounts.add(st.receiptCounts)
 		if st.turnLabel != "" {
@@ -350,9 +359,9 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 		g.status = traceStatusDone
 	}
 	// Multi-step pure Agent tool runs collapse by default to keep the continuous
-	// transcript scannable; human JS runs or runs displaying interactive Deep View
-	// cards stay expanded by default (and remain one-click collapsible).
-	g.defaultOpen = anyHuman || anyCard
+	// transcript scannable (matching console.ProjectView); human JS executions
+	// never enter trace groups.
+	g.defaultOpen = false
 	return g
 }
 
@@ -360,78 +369,32 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 // without mutating stored history, model context, or active drafts.
 // Returned docItem values are comparable and stable across re-projections so
 // ui.List never remounts unchanged rows (preserving focus, IME, and card state).
+//
+// Alignment with console.ProjectView (#448/#449):
+//   - Human JS executions (`kind == "input"`) always render as standalone
+//     lightweight REPL rows and are never wrapped into execution trace cards.
+//   - Contiguous Agent tool runs (`kind == "tool"`) from the same actor (without
+//     crossing Deep View rich outputs, questions, approvals, or human turns)
+//     group into a collapsible trace summary once len(steps) >= 2.
 func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map[string]*traceGroup, []failureTarget) {
 	items := make([]docItem, 0, len(rows))
 	groups := make(map[string]*traceGroup)
 	var failures []failureTarget
-	i := 0
-	for i < len(rows) {
-		if !isExecStartRow(rows[i]) {
-			r := rows[i]
-			items = append(items, docItem{
-				key:  fmt.Sprintf("row:%d", r.id),
-				kind: docItemRow,
-				raw:  r,
+	emitRawRow := func(r *row) {
+		items = append(items, docItem{
+			key:  fmt.Sprintf("row:%d", r.id),
+			kind: docItemRow,
+			raw:  r,
+		})
+		if r != nil && r.kind == "error" && !r.canceled {
+			failures = append(failures, failureTarget{
+				eventID: fmt.Sprintf("row:%d", r.id),
+				rowID:   r.id,
 			})
-			if r != nil && r.kind == "error" && !r.canceled {
-				failures = append(failures, failureTarget{
-					eventID: fmt.Sprintf("row:%d", r.id),
-					rowID:   r.id,
-				})
-			}
-			i++
-			continue
 		}
-
-		// Collect a maximal contiguous run of execution steps + strictly associated outcomes.
-		var steps []*traceStep
-		var rawSpan []*row
-		byEventID := map[string]*traceStep{}
-		byCallID := map[string]*traceStep{}
-
-		for i < len(rows) {
-			r := rows[i]
-			if isExecStartRow(r) {
-				st := buildStepFromStart(r)
-				steps = append(steps, st)
-				byEventID[st.eventID] = st
-				if st.callID != "" {
-					byCallID[st.callID] = st
-				}
-				rawSpan = append(rawSpan, r)
-				i++
-				continue
-			}
-			target := outcomeBelongsToStep(r, byEventID, byCallID)
-			if target != nil {
-				attachOutcomeToStep(target, r)
-				rawSpan = append(rawSpan, r)
-				i++
-				continue
-			}
-			break
-		}
-
-		// Single standalone execution renders raw rows directly so single-turn UX,
-		// inline Deep View cards, and existing shortcuts stay zero-overhead.
-		if len(steps) < 2 {
-			for _, r := range rawSpan {
-				items = append(items, docItem{
-					key:  fmt.Sprintf("row:%d", r.id),
-					kind: docItemRow,
-					raw:  r,
-				})
-				if r != nil && r.kind == "error" && !r.canceled {
-					failures = append(failures, failureTarget{
-						eventID: fmt.Sprintf("row:%d", r.id),
-						rowID:   r.id,
-					})
-				}
-			}
-			continue
-		}
-
-		group := finalizeTraceGroup(steps)
+	}
+	emitStepsAsGroup := func(runSteps []*traceStep) {
+		group := finalizeTraceGroup(runSteps)
 		groups[group.groupID] = group
 		for _, idx := range group.failedIndices {
 			st := group.steps[idx]
@@ -456,6 +419,100 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 				})
 			}
 		}
+	}
+	i := 0
+	for i < len(rows) {
+		if !isAgentExecStartRow(rows[i]) {
+			emitRawRow(rows[i])
+			i++
+			continue
+		}
+
+		// Collect a maximal contiguous run of same-actor Agent tool steps + strictly associated outcomes.
+		firstActor := stepActorForRow(rows[i])
+		var steps []*traceStep
+		var rawSpan []*row
+		byEventID := map[string]*traceStep{}
+		byCallID := map[string]*traceStep{}
+
+		for i < len(rows) {
+			r := rows[i]
+			if isAgentExecStartRow(r) {
+				if stepActorForRow(r) != firstActor {
+					break
+				}
+				st := buildStepFromStart(r)
+				steps = append(steps, st)
+				byEventID[st.eventID] = st
+				if st.callID != "" {
+					byCallID[st.callID] = st
+				}
+				rawSpan = append(rawSpan, r)
+				i++
+				continue
+			}
+			target := outcomeBelongsToStep(r, byEventID, byCallID)
+			if target != nil {
+				attachOutcomeToStep(target, r)
+				rawSpan = append(rawSpan, r)
+				i++
+				continue
+			}
+			break
+		}
+
+		// Single standalone execution renders raw rows directly so single-turn UX,
+		// inline Deep View cards, and existing shortcuts stay zero-overhead.
+		if len(steps) < 2 {
+			for _, r := range rawSpan {
+				emitRawRow(r)
+			}
+			continue
+		}
+
+		// Never collapse across Deep View rich outputs (matches console.ProjectView).
+		hasAnyCard := false
+		for _, st := range steps {
+			if st.hasCard {
+				hasAnyCard = true
+				break
+			}
+		}
+		if hasAnyCard {
+			var pending []*traceStep
+			flushPending := func() {
+				if len(pending) >= 2 {
+					emitStepsAsGroup(pending)
+				} else {
+					for _, st := range pending {
+						if st.startRow != nil {
+							emitRawRow(st.startRow)
+						}
+						for _, out := range st.outcomes {
+							emitRawRow(out)
+						}
+					}
+				}
+				pending = nil
+			}
+			for _, st := range steps {
+				if st.hasCard {
+					flushPending()
+					if st.startRow != nil {
+						emitRawRow(st.startRow)
+					}
+					for _, out := range st.outcomes {
+						emitRawRow(out)
+					}
+					continue
+				}
+				pending = append(pending, st)
+			}
+			flushPending()
+			continue
+		}
+
+		emitStepsAsGroup(steps)
 	}
 	return items, groups, failures
 }
@@ -1212,4 +1269,186 @@ func extractReadableDocumentText(rows []*row, p *sheet) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// findPairedResultRow locates the result row causally associated with an input/tool row.
+func findPairedResultRow(rows []*row, inputRow *row) *row {
+	if inputRow == nil {
+		return nil
+	}
+	evID := rowEventID(inputRow)
+	var matched *row
+	for _, r := range rows {
+		if r == nil || r.kind != "result" || r.detached {
+			continue
+		}
+		if r.parentEventID != "" && r.parentEventID == evID {
+			matched = r
+		} else if inputRow.callID != "" && r.callID == inputRow.callID {
+			matched = r
+		}
+	}
+	return matched
+}
+
+// findPairedInputRow locates the input/tool row causally associated with an outcome row.
+func findPairedInputRow(rows []*row, outRow *row) *row {
+	if outRow == nil || outRow.detached {
+		return nil
+	}
+	for _, r := range rows {
+		if r == nil || (r.kind != "input" && r.kind != "tool") {
+			continue
+		}
+		if outRow.parentEventID != "" && rowEventID(r) == outRow.parentEventID {
+			return r
+		}
+		if outRow.callID != "" && r.callID == outRow.callID {
+			return r
+		}
+	}
+	return nil
+}
+
+var jsSyntaxLang = syntax.LanguageFor("prompt.js")
+
+const maxHighlightBytes = 4096
+
+func tokenSpanStyle(ct *editor.Theme, kind syntax.TokenKind) s.Attr {
+	if ct == nil {
+		return s.Attr{}
+	}
+	var attrs []s.Attr
+	if c := ct.TokenColor(kind); c != (s.Color{}) {
+		attrs = append(attrs, s.TextColor(c))
+	}
+	if int(kind) < len(ct.Tokens) {
+		ts := ct.Tokens[kind]
+		if ts.Bold {
+			attrs = append(attrs, s.FontWeight(s.Semibold))
+		}
+		if ts.Italic {
+			attrs = append(attrs, s.Italic(true))
+		}
+	}
+	if len(attrs) == 0 {
+		return s.Attr{}
+	}
+	return s.Of(attrs...)
+}
+
+func tokenizeJSLines(lines []string) [][]syntax.Token {
+	if jsSyntaxLang == nil || jsSyntaxLang.Tokenizer == nil {
+		return nil
+	}
+	out := make([][]syntax.Token, len(lines))
+	var state uint64
+	total := 0
+	for i, line := range lines {
+		total += len(line)
+		if total > maxHighlightBytes {
+			break
+		}
+		if line == "" {
+			continue
+		}
+		var toks []syntax.Token
+		toks, state = jsSyntaxLang.Tokenizer.Tokenize(line, state, nil)
+		out[i] = toks
+	}
+	return out
+}
+
+func colorizeLineTokens(line string, toks []syntax.Token, ct *editor.Theme) []ui.Span {
+	if line == "" {
+		return nil
+	}
+	if len(toks) == 0 || ct == nil {
+		return []ui.Span{{Text: line}}
+	}
+	spans := make([]ui.Span, 0, len(toks))
+	pos := 0
+	for _, tk := range toks {
+		end := min(tk.End, len(line))
+		if end <= pos {
+			continue
+		}
+		spans = append(spans, ui.Span{
+			Text:  line[pos:end],
+			Style: tokenSpanStyle(ct, tk.Kind),
+		})
+		pos = end
+	}
+	if pos < len(line) {
+		spans = append(spans, ui.Span{Text: line[pos:]})
+	}
+	return spans
+}
+
+func highlightJSLineSpans(line string, state uint64, ct *editor.Theme) ([]ui.Span, uint64) {
+	if line == "" {
+		return []ui.Span{{Text: " "}}, state
+	}
+	if jsSyntaxLang == nil || jsSyntaxLang.Tokenizer == nil || ct == nil || len(line) > maxHighlightBytes {
+		return []ui.Span{{Text: line}}, state
+	}
+	toks, nextState := jsSyntaxLang.Tokenizer.Tokenize(line, state, nil)
+	if len(toks) == 0 {
+		return []ui.Span{{Text: line}}, nextState
+	}
+	spans := make([]ui.Span, 0, len(toks))
+	pos := 0
+	for _, tk := range toks {
+		end := min(tk.End, len(line))
+		if end <= pos {
+			continue
+		}
+		spans = append(spans, ui.Span{
+			Text:  line[pos:end],
+			Style: tokenSpanStyle(ct, tk.Kind),
+		})
+		pos = end
+	}
+	if pos < len(line) {
+		spans = append(spans, ui.Span{Text: line[pos:]})
+	}
+	return spans, nextState
+}
+
+func highlightJSSpans(code string, ct *editor.Theme) []ui.Span {
+	if code == "" {
+		return nil
+	}
+	if jsSyntaxLang == nil || jsSyntaxLang.Tokenizer == nil || ct == nil || len(code) > maxHighlightBytes {
+		return []ui.Span{{Text: code}}
+	}
+	lines := strings.Split(code, "\n")
+	spans := make([]ui.Span, 0, len(lines)*3)
+	var state uint64
+	for i, line := range lines {
+		if i > 0 {
+			spans = append(spans, ui.Span{Text: "\n"})
+		}
+		if line == "" {
+			continue
+		}
+		lineSpans, nextState := highlightJSLineSpans(line, state, ct)
+		state = nextState
+		spans = append(spans, lineSpans...)
+	}
+	return spans
+}
+
+func highlightValueSpans(text string, ct *editor.Theme) []ui.Span {
+	if text == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "undefined" || trimmed == "null" {
+		return []ui.Span{{Text: text, Style: muted}}
+	}
+	if len(text) > maxHighlightBytes || ct == nil {
+		return []ui.Span{{Text: text}}
+	}
+	return highlightJSSpans(text, ct)
 }

@@ -72,24 +72,98 @@ func (a *workspace) inspectorView() {
 }
 
 func (a *workspace) historyDetail(p *sheet, r *row) {
+	isInput := r.kind == "input" || r.kind == "tool"
+	pairedInput := r
+	pairedResult := (*row)(nil)
+	if isInput {
+		pairedResult = findPairedResultRow(p.rows.Peek(), r)
+	} else {
+		pairedInput = findPairedInputRow(p.rows.Peek(), r)
+	}
+	refCaption := r.caption
+	refTurn := r.turn
+	if isInput {
+		refCaption = r.turnLabel
+		if pairedResult != nil {
+			if pairedResult.caption != "" {
+				refCaption = pairedResult.caption
+			}
+			if pairedResult.turn > 0 {
+				refTurn = pairedResult.turn
+			}
+		}
+	}
+	dur := r.duration
+	if dur == 0 && pairedInput != nil {
+		dur = pairedInput.duration
+	}
+
 	ui.Column().Style(flex, s.Padding(12), s.Gap(9)).Children(func() {
 		action("arrow-left", "返回变量列表", "返回变量列表", func() { p.historical.Set(nil) })
-		ui.Text("历史输出 "+r.caption).Style(s.FontWeight(s.Semibold), s.FontSize(17))
+		if isInput {
+			title := "执行详情"
+			if refCaption != "" {
+				title += " " + refCaption
+			}
+			ui.Text(title).Style(s.FontWeight(s.Semibold), s.FontSize(17))
+		} else {
+			ui.Text("历史输出 "+r.caption).Style(s.FontWeight(s.Semibold), s.FontSize(17))
+		}
+		var metaParts []string
+		if isInput && r.status != "" {
+			metaParts = append(metaParts, traceStatusText(r.status))
+		}
+		if d := formatTraceDuration(dur); d != "" {
+			metaParts = append(metaParts, "耗时 "+d)
+		}
+		if len(metaParts) > 0 {
+			ui.Text(strings.Join(metaParts, " · ")).Style(muted, s.Font(mono), s.FontSize(12))
+		}
 		ui.Text("这里保留执行时的输出，变量的当前值可能已经改变。").Style(muted, s.FontSize(12))
-		ui.DynamicOn(p.snapshot.Get, func(view *snapshot) {
-			if view != nil {
-				for _, ref := range view.Results {
-					if ref.Turn == r.turn && ref.Name == r.caption {
-						action("arrow-down-left", "插入历史编号", "插入 "+ref.Name, func() { a.insertReference(p, view, ref.Name) }).KeepFocus().
-							Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.live.Get() })
-						return
+		ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+			if isInput {
+				action("copy", "复制代码", "复制代码", func() {
+					a.c.WriteClipboard(strings.ReplaceAll(r.display(p), "\x1b", "\\x1b"))
+				}).KeepFocus()
+			} else {
+				action("copy", "复制输出", "复制输出", func() {
+					a.c.WriteClipboard(r.display(p))
+				}).KeepFocus()
+			}
+			if pairedInput != nil {
+				action("pencil-line", "回填代码到提示符", "回填到提示符", func() {
+					a.copyRowToDraft(p, pairedInput)
+				}).KeepFocus().Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() })
+			}
+		})
+		if refTurn > 0 || !isInput {
+			ui.DynamicOn(p.snapshot.Get, func(view *snapshot) {
+				if view != nil {
+					for _, ref := range view.Results {
+						if ref.Turn == refTurn && ref.Name == refCaption {
+							action("arrow-down-left", "插入历史编号", "插入 "+ref.Name, func() { a.insertReference(p, view, ref.Name) }).KeepFocus().
+								Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() || !p.live.Get() })
+							return
+						}
 					}
 				}
-			}
-			ui.Text("当前快照没有这个编号").Style(muted)
-		})
+				if !isInput {
+					ui.Text("当前快照没有这个编号").Style(muted)
+				}
+			})
+		}
 		ui.ScrollView().Style(flex).Children(func() {
-			ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+			if isInput {
+				ui.Text("代码").Style(muted, s.FontSize(12))
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+				if pairedResult != nil {
+					ui.Divider()
+					ui.Text("输出").Style(muted, s.FontSize(12))
+					ui.Text(func() string { return strings.ReplaceAll(pairedResult.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+				}
+			} else {
+				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+			}
 		})
 	})
 }

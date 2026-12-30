@@ -114,7 +114,7 @@ func WalkContained(realRoot, cleanSlash string) (string, error) {
 			}
 			// Strip Windows extended-length prefix if returned by Readlink on junctions.
 			linkTarget = strings.TrimPrefix(linkTarget, `\??\`)
-			if filepath.IsAbs(linkTarget) || IsAbsoluteOrDrivePath(linkTarget) {
+			if IsAbsoluteOrDrivePath(linkTarget) {
 				// Evaluate symlinks before lexical Clean so nested links + ".." follow OS semantics.
 				resolved := linkTarget
 				if evaled, err := filepath.EvalSymlinks(linkTarget); err == nil {

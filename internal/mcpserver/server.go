@@ -955,6 +955,8 @@ func New(cfg Config) (server *Server, err error) {
 		InterruptGrace:          cfg.InterruptGrace,
 		Modules:                 reg,
 		PackageContext:          npmPkgCtx,
+		PackageContextProvider:  mcpLivePackageContextProvider(cfg.NPMBridge, npmPkgCtx),
+		PrepareDynamicImport:    mcpPrepareDynamicImportHook(cfg.NPMBridge),
 		ModuleLimits:            cfg.ModuleLimits,
 		InputLimits:             cfg.InputLimits,
 		MaxResultBytes:          maxResultBytes,
@@ -1014,6 +1016,8 @@ func New(cfg Config) (server *Server, err error) {
 					vmPkgCtx = npmPackageContextFromLockfile(vmBridge.Lockfile())
 				}
 				vmModeOpts.PackageContext = vmPkgCtx
+				vmModeOpts.PackageContextProvider = mcpLivePackageContextProvider(vmBridge, vmPkgCtx)
+				vmModeOpts.PrepareDynamicImport = mcpPrepareDynamicImportHook(vmBridge)
 			}
 		}
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
@@ -2072,6 +2076,58 @@ func loadNPMBridgeWithNested(bridge *npmpkg.Bridge, clean string) ([]byte, error
 		return nil, mode.ErrModuleNotFound
 	}
 	return bridge.Load(target.VirtualRoot + "/" + relPath)
+}
+
+func mcpLivePackageContextProvider(bridge *npmpkg.Bridge, fallback *mode.PackageContext) func() *mode.PackageContext {
+	if bridge == nil {
+		if fallback == nil {
+			return nil
+		}
+		return func() *mode.PackageContext { return fallback }
+	}
+	var (
+		mu       sync.Mutex
+		lastView npmpkg.VirtualFSView
+		lastCtx  = fallback
+	)
+	if cur := bridge.VirtualView(); cur != nil {
+		lastView = cur
+		if built := npmPackageContextFromLockfile(bridge.Lockfile()); built != nil {
+			lastCtx = built
+		}
+	}
+	return func() *mode.PackageContext {
+		cur := bridge.VirtualView()
+		mu.Lock()
+		defer mu.Unlock()
+		if cur == lastView {
+			return lastCtx
+		}
+		lastView = cur
+		if built := npmPackageContextFromLockfile(bridge.Lockfile()); built != nil {
+			lastCtx = built
+		} else {
+			lastCtx = fallback
+		}
+		return lastCtx
+	}
+}
+
+func mcpPrepareDynamicImportHook(bridge *npmpkg.Bridge) func(ctx context.Context, specifier, referrer string) error {
+	if bridge == nil {
+		return nil
+	}
+	return func(ctx context.Context, specifier, referrer string) error {
+		if cleanRef := path.Clean(strings.TrimSpace(referrer)); strings.HasPrefix(cleanRef, "/pkg/") {
+			pkgName, ok := npmpkg.ParseBarePackageName(specifier)
+			if !ok {
+				pkgName = specifier
+			}
+			return bridge.FormatMissingPackageError(pkgName, specifier, referrer)
+		}
+		_, err := bridge.PrepareForImport(ctx, specifier, referrer)
+		return err
+	}
 }
 
 func npmPackageContextFromLockfile(lock *npmpkg.Lockfile) *mode.PackageContext {

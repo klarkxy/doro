@@ -846,7 +846,7 @@ func (a *App) runAgent(args []string) int {
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
-	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx, secretValues...)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes, secretValues...)
 
 	if a.AgentHandler != nil {
 		return a.AgentHandler(ctx, AgentInvocation{
@@ -1080,7 +1080,7 @@ func (a *App) runScript(args []string) int {
 	ctrl.setDrain(buildRes.DrainExec)
 
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, buildRes.Modules)
-	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
 		if liveStream {
@@ -1203,7 +1203,7 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedCaps, buildRes.Modules)
-	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes)
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.REPLInterrupt, 1)
 	defer stopInterrupts()
@@ -1809,10 +1809,10 @@ func (a *App) buildSecretScrubberForFlags(common CommonFlags, secretValues ...st
 }
 
 func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult, secretValues ...string) mode.Options {
-	return a.buildModeOptionsWithNPM(common, buildRes, nil, secretValues...)
+	return a.buildModeOptionsWithNPM(common, buildRes, npmBuildAttachment{}, secretValues...)
 }
 
-func (a *App) buildModeOptionsWithNPM(common CommonFlags, buildRes *hostcap.BuildResult, pkgCtx *mode.PackageContext, secretValues ...string) mode.Options {
+func (a *App) buildModeOptionsWithNPM(common CommonFlags, buildRes *hostcap.BuildResult, npmAtt npmBuildAttachment, secretValues ...string) mode.Options {
 	baseScrubber := a.buildSecretScrubberForFlags(common, secretValues...)
 	scrubber := baseScrubber
 	if buildRes != nil && buildRes.WindowState != nil {
@@ -1823,7 +1823,6 @@ func (a *App) buildModeOptionsWithNPM(common CommonFlags, buildRes *hostcap.Buil
 		}
 	}
 	opts := mode.Options{
-		PackageContext:        pkgCtx,
 		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,
@@ -1831,6 +1830,7 @@ func (a *App) buildModeOptionsWithNPM(common CommonFlags, buildRes *hostcap.Buil
 		Redact:                scrubber.RedactOverlapping,
 		RedactPreviewEdge:     scrubber.RedactPreviewEdge,
 	}
+	opts = ApplyNPMModeOptions(opts, npmAtt.bridge, npmAtt.pkgCtx)
 	return buildRes.ApplyModeOptions(opts)
 }
 

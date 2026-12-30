@@ -265,6 +265,7 @@ func TestNPM_OfflineLockfileReplayZeroNetwork(t *testing.T) {
 		"run",
 		"--cap", "none",
 		"--npm-offline",
+		"--npm-registry", srv.URL,
 		"--npm-cache-dir", cacheDir,
 		"--npm-lockfile", lockPath,
 		"--json",
@@ -745,7 +746,7 @@ func TestNPM_MCPBaseNoNPMPreservesAuthTokenEnvSecretFiltering(t *testing.T) {
 	}
 	defer buildRes.Close()
 
-	sess, err := mode.New(app.buildModeOptionsWithNPM(baseNoNPM, buildRes, nil))
+	sess, err := mode.New(app.buildModeOptionsWithNPM(baseNoNPM, buildRes, npmBuildAttachment{}))
 	if err != nil {
 		t.Fatalf("mode.New: %v", err)
 	}
@@ -1089,5 +1090,198 @@ func TestNPM_StaleLockfileRejectedWhenDeniedOrPrivateRegistryRevoked(t *testing.
 	}
 	if privHits.Load() != hitsAfterSeed {
 		t.Fatalf("offline replay checks made %d network requests, want 0", privHits.Load()-hitsAfterSeed)
+	}
+}
+
+// Regression test for #443 finding ea730758a352:
+// First dynamic `await import("esm-calc")` succeeds automatically under
+// `--npm-auto-fetch allowed` without re-running the script, keeps sync require()
+// local-only, returns actionable diagnostics under `disabled`, and fails closed
+// under `prompt` (without interactive approval) and `--npm-offline`.
+func TestNPM_DynamicImportAutoFetchPolicyEndToEnd(t *testing.T) {
+	esmRaw, esmSRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"esm-calc","version":"1.0.0","type":"module","exports":{".":{"import":"./index.mjs"}}}`,
+		"index.mjs":    `export const mul = (a, b) => a * b;`,
+	})
+	srv, hits := startTestNPMRegistry(t, "", map[string][]testNPMMockPkg{
+		"esm-calc": {{Version: "1.0.0", Type: "module", Tarball: esmRaw, Integrity: esmSRI}},
+	})
+
+	tmp := t.TempDir()
+	scriptPath := filepath.Join(tmp, "auto_fetch.js")
+	script := `
+		let runs = (globalThis.__runs || 0) + 1;
+		globalThis.__runs = runs;
+		let syncRequireBlocked = false;
+		try { require("esm-calc"); } catch { syncRequireBlocked = true; }
+		const mod = await import("esm-calc");
+		return { product: mod.mul(6, 7), runs, syncRequireBlocked };
+	`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	// 1. --npm-auto-fetch disabled (default): 0 network calls + actionable suggestion.
+	{
+		var stdout, stderr bytes.Buffer
+		app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+		app.WorkDir = tmp
+		app.Getenv = func(string) string { return "" }
+		code := app.Run([]string{
+			"run", "--cap", "none",
+			"--npm-registry", srv.URL,
+			"--npm-cache-dir", filepath.Join(tmp, "cache-disabled"),
+			"--json", scriptPath,
+		})
+		if code == 0 {
+			t.Fatalf("expected disabled auto-fetch import to fail, stdout=%s", stdout.String())
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("disabled auto-fetch hit registry %d times, want 0", hits.Load())
+		}
+		if !strings.Contains(stdout.String(), `npm.install(\"esm-calc\")`) && !strings.Contains(stdout.String(), `esm-calc`) {
+			t.Fatalf("expected actionable missing package diagnostic for esm-calc, got stdout=%s stderr=%s", stdout.String(), stderr.String())
+		}
+	}
+
+	// 2. --npm-auto-fetch prompt without interactive approval (yolo): fails closed.
+	{
+		var stdout, stderr bytes.Buffer
+		app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+		app.WorkDir = tmp
+		app.Getenv = func(string) string { return "" }
+		code := app.Run([]string{
+			"run", "--cap", "none",
+			"--npm-registry", srv.URL,
+			"--npm-cache-dir", filepath.Join(tmp, "cache-prompt"),
+			"--npm-auto-fetch", "prompt",
+			"--json", scriptPath,
+		})
+		if code == 0 {
+			t.Fatalf("expected prompt auto-fetch without interactive approval to fail, stdout=%s", stdout.String())
+		}
+	}
+
+	// 3. --npm-auto-fetch allowed + --npm-offline: fails closed with zero network calls.
+	hitsBeforeOffline := hits.Load()
+	{
+		var stdout, stderr bytes.Buffer
+		app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+		app.WorkDir = tmp
+		app.Getenv = func(string) string { return "" }
+		code := app.Run([]string{
+			"run", "--cap", "none",
+			"--npm-offline",
+			"--npm-registry", srv.URL,
+			"--npm-cache-dir", filepath.Join(tmp, "cache-offline"),
+			"--npm-auto-fetch", "allowed",
+			"--json", scriptPath,
+		})
+		if code == 0 {
+			t.Fatalf("expected offline auto-fetch to fail, stdout=%s", stdout.String())
+		}
+		if hits.Load() != hitsBeforeOffline {
+			t.Fatalf("offline auto-fetch made %d network requests, want 0", hits.Load()-hitsBeforeOffline)
+		}
+	}
+
+	// 4. --npm-auto-fetch allowed (online): first dynamic import() succeeds without re-running script!
+	{
+		var stdout, stderr bytes.Buffer
+		app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+		app.WorkDir = tmp
+		app.Getenv = func(string) string { return "" }
+		code := app.Run([]string{
+			"run", "--cap", "none",
+			"--npm-registry", srv.URL,
+			"--npm-cache-dir", filepath.Join(tmp, "cache-allowed"),
+			"--npm-auto-fetch", "allowed",
+			"--json", scriptPath,
+		})
+		if code != 0 {
+			t.Fatalf("allowed auto-fetch run exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+		}
+		var payload struct {
+			Status string         `json:"status"`
+			Result map[string]any `json:"result"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal stdout %q: %v", stdout.String(), err)
+		}
+		if payload.Status != "completed" || payload.Result["product"] != float64(42) ||
+			payload.Result["runs"] != float64(1) || payload.Result["syncRequireBlocked"] != true {
+			t.Fatalf("unexpected auto-fetch result: %+v", payload)
+		}
+	}
+}
+
+// Regression test for #443 finding 78d2d7567eff:
+// Dynamically installing app-a and app-b (which share identical transitive dep
+// shared@1.0.0) in an empty window without a pre-seeded lockfile must resolve
+// shared to the exact same canonical VirtualRoot via PackageContextProvider so
+// shared initializes strictly once (initCount == 1) and app-a.shared === app-b.shared.
+func TestNPM_DynamicInstallSharedTransitiveDepInitializesOnce(t *testing.T) {
+	sharedRaw, sharedSRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"shared","version":"1.0.0","main":"index.js"}`,
+		"index.js":     `globalThis.__sharedInits = (globalThis.__sharedInits || 0) + 1; module.exports = { id: "singleton-" + globalThis.__sharedInits };`,
+	})
+	appARaw, appASRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"app-a","version":"1.0.0","main":"index.js","dependencies":{"shared":"1.0.0"}}`,
+		"index.js":     `module.exports = require("shared");`,
+	})
+	appBRaw, appBSRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"app-b","version":"1.0.0","main":"index.js","dependencies":{"shared":"1.0.0"}}`,
+		"index.js":     `module.exports = require("shared");`,
+	})
+
+	srv, _ := startTestNPMRegistry(t, "", map[string][]testNPMMockPkg{
+		"shared": {{Version: "1.0.0", Type: "commonjs", Tarball: sharedRaw, Integrity: sharedSRI}},
+		"app-a":  {{Version: "1.0.0", Type: "commonjs", Dependencies: map[string]string{"shared": "1.0.0"}, Tarball: appARaw, Integrity: appASRI}},
+		"app-b":  {{Version: "1.0.0", Type: "commonjs", Dependencies: map[string]string{"shared": "1.0.0"}, Tarball: appBRaw, Integrity: appBSRI}},
+	})
+
+	tmp := t.TempDir()
+	scriptPath := filepath.Join(tmp, "shared_singleton.js")
+	script := `
+		const npm = require("npm");
+		await npm.install("app-a@1.0.0");
+		await npm.install("app-b@1.0.0");
+		const a = require("app-a");
+		const b = require("app-b");
+		const aEsm = (await import("app-a")).default;
+		const bEsm = (await import("app-b")).default;
+		return {
+			sameCJS: a === b,
+			sameESM: a === aEsm && b === bEsm,
+			inits: globalThis.__sharedInits,
+			id: a.id
+		};
+	`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+	app.WorkDir = tmp
+	app.Getenv = func(string) string { return "" }
+	code := app.Run([]string{
+		"run", "--cap", "none",
+		"--npm-registry", srv.URL,
+		"--npm-cache-dir", filepath.Join(tmp, "cache"),
+		"--json", scriptPath,
+	})
+	if code != 0 {
+		t.Fatalf("shared singleton run exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var payload struct {
+		Status string         `json:"status"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal stdout %q: %v", stdout.String(), err)
+	}
+	if payload.Result["sameCJS"] != true || payload.Result["sameESM"] != true || payload.Result["inits"] != float64(1) {
+		t.Fatalf("expected shared transitive dep to initialize strictly once across app-a & app-b, got %+v", payload.Result)
 	}
 }

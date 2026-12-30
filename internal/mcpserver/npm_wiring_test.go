@@ -307,3 +307,124 @@ func TestNPM_MCPServerPerVMIsolationAcrossSessionsAndReset(t *testing.T) {
 		t.Fatalf("session_a leaked pre-reset iso-pkg after session.reset(): err=%v out=%+v", err, outAfterReset)
 	}
 }
+
+// Regression test for #443 findings ea730758a352 & 78d2d7567eff on MCP:
+//  1. AutoFetchAllowed wires mode.Options.PrepareDynamicImport so first `await import()` succeeds.
+//  2. Dynamic `npm.install` updates mode.Options.PackageContextProvider live so shared
+//     transitive deps resolve to the same canonical VirtualRoot (initCount == 1).
+func TestNPM_MCPServerAutoFetchAndSharedTransitiveSingleton(t *testing.T) {
+	sharedRaw, sharedSRI := buildMCPTestTarball(t, map[string]string{
+		"package.json": `{"name":"mcp-shared","version":"1.0.0","main":"index.js"}`,
+		"index.js":     `globalThis.__mcpSharedInits = (globalThis.__mcpSharedInits || 0) + 1; module.exports = { tag: "one-" + globalThis.__mcpSharedInits };`,
+	})
+	appARaw, appASRI := buildMCPTestTarball(t, map[string]string{
+		"package.json": `{"name":"mcp-app-a","version":"1.0.0","main":"index.js","dependencies":{"mcp-shared":"1.0.0"}}`,
+		"index.js":     `module.exports = require("mcp-shared");`,
+	})
+	appBRaw, appBSRI := buildMCPTestTarball(t, map[string]string{
+		"package.json": `{"name":"mcp-app-b","version":"1.0.0","main":"index.js","dependencies":{"mcp-shared":"1.0.0"}}`,
+		"index.js":     `module.exports = require("mcp-shared");`,
+	})
+	autoRaw, autoSRI := buildMCPTestTarball(t, map[string]string{
+		"package.json": `{"name":"mcp-auto","version":"1.0.0","type":"module","exports":{".":{"import":"./index.mjs"}}}`,
+		"index.mjs":    `export const answer = 99;`,
+	})
+
+	var regSrv *httptest.Server
+	regSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mcp-shared":
+			_ = json.NewEncoder(w).Encode(npmpkg.Packument{
+				Name: "mcp-shared", DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]*npmpkg.PackumentVersion{
+					"1.0.0": {Name: "mcp-shared", Version: "1.0.0", Type: "commonjs", Dist: npmpkg.PackumentDist{Tarball: regSrv.URL + "/tarballs/mcp-shared-1.0.0.tgz", Integrity: sharedSRI}},
+				},
+			})
+		case "/tarballs/mcp-shared-1.0.0.tgz":
+			_, _ = w.Write(sharedRaw)
+		case "/mcp-app-a":
+			_ = json.NewEncoder(w).Encode(npmpkg.Packument{
+				Name: "mcp-app-a", DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]*npmpkg.PackumentVersion{
+					"1.0.0": {Name: "mcp-app-a", Version: "1.0.0", Type: "commonjs", Dependencies: map[string]string{"mcp-shared": "1.0.0"}, Dist: npmpkg.PackumentDist{Tarball: regSrv.URL + "/tarballs/mcp-app-a-1.0.0.tgz", Integrity: appASRI}},
+				},
+			})
+		case "/tarballs/mcp-app-a-1.0.0.tgz":
+			_, _ = w.Write(appARaw)
+		case "/mcp-app-b":
+			_ = json.NewEncoder(w).Encode(npmpkg.Packument{
+				Name: "mcp-app-b", DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]*npmpkg.PackumentVersion{
+					"1.0.0": {Name: "mcp-app-b", Version: "1.0.0", Type: "commonjs", Dependencies: map[string]string{"mcp-shared": "1.0.0"}, Dist: npmpkg.PackumentDist{Tarball: regSrv.URL + "/tarballs/mcp-app-b-1.0.0.tgz", Integrity: appBSRI}},
+				},
+			})
+		case "/tarballs/mcp-app-b-1.0.0.tgz":
+			_, _ = w.Write(appBRaw)
+		case "/mcp-auto":
+			_ = json.NewEncoder(w).Encode(npmpkg.Packument{
+				Name: "mcp-auto", DistTags: map[string]string{"latest": "1.0.0"},
+				Versions: map[string]*npmpkg.PackumentVersion{
+					"1.0.0": {Name: "mcp-auto", Version: "1.0.0", Type: "module", Dist: npmpkg.PackumentDist{Tarball: regSrv.URL + "/tarballs/mcp-auto-1.0.0.tgz", Integrity: autoSRI}},
+				},
+			})
+		case "/tarballs/mcp-auto-1.0.0.tgz":
+			_, _ = w.Write(autoRaw)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regSrv.Close()
+
+	sharedCache := npmpkg.NewCache(filepath.Join(t.TempDir(), "mcp-cache"), npmpkg.DefaultUnpackLimits())
+	srv, err := New(Config{
+		TrustMode: true,
+		NPMBridgeFactory: func(_ context.Context, _ host.VMSpec) (*npmpkg.Bridge, *mode.PackageContext, error) {
+			b, bErr := npmpkg.NewBridge(npmpkg.BridgeOptions{
+				AutoFetch: npmpkg.AutoFetchAllowed,
+				Installer: &npmpkg.Installer{
+					Registry: &npmpkg.RegistryClient{
+						Router: &npmpkg.RegistryRouter{
+							DefaultRegistry: &npmpkg.RegistryConfig{ID: "default", URL: regSrv.URL},
+						},
+					},
+					Cache: sharedCache,
+				},
+			})
+			return b, nil, bErr
+		},
+		NPMBoundaryDigest: "digest-autofetch",
+	})
+	if err != nil {
+		t.Fatalf("mcpserver.New: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. First dynamic import() auto-fetches mcp-auto without prior npm.install().
+	_, outAuto, err := srv.handleRunCode(context.Background(), nil, RunCodeInput{
+		Session: "s-auto",
+		Code:    `const m = await import("mcp-auto"); return m.answer;`,
+	})
+	if err != nil || outAuto.Status != "completed" || fmt.Sprint(outAuto.Result) != "99" {
+		t.Fatalf("MCP auto-fetch dynamic import failed: err=%v out=%+v", err, outAuto)
+	}
+
+	// 2. Dynamic installs of mcp-app-a and mcp-app-b share a single mcp-shared instance!
+	_, outShared, err := srv.handleRunCode(context.Background(), nil, RunCodeInput{
+		Session: "s-shared",
+		Code: `
+			const npm = require("npm");
+			await npm.install("mcp-app-a@1.0.0");
+			await npm.install("mcp-app-b@1.0.0");
+			const a = require("mcp-app-a");
+			const b = require("mcp-app-b");
+			return { same: a === b, inits: globalThis.__mcpSharedInits, tag: a.tag };
+		`,
+	})
+	if err != nil || outShared.Status != "completed" {
+		t.Fatalf("MCP shared dep test failed: err=%v out=%+v", err, outShared)
+	}
+	rm, _ := outShared.Result.(map[string]any)
+	if rm["same"] != true || fmt.Sprint(rm["inits"]) != "1" {
+		t.Fatalf("expected MCP shared transitive dep to init once and share identity, got %+v", rm)
+	}
+}

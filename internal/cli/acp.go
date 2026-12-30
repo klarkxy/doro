@@ -337,7 +337,7 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		eff.WorkDir = effectiveWD
 	}
 
-	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx, secretValues...)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := slices.Clone(buildRes.BootstrapScripts)
 
@@ -675,9 +675,7 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 				}
 			}
 			opts := perSessRes.ApplyModeOptions(baseOpts)
-			if sessNPMPkgCtx != nil {
-				opts.PackageContext = sessNPMPkgCtx
-			}
+			opts = ApplyNPMModeOptions(opts, sessNPMBridge, sessNPMPkgCtx)
 			if vmApproval != nil {
 				opts = bindACPVMContext(opts, vmApproval)
 			}

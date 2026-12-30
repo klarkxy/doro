@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/npmpkg"
@@ -614,6 +616,8 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 	cacheDir := ResolveNPMCacheDir(cfg, getenv)
 	cache := npmpkg.NewCache(cacheDir, npmpkg.DefaultUnpackLimits())
 
+	var activePrepare atomic.Int32
+
 	approveFn := func(aCtx context.Context, req npmpkg.InstallApprovalRequest) error {
 		// Enforce allow_packages / deny_packages for EVERY direct, transitive,
 		// optional, and replayed package regardless of approval mode (even yolo).
@@ -623,6 +627,13 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 		eng := approval.FromContext(aCtx)
 		if eng == nil {
 			eng = baseEng
+		}
+		// Under --npm-auto-fetch=prompt, on-demand import() preparation must NEVER
+		// auto-install silently without an interactive approval policy.
+		if autoFetchPolicy == npmpkg.AutoFetchPrompt && (isAutoFetchPrepare(aCtx) || activePrepare.Load() > 0) {
+			if eng == nil || eng.Mode == approval.ModeYOLO {
+				return fmt.Errorf("%w: --npm-auto-fetch=prompt requires an interactive approval engine", npmpkg.ErrApprovalDenied)
+			}
 		}
 		if eng == nil {
 			return nil
@@ -638,6 +649,16 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 	}
 
 	receiptFn := func(rCtx context.Context, ev npmpkg.ReceiptEvent) {
+		if ev.Action == "prepare" {
+			switch ev.Status {
+			case "started":
+				activePrepare.Add(1)
+			case "completed", "failed":
+				if activePrepare.Add(-1) < 0 {
+					activePrepare.Store(0)
+				}
+			}
+		}
 		col := receipts.FromContext(rCtx)
 		if col == nil {
 			return
@@ -749,6 +770,97 @@ func BridgePackageContext(lock *npmpkg.Lockfile) *mode.PackageContext {
 		}
 	}
 	return ctx
+}
+
+type autoFetchPrepareCtxKey struct{}
+
+func withAutoFetchPrepare(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, autoFetchPrepareCtxKey{}, true)
+}
+
+func isAutoFetchPrepare(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(autoFetchPrepareCtxKey{}).(bool)
+	return v
+}
+
+// LivePackageContextProvider returns a race-free provider yielding immutable
+// *mode.PackageContext snapshots synchronized to bridge's live VirtualView so
+// dynamically installed packages and shared transitive dependencies always
+// resolve to their canonical /pkg/... VirtualRoot (initCount == 1).
+func LivePackageContextProvider(bridge *npmpkg.Bridge, fallback *mode.PackageContext) func() *mode.PackageContext {
+	if bridge == nil {
+		if fallback == nil {
+			return nil
+		}
+		return func() *mode.PackageContext { return fallback }
+	}
+	var (
+		mu       sync.Mutex
+		lastView npmpkg.VirtualFSView
+		lastCtx  = fallback
+	)
+	if cur := bridge.VirtualView(); cur != nil {
+		lastView = cur
+		if built := BridgePackageContext(bridge.Lockfile()); built != nil {
+			lastCtx = built
+		}
+	}
+	return func() *mode.PackageContext {
+		cur := bridge.VirtualView()
+		mu.Lock()
+		defer mu.Unlock()
+		if cur == lastView {
+			return lastCtx
+		}
+		lastView = cur
+		if built := BridgePackageContext(bridge.Lockfile()); built != nil {
+			lastCtx = built
+		} else {
+			lastCtx = fallback
+		}
+		return lastCtx
+	}
+}
+
+// PrepareDynamicImportHook adapts a window-scoped *npmpkg.Bridge into
+// mode.Options.PrepareDynamicImport for cancelable, policy-gated async import().
+// Undeclared phantom imports originating inside locked /pkg/... packages are
+// never auto-installed into window root.
+func PrepareDynamicImportHook(bridge *npmpkg.Bridge) func(ctx context.Context, specifier, referrer string) error {
+	if bridge == nil {
+		return nil
+	}
+	return func(ctx context.Context, specifier, referrer string) error {
+		if cleanRef := path.Clean(strings.TrimSpace(referrer)); strings.HasPrefix(cleanRef, "/pkg/") {
+			pkgName, ok := npmpkg.ParseBarePackageName(specifier)
+			if !ok {
+				pkgName = specifier
+			}
+			return bridge.FormatMissingPackageError(pkgName, specifier, referrer)
+		}
+		_, err := bridge.PrepareForImport(withAutoFetchPrepare(ctx), specifier, referrer)
+		return err
+	}
+}
+
+// ApplyNPMModeOptions attaches the static fallback PackageContext, live
+// race-free PackageContextProvider, and async PrepareDynamicImport hook for a
+// window's npm bridge onto opts.
+func ApplyNPMModeOptions(opts mode.Options, bridge *npmpkg.Bridge, pkgCtx *mode.PackageContext) mode.Options {
+	if pkgCtx != nil {
+		opts.PackageContext = pkgCtx
+	}
+	if bridge != nil {
+		opts.PackageContextProvider = LivePackageContextProvider(bridge, pkgCtx)
+		opts.PrepareDynamicImport = PrepareDynamicImportHook(bridge)
+	}
+	return opts
 }
 
 type compositeNPMSourceLoader struct {

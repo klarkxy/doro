@@ -646,7 +646,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				genRes.AddCleanup(buildRes.Close)
 				buildRes = genRes
 			}
-			mOpts := a.buildModeOptionsWithNPM(genCommon, buildRes, npmAtt.pkgCtx, secretValues...)
+			mOpts := a.buildModeOptionsWithNPM(genCommon, buildRes, npmAtt, secretValues...)
 			// When no hostcap modules are mounted, attach this generation's WindowState
 			// so HostBridge tracks the live per-generation Vault across session.reset().
 			// When hostcap modules ARE mounted, never inject explicit WindowState here so

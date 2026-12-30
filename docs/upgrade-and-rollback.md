@@ -15,7 +15,7 @@ This guide covers upgrading existing `doro` scripts, MCP/ACP configurations, and
 | `await fs.remove("a.txt")` | `await fs.unlink("a.txt")` or `await fs.rm("dir", { recursive: true, force: true })` | Never follows symlinks during removal. |
 | `await fs.edit("a.txt", { target, replacement })` | `import { edit } from "doro/edit"; await edit("a.txt", { target, replacement })` | Separate from `node:fs`; requires `--cap fs`; rejects 0-match & ambiguous edits; supports `dryRun` and atomic multi-hunk `edits`. |
 | `await fs.grep("pat", { path })` | `import { grep } from "doro/grep"; await grep("pat", { path })` | Separate from `node:fs`; requires `--cap fs:read`+; honors `.gitignore` and `PathGuard`. |
-| `await fs.diff("a.txt")` | `await session.diff("a.txt")` | Paired with `await session.undo("a.txt")` across CLI, TUI, GUI, MCP, and ACP. |
+| `await fs.diff("a.txt")` | `await session.diff("a.txt")` *(TUI / REPL / GUI / MCP)* | Paired with `await session.undo("a.txt")` in TUI, `doro repl`, Desktop GUI, and `doro mcp`. One-shot `doro run` scripts and `doro acp` sessions run without the `session` module (`doro acp` surfaces per-turn `receipts` and `diff` summaries on `run_code` results) — keep `--compat-legacy-fs` for legacy scripts that require `fs.diff()` on those surfaces. |
 | `await glob("**/*.ts")` | `import { glob } from "node:fs/promises"` (AsyncIterable) or `import { globby } from "globby"` | Global `glob` shortcut is no longer injected by default (use `--compat-legacy-fs` if needed). |
 | `cd("sub")` / `pwd()` | `process.chdir("sub")` / `process.cwd()` (global `cd`/`pwd` sugar kept) | Never calls host `os.Chdir`; strictly per-window and guarded by `PathGuard`. |
 | `--preset coding` / `--preset readonly` | `--cap fs,exec` / `--cap fs:read` | Removed with exit code `2` and migration diagnostics (see [CLI.md](../CLI.md)). |
@@ -24,7 +24,7 @@ This guide covers upgrading existing `doro` scripts, MCP/ACP configurations, and
 
 ## 2. Step-by-Step Upgrade Checklist
 
-1. **Back up active configs & skills outside discovery roots** (see [integrations/MIGRATION.md](../integrations/MIGRATION.md) for Codex CLI and Antigravity plugin backups).
+1. **Back up active configs, skills, npm lockfiles, and npm cache outside discovery roots** (see [integrations/MIGRATION.md](../integrations/MIGRATION.md) for Codex CLI and Antigravity plugin backups). If you use `--npm-lockfile` / `--npm-offline`, record and copy both the active `doro-lock.json` file and its paired `--npm-cache-dir` directory before modifying or pruning dependencies.
 2. **Validate your config offline before restarting**:
    ```sh
    doro doctor --workdir . --cap fs:read
@@ -33,7 +33,7 @@ This guide covers upgrading existing `doro` scripts, MCP/ACP configurations, and
 3. **Update scripts and prompts**:
    - Replace `fs.read` / `fs.write` / `fs.list` / `fs.remove` with `node:fs/promises`.
    - Import `edit` from `"doro/edit"` and `grep` from `"doro/grep"` where structured surgical edits or `.gitignore`-aware search are desired.
-   - Replace `fs.diff(path)` with `session.diff(path)`.
+   - Replace `fs.diff(path)` with `session.diff(path)` in TUI, `doro repl`, Desktop GUI, and `doro mcp`; for one-shot `doro run` or `doro acp` scripts that depend on `fs.diff()`, retain `--compat-legacy-fs` until migrated.
    - Use top-level static `import` (e.g. `import fs from "node:fs/promises"; import path from "node:path";`) or `await import("...")` for ESM/npm packages.
 4. **Verify archive boundaries**:
    - Cold archive scopes include a canonical capability and resource boundary fingerprint (`host_caps`, workspaces, `confine_workdir`, guardrails, `modules_dir`, downstream MCP targets, and npm lockfile/registry identity).
@@ -72,12 +72,12 @@ Pass `--compat-legacy-fs` on the command line or set `"compat_legacy_fs": true` 
 ### What `--compat-legacy-fs` Preserves
 
 - Re-enables legacy `fs` (`read`, `write`, `edit`, `grep`, `list`, `glob`, `stat`, `remove`, `diff`) and global `fs` / `glob` shortcuts, backed by the **exact same `PathGuard`, `approval.Engine`, `receipts`, and `filediff.Tracker` safety pipeline**.
-- Keeps `node:fs`, `node:fs/promises`, `doro/edit`, `doro/grep`, `session.diff()`, `session.undo()`, and all `nodestdlib` built-ins available in parallel so you can migrate scripts incrementally.
+- Keeps `node:fs/promises`, `doro/edit`, `doro/grep`, `session.diff()`, `session.undo()`, and all other `nodestdlib` built-ins available in parallel so you can migrate scripts incrementally. *(Note: under `--compat-legacy-fs`, bare `fs` resolves to the legacy native `fs` module and `node:fs` is intentionally not registered; use `node:fs/promises` for Node-standard file calls during migration.)*
 - Does **not** relax `HostCaps`, `PathGuard`, `--confine-workdir`, approval modes, or secret scrubbing.
 
 ### Full Binary / Plugin Rollback
 
-If you also need to revert an Antigravity plugin or Codex Skill bundle to a prior release:
+If you also need to revert an Antigravity plugin, Codex Skill bundle, or offline npm workspace to a prior release:
 1. Move the updated bundle/Skill completely outside all discovery roots (never overlay old and new bundles).
-2. Restore your backed-up pre-upgrade binary, Skill/plugin bundle, and MCP registration.
-3. Verify zero duplicate registrations (`codex mcp list --json` or `agy plugin list --json` + `agy mcp list`) and rerun the two-turn sanity check in [integrations/MIGRATION.md](../integrations/MIGRATION.md).
+2. Restore your backed-up pre-upgrade binary, Skill/plugin bundle, MCP registration, and (if using `--npm-lockfile` / `--npm-offline`) the matching pre-upgrade `doro-lock.json` and `--npm-cache-dir` directory.
+3. Verify zero duplicate registrations (`codex mcp list --json` or `agy plugin list --json` + `agy mcp list`), rerun the two-turn sanity check in [integrations/MIGRATION.md](../integrations/MIGRATION.md), and (for offline npm configs) start with `--npm-offline --npm-lockfile <restored-lock> --npm-cache-dir <restored-cache>` and import a locked package to confirm offline replay succeeds.

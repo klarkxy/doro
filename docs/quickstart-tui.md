@@ -14,6 +14,9 @@ doro --cap fs:read --workdir . --confine-workdir
 # Prompt for confirmation before mutating writes or subprocess execution
 doro --cap fs,exec --approval mutating
 
+# Enable online npm package acquisition (opt-in; disabled by default)
+doro --npm-cache-dir ./npm-cache
+
 # Pure JS sandbox with zero optional host capabilities
 doro repl --cap none
 ```
@@ -42,10 +45,18 @@ await session.diff();       // review tracked unified diffs
 await session.undo();       // roll back safely (Git-aware)
 ```
 
-- **Install & use npm packages on demand** (no local `node` binary required):
+- **Install & use npm packages on demand** (no local `node` binary required; start with `--npm-cache-dir ./npm-cache` or user config `npm`, not `--npm-offline` or `--approval readonly`). `npm` is a registered module (not a global), and top-level static `import` runs in the turn prologue before `npm.install` unless `auto_fetch` is enabled — use `await import(...)` in the same turn or split static `import` into Turn 2:
 
 ```js
+// Same-turn install + dynamic import:
+const npm = require("npm");
 await npm.install("ms@2.1.3");
+const { default: ms } = await import("ms");
+ms("2h"); // 7200000
+```
+
+```js
+// Turn 2 (after install in the same window) — static import works directly:
 import ms from "ms";
 ms("2h"); // 7200000
 ```

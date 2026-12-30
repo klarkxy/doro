@@ -335,26 +335,90 @@ jobs:
             }
           }
 
-          # Verify every hash recorded in inner bundle SHA256SUMS.
-          $sumLines = Get-Content -LiteralPath (Join-Path $bundleDir.FullName 'SHA256SUMS') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-          if ($sumLines.Count -lt ($requiredFiles.Count - 1)) {
-            throw "Unexpectedly few entries in bundle SHA256SUMS: $($sumLines.Count)"
+          # Helper: normalize and strictly validate relative paths from SHA256SUMS.
+          function ConvertTo-SafeRelativePath {
+            param([Parameter(Mandatory)][string]$RelPath)
+            $norm = $RelPath -replace '\\', '/'
+            if ([string]::IsNullOrWhiteSpace($norm) -or $norm.StartsWith('/') -or $norm -match '^[A-Za-z]:') {
+              throw "Invalid or non-relative path in SHA256SUMS: $RelPath"
+            }
+            $segments = $norm.Split('/')
+            foreach ($seg in $segments) {
+              if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                throw "Path traversal or malformed segment in SHA256SUMS: $RelPath"
+              }
+            }
+            if ($norm -ieq 'SHA256SUMS') {
+              throw "SHA256SUMS must not reference itself"
+            }
+            return $norm
           }
-          foreach ($line in $sumLines) {
-            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
-              throw "Malformed bundle SHA256SUMS line: $line"
+
+          function Read-VerifiedManifest {
+            param(
+              [Parameter(Mandatory)][string]$RootDir,
+              [Parameter(Mandatory)][string]$SumsPath,
+              [Parameter(Mandatory)][string]$Label
+            )
+            $lines = @(Get-Content -LiteralPath $SumsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $map = @{}
+            foreach ($line in $lines) {
+              if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+                throw "Malformed ${Label} SHA256SUMS line: $line"
+              }
+              $expectedHash = $Matches[1]
+              $relNorm = ConvertTo-SafeRelativePath -RelPath $Matches[2]
+              if ($map.ContainsKey($relNorm)) {
+                throw "Duplicate entry in ${Label} SHA256SUMS: $relNorm"
+              }
+              $targetPath = Join-Path $RootDir ($relNorm -replace '/', [IO.Path]::DirectorySeparatorChar)
+              $fullRoot = [IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+              $fullTarget = [IO.Path]::GetFullPath($targetPath)
+              if (-not $fullTarget.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "${Label} SHA256SUMS path escapes bundle root: $relNorm"
+              }
+              if (-not (Test-Path -LiteralPath $fullTarget -PathType Leaf)) {
+                throw "${Label} SHA256SUMS references missing file: $relNorm"
+              }
+              $actualHash = (Get-FileHash -LiteralPath $fullTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "${Label} checksum mismatch for ${relNorm}: got $actualHash, want $expectedHash"
+              }
+              $map[$relNorm] = $expectedHash
             }
-            $expectedHash = $Matches[1]
-            $relPath = $Matches[2]
-            $targetPath = Join-Path $bundleDir.FullName $relPath
-            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
-              throw "SHA256SUMS references missing file: $relPath"
-            }
-            $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actualHash -ne $expectedHash) {
-              throw "Bundle checksum mismatch for ${relPath}: got $actualHash, want $expectedHash"
-            }
+            return $map
           }
+
+          function Get-RelativeFileSet {
+            param([Parameter(Mandatory)][string]$RootDir)
+            $fullRoot = [IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+            $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($f in Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force) {
+              $full = [IO.Path]::GetFullPath($f.FullName)
+              if (-not $full.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "File escapes directory root: $full"
+              }
+              $rel = $full.Substring($fullRoot.Length) -replace '\\', '/'
+              if ($rel -ne 'SHA256SUMS') {
+                [void]$set.Add($rel)
+              }
+            }
+            return ,$set
+          }
+
+          # Verify every hash recorded in staged bundle SHA256SUMS AND exact file set coverage.
+          $stagedSumsPath = Join-Path $bundleDir.FullName 'SHA256SUMS'
+          $stagedManifest = Read-VerifiedManifest -RootDir $bundleDir.FullName -SumsPath $stagedSumsPath -Label 'staged bundle'
+          if ($stagedManifest.Count -lt ($requiredFiles.Count - 1)) {
+            throw "Unexpectedly few unique entries in staged bundle SHA256SUMS: $($stagedManifest.Count)"
+          }
+          $stagedFiles = Get-RelativeFileSet -RootDir $bundleDir.FullName
+          if (-not $stagedFiles.SetEquals([string[]]$stagedManifest.Keys)) {
+            $missingFromSums = @($stagedFiles | Where-Object { -not $stagedManifest.ContainsKey($_) })
+            $extraInSums = @($stagedManifest.Keys | Where-Object { -not $stagedFiles.Contains($_) })
+            throw "Staged bundle file set mismatch with SHA256SUMS (unlisted: $($missingFromSums -join ', '); missing: $($extraInSums -join ', '))"
+          }
+          $stagedSumsHash = (Get-FileHash -LiteralPath $stagedSumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
           $sourceZip = Join-Path $stageDir ($bundleDir.Name + '.zip')
           if (-not (Test-Path -LiteralPath $sourceZip -PathType Leaf)) {
@@ -369,39 +433,48 @@ jobs:
           $zipHash = (Get-FileHash -LiteralPath $releaseZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText($releaseSumPath, "$zipHash  $releaseZipName`n", [System.Text.UTF8Encoding]::new($false))
 
-          # Verify the copied ZIP can be extracted cleanly, contains required executable/licenses,
-          # and every extracted file matches the bundled SHA256SUMS.
+          # Verify the copied ZIP extracts strictly under the expected bundle root directory,
+          # has zero unexpected files outside it, carries the exact staged SHA256SUMS manifest,
+          # and every extracted file matches the verified staged file set and SHA-256 hashes.
           $verifyDir = Join-Path $env:RUNNER_TEMP 'doro-desktop-unzip-verify'
           if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
           Expand-Archive -LiteralPath $releaseZipPath -DestinationPath $verifyDir -Force
-          $extractedSumsFile = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'SHA256SUMS' | Select-Object -First 1
-          if ($null -eq $extractedSumsFile) {
-            throw "Extracted ZIP does not contain SHA256SUMS"
+
+          $extractedRoot = Join-Path $verifyDir $bundleDir.Name
+          if (-not (Test-Path -LiteralPath $extractedRoot -PathType Container)) {
+            throw "Extracted ZIP missing expected root directory: $($bundleDir.Name)"
           }
-          $extractedRoot = $extractedSumsFile.DirectoryName
-          foreach ($rel in @('doro Desktop.exe', 'desktop/NOTICES.md', 'LICENSE')) {
+          $topEntries = @(Get-ChildItem -LiteralPath $verifyDir -Force)
+          if ($topEntries.Count -ne 1 -or $topEntries[0].Name -ne $bundleDir.Name) {
+            throw "Extracted ZIP contains unexpected top-level entries: $(($topEntries | ForEach-Object Name) -join ', ')"
+          }
+
+          $extractedSumsPath = Join-Path $extractedRoot 'SHA256SUMS'
+          if (-not (Test-Path -LiteralPath $extractedSumsPath -PathType Leaf)) {
+            throw "Extracted ZIP does not contain SHA256SUMS at expected root"
+          }
+          $extractedSumsHash = (Get-FileHash -LiteralPath $extractedSumsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($extractedSumsHash -ne $stagedSumsHash) {
+            throw "Extracted SHA256SUMS differs from staged SHA256SUMS (got $extractedSumsHash, want $stagedSumsHash)"
+          }
+
+          foreach ($rel in $requiredFiles) {
             $p = Join-Path $extractedRoot $rel
             if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
               throw "Extracted ZIP missing required file: $rel"
             }
           }
-          $extractedSumLines = Get-Content -LiteralPath $extractedSumsFile.FullName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-          if ($extractedSumLines.Count -lt ($requiredFiles.Count - 1)) {
-            throw "Unexpectedly few entries in extracted SHA256SUMS: $($extractedSumLines.Count)"
+
+          $extractedManifest = Read-VerifiedManifest -RootDir $extractedRoot -SumsPath $extractedSumsPath -Label 'extracted ZIP'
+          $extractedFiles = Get-RelativeFileSet -RootDir $extractedRoot
+          if (-not $extractedFiles.SetEquals([string[]]$stagedManifest.Keys)) {
+            $extraFiles = @($extractedFiles | Where-Object { -not $stagedManifest.ContainsKey($_) })
+            $missingFiles = @($stagedManifest.Keys | Where-Object { -not $extractedFiles.Contains($_) })
+            throw "Extracted ZIP file set differs from staged bundle (extra: $($extraFiles -join ', '); missing: $($missingFiles -join ', '))"
           }
-          foreach ($line in $extractedSumLines) {
-            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
-              throw "Malformed extracted SHA256SUMS line: $line"
-            }
-            $expectedHash = $Matches[1]
-            $relPath = $Matches[2]
-            $targetPath = Join-Path $extractedRoot $relPath
-            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
-              throw "Extracted SHA256SUMS references missing file: $relPath"
-            }
-            $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actualHash -ne $expectedHash) {
-              throw "Extracted ZIP checksum mismatch for ${relPath}: got $actualHash, want $expectedHash"
+          foreach ($rel in $stagedManifest.Keys) {
+            if ($extractedManifest[$rel] -ne $stagedManifest[$rel]) {
+              throw "Extracted manifest hash for ${rel} differs from staged hash"
             }
           }
 

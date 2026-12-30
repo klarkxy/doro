@@ -11,7 +11,10 @@ doro mcp --cap fs:read --workdir . --confine-workdir --approval readonly
 # Full local dev profile (Node fs, doro/edit, doro/grep, exec/$, process.env)
 doro mcp --cap fs,exec --workdir . --confine-workdir
 
-# With offline npm lockfile replay (zero network)
+# With online npm package acquisition enabled (opt-in; disabled by default)
+doro mcp --cap fs:read --workdir . --confine-workdir --npm-cache-dir ./npm-cache
+
+# With offline npm lockfile replay (zero network; replay only, no first-time online installs)
 doro mcp --cap fs:read --workdir . --npm-lockfile ./doro-lock.json --npm-offline
 ```
 
@@ -45,10 +48,20 @@ Turn 2 — reuse `lines` without re-reading disk, or inspect diffs after an edit
 
 ## 3. Installing & Importing npm Packages (Optional)
 
-When npm acquisition is enabled, install once per window and import normally (approving `npm.install` never grants `fs`/`exec`/`env`):
+`npm` is **disabled by default** and is exposed as a module (not a global). Start `doro mcp` with an online npm option such as `--npm-cache-dir ./npm-cache` (not `--npm-offline` or `--approval readonly`), acquire the module via `require("npm")`, and either dynamically import in the same turn or statically import on the next turn (because top-level static `import` resolves in the turn prologue before `npm.install` executes when `auto_fetch` is `disabled`). Approving `npm.install` never grants `fs`/`exec`/`env`:
 
 ```js
+// Same-turn install + dynamic import:
+const npm = require("npm");
 await npm.install("zod@3.25.76");
+const { z } = await import("zod");
+z.object({ ok: z.boolean() }).parse({ ok: true });
+```
+
+```js
+// Or split across two run_code turns in the same session to use static import:
+// Turn 1: const npm = require("npm"); await npm.install("zod@3.25.76");
+// Turn 2:
 import { z } from "zod";
 z.object({ ok: z.boolean() }).parse({ ok: true });
 ```

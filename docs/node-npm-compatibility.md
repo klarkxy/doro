@@ -12,20 +12,20 @@ This document records the **honest, empirically verified** Node.js built-in modu
 
 ## 1. Verified Unmodified npm Package Matrix (12 / 12 Cases PASS)
 
-All packages below were fetched unmodified from npm (`--ignore-scripts`, zero lifecycle scripts, zero `.node` native addons, 100% MIT/ISC/BSD-3-Clause) and tested across two turns (`initCount == 1`, exact JSON output parity, side-effect parity, and permission boundary parity).
+All packages below were captured unmodified from npm (`--ignore-scripts`, zero lifecycle scripts, zero `.node` native addons, 100% MIT/ISC/BSD-3-Clause) as SRI-verified offline fixtures in `verify/npmcompat/testdata/` and tested across two turns (`initCount == 1`, exact JSON output parity, side-effect parity, and permission boundary parity). End-to-end controlled registry acquisition (`npm.install` → SRI verification → lockfile generation → `--npm-offline` cache replay) is verified separately against local mock registries in `TestAcceptance440_NoNodeMultiWindowEndToEnd`, `internal/npmpkg`, `internal/cli`, and `internal/mcpserver` tests rather than by re-installing these 10 fixture bundles over the public network during offline runs.
 
-| Root Package | Transitive Pkgs | Entry Mode | Installable (SRI + Offline) | Importable (`require` / `import`) | Real-Task Passing (vs Node `v26.10.0`) | Known Limitations |
+| Root Package | Transitive Pkgs | Entry Mode | Fixture Integrity (SRI + Offline Load) | Importable (`require` / `import`) | Real-Task Passing (vs Node `v26.10.0`) | Known Limitations |
 |---|---:|---|---|---|---|---|
-| `ms@2.1.3` | 1 | CJS (also ESM `import`) | Yes | Yes (`require` & `import`) | **PASS** (`cjs_ms_basic`, `cjs_ms_esm_import`, `#438` static `import`) | None observed |
-| `picocolors@1.1.1` | 1 | CJS | Yes | Yes | **PASS** (`cjs_picocolors_basic`) | `process.stdout.isTTY` is always `false`; honors `NO_COLOR`/`FORCE_COLOR` via `process.env` when `--cap env` is enabled |
-| `semver@7.8.6` | 1 | CJS | Yes | Yes | **PASS** (`cjs_semver_ranges`) | None observed |
-| `zod@3.25.76` | 1 | Dual (CJS + ESM) | Yes | Yes (both entries) | **PASS** (`zod_v3_cjs`, `zod_v3_esm`, `#438` static `import`) | None observed |
-| `unified@11.0.5` + `remark-parse@11.0.0` | 43 | Pure ESM (`#imports`, `exports`, ESM→CJS `extend`) | Yes | Yes | **PASS** (`unified_remark_parse`, `#438` static `import`) | Deep pure-ESM graph (43 packages) exercised cleanly |
-| `globby@14.1.0` | 24 | Pure ESM + mixed CJS (`fast-glob`, `unicorn-magic`, `merge2`, `ignore`, `@sindresorhus/merge-streams`) | Yes | Yes | **PASS** (`globby_14_async_gitignore`, `globby_14_permission_denied`) | Respects `HostCaps.FS` and `PathGuard` (`.env`, `.git`, `--confine-workdir`); `child_process` imports link cleanly and fail closed at call time unless `--cap exec` |
-| `csv-parse@7.0.3` | 1 | Dual (CJS sync + ESM `Transform` stream) | Yes | Yes (both entries) | **PASS** (`csv_parse_sync`, `csv_parse_stream`) | Uses `node:stream` `Transform` (`decodeStrings: true` default) + `node:buffer` |
-| `yaml@2.9.1` | 1 | Dual (CJS + ESM) | Yes | Yes | **PASS** (`yaml_and_diff_roundtrip`) | None observed |
-| `diff@10.0.1` | 1 | Dual (uses legacy `"./lib/"` trailing-slash `exports`) | Yes | Yes | **PASS** (`yaml_and_diff_roundtrip`) | Trailing-slash `exports` preserved for CJS compatibility |
-| **Total (10 roots)** | **73 unique** | **CJS, Pure ESM, Dual** | **10 / 10** | **10 / 10** | **12 / 12 PASS + `#438` static `import` PASS** | Zero `node` binary fallback; zero lifecycle scripts |
+| `ms@2.1.3` | 1 | CJS (also ESM `import`) | Yes (fixture archive SRI) | Yes (`require` & `import`) | **PASS** (`cjs_ms_basic`, `cjs_ms_esm_import`, `#438` static `import`) | None observed |
+| `picocolors@1.1.1` | 1 | CJS | Yes (fixture archive SRI) | Yes | **PASS** (`cjs_picocolors_basic`) | `process.stdout.isTTY` is always `false`; honors `NO_COLOR`/`FORCE_COLOR` via `process.env` when `--cap env` is enabled |
+| `semver@7.8.6` | 1 | CJS | Yes (fixture archive SRI) | Yes | **PASS** (`cjs_semver_ranges`) | None observed |
+| `zod@3.25.76` | 1 | Dual (CJS + ESM) | Yes (fixture archive SRI) | Yes (both entries) | **PASS** (`zod_v3_cjs`, `zod_v3_esm`, `#438` static `import`) | None observed |
+| `unified@11.0.5` + `remark-parse@11.0.0` | 43 | Pure ESM (`#imports`, `exports`, ESM→CJS `extend`) | Yes (fixture archive SRI) | Yes | **PASS** (`unified_remark_parse`, `#438` static `import`) | Deep pure-ESM graph (43 packages) exercised cleanly |
+| `globby@14.1.0` | 24 | Pure ESM + mixed CJS (`fast-glob`, `unicorn-magic`, `merge2`, `ignore`, `@sindresorhus/merge-streams`) | Yes (fixture archive SRI) | Yes | **PASS** (`globby_14_async_gitignore`, `globby_14_permission_denied`) | Respects `HostCaps.FS` and `PathGuard` (`.env`, `.git`, `--confine-workdir`); `child_process` imports link cleanly and fail closed at call time unless `--cap exec` |
+| `csv-parse@7.0.3` | 1 | Dual (CJS sync + ESM `Transform` stream) | Yes (fixture archive SRI) | Yes (both entries) | **PASS** (`csv_parse_sync`, `csv_parse_stream`) | Uses `node:stream` `Transform` (`decodeStrings: true` default) + `node:buffer` |
+| `yaml@2.9.1` | 1 | Dual (CJS + ESM) | Yes (fixture archive SRI) | Yes | **PASS** (`yaml_and_diff_roundtrip`) | None observed |
+| `diff@10.0.1` | 1 | Dual (uses legacy `"./lib/"` trailing-slash `exports`) | Yes (fixture archive SRI) | Yes | **PASS** (`yaml_and_diff_roundtrip`) | Trailing-slash `exports` preserved for CJS compatibility |
+| **Total (10 roots)** | **73 unique** | **CJS, Pure ESM, Dual** | **10 / 10 fixtures verified** | **10 / 10** | **12 / 12 PASS + `#438` static `import` PASS** | Zero `node` binary fallback; zero lifecycle scripts; live controlled installer + offline lockfile replay verified separately in `four_surface_test.go` / `internal/npmpkg` |
 
 ---
 
@@ -62,7 +62,7 @@ All host-registered built-in sources are registered via `StaticRegistry.Register
 | Module | Default Status | Capability Gate / Notes |
 |---|---|---|
 | `node:buffer` | `supported` | Always available via `moejs/node` (`FS: nil, Buffer: true`) |
-| `node:fs` / `node:fs/promises` | `supported` / `permission_denied` | Always linkable. Governed by unified 8-step `internal/fsbackend` pipeline (`HostCaps.FS`, `PathGuard`, `receipts`, `approval`, post-approval TOCTOU re-verify, `filediff.Tracker`). See §3 below. |
+| `node:fs` / `node:fs/promises` | `supported` (when `--cap fs:read` or `--cap fs` is granted) / not mounted under `--cap none` | **Production mounting (`hostcap.Build`)**: under `--cap none` (`FSNone`), neither `node:fs` nor `node:fs/promises` is registered, so importing them fails at module-load time (unlike `node:child_process`, which stays linkable and denies at call time). Under `--cap fs:read`, both link cleanly and mutating calls fail with `EROFS`. Under `--cap fs`, full read/write is governed by the 8-step `internal/fsbackend` pipeline. Under `--compat-legacy-fs`, bare `fs` resolves to the legacy native `fs` module and only `node:fs/promises` (not `node:fs`) is mounted alongside it. See §3 below. |
 | `node:path` (`posix`, `win32`) | `supported` | Full Node.js `resolve`, `join`, `relative`, `dirname`, `basename`, `extname`, `normalize`, `parse`, `format`, `isAbsolute`, `toNamespacedPath`, `sep`, `delimiter` |
 | `node:url` | `supported` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL`, `urlToHttpOptions`, `format`, legacy `parse`/`resolve` (`known_deviation`) |
 | `node:events` | `supported` | `EventEmitter`, static `on` (AsyncIterator + `AbortSignal`), `once` (Promise + `AbortSignal`), `getEventListeners`, `setMaxListeners`, `errorMonitor` |
@@ -83,14 +83,14 @@ All host-registered built-in sources are registered via `StaticRegistry.Register
 
 ## 3. Governed Filesystem Boundaries (`#435` `internal/fsbackend`)
 
-Every `node:fs` and `node:fs/promises` call runs through **one non-bypassable 8-step Go pipeline**:
-1. `HostCaps.FS` gate (`FSNone` → `EACCES`; `FSRead` on write → `EROFS`).
+Every `node:fs` and `node:fs/promises` call (when mounted with `--cap fs:read` or `--cap fs`) runs through **one non-bypassable 8-step Go pipeline**:
+1. `HostCaps.FS` gate (production `hostcap.Build` omits `node:fs`/`node:fs/promises` entirely under `FSNone`, failing at import time; embedded `fsbackend` callers with `FSNone` receive `EACCES`; `FSRead` on write → `EROFS`).
 2. `PathGuard` canonical resolution + symlink-hop audit (multi-root `WorkDirs`, `--confine-workdir`, built-in `.env`/`.git`/credential/config/archive protections).
 3. `receipts` attempt recording.
 4. `approval.Engine` dispatch-time check.
 5. Post-approval canonical target TOCTOU re-verification (`!sameResolvedPath` → `ERR_DORO_CONFLICT`).
 6. `filediff.Tracker` implicit read-version tracking, external-drift conflict check (`ERR_DORO_CONFLICT`), and baseline capture (Git-safe undo).
-7. Atomic/bounded OS execution (BOM/CRLF preservation on text writes; binary untouched).
+7. Bounded OS execution: single-file text/binary writes use atomic temp-file replacement (BOM/CRLF preserved on text writes; binary untouched). Recursive batch operations (`cp(..., { recursive: true })`, `rm(..., { recursive: true })`) process entries incrementally and may leave partial on-disk state if a later entry fails a size/count cap or conflict check — inspect receipts and disk state before retrying.
 8. Mutation receipt & diff recording.
 
 ### Supported Operations vs Explicit Boundaries
@@ -140,6 +140,6 @@ Every `node:fs` and `node:fs/promises` call runs through **one non-bypassable 8-
 
 - **No lifecycle scripts, no native addons**: Packages with `preinstall`/`install`/`postinstall`/`prepare`, `hasInstallScript: true`, `gypfile: true`, or `.node` binaries are rejected.
 - **SRI-before-extract**: Compressed tarballs are verified against `sha512` (or `sha256`/`sha1` fallback) in constant time before decompression or writing any file; symlinks, hardlinks, path traversal, case-insensitive collisions, and zip bombs fail closed with zero disk artifacts.
-- **Private registry isolation**: Configured private scopes and patterns never query or fall back to the public npm registry (`0` public hits); cross-origin tarball URLs on private registries are rejected; auth tokens are read from env vars at request time only and never written to lockfiles, cache metadata, receipts, or errors.
-- **Multi-version lockfile & offline replay**: `doro-lock.json` pins exact resolved instances so conflicting transitive versions coexist cleanly and `--npm-offline` replays strictly from verified local cache (per-file SHA-256 + kernel `os.OpenRoot` confinement) with zero network access and zero silent upgrades.
+- **Private registry isolation**: Configured private scopes and patterns never query or fall back to the public npm registry (`0` public hits — enforced even when a caller explicitly specifies `registryId: "default"` in `npm.search`); cross-origin tarball URLs on private registries are rejected; auth tokens are read from env vars at request time only and never written to lockfiles, cache metadata, receipts, or errors.
+- **Multi-version lockfile & offline replay**: `doro-lock.json` pins exact resolved instances so conflicting transitive versions coexist cleanly and `--npm-offline` replays strictly from verified local cache (per-file SHA-256 verified at both mount time and every subsequent module read — failing closed with `ErrLockCorrupt` if a cached file is modified or removed after mount — plus kernel `os.OpenRoot` confinement) with zero network access and zero silent upgrades.
 - **Independent runtime capabilities**: Approving `npm.install(...)` authorizes package acquisition only and **never** grants `fs`, `exec`, or `env` capabilities.

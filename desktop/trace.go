@@ -13,6 +13,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/receipts"
 )
 
@@ -44,30 +45,13 @@ type receiptCounts struct {
 }
 
 func summarizeReceiptTurn(sum *receipts.TurnSummary) receiptCounts {
-	var out receiptCounts
-	if sum == nil {
-		return out
+	se := console.SummarizeReceipts(sum)
+	return receiptCounts{
+		edits:           se.Edits,
+		cmds:            se.Commands,
+		denied:          se.Denied,
+		hasUnknownWrite: se.HasUnknownWrite,
 	}
-	out.denied = sum.Denied
-	out.hasUnknownWrite = sum.HasUnknownWrite
-	for _, it := range sum.Items {
-		if it.Status != receipts.StatusCompleted {
-			continue
-		}
-		switch it.Kind {
-		case receipts.KindFSWrite, receipts.KindFSEdit, receipts.KindFSRemove:
-			if it.Mutating && it.Diff != nil {
-				out.edits++
-			}
-		case receipts.KindSessionSave:
-			if it.Mutating {
-				out.edits++
-			}
-		case receipts.KindExecRun, receipts.KindExecStart, receipts.KindExecStop, receipts.KindExecRestart, receipts.KindMCPCall:
-			out.cmds++
-		}
-	}
-	return out
 }
 
 func (c receiptCounts) add(other receiptCounts) receiptCounts {

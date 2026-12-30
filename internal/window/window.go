@@ -130,6 +130,7 @@ type Window struct {
 	// Concurrent candidates must suppress only their own ready-hook turns.
 	bootstrapping sync.Map // *mode.Session -> struct{}
 	submitSeq     atomic.Uint64
+	eventSeq      atomic.Uint64
 	viewSeq       atomic.Uint64
 
 	projMu            sync.RWMutex
@@ -748,10 +749,43 @@ func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) er
 // the physical session with no enclosing Window.Submit.
 type toolKey struct{}
 type toolOrigin struct {
-	window uint64
-	id     string
-	done   <-chan struct{}
-	root   uint64
+	window    uint64
+	id        string
+	eventID   string
+	turnSeq   int64
+	sessionID string
+	vmGen     int
+	done      <-chan struct{}
+	root      uint64
+}
+
+type execOriginKey struct{}
+type execOrigin struct {
+	window    uint64
+	eventID   string
+	turnSeq   int64
+	sessionID string
+	vmGen     int
+	actor     string
+	actorKind console.ActorKind
+}
+
+func (w *Window) nextEventID(subID uint64) string {
+	seq := w.eventSeq.Add(1)
+	if subID > 0 {
+		return fmt.Sprintf("w%d:s%d:e%d", w.id, subID, seq)
+	}
+	return fmt.Sprintf("w%d:e%d", w.id, seq)
+}
+
+func (w *Window) currentExecOrigin(ctx context.Context) execOrigin {
+	if ctx == nil {
+		return execOrigin{}
+	}
+	if orig, ok := ctx.Value(execOriginKey{}).(execOrigin); ok && orig.window == w.id {
+		return orig
+	}
+	return execOrigin{}
 }
 
 func (w *Window) markActiveTurnUsedDoroAsk() {
@@ -874,6 +908,20 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	}
 
 	turnSeq := w.record.NextSeq()
+	execSessID, execVMGen := w.currentIdentity()
+	if execSessID == "" && sess != nil {
+		execSessID = sess.ID()
+	}
+	execEvID := w.nextEventID(subID)
+	ctx = context.WithValue(ctx, execOriginKey{}, execOrigin{
+		window:    w.id,
+		eventID:   execEvID,
+		turnSeq:   turnSeq,
+		sessionID: execSessID,
+		vmGen:     execVMGen,
+		actor:     actor,
+		actorKind: console.ActorAgent,
+	})
 	runCtx := w.withTurnActionApproval(ctx, actor, 0, nil)
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
@@ -929,9 +977,14 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 	turnSeq = w.record.appendVM(sess.ID(), PublicTurn{
 		BackgroundWarnings: out.BackgroundWarnings,
 
+		SessionID:      execSessID,
+		VMGeneration:   execVMGen,
+		EventID:        execEvID,
+		CallID:         req.CallID,
 		TurnSeq:        turnSeq,
 		VMSeq:          res.TurnSeq,
 		Actor:          actor,
+		ActorKind:      console.ActorAgent,
 		Timestamp:      time.Now().UTC(),
 		Code:           req.Code,
 		IsHuman:        false,

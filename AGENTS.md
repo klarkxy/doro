@@ -6,7 +6,7 @@ This repository contains three Go modules linked via local `replace` directives:
 
 - **Root module** (`github.com/klarkxy/doro`, `go.mod`): CLI, MCP, ACP, TUI, presets, host manager, and verification suites.
 - **Runtime module** (`github.com/klarkxy/doro/mode`, `mode/go.mod`): Embedded pure-Go JavaScript window runtime.
-- **Desktop module** (`github.com/klarkxy/doro/desktop`, `desktop/go.mod`): Standalone desktop GUI module (validated via `.github/workflows/desktop.yml` on Windows; intentionally excluded from `golangci-lint` CI and pre-commit hooks for now).
+- **Desktop module** (`github.com/klarkxy/doro/desktop`, `desktop/go.mod`): Standalone desktop GUI module (validated via `.github/workflows/desktop.yml` on Windows; intentionally excluded from `golangci-lint` in CI and pre-commit for now, while `gofmt` still applies).
 
 ### Dependency Guardrails
 

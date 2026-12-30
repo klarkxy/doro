@@ -524,6 +524,32 @@ func TestTranscriptProjector_OutOfOrderDuplicateLateAndPostCancel(t *testing.T) 
 		!last.Attribution.Late || !last.Attribution.Detached || !last.ShowSpeaker {
 		t.Fatalf("late gen-1 packet misattributed: %+v", last)
 	}
+
+	// 6. Fallback seq dedup (when EventID and Submission are empty) MUST scope by VMGeneration
+	//    so a gen-2 event reusing Seq=1 is NOT falsely dropped as duplicate of a gen-1 Seq=1 event.
+	p2 := NewTranscriptProjector()
+	g1 := p2.Apply(WindowEvent{
+		Type: EventTextDelta, SessionID: "sess-seq", VMGeneration: 1,
+		Seq: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Text: "gen1-seq1",
+	})
+	if g1.Ignored {
+		t.Fatalf("gen1 seq=1 should be accepted, got %+v", g1)
+	}
+	g1Dup := p2.Apply(WindowEvent{
+		Type: EventTextDelta, SessionID: "sess-seq", VMGeneration: 1,
+		Seq: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Text: "gen1-seq1",
+	})
+	if !g1Dup.Ignored || g1Dup.Reason != IgnoreDuplicate {
+		t.Fatalf("gen1 seq=1 duplicate should be ignored, got %+v", g1Dup)
+	}
+	p2.SetActiveVM("sess-seq", 2)
+	g2 := p2.Apply(WindowEvent{
+		Type: EventTextDelta, SessionID: "sess-seq", VMGeneration: 2,
+		Seq: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Text: "gen2-seq1",
+	})
+	if g2.Ignored {
+		t.Fatalf("gen2 seq=1 after VM reset must NOT be dropped as duplicate of gen1 seq=1, got %+v", g2)
+	}
 }
 
 func TestTranscriptProjector_LegacyRecordsNeutralDegradationAndMinimalJSON(t *testing.T) {

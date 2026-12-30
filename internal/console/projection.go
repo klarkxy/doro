@@ -392,12 +392,13 @@ type turnLookupKey struct {
 }
 
 type seqEventKey struct {
-	sessionID  string
-	submission SubmissionID
-	actor      string
-	floorDepth int
-	eventType  WindowEventType
-	seq        int64
+	sessionID    string
+	vmGeneration int
+	submission   SubmissionID
+	actor        string
+	floorDepth   int
+	eventType    WindowEventType
+	seq          int64
 }
 
 type callLookupKey struct {
@@ -578,12 +579,13 @@ func (p *TranscriptProjector) Apply(ev WindowEvent) ApplyResult {
 		p.seenEventIDs[dedupKey] = struct{}{}
 	} else if ev.Seq > 0 && ev.Type != EventInput {
 		sk := seqEventKey{
-			sessionID:  attr.SessionID,
-			submission: attr.Submission,
-			actor:      attr.Actor,
-			floorDepth: attr.FloorDepth,
-			eventType:  ev.Type,
-			seq:        ev.Seq,
+			sessionID:    attr.SessionID,
+			vmGeneration: attr.VMGeneration,
+			submission:   attr.Submission,
+			actor:        attr.Actor,
+			floorDepth:   attr.FloorDepth,
+			eventType:    ev.Type,
+			seq:          ev.Seq,
 		}
 		if _, dup := p.seenSeqEvents[sk]; dup {
 			return ApplyResult{Ignored: true, Reason: IgnoreDuplicate}
@@ -1383,7 +1385,6 @@ func (p *TranscriptProjector) applyTurnEndLocked(ev WindowEvent, attr Attributio
 		}
 	}
 
-	var lastID string
 	if te.Error != "" {
 		errAttr := attr
 		errAttr.Detached = true
@@ -1394,7 +1395,6 @@ func (p *TranscriptProjector) applyTurnEndLocked(ev WindowEvent, attr Attributio
 		}
 		errEntry.Canceled = te.StopReason == agent.StopCanceled
 		p.insertEntryLocked(errEntry)
-		lastID = errEntry.ID
 	}
 	if te.Notice != "" {
 		nAttr := attr
@@ -1402,7 +1402,6 @@ func (p *TranscriptProjector) applyTurnEndLocked(ev WindowEvent, attr Attributio
 		nEntry := p.newEntryLocked(EntryNotice, nAttr, ev.Timestamp)
 		nEntry.Text = te.Notice
 		p.insertEntryLocked(nEntry)
-		lastID = nEntry.ID
 	}
 
 	teCopy := cloneTurnEnd(te)
@@ -1417,8 +1416,7 @@ func (p *TranscriptProjector) applyTurnEndLocked(ev WindowEvent, attr Attributio
 		sumEntry.FileDiffs = slices.Clone(ev.FileDiffs)
 	}
 	p.insertEntryLocked(sumEntry)
-	lastID = sumEntry.ID
-	return ApplyResult{EntryID: lastID, Late: attr.Late, Legacy: attr.Legacy}
+	return ApplyResult{EntryID: sumEntry.ID, Late: attr.Late, Legacy: attr.Legacy}
 }
 
 func (p *TranscriptProjector) applyNoticeLocked(ev WindowEvent, attr Attribution, msg string) ApplyResult {

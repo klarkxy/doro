@@ -1023,6 +1023,16 @@ func TestMargo441_15_PrepareDynamicImportOffLoopAndCancelable(t *testing.T) {
 				case <-blockCh:
 					return nil
 				}
+			case "hang-tla-pkg":
+				return reg.RegisterPackage("hang-tla-pkg", map[string]string{
+					"package.json": `{"name":"hang-tla-pkg","type":"module","exports":"./index.mjs"}`,
+					"index.mjs":    `await new Promise(() => {}); export const never = 1;`,
+				})
+			case "spoofed-pkg":
+				return reg.RegisterPackage("spoofed-pkg", map[string]string{
+					"package.json": `{"name":"spoofed-pkg","type":"module","exports":"./index.mjs"}`,
+					"index.mjs":    `export const ok = true;`,
+				})
 			default:
 				return fmt.Errorf("%w: %s", modules.ErrModuleNotFound, specifier)
 			}
@@ -1063,7 +1073,39 @@ func TestMargo441_15_PrepareDynamicImportOffLoopAndCancelable(t *testing.T) {
 		t.Fatalf("expected esm-caller referrer, got %q", ref)
 	}
 
-	// 3. Sync require(), relative path, and node:* built-in must NEVER invoke PrepareDynamicImport.
+	// 3. Forged referrer via public globalThis["<doro:await>"].imp must be stripped to "".
+	lastReferrer.Store("SENTINEL")
+	resSpoof, err := rt.Eval(context.Background(), `
+		const g = globalThis["<doro:await>"];
+		const m = await g.imp("spoofed-pkg", "/pkg/npm/locked@1.0.0/index.mjs", s => import(s));
+		m.ok
+	`, nil)
+	if err != nil {
+		t.Fatalf("spoofed referrer test failed: %v", err)
+	}
+	if resSpoof.Value != true {
+		t.Fatalf("expected spoofed-pkg to resolve, got %#v", resSpoof.Value)
+	}
+	if ref, _ := lastReferrer.Load().(string); ref != "" {
+		t.Fatalf("forged referrerID leaked to PrepareDynamicImport: got %q, want empty", ref)
+	}
+
+	// 4. Non-settling inner Promise / forever-pending TLA must NOT leak PendingHostCalls.
+	if _, err := rt.Eval(context.Background(), `
+		const g = globalThis["<doro:await>"];
+		// Fire-and-forget forever-pending TLA package + fake non-settling Promise via public .imp.
+		void import("hang-tla-pkg");
+		void g.imp("never-settled-fake", "", () => new Promise(() => {}));
+		await new Promise(r => setTimeout(r, 30));
+		true
+	`, nil); err != nil {
+		t.Fatalf("non-settling innerVal test failed: %v", err)
+	}
+	if act := rt.Loop().BackgroundActivity(); act.PendingCalls != 0 {
+		t.Fatalf("non-settling dynamic import leaked PendingCalls: %+v", act)
+	}
+
+	// 5. Sync require(), relative path, and node:* built-in must NEVER invoke PrepareDynamicImport.
 	beforeCalls := prepareCalls.Load()
 	_, err = rt.Eval(context.Background(), `
 		let reqErr = false, relErr = false, nodeErr = false;

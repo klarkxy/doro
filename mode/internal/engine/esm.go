@@ -1303,6 +1303,28 @@ func (r *Runtime) makeDynamicImportFunc(vm *moejs.Runtime) *moejs.Object {
 	})
 }
 
+func verifyDynamicImportReferrer(rm *moejs.Realm, claimed string) string {
+	if rm == nil || claimed == "" || claimed == "<eval>" || claimed == "<anonymous>" || claimed == "anonymous" {
+		return ""
+	}
+	errObj := rm.NewError(moejsengine.KindError, "")
+	ed := errObj.ErrorData()
+	if ed == nil {
+		return ""
+	}
+	for _, f := range ed.Frames() {
+		code := f.Code()
+		if code == nil {
+			continue
+		}
+		if code.Source != nil && code.Source.Name == claimed {
+			return claimed
+		}
+		return ""
+	}
+	return ""
+}
+
 func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args []moejs.Value) (moejs.Value, error) {
 	specVal := moejs.Arg(args, 0)
 	refVal := moejs.Arg(args, 1)
@@ -1346,7 +1368,7 @@ func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args [
 	trimmedSpec := strings.TrimSpace(rawSpec)
 	referrerID := ""
 	if refVal.IsString() {
-		referrerID = refVal.AsString().GoString()
+		referrerID = verifyDynamicImportReferrer(rm, refVal.AsString().GoString())
 	}
 
 	if !r.esmLoader.shouldPrepareDynamicImport(referrerID, trimmedSpec, isStatic) {
@@ -1395,7 +1417,9 @@ func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args [
 			}()
 			prepErr = prepareFn(callCtx, trimmedSpec, referrerID)
 		}()
-		if (ownerScope != nil && ownerScope.aborted.Load()) || r.closed.Load() || r.loop.IsClosing() {
+		if (ownerScope != nil && ownerScope.aborted.Load()) ||
+			(origin.reload != nil && origin.reload.aborted.Load()) ||
+			r.closed.Load() || r.loop.IsClosing() {
 			finishAbortedOnce()
 			return
 		}
@@ -1406,7 +1430,9 @@ func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args [
 			r.loop.withAsyncScope(origin, func() {
 				if r.closed.Load() || r.loop.IsClosing() ||
 					!ownerScope.canSettleHostCall() ||
-					r.loop.currentScopeCanceled() {
+					r.loop.currentScopeCanceled() ||
+					(origin.reload != nil && origin.reload.aborted.Load()) ||
+					origin.hosts.dispatchError(r.baseCtx) != nil {
 					finishAbortedOnce()
 					return
 				}
@@ -1425,10 +1451,10 @@ func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args [
 				if r.esmLoader != nil {
 					r.esmLoader.nextLoadStatic = false
 				}
+				if !finished.CompareAndSwap(false, true) {
+					return
+				}
 				if callErr != nil {
-					if !finished.CompareAndSwap(false, true) {
-						return
-					}
 					var rejVal moejs.Value
 					if ex, ok := callErr.(*moejs.Exception); ok {
 						rejVal = ex.Value
@@ -1440,39 +1466,40 @@ func (r *Runtime) handleDynamicImport(vm *moejs.Runtime, rm *moejs.Realm, args [
 				}
 				innerObj := nativePromise(innerVal)
 				if innerObj == nil {
-					if !finished.CompareAndSwap(false, true) {
-						return
-					}
 					r.settleHostPromise(vm, ownerScope, p, innerVal, false, nil)
 					return
 				}
-				settleForward := func(val moejs.Value, rejected bool) {
-					if !finished.CompareAndSwap(false, true) {
+				// The off-loop PrepareDynamicImport host call has completed; release
+				// beginHostCall immediately so a forever-pending TLA module or custom
+				// non-settling Promise cannot leak PendingHostCalls, then forward
+				// innerObj's settlement using the saved original Promise.prototype.then.
+				r.loop.finishHostCall(origin.id, true)
+				var settled atomic.Bool
+				forward := func(val moejs.Value, rejected bool) {
+					if !settled.CompareAndSwap(false, true) {
 						return
 					}
-					r.loop.withAsyncScope(origin, func() {
-						if r.closed.Load() || r.loop.IsClosing() ||
-							!ownerScope.canSettleHostCall() ||
-							r.loop.currentScopeCanceled() {
-							r.loop.finishHostCall(origin.id, false)
-							return
-						}
-						r.settleHostPromise(vm, ownerScope, p, val, rejected, nil)
-					})
+					if r.closed.Load() || r.loop.IsClosing() ||
+						!ownerScope.canSettleHostCall() ||
+						r.loop.IsScopeCanceled(origin.id) ||
+						(origin.reload != nil && origin.reload.aborted.Load()) {
+						return
+					}
+					_ = rm.SettlePromise(p.promise, val, rejected)
 				}
 				okCb := makeHostFunc(rm, "dynImportOk", 1, func(_ *moejs.Realm, _ moejs.Value, cbArgs []moejs.Value) (moejs.Value, error) {
-					settleForward(moejs.Arg(cbArgs, 0), false)
+					forward(moejs.Arg(cbArgs, 0), false)
 					return moejs.Undefined(), nil
 				})
 				failCb := makeHostFunc(rm, "dynImportFail", 1, func(_ *moejs.Realm, _ moejs.Value, cbArgs []moejs.Value) (moejs.Value, error) {
-					settleForward(moejs.Arg(cbArgs, 0), true)
+					forward(moejs.Arg(cbArgs, 0), true)
 					return moejs.Undefined(), nil
 				})
 				r.loop.internalThenDepth++
 				_, thenErr := rm.CallObject(r.promiseThen, innerVal, []moejs.Value{objVal(okCb), objVal(failCb)})
 				r.loop.internalThenDepth--
 				if thenErr != nil {
-					settleForward(objVal(r.newGoError(vm, safeHostError(thenErr))), true)
+					forward(objVal(r.newGoError(vm, safeHostError(thenErr))), true)
 				}
 			})
 			drainErr = r.loop.releaseJobsIsolated(origin.id, nil)

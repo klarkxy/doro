@@ -108,7 +108,7 @@ type Bridge struct {
 	redactFn       Redactor
 	onGraphUpdated func(lock *Lockfile, graph *MountedGraph)
 
-	installMu sync.Mutex // serializes lockfile mutations per window
+	installSem chan struct{} // cancelable semaphore serializing lockfile mutations per window
 
 	mu    sync.RWMutex
 	lock  *Lockfile
@@ -148,9 +148,30 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 		receipts:       opts.Receipts,
 		redactFn:       opts.Redact,
 		onGraphUpdated: opts.OnGraphUpdated,
+		installSem:     make(chan struct{}, 1),
 		lock:           emptyLock,
 		graph:          emptyGraph,
 	}, nil
+}
+
+func (b *Bridge) acquireInstallLock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case b.installSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-b.installSem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *Bridge) releaseInstallLock() {
+	<-b.installSem
 }
 
 func (b *Bridge) redact(s string) string {
@@ -281,8 +302,19 @@ func (b *Bridge) scopedInstaller() *Installer {
 
 // SeedLockfile verifies and mounts an existing lockfile strictly offline (zero network).
 func (b *Bridge) SeedLockfile(ctx context.Context, lock *Lockfile) (*MountedGraph, error) {
-	b.installMu.Lock()
-	defer b.installMu.Unlock()
+	if err := b.acquireInstallLock(ctx); err != nil {
+		redErr := b.redactErr(newPkgErr(CodeCanceled, err, "", "", "", "offline replay canceled"))
+		b.emitReceipt(ctx, ReceiptEvent{Action: "replay", Status: "failed", Error: redErr.Error()})
+		return nil, redErr
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			b.releaseInstallLock()
+		}
+	}
+	defer release()
 
 	b.emitReceipt(ctx, ReceiptEvent{Action: "replay", Status: "started"})
 	graph, err := b.scopedInstaller().ReplayOffline(ctx, lock)
@@ -292,6 +324,7 @@ func (b *Bridge) SeedLockfile(ctx context.Context, lock *Lockfile) (*MountedGrap
 		if errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrRevoked) || errors.Is(err, ErrPrivateBlocked) {
 			status = "denied"
 		}
+		release()
 		b.emitReceipt(ctx, ReceiptEvent{Action: "replay", Status: status, Error: redErr.Error()})
 		return nil, redErr
 	}
@@ -300,6 +333,9 @@ func (b *Bridge) SeedLockfile(ctx context.Context, lock *Lockfile) (*MountedGrap
 	b.lock = cloned
 	b.graph = graph
 	b.mu.Unlock()
+
+	release()
+
 	if b.onGraphUpdated != nil {
 		b.onGraphUpdated(cloned.Clone(), graph)
 	}
@@ -380,28 +416,54 @@ func (b *Bridge) Readme(ctx context.Context, pkgName string, maxBytes int) (Read
 // into this window's live VirtualFSView & SourceLoader. On any error (denial,
 // revocation, SRI mismatch, cancel, private block), existing state is untouched.
 func (b *Bridge) Install(ctx context.Context, specs []PackageSpec, opts InstallOptions) (*InstallResult, error) {
-	b.installMu.Lock()
-	defer b.installMu.Unlock()
+	if err := b.acquireInstallLock(ctx); err != nil {
+		redErr := b.redactErr(newPkgErr(CodeCanceled, err, "", "", "", "install canceled"))
+		b.emitReceipt(ctx, ReceiptEvent{Action: "install", Status: "failed", Error: redErr.Error()})
+		return nil, redErr
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			b.releaseInstallLock()
+		}
+	}
+	defer release()
 
+	res, postNotify, err := b.installLocked(ctx, specs, opts)
+	release()
+	if postNotify != nil {
+		postNotify()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (b *Bridge) installLocked(ctx context.Context, specs []PackageSpec, opts InstallOptions) (*InstallResult, func(), error) {
 	if len(specs) == 0 {
-		return nil, b.redactErr(newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", "install requires at least one package spec"))
+		return nil, nil, b.redactErr(newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", "install requires at least one package spec"))
 	}
 	pkgNames := make([]string, 0, len(specs))
 	for _, sp := range specs {
 		if err := ValidatePackageName(sp.Name); err != nil {
-			return nil, b.redactErr(err)
+			return nil, nil, b.redactErr(err)
 		}
 		if err := b.checkPackagePolicy(sp.Name); err != nil {
 			redErr := b.redactErr(err)
-			b.emitReceipt(ctx, ReceiptEvent{Action: "install", Package: sp.Name, Status: "denied", Error: redErr.Error()})
-			return nil, redErr
+			pkg := sp.Name
+			return nil, func() {
+				b.emitReceipt(ctx, ReceiptEvent{Action: "install", Package: pkg, Status: "denied", Error: redErr.Error()})
+			}, redErr
 		}
 		pkgNames = append(pkgNames, sp.Name)
 	}
 
+	joined := strings.Join(pkgNames, ",")
 	b.emitReceipt(ctx, ReceiptEvent{
 		Action:  "install",
-		Package: strings.Join(pkgNames, ","),
+		Package: joined,
 		Status:  "started",
 	})
 
@@ -416,32 +478,39 @@ func (b *Bridge) Install(ctx context.Context, specs []PackageSpec, opts InstallO
 		if errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrRevoked) || errors.Is(err, ErrPrivateBlocked) {
 			status = "denied"
 		}
-		b.emitReceipt(ctx, ReceiptEvent{
-			Action:  "install",
-			Package: strings.Join(pkgNames, ","),
-			Status:  status,
-			Error:   redErr.Error(),
-		})
-		return nil, redErr
+		return nil, func() {
+			b.emitReceipt(ctx, ReceiptEvent{
+				Action:  "install",
+				Package: joined,
+				Status:  status,
+				Error:   redErr.Error(),
+			})
+		}, redErr
 	}
 
+	cloned := res.Lockfile.Clone()
 	b.mu.Lock()
-	b.lock = res.Lockfile.Clone()
+	b.lock = cloned
 	b.graph = res.Graph
 	b.mu.Unlock()
 
-	if b.onGraphUpdated != nil {
-		b.onGraphUpdated(res.Lockfile.Clone(), res.Graph)
+	notifyLock := cloned.Clone()
+	notifyGraph := res.Graph
+	notifyStats := res.Stats
+	postNotify := func() {
+		if b.onGraphUpdated != nil {
+			b.onGraphUpdated(notifyLock, notifyGraph)
+		}
+		b.emitReceipt(ctx, ReceiptEvent{
+			Action:    "install",
+			Package:   joined,
+			Status:    "completed",
+			CacheHit:  notifyStats.Downloads == 0 && notifyStats.CacheHits > 0,
+			Downloads: notifyStats.Downloads,
+			Detail:    fmt.Sprintf("resolved=%d downloads=%d cache_hits=%d", notifyStats.ResolvedPackages, notifyStats.Downloads, notifyStats.CacheHits),
+		})
 	}
-	b.emitReceipt(ctx, ReceiptEvent{
-		Action:    "install",
-		Package:   strings.Join(pkgNames, ","),
-		Status:    "completed",
-		CacheHit:  res.Stats.Downloads == 0 && res.Stats.CacheHits > 0,
-		Downloads: res.Stats.Downloads,
-		Detail:    fmt.Sprintf("resolved=%d downloads=%d cache_hits=%d", res.Stats.ResolvedPackages, res.Stats.Downloads, res.Stats.CacheHits),
-	})
-	return res, nil
+	return res, postNotify, nil
 }
 
 // ParseBarePackageName extracts the npm package name from a bare module specifier
@@ -553,13 +622,50 @@ func (b *Bridge) PrepareForImport(ctx context.Context, specifier, referrer strin
 		return nil, err
 	}
 
+	if err := b.acquireInstallLock(ctx); err != nil {
+		redErr := b.redactErr(newPkgErr(CodeCanceled, err, pkgName, "", "", "prepare for import canceled"))
+		b.emitReceipt(ctx, ReceiptEvent{
+			Action:  "prepare",
+			Package: pkgName,
+			Status:  "failed",
+			Error:   redErr.Error(),
+		})
+		return nil, redErr
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			b.releaseInstallLock()
+		}
+	}
+	defer release()
+
+	// Re-check mounted state under the install semaphore so a concurrent
+	// explicit install (e.g. shared@1.2.0) is honored without hitting the
+	// registry or overwriting the newly mounted version with `latest`.
+	if inst, found := b.lookupMountedForReferrer(pkgName, referrer); found {
+		release()
+		return &PrepareResult{
+			PackageName:    pkgName,
+			Specifier:      specifier,
+			AlreadyMounted: true,
+			Mounted:        true,
+			Instance:       inst,
+		}, nil
+	}
+
 	b.emitReceipt(ctx, ReceiptEvent{
 		Action:  "prepare",
 		Package: pkgName,
 		Status:  "started",
 		Detail:  referrer,
 	})
-	res, err := b.Install(ctx, []PackageSpec{{Name: pkgName}}, InstallOptions{})
+	res, postNotify, err := b.installLocked(ctx, []PackageSpec{{Name: pkgName}}, InstallOptions{})
+	release()
+	if postNotify != nil {
+		postNotify()
+	}
 	if err != nil {
 		b.emitReceipt(ctx, ReceiptEvent{
 			Action:  "prepare",
@@ -765,7 +871,7 @@ func mapBridgeLoadError(data []byte, err error) ([]byte, error) {
 	if err == nil {
 		return data, nil
 	}
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errIsDirectory) {
 		return nil, mode.ErrModuleNotFound
 	}
 	if errors.Is(err, ErrTarballUnsafe) {

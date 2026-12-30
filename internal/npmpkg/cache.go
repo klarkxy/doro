@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -65,8 +66,35 @@ type CacheEntryMetadata struct {
 	FileCount      int               `json:"file_count"`
 	TotalBytes     int64             `json:"total_bytes"`
 	HasPackageJSON bool              `json:"has_package_json"`
+	FilesSubdir    string            `json:"files_subdir,omitempty"`
 	FileHashes     map[string]string `json:"file_hashes"`
 	ExtractedAt    string            `json:"extracted_at"`
+}
+
+func isValidCacheFilesSubdir(sub string) bool {
+	if sub == "" || sub == filesSubdirName {
+		return true
+	}
+	hexPart, ok := strings.CutPrefix(sub, "rev-")
+	if !ok || len(hexPart) == 0 || len(hexPart) > 32 {
+		return false
+	}
+	for i := 0; i < len(hexPart); i++ {
+		c := hexPart[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneCachedPackage(src *CachedPackage) *CachedPackage {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Meta.FileHashes = maps.Clone(src.Meta.FileHashes)
+	return &cp
 }
 
 // CachedPackage points to a verified, immutable extracted package directory in the cache.
@@ -147,7 +175,14 @@ func (c *Cache) LookupVerified(cacheDomain, integrity string) (*CachedPackage, e
 	if meta.Schema != cacheSchemaVersion || meta.CacheDomain != cacheDomain || meta.Integrity != integrity {
 		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, meta.Name, meta.Version, meta.RegistryID, "cache metadata domain or integrity mismatch")
 	}
-	filesDir := filepath.Join(dir, filesSubdirName)
+	if !isValidCacheFilesSubdir(meta.FilesSubdir) {
+		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, meta.Name, meta.Version, meta.RegistryID, "invalid cache files subdirectory")
+	}
+	filesSub := meta.FilesSubdir
+	if filesSub == "" {
+		filesSub = filesSubdirName
+	}
+	filesDir := filepath.Join(dir, filesSub)
 	if err := verifyExtractedFiles(filesDir, meta.FileHashes); err != nil {
 		return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, meta.Name, meta.Version, meta.RegistryID, err.Error())
 	}
@@ -264,7 +299,10 @@ func (c *Cache) Ensure(
 		}
 		f.mu.Unlock()
 	}
-	flightCtx, cancelFlight := context.WithCancel(context.Background())
+	// Preserve leader's context values (e.g. window identity / auth principal for
+	// PrePublish) while decoupling cancellation so the shared flight cancels ONLY
+	// once all waiters have canceled.
+	flightCtx, cancelFlight := context.WithCancel(context.WithoutCancel(ctx))
 	f := &downloadFlight{
 		waiters:    1,
 		flightCtx:  flightCtx,
@@ -315,8 +353,7 @@ func (c *Cache) waitFlight(
 				return nil, newPkgErr(CodeRevoked, ErrRevoked, pkgName, ver, regID, err.Error())
 			}
 		}
-		cp := *f.result
-		return &cp, nil
+		return cloneCachedPackage(f.result), nil
 	case <-ctx.Done():
 		// Decrement waiter count; only cancel the shared download if NO active waiters remain.
 		f.mu.Lock()
@@ -402,27 +439,115 @@ func (c *Cache) populateLocked(
 		FileHashes:     stats.FileHashes,
 		ExtractedAt:    time.Now().UTC().Format(time.RFC3339),
 	}
-	metaBytes, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(stageDir, completeFileName), append(metaBytes, '\n'), 0o644); err != nil {
-		return nil, err
-	}
 
-	// Remove any corrupted previous entry before atomic rename.
-	_ = os.RemoveAll(dir)
-	if err := os.Rename(stageDir, dir); err != nil {
-		return nil, err
-	}
+	// Publish atomically without destroying an existing entry directory that
+	// concurrent readers may still be reading from.
+	fi, statErr := os.Lstat(dir)
+	switch {
+	case errors.Is(statErr, os.ErrNotExist):
+		metaBytes, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, completeFileName), append(metaBytes, '\n'), 0o644); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, newPkgErr(CodeCanceled, err, pkgName, ver, regID, "canceled before cache publish")
+		}
+		if err := os.Rename(stageDir, dir); err != nil {
+			return nil, err
+		}
+		return &CachedPackage{
+			CacheDomain: cacheDomain,
+			Integrity:   integrity,
+			FilesDir:    filepath.Join(dir, filesSubdirName),
+			Meta:        meta,
+			CacheHit:    false,
+		}, nil
 
-	return &CachedPackage{
-		CacheDomain: cacheDomain,
-		Integrity:   integrity,
-		FilesDir:    filepath.Join(dir, filesSubdirName),
-		Meta:        meta,
-		CacheHit:    false,
-	}, nil
+	case statErr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0:
+		// Repair existing entry in place by publishing an immutable revision
+		// subdirectory and atomically swapping `.complete.json` so concurrent
+		// readers of older healthy files never observe a missing directory.
+		revSubdir := "rev-" + randomHex8()
+		revDir := filepath.Join(dir, revSubdir)
+		if err := os.Rename(stageFilesDir, revDir); err != nil {
+			return nil, err
+		}
+		meta.FilesSubdir = revSubdir
+		metaBytes, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			_ = os.RemoveAll(revDir)
+			return nil, err
+		}
+		tmpMeta := filepath.Join(dir, ".complete-"+randomHex8()+".tmp")
+		if err := os.WriteFile(tmpMeta, append(metaBytes, '\n'), 0o644); err != nil {
+			_ = os.RemoveAll(revDir)
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			_ = os.Remove(tmpMeta)
+			_ = os.RemoveAll(revDir)
+			return nil, newPkgErr(CodeCanceled, err, pkgName, ver, regID, "canceled before cache publish")
+		}
+		if err := os.Rename(tmpMeta, filepath.Join(dir, completeFileName)); err != nil {
+			_ = os.Remove(tmpMeta)
+			_ = os.RemoveAll(revDir)
+			return nil, err
+		}
+		return &CachedPackage{
+			CacheDomain: cacheDomain,
+			Integrity:   integrity,
+			FilesDir:    revDir,
+			Meta:        meta,
+			CacheHit:    false,
+		}, nil
+
+	default:
+		// Existing non-directory (e.g. stray file or symlink) or unexpected stat
+		// error: stage complete metadata and perform a rollback-safe backup swap.
+		metaBytes, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, completeFileName), append(metaBytes, '\n'), 0o644); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, newPkgErr(CodeCanceled, err, pkgName, ver, regID, "canceled before cache publish")
+		}
+		backupPath := filepath.Join(parentDir, ".backup-"+randomHex8())
+		backedUp := false
+		if statErr == nil {
+			if err := os.Rename(dir, backupPath); err != nil {
+				return nil, err
+			}
+			backedUp = true
+		}
+		if err := ctx.Err(); err != nil {
+			if backedUp {
+				_ = os.Rename(backupPath, dir)
+			}
+			return nil, newPkgErr(CodeCanceled, err, pkgName, ver, regID, "canceled before cache publish")
+		}
+		if err := os.Rename(stageDir, dir); err != nil {
+			if backedUp {
+				_ = os.Rename(backupPath, dir)
+			}
+			return nil, err
+		}
+		if backedUp {
+			_ = os.RemoveAll(backupPath)
+		}
+		return &CachedPackage{
+			CacheDomain: cacheDomain,
+			Integrity:   integrity,
+			FilesDir:    filepath.Join(dir, filesSubdirName),
+			Meta:        meta,
+			CacheHit:    false,
+		}, nil
+	}
 }
 
 func randomHex8() string {

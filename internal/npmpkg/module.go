@@ -376,17 +376,40 @@ func parseRawSpecs(v any) ([]string, error) {
 	}
 }
 
+const (
+	maxSafeJSInt = int64(1)<<53 - 1
+	minSafeJSInt = -maxSafeJSInt
+)
+
 func parseJSInt(v any, field string) (int, error) {
+	return parseJSIntWithBounds(v, field, int64(math.MinInt), int64(math.MaxInt))
+}
+
+func parseJSIntWithBounds(v any, field string, minVal, maxVal int64) (int, error) {
 	switch n := v.(type) {
 	case int:
+		n64 := int64(n)
+		if n64 < minVal || n64 > maxVal || n64 < minSafeJSInt || n64 > maxSafeJSInt {
+			return 0, fmt.Errorf("%w: %s out of integer range", mode.ErrInvalidArgument, field)
+		}
 		return n, nil
 	case int64:
+		if n < minVal || n > maxVal || n < minSafeJSInt || n > maxSafeJSInt {
+			return 0, fmt.Errorf("%w: %s out of integer range", mode.ErrInvalidArgument, field)
+		}
 		return int(n), nil
 	case float64:
 		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
 			return 0, fmt.Errorf("%w: %s must be an integer", mode.ErrInvalidArgument, field)
 		}
-		return int(n), nil
+		if n < float64(minSafeJSInt) || n > float64(maxSafeJSInt) {
+			return 0, fmt.Errorf("%w: %s out of integer range", mode.ErrInvalidArgument, field)
+		}
+		n64 := int64(n)
+		if n64 < minVal || n64 > maxVal {
+			return 0, fmt.Errorf("%w: %s out of integer range", mode.ErrInvalidArgument, field)
+		}
+		return int(n64), nil
 	default:
 		return 0, fmt.Errorf("%w: %s must be an integer", mode.ErrInvalidArgument, field)
 	}

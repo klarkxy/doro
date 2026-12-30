@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -138,18 +139,60 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 		return nil, newPkgErr(CodeInvalidSpec, ErrInvalidSpec, "", "", "", "no packages specified")
 	}
 
+	replacedRoots := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		if err := ValidatePackageName(spec.Name); err != nil {
+			return nil, err
+		}
+		replacedRoots[spec.Name] = true
+	}
+
 	lock := NewLockfile()
+	var reuseCandidates *Lockfile
 	if existingLock != nil {
 		if err := existingLock.Validate(); err != nil {
 			return nil, err
 		}
-		lock = existingLock.Clone()
+		reuseCandidates = existingLock.Clone()
+		// Retain only roots NOT replaced by the explicit install specs (and their
+		// reachable subgraph) so obsolete/replaced roots never block upgrades via
+		// stale cache misses or MaxPackages budget.
+		for rootName, rootID := range existingLock.Roots {
+			if replacedRoots[rootName] {
+				continue
+			}
+			lock.Roots[rootName] = rootID
+		}
+		var copySubgraph func(id string)
+		copySubgraph = func(id string) {
+			if _, already := lock.Packages[id]; already {
+				return
+			}
+			pkg, ok := existingLock.Packages[id]
+			if !ok {
+				return
+			}
+			lock.Packages[id] = cloneLockedPackage(pkg)
+			for _, cid := range pkg.Dependencies {
+				copySubgraph(cid)
+			}
+			for _, cid := range pkg.OptionalDependencies {
+				copySubgraph(cid)
+			}
+			for _, cid := range pkg.PeerDependencies {
+				copySubgraph(cid)
+			}
+		}
+		for _, rootID := range lock.Roots {
+			copySubgraph(rootID)
+		}
 	}
 
 	st := &resolveState{
 		in:                 in,
 		opts:               opts,
 		lock:               lock,
+		reuseCandidates:    reuseCandidates,
 		cached:             make(map[string]*CachedPackage),
 		packuments:         make(map[string]packumentEntry),
 		visiting:           make(map[string]bool),
@@ -160,8 +203,14 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 		maxDepth:           in.maxDepth(),
 	}
 
-	// Ensure any preserved existing locked packages pass cache, identity, and router checks.
-	for id, pkg := range lock.Packages {
+	// Ensure any retained existing locked packages pass cache, identity, and router checks.
+	retainedIDs := make([]string, 0, len(st.lock.Packages))
+	for id := range st.lock.Packages {
+		retainedIDs = append(retainedIDs, id)
+	}
+	slices.Sort(retainedIDs)
+	for _, id := range retainedIDs {
+		pkg := st.lock.Packages[id]
 		if err := in.verifyRouterOrigin(pkg); err != nil {
 			return nil, err
 		}
@@ -176,33 +225,30 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 	}
 
 	for _, spec := range specs {
-		if err := ValidatePackageName(spec.Name); err != nil {
-			return nil, err
-		}
 		id, err := st.resolvePackage(ctx, spec.Name, spec.Range, true, 0)
 		if err != nil {
 			return nil, err
 		}
-		lock.Roots[spec.Name] = id
+		st.lock.Roots[spec.Name] = id
 	}
 
 	// Prune unreachable packages if a root was upgraded or replaced.
-	pruneUnreachable(lock, st.cached)
+	pruneUnreachable(st.lock, st.cached)
 
 	// Re-verify window policy, approval, and prePublish for any preserved existing
 	// locked packages that remain reachable so passing a foreign lockfile can never
 	// bypass the current window's policy or authorization.
-	directIDs := make(map[string]bool, len(lock.Roots))
-	for _, id := range lock.Roots {
+	directIDs := make(map[string]bool, len(st.lock.Roots))
+	for _, id := range st.lock.Roots {
 		directIDs[id] = true
 	}
-	survivingIDs := make([]string, 0, len(lock.Packages))
-	for id := range lock.Packages {
+	survivingIDs := make([]string, 0, len(st.lock.Packages))
+	for id := range st.lock.Packages {
 		survivingIDs = append(survivingIDs, id)
 	}
 	slices.Sort(survivingIDs)
 	for _, id := range survivingIDs {
-		pkg := lock.Packages[id]
+		pkg := st.lock.Packages[id]
 		if in.PackagePolicy != nil {
 			if err := in.PackagePolicy(pkg.Name); err != nil {
 				return nil, err
@@ -212,19 +258,19 @@ func (in *Installer) Install(ctx context.Context, existingLock *Lockfile, specs 
 			return nil, err
 		}
 	}
-	for _, rootID := range lock.Roots {
+	for _, rootID := range st.lock.Roots {
 		if err := st.verifySubgraphDepth(rootID, 0, make(map[string]bool)); err != nil {
 			return nil, err
 		}
 	}
 
-	graph, err := NewMountedGraph(lock, st.cached)
+	graph, err := NewMountedGraph(st.lock, st.cached)
 	if err != nil {
 		return nil, err
 	}
-	st.stats.ResolvedPackages = len(lock.Packages)
+	st.stats.ResolvedPackages = len(st.lock.Packages)
 	return &InstallResult{
-		Lockfile: lock,
+		Lockfile: st.lock,
 		Graph:    graph,
 		Stats:    st.stats,
 	}, nil
@@ -307,6 +353,7 @@ type resolveState struct {
 	in                 *Installer
 	opts               InstallOptions
 	lock               *Lockfile
+	reuseCandidates    *Lockfile
 	cached             map[string]*CachedPackage
 	packuments         map[string]packumentEntry
 	visiting           map[string]bool
@@ -379,6 +426,71 @@ func (s *resolveState) verifySubgraphDepth(id string, depth int, pathSeen map[st
 	return nil
 }
 
+func (s *resolveState) importCandidateSubgraph(rootID string) bool {
+	if s.reuseCandidates == nil {
+		return false
+	}
+	if _, already := s.lock.Packages[rootID]; already && s.cached[rootID] != nil {
+		return true
+	}
+	toAdd := make(map[string]LockedPackage)
+	toCache := make(map[string]*CachedPackage)
+	seen := make(map[string]bool)
+	var collect func(id string) bool
+	collect = func(id string) bool {
+		if seen[id] {
+			return true
+		}
+		seen[id] = true
+		if _, already := s.lock.Packages[id]; already && s.cached[id] != nil {
+			return true
+		}
+		pkg, ok := s.reuseCandidates.Packages[id]
+		if !ok {
+			return false
+		}
+		if err := s.in.verifyRouterOrigin(pkg); err != nil {
+			return false
+		}
+		cp, err := s.in.Cache.LookupVerified(pkg.CacheDomain, pkg.Integrity)
+		if err != nil {
+			return false
+		}
+		if err := verifyCachedPackageIdentity(pkg, cp); err != nil {
+			return false
+		}
+		toAdd[id] = cloneLockedPackage(pkg)
+		toCache[id] = cp
+		for _, cid := range pkg.Dependencies {
+			if !collect(cid) {
+				return false
+			}
+		}
+		for _, cid := range pkg.OptionalDependencies {
+			if !collect(cid) {
+				return false
+			}
+		}
+		for _, cid := range pkg.PeerDependencies {
+			if !collect(cid) {
+				return false
+			}
+		}
+		return true
+	}
+	if !collect(rootID) {
+		return false
+	}
+	if len(s.lock.Packages)+len(toAdd) > s.maxPackages {
+		return false
+	}
+	for id, pkg := range toAdd {
+		s.lock.Packages[id] = pkg
+		s.cached[id] = toCache[id]
+	}
+	return true
+}
+
 func (s *resolveState) findSatisfyingLockedInstance(pkgName, rangeExpr string) (LockedPackage, bool) {
 	expr := strings.TrimSpace(rangeExpr)
 	var expectedRegID, expectedDomain string
@@ -402,6 +514,13 @@ func (s *resolveState) findSatisfyingLockedInstance(pkgName, rangeExpr string) (
 				return pkg, true
 			}
 		}
+		if s.reuseCandidates != nil {
+			if rootID, ok := s.reuseCandidates.Roots[pkgName]; ok {
+				if pkg, exists := s.reuseCandidates.Packages[rootID]; exists && matchesOrigin(pkg) && s.importCandidateSubgraph(rootID) {
+					return s.lock.Packages[rootID], true
+				}
+			}
+		}
 		var bestPkg LockedPackage
 		var bestVer Version
 		found := false
@@ -413,13 +532,40 @@ func (s *resolveState) findSatisfyingLockedInstance(pkgName, rangeExpr string) (
 			if vErr != nil {
 				continue
 			}
-			if !found || CompareVersions(v, bestVer) > 0 {
+			cmp := CompareVersions(v, bestVer)
+			if !found || cmp > 0 || (cmp == 0 && strings.Compare(pkg.Version, bestPkg.Version) < 0) {
 				bestPkg = pkg
 				bestVer = v
 				found = true
 			}
 		}
-		return bestPkg, found
+		if found {
+			return bestPkg, true
+		}
+		if s.reuseCandidates != nil {
+			var cands []LockedPackage
+			for _, pkg := range s.reuseCandidates.Packages {
+				if pkg.Name == pkgName && matchesOrigin(pkg) {
+					if _, vErr := ParseVersion(pkg.Version); vErr == nil {
+						cands = append(cands, pkg)
+					}
+				}
+			}
+			slices.SortFunc(cands, func(a, b LockedPackage) int {
+				va, _ := ParseVersion(a.Version)
+				vb, _ := ParseVersion(b.Version)
+				if c := CompareVersions(vb, va); c != 0 {
+					return c
+				}
+				return strings.Compare(a.Version, b.Version)
+			})
+			for _, cand := range cands {
+				if s.importCandidateSubgraph(cand.InstanceID) {
+					return s.lock.Packages[cand.InstanceID], true
+				}
+			}
+		}
+		return LockedPackage{}, false
 	}
 	r, err := ParseRange(expr)
 	if err != nil {
@@ -437,10 +583,46 @@ func (s *resolveState) findSatisfyingLockedInstance(pkgName, rangeExpr string) (
 		if vErr != nil || !r.Match(v) {
 			continue
 		}
-		if !found || CompareVersions(v, bestVer) > 0 {
+		cmp := CompareVersions(v, bestVer)
+		if !found || cmp > 0 || (cmp == 0 && strings.Compare(pkg.Version, bestPkg.Version) < 0) {
 			bestPkg = pkg
 			bestVer = v
 			found = true
+		}
+	}
+	if s.reuseCandidates != nil {
+		var cands []LockedPackage
+		for _, pkg := range s.reuseCandidates.Packages {
+			if pkg.Name != pkgName || !matchesOrigin(pkg) {
+				continue
+			}
+			if _, inLock := s.lock.Packages[pkg.InstanceID]; inLock {
+				continue
+			}
+			v, vErr := ParseVersion(pkg.Version)
+			if vErr != nil || !r.Match(v) {
+				continue
+			}
+			if found {
+				cmp := CompareVersions(v, bestVer)
+				if cmp < 0 || (cmp == 0 && strings.Compare(pkg.Version, bestPkg.Version) >= 0) {
+					continue
+				}
+			}
+			cands = append(cands, pkg)
+		}
+		slices.SortFunc(cands, func(a, b LockedPackage) int {
+			va, _ := ParseVersion(a.Version)
+			vb, _ := ParseVersion(b.Version)
+			if c := CompareVersions(vb, va); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Version, b.Version)
+		})
+		for _, cand := range cands {
+			if s.importCandidateSubgraph(cand.InstanceID) {
+				return s.lock.Packages[cand.InstanceID], true
+			}
 		}
 	}
 	return bestPkg, found
@@ -559,13 +741,25 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 				optNames = append(optNames, dep)
 			}
 			slices.Sort(optNames)
-			updated := existingPkg
+			updated := cloneLockedPackage(existingPkg)
 			for _, dep := range optNames {
 				if _, already := updated.OptionalDependencies[dep]; already {
 					continue
 				}
+				s.lock.Packages[instanceID] = cloneLockedPackage(updated)
+				snapLock := s.lock.Clone()
+				snapCached := maps.Clone(s.cached)
+				snapApprovedDirect := maps.Clone(s.approvedDirect)
+				snapApprovedTransitive := maps.Clone(s.approvedTransitive)
+				snapPrePublished := maps.Clone(s.prePublished)
+
 				childID, optErr := s.resolvePackage(ctx, dep, verMeta.OptionalDependencies[dep], false, depth+1)
 				if optErr != nil {
+					s.lock = snapLock
+					s.cached = snapCached
+					s.approvedDirect = snapApprovedDirect
+					s.approvedTransitive = snapApprovedTransitive
+					s.prePublished = snapPrePublished
 					if ctx.Err() != nil || errors.Is(optErr, ErrApprovalDenied) || errors.Is(optErr, ErrRevoked) {
 						return "", optErr
 					}
@@ -648,21 +842,28 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 	defer delete(s.visiting, instanceID)
 
 	// Resolve transitive dependencies deterministically in sorted key order.
+	// Per npm semantics, optionalDependencies overrides dependencies when the
+	// same package name appears in both maps.
 	if len(verMeta.Dependencies) > 0 {
 		depNames := make([]string, 0, len(verMeta.Dependencies))
 		for dep := range verMeta.Dependencies {
+			if _, isOpt := verMeta.OptionalDependencies[dep]; isOpt {
+				continue
+			}
 			depNames = append(depNames, dep)
 		}
 		slices.Sort(depNames)
-		pkgRec.Dependencies = make(map[string]string, len(depNames))
-		for _, dep := range depNames {
-			childID, err := s.resolvePackage(ctx, dep, verMeta.Dependencies[dep], false, depth+1)
-			if err != nil {
-				delete(s.lock.Packages, instanceID)
-				delete(s.cached, instanceID)
-				return "", err
+		if len(depNames) > 0 {
+			pkgRec.Dependencies = make(map[string]string, len(depNames))
+			for _, dep := range depNames {
+				childID, err := s.resolvePackage(ctx, dep, verMeta.Dependencies[dep], false, depth+1)
+				if err != nil {
+					delete(s.lock.Packages, instanceID)
+					delete(s.cached, instanceID)
+					return "", err
+				}
+				pkgRec.Dependencies[dep] = childID
 			}
-			pkgRec.Dependencies[dep] = childID
 		}
 	}
 
@@ -673,8 +874,20 @@ func (s *resolveState) resolvePackage(ctx context.Context, pkgName, rangeExpr st
 		}
 		slices.Sort(optNames)
 		for _, dep := range optNames {
+			s.lock.Packages[instanceID] = cloneLockedPackage(pkgRec)
+			snapLock := s.lock.Clone()
+			snapCached := maps.Clone(s.cached)
+			snapApprovedDirect := maps.Clone(s.approvedDirect)
+			snapApprovedTransitive := maps.Clone(s.approvedTransitive)
+			snapPrePublished := maps.Clone(s.prePublished)
+
 			childID, err := s.resolvePackage(ctx, dep, verMeta.OptionalDependencies[dep], false, depth+1)
 			if err != nil {
+				s.lock = snapLock
+				s.cached = snapCached
+				s.approvedDirect = snapApprovedDirect
+				s.approvedTransitive = snapApprovedTransitive
+				s.prePublished = snapPrePublished
 				// Optional dependency failures are non-fatal unless canceled or explicitly denied/revoked.
 				if ctx.Err() != nil || errors.Is(err, ErrApprovalDenied) || errors.Is(err, ErrRevoked) {
 					delete(s.lock.Packages, instanceID)

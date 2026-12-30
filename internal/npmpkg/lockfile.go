@@ -102,6 +102,14 @@ func NewLockfile() *Lockfile {
 	}
 }
 
+func cloneLockedPackage(pkg LockedPackage) LockedPackage {
+	cp := pkg
+	cp.Dependencies = cloneStringMap(pkg.Dependencies)
+	cp.OptionalDependencies = cloneStringMap(pkg.OptionalDependencies)
+	cp.PeerDependencies = cloneStringMap(pkg.PeerDependencies)
+	return cp
+}
+
 // Clone returns a deep copy of l.
 func (l *Lockfile) Clone() *Lockfile {
 	if l == nil {
@@ -116,11 +124,7 @@ func (l *Lockfile) Clone() *Lockfile {
 		out.Roots = make(map[string]string)
 	}
 	for k, pkg := range l.Packages {
-		cp := pkg
-		cp.Dependencies = cloneStringMap(pkg.Dependencies)
-		cp.OptionalDependencies = cloneStringMap(pkg.OptionalDependencies)
-		cp.PeerDependencies = cloneStringMap(pkg.PeerDependencies)
-		out.Packages[k] = cp
+		out.Packages[k] = cloneLockedPackage(pkg)
 	}
 	return out
 }
@@ -225,18 +229,39 @@ func (l *Lockfile) Validate() error {
 		}
 		seenRoots[cleanRoot] = id
 		for depName, childID := range pkg.Dependencies {
-			if _, ok := l.Packages[childID]; !ok {
+			if err := ValidatePackageName(depName); err != nil {
+				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("invalid dependency name %q", depName))
+			}
+			child, ok := l.Packages[childID]
+			if !ok {
 				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dangling dependency %q -> %q", depName, childID))
+			}
+			if child.Name != depName {
+				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dependency %q references package %q", depName, child.Name))
 			}
 		}
 		for depName, childID := range pkg.OptionalDependencies {
-			if _, ok := l.Packages[childID]; !ok {
+			if err := ValidatePackageName(depName); err != nil {
+				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("invalid optional dependency name %q", depName))
+			}
+			child, ok := l.Packages[childID]
+			if !ok {
 				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dangling optional dependency %q -> %q", depName, childID))
+			}
+			if child.Name != depName {
+				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("optional dependency %q references package %q", depName, child.Name))
 			}
 		}
 		for depName, childID := range pkg.PeerDependencies {
-			if _, ok := l.Packages[childID]; !ok {
+			if err := ValidatePackageName(depName); err != nil {
+				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("invalid peer dependency name %q", depName))
+			}
+			child, ok := l.Packages[childID]
+			if !ok {
 				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("dangling peer dependency %q -> %q", depName, childID))
+			}
+			if child.Name != depName {
+				return newPkgErr(CodeLockCorrupt, ErrLockCorrupt, pkg.Name, pkg.Version, pkg.RegistryID, fmt.Sprintf("peer dependency %q references package %q", depName, child.Name))
 			}
 		}
 	}
@@ -389,7 +414,10 @@ func (g *MountedGraph) RootInstance(pkgName string) (LockedPackage, bool) {
 		return LockedPackage{}, false
 	}
 	pkg, ok := g.lock.Packages[id]
-	return pkg, ok
+	if !ok {
+		return LockedPackage{}, false
+	}
+	return cloneLockedPackage(pkg), true
 }
 
 func (g *MountedGraph) ResolveDependency(parentInstanceID, depName string) (LockedPackage, bool) {
@@ -402,17 +430,17 @@ func (g *MountedGraph) ResolveDependency(parentInstanceID, depName string) (Lock
 	}
 	if childID, ok := parent.Dependencies[depName]; ok {
 		if child, exists := g.lock.Packages[childID]; exists {
-			return child, true
+			return cloneLockedPackage(child), true
 		}
 	}
 	if childID, ok := parent.OptionalDependencies[depName]; ok {
 		if child, exists := g.lock.Packages[childID]; exists {
-			return child, true
+			return cloneLockedPackage(child), true
 		}
 	}
 	if childID, ok := parent.PeerDependencies[depName]; ok {
 		if child, exists := g.lock.Packages[childID]; exists {
-			return child, true
+			return cloneLockedPackage(child), true
 		}
 	}
 	return LockedPackage{}, false
@@ -423,7 +451,10 @@ func (g *MountedGraph) PackageByID(instanceID string) (LockedPackage, bool) {
 		return LockedPackage{}, false
 	}
 	pkg, ok := g.lock.Packages[instanceID]
-	return pkg, ok
+	if !ok {
+		return LockedPackage{}, false
+	}
+	return cloneLockedPackage(pkg), true
 }
 
 func (g *MountedGraph) PackageByVirtualRoot(virtualRoot string) (LockedPackage, bool) {
@@ -431,7 +462,10 @@ func (g *MountedGraph) PackageByVirtualRoot(virtualRoot string) (LockedPackage, 
 		return LockedPackage{}, false
 	}
 	pkg, ok := g.pkgByRoot[strings.TrimRight(virtualRoot, "/")]
-	return pkg, ok
+	if !ok {
+		return LockedPackage{}, false
+	}
+	return cloneLockedPackage(pkg), true
 }
 
 func (g *MountedGraph) ListPackages() []LockedPackage {
@@ -440,7 +474,7 @@ func (g *MountedGraph) ListPackages() []LockedPackage {
 	}
 	out := make([]LockedPackage, 0, len(g.lock.Packages))
 	for _, p := range g.lock.Packages {
-		out = append(out, p)
+		out = append(out, cloneLockedPackage(p))
 	}
 	slices.SortFunc(out, func(a, b LockedPackage) int {
 		return strings.Compare(a.InstanceID, b.InstanceID)
@@ -480,13 +514,15 @@ func (g *MountedGraph) mapVirtualPath(virtualPath string) (vroot string, filesDi
 	return "", "", "", "", fs.ErrNotExist
 }
 
+var errIsDirectory = errors.New("cannot read directory as file")
+
 func (g *MountedGraph) ReadFile(virtualPath string) ([]byte, error) {
 	vroot, filesDir, _, rel, err := g.mapVirtualPath(virtualPath)
 	if err != nil {
 		return nil, err
 	}
 	if rel == "" {
-		return nil, errors.New("cannot read directory as file")
+		return nil, errIsDirectory
 	}
 	root, err := os.OpenRoot(filesDir)
 	if err != nil {
@@ -496,7 +532,10 @@ func (g *MountedGraph) ReadFile(virtualPath string) ([]byte, error) {
 
 	wantHash, recorded := g.verifiedFiles[vroot][rel]
 	if !recorded {
-		if _, statErr := root.Lstat(rel); statErr == nil {
+		if lfi, statErr := root.Lstat(rel); statErr == nil {
+			if lfi.IsDir() && lfi.Mode()&(os.ModeSymlink|fs.ModeIrregular) == 0 {
+				return nil, errIsDirectory
+			}
 			return nil, newPkgErr(CodeLockCorrupt, ErrLockCorrupt, "", "", "", fmt.Sprintf("unverified file %q present in mounted package", rel))
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, "", "", "", fmt.Sprintf("unsafe cached path %q: %v", rel, statErr))

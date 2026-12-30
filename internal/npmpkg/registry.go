@@ -721,7 +721,13 @@ func (c *RegistryClient) searchWithRedact(ctx context.Context, query string, opt
 	}
 	body, err := readBounded(resp.Body, b.MaxSearchBytes)
 	if err != nil {
-		return SearchResult{}, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, "", "", reg.ID, "search response exceeded size budget")
+		if errors.Is(err, ErrBudgetExceeded) {
+			return SearchResult{}, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, "", "", reg.ID, "search response exceeded size budget")
+		}
+		if ctx.Err() != nil {
+			return SearchResult{}, newPkgErr(CodeCanceled, ctx.Err(), "", "", reg.ID, "search response read canceled")
+		}
+		return SearchResult{}, newPkgErr(CodeRegistryHTTP, err, "", "", reg.ID, "reading search response failed")
 	}
 
 	var payload struct {
@@ -831,7 +837,13 @@ func (c *RegistryClient) fetchPackumentWithAccept(ctx context.Context, pkgName, 
 
 	body, err := readBounded(resp.Body, b.MaxPackumentBytes)
 	if err != nil {
-		return nil, reg, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, "", reg.ID, fmt.Sprintf("packument exceeds %d byte budget", b.MaxPackumentBytes))
+		if errors.Is(err, ErrBudgetExceeded) {
+			return nil, reg, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, "", reg.ID, fmt.Sprintf("packument exceeds %d byte budget", b.MaxPackumentBytes))
+		}
+		if ctx.Err() != nil {
+			return nil, reg, newPkgErr(CodeCanceled, ctx.Err(), pkgName, "", reg.ID, "packument response read canceled")
+		}
+		return nil, reg, newPkgErr(CodeRegistryHTTP, err, pkgName, "", reg.ID, "reading packument response failed")
 	}
 	var doc Packument
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -1038,7 +1050,46 @@ func (c *RegistryClient) DownloadTarball(ctx context.Context, reg *RegistryConfi
 		_ = resp.Body.Close()
 		return nil, newPkgErr(CodeRegistryHTTP, nil, pkgName, ver, reg.ID, fmt.Sprintf("tarball HTTP %d", resp.StatusCode))
 	}
-	return resp.Body, nil
+	b := c.budgets()
+	return &budgetReadCloser{
+		rc:    resp.Body,
+		limit: b.MaxTarballBytes,
+	}, nil
+}
+
+type budgetReadCloser struct {
+	rc    io.ReadCloser
+	limit int64
+	read  int64
+}
+
+func (b *budgetReadCloser) Read(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return b.rc.Read(p)
+	}
+	if b.read >= b.limit {
+		var one [1]byte
+		n, err := b.rc.Read(one[:])
+		if n > 0 {
+			b.read += int64(n)
+			return 0, ErrBudgetExceeded
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, ErrBudgetExceeded
+	}
+	rem := b.limit - b.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.rc.Read(p)
+	b.read += int64(n)
+	return n, err
+}
+
+func (b *budgetReadCloser) Close() error {
+	return b.rc.Close()
 }
 
 func readBounded(r io.Reader, limit int64) ([]byte, error) {

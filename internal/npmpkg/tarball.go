@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -94,6 +95,16 @@ func hexSHA1ToSRI(hexDigest string) (string, error) {
 // ParseSRI parses an SRI token (`sha512-<b64>`, `sha256-<b64>`, or `sha1-<b64>`),
 // choosing the strongest supported algorithm when multiple space-separated tokens appear.
 func ParseSRI(sri string) (algo string, expected []byte, err error) {
+	algo, digests, err := parseSRICandidates(sri)
+	if err != nil {
+		return "", nil, err
+	}
+	return algo, digests[0], nil
+}
+
+// parseSRICandidates collects all valid digests for the strongest supported
+// algorithm in sri so multi-digest SRI strings match if any equal-rank digest matches.
+func parseSRICandidates(sri string) (algo string, digests [][]byte, err error) {
 	tokens := strings.Fields(strings.TrimSpace(sri))
 	if len(tokens) == 0 {
 		return "", nil, newPkgErr(CodeIntegrityMismatch, ErrIntegrityMismatch, "", "", "", "empty SRI integrity string")
@@ -118,7 +129,7 @@ func ParseSRI(sri string) (algo string, expected []byte, err error) {
 		}
 		a := strings.ToLower(strings.TrimSpace(parts[0]))
 		r := rank(a)
-		if r == 0 || r <= bestRank {
+		if r == 0 || r < bestRank {
 			continue
 		}
 		dec, dErr := base64.StdEncoding.DecodeString(parts[1])
@@ -137,19 +148,33 @@ func ParseSRI(sri string) (algo string, expected []byte, err error) {
 		if len(dec) != wantLen {
 			return "", nil, newPkgErr(CodeIntegrityMismatch, ErrIntegrityMismatch, "", "", "", fmt.Sprintf("unexpected %s digest length", a))
 		}
-		algo = a
-		expected = dec
-		bestRank = r
+		if r > bestRank {
+			algo = a
+			digests = [][]byte{dec}
+			bestRank = r
+		} else {
+			digests = append(digests, dec)
+		}
 	}
 	if bestRank == 0 {
 		return "", nil, newPkgErr(CodeIntegrityMismatch, ErrIntegrityMismatch, "", "", "", fmt.Sprintf("unsupported SRI algorithm in %q", sri))
 	}
-	return algo, expected, nil
+	return algo, digests, nil
+}
+
+func matchesAnyDigest(got []byte, candidates [][]byte) bool {
+	matched := false
+	for _, want := range candidates {
+		if subtle.ConstantTimeCompare(got, want) == 1 {
+			matched = true
+		}
+	}
+	return matched
 }
 
 // VerifySRI verifies data against expectedSRI using constant-time digest comparison.
 func VerifySRI(expectedSRI string, data []byte) error {
-	algo, want, err := ParseSRI(expectedSRI)
+	algo, candidates, err := parseSRICandidates(expectedSRI)
 	if err != nil {
 		return err
 	}
@@ -166,7 +191,7 @@ func VerifySRI(expectedSRI string, data []byte) error {
 	}
 	_, _ = h.Write(data)
 	got := h.Sum(nil)
-	if subtle.ConstantTimeCompare(got, want) != 1 {
+	if !matchesAnyDigest(got, candidates) {
 		return newPkgErr(CodeIntegrityMismatch, ErrIntegrityMismatch, "", "", "", fmt.Sprintf("%s digest mismatch", algo))
 	}
 	return nil
@@ -179,12 +204,71 @@ func SRIPrefix(sri string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+type ctxBoundedReader struct {
+	ctx   context.Context
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (b *ctxBoundedReader) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if b.read >= b.limit {
+		var one [1]byte
+		n, err := b.r.Read(one[:])
+		if n > 0 {
+			b.read += int64(n)
+			return 0, ErrBudgetExceeded
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, ErrBudgetExceeded
+	}
+	rem := b.limit - b.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if err != nil {
+		return n, err
+	}
+	if err := b.ctx.Err(); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+func decompressedTarStreamLimit(lim UnpackLimits) int64 {
+	// Bound total decompressed tar stream bytes (file payloads + tar headers +
+	// 512-byte block padding + PAX metadata + end-of-archive blocks) so skipped
+	// entries or metadata padding cannot bypass MaxTotalBytes.
+	files := int64(lim.MaxFiles)
+	if files < 1 {
+		files = 1
+	}
+	const perEntryOverhead int64 = 2048
+	var headerOverhead int64
+	if files > (math.MaxInt64/perEntryOverhead)-4 {
+		headerOverhead = math.MaxInt64 / 2
+	} else {
+		headerOverhead = (files + 4) * perEntryOverhead
+	}
+	if lim.MaxTotalBytes > math.MaxInt64-headerOverhead {
+		return math.MaxInt64
+	}
+	return lim.MaxTotalBytes + headerOverhead
+}
+
 // VerifyAndExtractTarball streams a compressed npm tarball from r, verifies its
 // mandatory SRI digest BEFORE decompressing or creating any files, and safely
 // extracts regular files into destDir under strict anti-traversal/zip-bomb guards.
 func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgName, ver, destDir string, limits UnpackLimits) (*ExtractStats, error) {
 	lim := limits.withDefaults()
-	algo, expectedDigest, err := ParseSRI(expectedSRI)
+	algo, expectedDigests, err := parseSRICandidates(expectedSRI)
 	if err != nil {
 		return nil, newPkgErr(CodeIntegrityMismatch, ErrIntegrityMismatch, pkgName, ver, "", err.Error())
 	}
@@ -220,11 +304,17 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 			if errors.Is(rErr, io.EOF) {
 				break
 			}
+			if errors.Is(rErr, ErrBudgetExceeded) {
+				return nil, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, ver, "", fmt.Sprintf("tarball exceeds %d byte limit", lim.MaxTarballBytes))
+			}
+			if ctx.Err() != nil {
+				return nil, newPkgErr(CodeCanceled, ctx.Err(), pkgName, ver, "", "tarball read canceled")
+			}
 			return nil, newPkgErr(CodeRegistryHTTP, rErr, pkgName, ver, "", "reading tarball stream failed")
 		}
 	}
 
-	if subtle.ConstantTimeCompare(h.Sum(nil), expectedDigest) != 1 {
+	if !matchesAnyDigest(h.Sum(nil), expectedDigests) {
 		return nil, newPkgErr(CodeIntegrityMismatch, ErrIntegrityMismatch, pkgName, ver, "", fmt.Sprintf("tarball %s integrity mismatch", algo))
 	}
 
@@ -238,11 +328,19 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 		return nil, err
 	}
 
-	tr := tar.NewReader(gzr)
+	boundedDecomp := &ctxBoundedReader{
+		ctx:   ctx,
+		r:     gzr,
+		limit: decompressedTarStreamLimit(lim),
+	}
+	tr := tar.NewReader(boundedDecomp)
 	stats := &ExtractStats{
 		FileHashes: make(map[string]string),
 	}
 	entryCount := 0
+	metaHeaderCount := 0
+	skippedRootDirs := 0
+	maxMetaHeaders := lim.MaxFiles*2 + 16
 	seenLower := make(map[string]string)
 	var rootPkgJSON []byte
 
@@ -255,31 +353,48 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 			break
 		}
 		if err != nil {
+			if errors.Is(err, ErrBudgetExceeded) {
+				return nil, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, ver, "", "tarball decompressed stream exceeds size budget")
+			}
+			if ctx.Err() != nil {
+				return nil, newPkgErr(CodeCanceled, ctx.Err(), pkgName, ver, "", "tarball extraction canceled")
+			}
 			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("invalid tar header: %v", err))
 		}
 
-		// Ignore PAX metadata headers (handled transparently by archive/tar in most cases).
+		// Bound PAX/GNU extended metadata headers so metadata floods cannot bypass budgets.
 		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeGNULongName || hdr.Typeflag == tar.TypeGNULongLink {
+			metaHeaderCount++
+			if metaHeaderCount > maxMetaHeaders {
+				return nil, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, ver, "", "tarball exceeds extended header budget")
+			}
 			continue
 		}
 
 		// Strictly reject symlinks, hardlinks, devices, FIFOs, and unknown special nodes.
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if rel, ok, sErr := sanitizeTarEntryPath(hdr.Name, lim); sErr != nil {
+			rel, ok, sErr := sanitizeTarEntryPath(hdr.Name, lim)
+			if sErr != nil {
 				return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", sErr.Error())
-			} else if ok {
-				entryCount++
-				if entryCount > lim.MaxFiles {
+			}
+			if !ok {
+				skippedRootDirs++
+				if entryCount+skippedRootDirs > lim.MaxFiles+1 {
 					return nil, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, ver, "", fmt.Sprintf("tarball exceeds max entry count (%d)", lim.MaxFiles))
 				}
-				dirPath := filepath.Join(destDir, filepath.FromSlash(rel))
-				if !isPathWithinDir(destDir, dirPath) {
-					return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("tarball directory %q escapes extraction root", hdr.Name))
-				}
-				if err := os.MkdirAll(dirPath, 0o755); err != nil {
-					return nil, err
-				}
+				continue
+			}
+			entryCount++
+			if entryCount > lim.MaxFiles {
+				return nil, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, ver, "", fmt.Sprintf("tarball exceeds max entry count (%d)", lim.MaxFiles))
+			}
+			dirPath := filepath.Join(destDir, filepath.FromSlash(rel))
+			if !isPathWithinDir(destDir, dirPath) {
+				return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("tarball directory %q escapes extraction root", hdr.Name))
+			}
+			if err := os.MkdirAll(dirPath, 0o755); err != nil {
+				return nil, err
 			}
 			continue
 		case tar.TypeReg, tar.TypeRegA:
@@ -295,7 +410,7 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", sErr.Error())
 		}
 		if !ok {
-			continue
+			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("tarball regular file %q must reside under top-level package directory", hdr.Name))
 		}
 		if strings.HasSuffix(strings.ToLower(rel), ".node") {
 			return nil, newPkgErr(CodeUnsupportedNative, ErrUnsupportedNative, pkgName, ver, "", fmt.Sprintf("tarball contains native addon %q", rel))
@@ -321,6 +436,9 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 		if rErr != nil {
 			if errors.Is(rErr, ErrBudgetExceeded) {
 				return nil, newPkgErr(CodeBudgetExceeded, ErrBudgetExceeded, pkgName, ver, "", fmt.Sprintf("tarball file %q exceeds size budget", rel))
+			}
+			if ctx.Err() != nil {
+				return nil, newPkgErr(CodeCanceled, ctx.Err(), pkgName, ver, "", "tarball extraction canceled")
 			}
 			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("read tar entry %q: %v", rel, rErr))
 		}
@@ -349,28 +467,50 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 	}
 
 	// Defense-in-depth: inspect extracted root package.json for lifecycle scripts / gypfile
-	// in case registry metadata omitted them. Uses a minimal struct so unrelated manifest
-	// fields cannot bypass the policy check, strips UTF-8 BOM, and fails closed on invalid JSON.
-	if len(rootPkgJSON) > 0 {
+	// in case registry metadata omitted them. Decode into raw map keys so case-variant
+	// fields (e.g. "SCRIPTS", "GYPFILE") can never mask exact-case policy fields, strip
+	// UTF-8 BOM, and fail closed on empty, non-object, or invalid JSON.
+	if stats.HasPackageJSON {
 		cleanPkgJSON := bytes.TrimPrefix(rootPkgJSON, []byte{0xEF, 0xBB, 0xBF})
-		var pkgMeta struct {
-			Version          string         `json:"version"`
-			Scripts          map[string]any `json:"scripts"`
-			HasInstallScript bool           `json:"hasInstallScript"`
-			Gypfile          bool           `json:"gypfile"`
-		}
-		if err := json.Unmarshal(cleanPkgJSON, &pkgMeta); err != nil {
+		var rawObj map[string]json.RawMessage
+		if err := json.Unmarshal(cleanPkgJSON, &rawObj); err != nil || rawObj == nil {
 			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("invalid root package.json: %v", err))
 		}
-		scripts := make(map[string]string, len(pkgMeta.Scripts))
-		for k, rawVal := range pkgMeta.Scripts {
+		var (
+			manifestVer      string
+			rawScripts       map[string]any
+			hasInstallScript bool
+			gypfile          bool
+		)
+		if rawV, ok := rawObj["version"]; ok && string(bytes.TrimSpace(rawV)) != "null" {
+			if err := json.Unmarshal(rawV, &manifestVer); err != nil {
+				return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("invalid root package.json version: %v", err))
+			}
+		}
+		if rawS, ok := rawObj["scripts"]; ok && string(bytes.TrimSpace(rawS)) != "null" {
+			if err := json.Unmarshal(rawS, &rawScripts); err != nil {
+				return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("invalid root package.json scripts: %v", err))
+			}
+		}
+		if rawH, ok := rawObj["hasInstallScript"]; ok && string(bytes.TrimSpace(rawH)) != "null" {
+			if err := json.Unmarshal(rawH, &hasInstallScript); err != nil {
+				return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("invalid root package.json hasInstallScript: %v", err))
+			}
+		}
+		if rawG, ok := rawObj["gypfile"]; ok && string(bytes.TrimSpace(rawG)) != "null" {
+			if err := json.Unmarshal(rawG, &gypfile); err != nil {
+				return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("invalid root package.json gypfile: %v", err))
+			}
+		}
+		scripts := make(map[string]string, len(rawScripts))
+		for k, rawVal := range rawScripts {
 			if s, ok := rawVal.(string); ok {
 				scripts[k] = s
 			} else if rawVal != nil {
 				scripts[k] = fmt.Sprint(rawVal)
 			}
 		}
-		v := pkgMeta.Version
+		v := manifestVer
 		if v == "" {
 			v = ver
 		}
@@ -378,8 +518,8 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 			Name:             pkgName,
 			Version:          v,
 			Scripts:          scripts,
-			HasInstallScript: pkgMeta.HasInstallScript,
-			Gypfile:          pkgMeta.Gypfile,
+			HasInstallScript: hasInstallScript,
+			Gypfile:          gypfile,
 		}); sErr != nil {
 			return nil, sErr
 		}

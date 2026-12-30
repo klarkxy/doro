@@ -2,10 +2,15 @@ package npmpkg
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 )
+
+// maxSemverSegment is a platform-independent upper bound for numeric SemVer
+// segments that fits safely in signed 32-bit int on all architectures.
+const maxSemverSegment = math.MaxInt32
 
 // Version represents a parsed Semantic Version 2.0.0 value (node-semver compatible).
 type Version struct {
@@ -107,11 +112,18 @@ func parseSemverNum(s string) (int, error) {
 	if len(s) > 1 && s[0] == '0' {
 		return 0, fmt.Errorf("leading zero in version segment %q", s)
 	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 || n > maxSemverSegment {
 		return 0, fmt.Errorf("version segment out of range %q", s)
 	}
-	return n, nil
+	return int(n), nil
+}
+
+func incSemverSeg(n int) (int, error) {
+	if n < 0 || n >= maxSemverSegment {
+		return 0, fmt.Errorf("version segment %d overflows range bound", n)
+	}
+	return n + 1, nil
 }
 
 func isAllDigits(s string) bool {
@@ -327,7 +339,8 @@ func MaxSatisfyingStrings(versionStrings []string, rangeExpr string) (string, bo
 		if !r.Match(v) {
 			continue
 		}
-		if !found || CompareVersions(v, bestVer) > 0 {
+		cmp := CompareVersions(v, bestVer)
+		if !found || cmp > 0 || (cmp == 0 && strings.Compare(raw, bestRaw) < 0) {
 			bestVer = v
 			bestRaw = raw
 			found = true
@@ -337,14 +350,25 @@ func MaxSatisfyingStrings(versionStrings []string, rangeExpr string) (string, bo
 }
 
 // SortVersionsDesc sorts version strings in descending SemVer precedence order.
+// Valid SemVer strings always precede invalid strings, and ties are broken
+// deterministically by raw version string.
 func SortVersionsDesc(versions []string) {
 	slices.SortFunc(versions, func(a, b string) int {
 		va, ea := ParseVersion(a)
 		vb, eb := ParseVersion(b)
-		if ea == nil && eb == nil {
-			return CompareVersions(vb, va)
+		switch {
+		case ea == nil && eb == nil:
+			if c := CompareVersions(vb, va); c != 0 {
+				return c
+			}
+			return strings.Compare(a, b)
+		case ea == nil && eb != nil:
+			return -1
+		case ea != nil && eb == nil:
+			return 1
+		default:
+			return strings.Compare(a, b)
 		}
-		return strings.Compare(b, a)
 	})
 }
 
@@ -361,15 +385,34 @@ func isWildcardSeg(s string) bool {
 }
 
 func parsePartialVersion(raw string) (partialVer, error) {
-	s := strings.TrimSpace(raw)
+	orig := strings.TrimSpace(raw)
+	if orig == "" {
+		return partialVer{}, fmt.Errorf("missing version operand")
+	}
+	s := orig
 	for len(s) > 0 && (s[0] == 'v' || s[0] == 'V' || s[0] == '=') {
 		s = strings.TrimSpace(s[1:])
 	}
-	if s == "" || s == "*" || s == "x" || s == "X" {
+	if s == "" {
+		return partialVer{}, fmt.Errorf("missing version in %q", raw)
+	}
+	if s == "*" || s == "x" || s == "X" {
 		return partialVer{}, nil
 	}
 	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		buildStr := s[idx+1:]
 		s = s[:idx]
+		if buildStr == "" {
+			return partialVer{}, fmt.Errorf("empty build metadata in %q", raw)
+		}
+		for _, id := range strings.Split(buildStr, ".") {
+			if !isValidIdent(id) {
+				return partialVer{}, fmt.Errorf("invalid build identifier %q", id)
+			}
+		}
+		if s == "" {
+			return partialVer{}, fmt.Errorf("missing version before build metadata in %q", raw)
+		}
 	}
 	var pre []string
 	if idx := strings.IndexByte(s, '-'); idx >= 0 {
@@ -526,9 +569,17 @@ func expandHyphenRange(leftRaw, rightRaw string) ([]comparator, error) {
 	case !right.hasMajor:
 		// Open upper bound
 	case !right.hasMinor:
-		out = append(out, comparator{op: opLT, ver: Version{Major: right.major + 1, Prerelease: []string{"0"}}})
+		nextMajor, err := incSemverSeg(right.major)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, comparator{op: opLT, ver: Version{Major: nextMajor, Prerelease: []string{"0"}}})
 	case !right.hasPatch:
-		out = append(out, comparator{op: opLT, ver: Version{Major: right.major, Minor: right.minor + 1, Prerelease: []string{"0"}}})
+		nextMinor, err := incSemverSeg(right.minor)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, comparator{op: opLT, ver: Version{Major: right.major, Minor: nextMinor, Prerelease: []string{"0"}}})
 	default:
 		out = append(out, comparator{
 			op: opLTE,
@@ -553,174 +604,234 @@ func expandSingleToken(tok string) ([]comparator, error) {
 		if err != nil {
 			return nil, err
 		}
-		return expandCaret(pv), nil
+		return expandCaret(pv)
 	case strings.HasPrefix(tok, "~>"):
 		pv, err := parsePartialVersion(tok[2:])
 		if err != nil {
 			return nil, err
 		}
-		return expandTilde(pv), nil
+		return expandTilde(pv)
 	case strings.HasPrefix(tok, "~"):
 		pv, err := parsePartialVersion(tok[1:])
 		if err != nil {
 			return nil, err
 		}
-		return expandTilde(pv), nil
+		return expandTilde(pv)
 	case strings.HasPrefix(tok, ">="):
 		pv, err := parsePartialVersion(tok[2:])
 		if err != nil {
 			return nil, err
 		}
-		return expandPrimitive(opGTE, pv), nil
+		return expandPrimitive(opGTE, pv)
 	case strings.HasPrefix(tok, "<="):
 		pv, err := parsePartialVersion(tok[2:])
 		if err != nil {
 			return nil, err
 		}
-		return expandPrimitive(opLTE, pv), nil
+		return expandPrimitive(opLTE, pv)
 	case strings.HasPrefix(tok, ">"):
 		pv, err := parsePartialVersion(tok[1:])
 		if err != nil {
 			return nil, err
 		}
-		return expandPrimitive(opGT, pv), nil
+		return expandPrimitive(opGT, pv)
 	case strings.HasPrefix(tok, "<"):
 		pv, err := parsePartialVersion(tok[1:])
 		if err != nil {
 			return nil, err
 		}
-		return expandPrimitive(opLT, pv), nil
+		return expandPrimitive(opLT, pv)
 	case strings.HasPrefix(tok, "="):
 		pv, err := parsePartialVersion(tok[1:])
 		if err != nil {
 			return nil, err
 		}
-		return expandXRange(pv), nil
+		return expandXRange(pv)
 	default:
 		pv, err := parsePartialVersion(tok)
 		if err != nil {
 			return nil, err
 		}
-		return expandXRange(pv), nil
+		return expandXRange(pv)
 	}
 }
 
-func expandXRange(pv partialVer) []comparator {
+func expandXRange(pv partialVer) ([]comparator, error) {
 	switch {
 	case !pv.hasMajor:
-		return []comparator{{op: opGTE, ver: Version{}}}
+		return []comparator{{op: opGTE, ver: Version{}}}, nil
 	case !pv.hasMinor:
+		nextMajor, err := incSemverSeg(pv.major)
+		if err != nil {
+			return nil, err
+		}
 		return []comparator{
 			{op: opGTE, ver: Version{Major: pv.major}},
-			{op: opLT, ver: Version{Major: pv.major + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: nextMajor, Prerelease: []string{"0"}}},
+		}, nil
 	case !pv.hasPatch:
+		nextMinor, err := incSemverSeg(pv.minor)
+		if err != nil {
+			return nil, err
+		}
 		return []comparator{
 			{op: opGTE, ver: Version{Major: pv.major, Minor: pv.minor}},
-			{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: pv.major, Minor: nextMinor, Prerelease: []string{"0"}}},
+		}, nil
 	default:
-		return []comparator{{op: opEQ, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}
+		return []comparator{{op: opEQ, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}, nil
 	}
 }
 
-func expandTilde(pv partialVer) []comparator {
+func expandTilde(pv partialVer) ([]comparator, error) {
 	switch {
 	case !pv.hasMajor:
-		return []comparator{{op: opGTE, ver: Version{}}}
+		return []comparator{{op: opGTE, ver: Version{}}}, nil
 	case !pv.hasMinor:
+		nextMajor, err := incSemverSeg(pv.major)
+		if err != nil {
+			return nil, err
+		}
 		return []comparator{
 			{op: opGTE, ver: Version{Major: pv.major}},
-			{op: opLT, ver: Version{Major: pv.major + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: nextMajor, Prerelease: []string{"0"}}},
+		}, nil
 	case !pv.hasPatch:
+		nextMinor, err := incSemverSeg(pv.minor)
+		if err != nil {
+			return nil, err
+		}
 		return []comparator{
 			{op: opGTE, ver: Version{Major: pv.major, Minor: pv.minor}},
-			{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: pv.major, Minor: nextMinor, Prerelease: []string{"0"}}},
+		}, nil
 	default:
+		nextMinor, err := incSemverSeg(pv.minor)
+		if err != nil {
+			return nil, err
+		}
 		return []comparator{
 			{op: opGTE, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}},
-			{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: pv.major, Minor: nextMinor, Prerelease: []string{"0"}}},
+		}, nil
 	}
 }
 
-func expandCaret(pv partialVer) []comparator {
+func expandCaret(pv partialVer) ([]comparator, error) {
 	switch {
 	case !pv.hasMajor:
-		return []comparator{{op: opGTE, ver: Version{}}}
+		return []comparator{{op: opGTE, ver: Version{}}}, nil
 	case !pv.hasMinor:
+		nextMajor, err := incSemverSeg(pv.major)
+		if err != nil {
+			return nil, err
+		}
 		return []comparator{
 			{op: opGTE, ver: Version{Major: pv.major}},
-			{op: opLT, ver: Version{Major: pv.major + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: nextMajor, Prerelease: []string{"0"}}},
+		}, nil
 	case !pv.hasPatch:
 		lower := Version{Major: pv.major, Minor: pv.minor}
 		if pv.major == 0 {
+			nextMinor, err := incSemverSeg(pv.minor)
+			if err != nil {
+				return nil, err
+			}
 			return []comparator{
 				{op: opGTE, ver: lower},
-				{op: opLT, ver: Version{Major: 0, Minor: pv.minor + 1, Prerelease: []string{"0"}}},
-			}
+				{op: opLT, ver: Version{Major: 0, Minor: nextMinor, Prerelease: []string{"0"}}},
+			}, nil
+		}
+		nextMajor, err := incSemverSeg(pv.major)
+		if err != nil {
+			return nil, err
 		}
 		return []comparator{
 			{op: opGTE, ver: lower},
-			{op: opLT, ver: Version{Major: pv.major + 1, Prerelease: []string{"0"}}},
-		}
+			{op: opLT, ver: Version{Major: nextMajor, Prerelease: []string{"0"}}},
+		}, nil
 	default:
 		lower := Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}
 		var upper Version
 		switch {
 		case pv.major > 0:
-			upper = Version{Major: pv.major + 1, Prerelease: []string{"0"}}
+			nextMajor, err := incSemverSeg(pv.major)
+			if err != nil {
+				return nil, err
+			}
+			upper = Version{Major: nextMajor, Prerelease: []string{"0"}}
 		case pv.minor > 0:
-			upper = Version{Major: 0, Minor: pv.minor + 1, Prerelease: []string{"0"}}
+			nextMinor, err := incSemverSeg(pv.minor)
+			if err != nil {
+				return nil, err
+			}
+			upper = Version{Major: 0, Minor: nextMinor, Prerelease: []string{"0"}}
 		default:
-			upper = Version{Major: 0, Minor: 0, Patch: pv.patch + 1, Prerelease: []string{"0"}}
+			nextPatch, err := incSemverSeg(pv.patch)
+			if err != nil {
+				return nil, err
+			}
+			upper = Version{Major: 0, Minor: 0, Patch: nextPatch, Prerelease: []string{"0"}}
 		}
 		return []comparator{
 			{op: opGTE, ver: lower},
 			{op: opLT, ver: upper},
-		}
+		}, nil
 	}
 }
 
-func expandPrimitive(op compOp, pv partialVer) []comparator {
+func expandPrimitive(op compOp, pv partialVer) ([]comparator, error) {
 	switch op {
 	case opGTE:
-		return []comparator{{op: opGTE, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}
+		return []comparator{{op: opGTE, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}, nil
 	case opGT:
 		switch {
 		case !pv.hasMajor:
-			return []comparator{{op: opLT, ver: Version{Major: 0, Minor: 0, Patch: 0, Prerelease: []string{"0"}}}}
+			return []comparator{{op: opLT, ver: Version{Major: 0, Minor: 0, Patch: 0, Prerelease: []string{"0"}}}}, nil
 		case !pv.hasMinor:
-			return []comparator{{op: opGTE, ver: Version{Major: pv.major + 1}}}
+			nextMajor, err := incSemverSeg(pv.major)
+			if err != nil {
+				return nil, err
+			}
+			return []comparator{{op: opGTE, ver: Version{Major: nextMajor}}}, nil
 		case !pv.hasPatch:
-			return []comparator{{op: opGTE, ver: Version{Major: pv.major, Minor: pv.minor + 1}}}
+			nextMinor, err := incSemverSeg(pv.minor)
+			if err != nil {
+				return nil, err
+			}
+			return []comparator{{op: opGTE, ver: Version{Major: pv.major, Minor: nextMinor}}}, nil
 		default:
-			return []comparator{{op: opGT, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}
+			return []comparator{{op: opGT, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}, nil
 		}
 	case opLTE:
 		switch {
 		case !pv.hasMajor:
-			return []comparator{{op: opGTE, ver: Version{}}}
+			return []comparator{{op: opGTE, ver: Version{}}}, nil
 		case !pv.hasMinor:
-			return []comparator{{op: opLT, ver: Version{Major: pv.major + 1, Prerelease: []string{"0"}}}}
+			nextMajor, err := incSemverSeg(pv.major)
+			if err != nil {
+				return nil, err
+			}
+			return []comparator{{op: opLT, ver: Version{Major: nextMajor, Prerelease: []string{"0"}}}}, nil
 		case !pv.hasPatch:
-			return []comparator{{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor + 1, Prerelease: []string{"0"}}}}
+			nextMinor, err := incSemverSeg(pv.minor)
+			if err != nil {
+				return nil, err
+			}
+			return []comparator{{op: opLT, ver: Version{Major: pv.major, Minor: nextMinor, Prerelease: []string{"0"}}}}, nil
 		default:
-			return []comparator{{op: opLTE, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}
+			return []comparator{{op: opLTE, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}, nil
 		}
 	case opLT:
 		switch {
 		case !pv.hasMajor:
-			return []comparator{{op: opLT, ver: Version{Major: 0, Minor: 0, Patch: 0, Prerelease: []string{"0"}}}}
+			return []comparator{{op: opLT, ver: Version{Major: 0, Minor: 0, Patch: 0, Prerelease: []string{"0"}}}}, nil
 		case !pv.hasMinor:
-			return []comparator{{op: opLT, ver: Version{Major: pv.major, Prerelease: []string{"0"}}}}
+			return []comparator{{op: opLT, ver: Version{Major: pv.major, Prerelease: []string{"0"}}}}, nil
 		case !pv.hasPatch:
-			return []comparator{{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor, Prerelease: []string{"0"}}}}
+			return []comparator{{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor, Prerelease: []string{"0"}}}}, nil
 		default:
-			return []comparator{{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}
+			return []comparator{{op: opLT, ver: Version{Major: pv.major, Minor: pv.minor, Patch: pv.patch, Prerelease: pv.prerelease}}}, nil
 		}
 	default:
 		return expandXRange(pv)

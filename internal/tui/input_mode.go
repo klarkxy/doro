@@ -55,6 +55,9 @@ const (
 	dotCmdMode
 	dotCmdDiff
 	dotCmdUndo
+	dotCmdInvite
+	dotCmdParticipants
+	dotCmdLeave
 )
 
 type dotCommand struct {
@@ -92,6 +95,16 @@ func (m inputMode) parseDotCommand(depth int, line string) dotCommand {
 		return dotCommand{kind: dotCmdUndo}
 	case strings.HasPrefix(trimmed, ".undo "), strings.HasPrefix(trimmed, ".undo\t"):
 		return dotCommand{kind: dotCmdUndo, target: strings.TrimSpace(trimmed[len(".undo"):])}
+	case trimmed == ".participants":
+		return dotCommand{kind: dotCmdParticipants}
+	case trimmed == ".invite":
+		return dotCommand{kind: dotCmdInvite}
+	case strings.HasPrefix(trimmed, ".invite "), strings.HasPrefix(trimmed, ".invite\t"):
+		return dotCommand{kind: dotCmdInvite, target: strings.TrimSpace(trimmed[len(".invite"):])}
+	case trimmed == ".leave":
+		return dotCommand{kind: dotCmdLeave}
+	case strings.HasPrefix(trimmed, ".leave "), strings.HasPrefix(trimmed, ".leave\t"):
+		return dotCommand{kind: dotCmdLeave, target: strings.TrimSpace(trimmed[len(".leave"):])}
 	default:
 		return dotCommand{}
 	}
@@ -309,7 +322,34 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 		case dotCmdNone:
 			if p.mode == aiInput && cls.Kind != console.InputEmpty {
 				curRecipient := console.NormalizeRecipient(t.recipient)
-				if ok, reason := t.validateRecipientLocked(curRecipient); !ok {
+				if mentionTarget, mentionBody, hasMention := parseTUIAtMention(text); hasMention {
+					if strings.TrimSpace(mentionBody) == "" {
+						t.saveDraftLocked(aiInput, curRecipient, text, -1)
+						t.inputMu.Unlock()
+						if err := t.consumer.Consume(console.WindowEvent{
+							Type:       console.EventSystemNotice,
+							FloorDepth: depth,
+							Notice:     fmt.Sprintf("@%s 需要附带提问内容，未自动改投其他收件人，草稿已保留。", mentionTarget),
+						}); err != nil {
+							return "", console.InputClassification{}, err
+						}
+						continue
+					}
+					if ok, reason := t.validateRecipientLocked(mentionTarget); !ok {
+						// Single-turn @<name> MUST NEVER misroute to default recipient!
+						t.saveDraftLocked(aiInput, curRecipient, text, -1)
+						t.inputMu.Unlock()
+						if err := t.consumer.Consume(console.WindowEvent{
+							Type:       console.EventSystemNotice,
+							FloorDepth: depth,
+							Notice:     fmt.Sprintf("收件人 %s 当前不可用（%s），未自动改投其他收件人，草稿已保留。", mentionTarget, reason),
+						}); err != nil {
+							return "", console.InputClassification{}, err
+						}
+						continue
+					}
+					// Valid single-turn @<name> keeps t.recipient (default recipient) untouched!
+				} else if ok, reason := t.validateRecipientLocked(curRecipient); !ok {
 					// Never silently reroute to another recipient; keep draft intact.
 					t.saveDraftLocked(aiInput, curRecipient, text, -1)
 					t.inputMu.Unlock()
@@ -321,6 +361,8 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 						return "", console.InputClassification{}, err
 					}
 					continue
+				} else if pc := t.participantController(); pc != nil {
+					_ = pc.SetDefaultRecipient(curRecipient)
 				}
 			}
 			input.remember(t.editor, text)
@@ -364,8 +406,26 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 			t.inputMode, p.mode = nextMode, nextMode
 			if cmd.hasTarget {
 				t.recipient = nextRecipient
+				if pc := t.participantController(); pc != nil {
+					_ = pc.SetDefaultRecipient(nextRecipient)
+				}
 			}
 			t.inputMu.Unlock()
+		case dotCmdInvite:
+			t.inputMu.Unlock()
+			if err := t.handleInviteCommand(depth, cmd.target); err != nil {
+				return "", console.InputClassification{}, err
+			}
+		case dotCmdParticipants:
+			t.inputMu.Unlock()
+			if err := t.handleParticipantsCommand(depth); err != nil {
+				return "", console.InputClassification{}, err
+			}
+		case dotCmdLeave:
+			t.inputMu.Unlock()
+			if err := t.handleLeaveCommand(depth, cmd.target); err != nil {
+				return "", console.InputClassification{}, err
+			}
 		case dotCmdDiff:
 			t.inputMu.Unlock()
 			if err := t.renderDiffCommand(depth, cmd.target); err != nil {

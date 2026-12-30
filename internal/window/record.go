@@ -30,6 +30,7 @@ type PublicTurn struct {
 	FloorFrameID   uint64                `json:"floor_frame_id,omitempty"`
 	Actor          string                `json:"actor"`
 	ActorKind      console.ActorKind     `json:"actor_kind,omitempty"`
+	TargetActor    string                `json:"target_actor,omitempty"`
 	FloorDepth     int                   `json:"floor_depth"`
 	Timestamp      time.Time             `json:"timestamp"`
 	Code           string                `json:"code"`
@@ -509,7 +510,11 @@ func (p *PublicRecord) ExportJS() string {
 				b.WriteByte('\n')
 			}
 			if quoted, err := json.Marshal(t.CommentText); err == nil {
-				fmt.Fprintf(&b, "await doro.ask(%s);\n", string(quoted))
+				target := "doro"
+				if t.TargetActor != "" && isJSIdentString(t.TargetActor) {
+					target = t.TargetActor
+				}
+				fmt.Fprintf(&b, "await %s.ask(%s);\n", target, string(quoted))
 			}
 		} else if code != "" {
 			b.WriteString(code)

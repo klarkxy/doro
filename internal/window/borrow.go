@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/filediff"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
@@ -18,11 +22,30 @@ import (
 type agentInterruptKey struct{ window uint64 }
 
 func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, question string) (any, error) {
+	if d == nil || d.left.Load() {
+		return nil, ErrParticipantNotFound
+	}
+	if !d.isAvailable() {
+		reason := d.offlineReasonText()
+		if reason != "" {
+			return nil, fmt.Errorf("%w: %s (%s)", ErrParticipantUnavailable, d.Name(), reason)
+		}
+		return nil, fmt.Errorf("%w: %s", ErrParticipantUnavailable, d.Name())
+	}
+	if sub := w.submission(ctx); sub.Number != 0 && w.isSubmissionTakenOver(sub.Number) {
+		return nil, context.Canceled
+	}
 	sess := w.currentSession()
 	if sess == nil || sess.Closed() {
 		return nil, mode.ErrClosed
 	}
 	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: d.Name()}, func(floorCtx context.Context) (any, error) {
+		if d.left.Load() {
+			return nil, ErrParticipantNotFound
+		}
+		if sub := w.submission(floorCtx); sub.Number != 0 && w.isSubmissionTakenOver(sub.Number) {
+			return nil, context.Canceled
+		}
 		depth := sess.FloorDepth() - 1
 		if depth < 1 {
 			depth = 1
@@ -32,6 +55,163 @@ func (w *Window) borrowForAgent(ctx context.Context, d *DoroParticipant, questio
 		agentCtx = context.WithValue(agentCtx, agentInterruptKey{window: w.id}, cancelAgent)
 		return d.runOnBorrowedFloor(agentCtx, sess, depth, question, w.getActiveEmit(floorCtx))
 	})
+}
+
+// RequestTakeover initiates a non-blocking safe human takeover:
+//   - marks the active submission taken over so subsequent Agent actions/dispatches stop immediately;
+//   - revokes every pending approval belonging to the interrupted submission;
+//   - cancels the active submission context and sends InterruptAll() to unwind nested floor frames.
+//
+// It NEVER forcibly unlocks or destroys a still-busy VM and NEVER modifies user drafts.
+func (w *Window) RequestTakeover() (wasBusy bool, revoked int) {
+	if w == nil {
+		return false, 0
+	}
+	w.activeMu.Lock()
+	wasBusy = w.inTopLevelSubmit
+	if wasBusy {
+		w.activeTakeover = true
+	}
+	cancel := w.activeCancel
+	var approvalCancels []context.CancelFunc
+	for id, fn := range w.activeApprovalCancels {
+		delete(w.activeApprovalCancels, id)
+		if fn != nil {
+			approvalCancels = append(approvalCancels, fn)
+		}
+	}
+	revoked = len(approvalCancels)
+	w.activeRevokedApprovals += revoked
+	w.activeMu.Unlock()
+
+	for _, fn := range approvalCancels {
+		fn()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if sess := w.currentSession(); sess != nil && !sess.Closed() {
+		if sess.FloorDepth() > 0 {
+			wasBusy = true
+			sess.InterruptAll()
+		}
+	}
+	return wasBusy, revoked
+}
+
+// Takeover performs a safe human takeover and waits up to ctx for the VM floor
+// to release cleanly.
+//
+// If ctx expires while the VM is still busy, Takeover returns StillBusy=true
+// and Released=false WITHOUT forcibly unlocking or closing the VM. Callers MUST
+// keep showing a stopping/waiting state until the floor actually releases or the
+// user explicitly requests HardInterrupt().
+func (w *Window) Takeover(ctx context.Context) TakeoverResult {
+	if w == nil {
+		return TakeoverResult{Released: true}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w.activeMu.RLock()
+	startSeq := w.activeStartTurnSeq
+	submitDone := w.activeSubmitDone
+	w.activeMu.RUnlock()
+
+	wasBusy, revoked := w.RequestTakeover()
+	sess := w.currentSession()
+	if !wasBusy && (sess == nil || sess.Closed() || sess.FloorDepth() == 0) {
+		return TakeoverResult{
+			WasBusy:     false,
+			Released:    true,
+			PreservedVM: sess != nil && !sess.Closed(),
+		}
+	}
+
+	released := true
+	if sess != nil && !sess.Closed() {
+		if err := sess.WaitFloorIdle(ctx); err != nil && !errors.Is(err, mode.ErrClosed) {
+			released = false
+		}
+	}
+	if released && submitDone != nil {
+		select {
+		case <-submitDone:
+		case <-ctx.Done():
+			released = false
+		}
+	}
+
+	w.activeMu.RLock()
+	totalRevoked := max(revoked, w.activeRevokedApprovals)
+	w.activeMu.RUnlock()
+
+	var holders []string
+	preservedVM := false
+	if cur := w.currentSession(); cur != nil && !cur.Closed() {
+		preservedVM = true
+		for _, f := range cur.FloorStack() {
+			if f.Actor != "" && !slices.Contains(holders, f.Actor) {
+				holders = append(holders, f.Actor)
+			}
+		}
+		if len(holders) > 0 {
+			released = false
+		}
+	}
+
+	sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq)
+	return TakeoverResult{
+		WasBusy:          true,
+		Released:         released,
+		StillBusy:        !released,
+		PreservedVM:      preservedVM,
+		RevokedApprovals: totalRevoked,
+		FloorHolders:     holders,
+		SideEffects:      sideEffects,
+		FileDiffs:        diffs,
+		Receipts:         recs,
+	}
+}
+
+func (w *Window) collectSideEffectsSince(startSeq int64) ([]string, []filediff.FileDiff, []receipts.TurnSummary) {
+	var (
+		effects []string
+		diffs   []filediff.FileDiff
+		recs    []receipts.TurnSummary
+	)
+	if tr := w.activeTracker(context.Background()); tr != nil {
+		for _, ch := range tr.ListChanges() {
+			diffs = append(diffs, ch)
+			effects = append(effects, fmt.Sprintf("file %s: %s (+%d/-%d)", ch.ChangeType, ch.Path, ch.Additions, ch.Deletions))
+		}
+	}
+	for _, t := range w.record.Since(startSeq) {
+		if t.Receipts == nil || t.Receipts.Total == 0 {
+			continue
+		}
+		recs = append(recs, *cloneTurnSummary(t.Receipts))
+		for _, item := range t.Receipts.Items {
+			if !item.Mutating {
+				continue
+			}
+			if item.Status == receipts.StatusCompleted || item.Status == receipts.StatusUnknown {
+				desc := fmt.Sprintf("%s %s (%s)", item.Kind, strings.TrimSpace(item.Target), item.Status)
+				if !slices.Contains(effects, desc) {
+					effects = append(effects, desc)
+				}
+			}
+		}
+	}
+	return effects, diffs, recs
+}
+
+// TakeoverStatus invokes Takeover(ctx) and returns primitive fields so
+// internal/tui can trigger safe human takeover without importing internal/window.
+func (w *Window) TakeoverStatus(ctx context.Context) (wasBusy, released, stillBusy, preservedVM bool, revoked int, holders, sideEffects []string) {
+	res := w.Takeover(ctx)
+	return res.WasBusy, res.Released, res.StillBusy, res.PreservedVM, res.RevokedApprovals, res.FloorHolders, res.SideEffects
 }
 
 func (w *Window) askUser(ctx context.Context, u *UserParticipant, question string, secret bool) (any, error) {

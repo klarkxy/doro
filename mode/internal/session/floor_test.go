@@ -1776,3 +1776,150 @@ func TestFloor_StackSnapshotAndParentAttribution(t *testing.T) {
 		t.Fatalf("nested user ConsoleEvent mismatch: %+v", gotLogs[1])
 	}
 }
+
+func TestFloor_WaitFloorIdleAndNoForceUnlockOnTimeout(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("gate", map[string]any{
+		"hold": session.NewFunc("gate.hold", func(_ context.Context, _ []any) (any, error) {
+			close(entered)
+			<-release
+			return "released", nil
+		}),
+	})
+
+	sess, err := session.New(session.Options{
+		Modules:         reg,
+		ReentrantActors: []string{"user"},
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	// Idle session returns immediately.
+	if err := sess.WaitFloorIdle(context.Background()); err != nil {
+		t.Fatalf("WaitFloorIdle on idle session = %v, want nil", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, e := sess.Submit(context.Background(), session.Request{
+			Actor: "user",
+			Code:  `const preserved = 123; await require("gate").hold()`,
+		})
+		done <- e
+	}()
+	waitCh(t, entered, "entered")
+
+	// Timeout waiting for floor release MUST return context.DeadlineExceeded
+	// without forcibly unlocking or closing the busy VM!
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := sess.WaitFloorIdle(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitFloorIdle timeout = %v, want DeadlineExceeded", err)
+	}
+	if sess.Closed() || sess.FloorDepth() == 0 {
+		t.Fatalf("WaitFloorIdle timeout forcibly unlocked or closed busy VM: closed=%v depth=%d", sess.Closed(), sess.FloorDepth())
+	}
+	if _, busyErr := sess.Submit(context.Background(), session.Request{Actor: "user", Code: "1"}); !errors.Is(busyErr, session.ErrBusy) {
+		t.Fatalf("concurrent Submit while still busy = %v, want ErrBusy", busyErr)
+	}
+
+	// Once the holder actually releases, WaitFloorIdle returns nil and VM variables survive.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- sess.WaitFloorIdle(context.Background())
+	}()
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("held turn failed: %v", err)
+	}
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("WaitFloorIdle after release = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitFloorIdle did not wake after floor released")
+	}
+	check, err := sess.Submit(context.Background(), session.Request{Actor: "user", Code: "preserved"})
+	if err != nil || check.Value != int64(123) {
+		t.Fatalf("preserved variable lost after safe floor release: (%+v, %v)", check, err)
+	}
+}
+
+func TestFloor_MultiAgentCycleMetadata(t *testing.T) {
+	var sess *session.Session
+	var cycleErr error
+
+	reg := modules.NewStaticRegistry(nil)
+	_ = reg.RegisterNative("collab", map[string]any{
+		"askDoro": session.NewFunc("collab.askDoro", func(ctx context.Context, _ []any) (any, error) {
+			return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(c context.Context) (any, error) {
+				res, err := sess.Submit(c, session.Request{
+					Actor: "doro",
+					Code:  `await require("collab").askGemini()`,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return res.Value, nil
+			})
+		}),
+		"askGemini": session.NewFunc("collab.askGemini", func(ctx context.Context, _ []any) (any, error) {
+			return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "gemini"}, func(c context.Context) (any, error) {
+				res, err := sess.Submit(c, session.Request{
+					Actor: "gemini",
+					Code:  `await require("collab").geminiStep()`,
+				})
+				if err != nil {
+					return nil, err
+				}
+				return res.Value, nil
+			})
+		}),
+		"geminiStep": session.NewFunc("collab.geminiStep", func(ctx context.Context, _ []any) (any, error) {
+			// Indirect cycle doro -> gemini -> doro MUST be rejected with ErrAskCycle + chain!
+			_, err := sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(context.Context) (any, error) {
+				return "should-not-run", nil
+			})
+			cycleErr = err
+			// Reentrant user inside doro -> gemini -> user MUST succeed.
+			return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "user"}, func(uCtx context.Context) (any, error) {
+				r, sErr := sess.Submit(uCtx, session.Request{Actor: "user", Code: "40 + 2"})
+				if sErr != nil {
+					return nil, sErr
+				}
+				return r.Value, nil
+			})
+		}),
+	})
+
+	var err error
+	sess, err = session.New(session.Options{
+		Modules:         reg,
+		ReentrantActors: []string{"user"},
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	res, err := sess.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `await require("collab").askDoro()`,
+	})
+	if err != nil || res.Value != int64(42) {
+		t.Fatalf("nested multi-agent submit = (%+v, %v), want 42", res, err)
+	}
+	if !errors.Is(cycleErr, session.ErrAskCycle) {
+		t.Fatalf("doro -> gemini -> doro err = %v, want ErrAskCycle", cycleErr)
+	}
+	if !strings.Contains(cycleErr.Error(), "user -> doro -> gemini -> doro") {
+		t.Fatalf("cycle error missing floor chain metadata: %v", cycleErr)
+	}
+}

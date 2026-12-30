@@ -21,6 +21,7 @@ type pluginHost struct {
 	panel      *panel
 	revision   *ui.Signal[int]
 	notice     *ui.Signal[string]
+	query      *ui.Signal[string]
 	viewPanels map[string]*panel // key: pluginID + ":" + viewID
 	viewOwners map[*panel]string // panel pointer -> pluginID
 }
@@ -63,12 +64,13 @@ func (a *workspace) initPlugins() {
 	host := &pluginHost{
 		revision:   ui.NewSignal(0),
 		notice:     ui.NewSignal(""),
+		query:      ui.NewSignal(""),
 		viewPanels: map[string]*panel{},
 		viewOwners: map[*panel]string{},
 	}
 	host.panel = &panel{
 		id:     "doro.plugins",
-		title:  "插件",
+		title:  "APP",
 		glyph:  "blocks",
 		render: a.pluginsManagerView,
 	}
@@ -114,7 +116,7 @@ func (a *workspace) rescanPlugins() {
 	}
 	res := plugins.Discover([]*plugins.Plugin{plugins.BundledSample()}, a.pluginRoots()...)
 	a.plugins.manager.Reconcile(res)
-	a.plugins.notice.Set("已完成插件目录扫描")
+	a.plugins.notice.Set("已完成 APP 目录扫描")
 	a.plugins.bump()
 }
 
@@ -181,43 +183,78 @@ func (a *workspace) openPluginView(pl *plugins.Plugin, view plugins.ViewSpec) {
 func (a *workspace) pluginsManagerView() {
 	host := a.plugins
 	if host == nil || host.manager == nil {
-		ui.Text("插件子系统未初始化").Style(muted, s.Padding(16))
+		ui.Text("APP 子系统未初始化").Style(muted, s.Padding(16))
 		return
+	}
+	if host.query == nil {
+		host.query = ui.NewSignal("")
 	}
 	ui.ScrollView().Style(flex, s.Padding(12), s.Gap(12)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			ui.Text("Agent Plugins 1.1.0").Style(s.FontWeight(s.Semibold), s.FontSize(13), s.Grow(1), s.MinWidth(0))
-			action("refresh-cw", "重新扫描插件", "扫描", a.rescanPlugins)
+			action("refresh-cw", "重新扫描 APP", "扫描", a.rescanPlugins)
 		})
 		ui.Text("仅只读解析清单，不执行脚本、不启动 MCP 或 Hooks。自定义侧栏归属 doro 私有扩展。").Style(muted, s.FontSize(12))
+		kit.Muted("发现目录：.doro/plugins 或配置目录 plugins/（快捷键 Ctrl + Shift + X）").Style(s.FontSize(11))
+
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
+			ui.TextInput(host.query).Placeholder("筛选 APP…").Label("筛选 APP").Style(s.Grow(1), s.MinWidth(0))
+			ui.Show(func() bool { return host.query.Get() != "" }, func() {
+				action("x", "清空 APP 筛选", "", func() { host.query.Set("") })
+			})
+		})
 
 		ui.Show(func() bool { return host.notice.Get() != "" }, func() {
 			ui.Text(host.notice).Style(s.FontSize(12), s.TextColor(ink), s.Background(surface), s.Radius(6), s.Padding(8))
 		})
 
-		ui.DynamicOn(host.revision.Get, func(_ int) {
+		type filterState struct {
+			rev   int
+			query string
+		}
+		ui.DynamicOn(func() filterState {
+			return filterState{rev: host.revision.Get(), query: strings.TrimSpace(host.query.Get())}
+		}, func(fs filterState) {
 			managed := host.manager.Managed()
-			var activeList, unloadedList []*plugins.ManagedPlugin
+			needle := strings.ToLower(fs.query)
+			var activeList, unloadedList, shownActive, shownUnloaded []*plugins.ManagedPlugin
 			for _, m := range managed {
+				matched := needle == "" || matchManagedApp(m, needle)
 				if m.Unloaded {
 					unloadedList = append(unloadedList, m)
+					if matched {
+						shownUnloaded = append(shownUnloaded, m)
+					}
 				} else {
 					activeList = append(activeList, m)
+					if matched {
+						shownActive = append(shownActive, m)
+					}
 				}
 			}
 
-			ui.Text(fmt.Sprintf("已识别插件（%d）", len(activeList))).Style(s.FontWeight(s.Semibold), s.FontSize(13))
-			if len(activeList) == 0 {
-				ui.Text("当前没有已加载的插件。").Style(muted, s.FontSize(12))
+			activeTitle := fmt.Sprintf("已识别 APP（%d）", len(activeList))
+			if needle != "" {
+				activeTitle = fmt.Sprintf("已识别 APP（%d/%d）", len(shownActive), len(activeList))
 			}
-			for _, item := range activeList {
+			ui.Text(activeTitle).Style(s.FontWeight(s.Semibold), s.FontSize(13))
+			if len(activeList) == 0 {
+				ui.Text("当前没有已加载的 APP。可将包含 plugin.json 的目录放入 .doro/plugins 或配置目录 plugins/ 后点击「扫描」。").Style(muted, s.FontSize(12))
+			} else if len(shownActive) == 0 && len(shownUnloaded) == 0 {
+				ui.Text("没有匹配的 APP。").Style(muted, s.FontSize(12))
+			}
+			for _, item := range shownActive {
 				a.pluginCard(item)
 			}
 
-			if len(unloadedList) > 0 {
+			if len(shownUnloaded) > 0 {
 				ui.Divider()
-				ui.Text(fmt.Sprintf("已卸载插件（%d）", len(unloadedList))).Style(muted, s.FontWeight(s.Semibold), s.FontSize(12))
-				for _, item := range unloadedList {
+				unloadedTitle := fmt.Sprintf("已卸载 APP（%d）", len(unloadedList))
+				if needle != "" {
+					unloadedTitle = fmt.Sprintf("已卸载 APP（%d/%d）", len(shownUnloaded), len(unloadedList))
+				}
+				ui.Text(unloadedTitle).Style(muted, s.FontWeight(s.Semibold), s.FontSize(12))
+				for _, item := range shownUnloaded {
 					m := item
 					kit.Card().Style(s.Width(s.Fill), s.Padding(10), s.Gap(6)).Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -226,7 +263,7 @@ func (a *workspace) pluginsManagerView() {
 								if err := host.manager.Enable(m.Plugin.ID); err != nil {
 									host.notice.Set("当前会话已更新，但保存失败：" + err.Error())
 								} else {
-									host.notice.Set("已重新加载 " + m.Plugin.Manifest.Title())
+									host.notice.Set("已重新加载 APP " + m.Plugin.Manifest.Title())
 								}
 								host.bump()
 							})
@@ -360,7 +397,7 @@ func (a *workspace) pluginCard(m *plugins.ManagedPlugin) {
 				})
 				if pl.HasSidebarViews() {
 					v := pl.Manifest.Doro.SidebarViews[0]
-					action("eye", "打开视图 "+pl.ID, "打开侧栏", func() {
+					action("eye", "打开 APP 侧栏 "+pl.ID, "打开侧栏", func() {
 						a.openPluginView(pl, v)
 					})
 					if m.Pinned {
@@ -423,7 +460,7 @@ func (a *workspace) supportMatrixCard() {
 func (a *workspace) renderDeclarativeView(pl *plugins.Plugin, view plugins.ViewSpec) {
 	ui.ScrollView().Style(flex, s.Padding(12), s.Gap(12)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			action("arrow-left", "返回插件管理", "插件管理", a.openPlugins)
+			action("arrow-left", "返回 APP 管理", "APP 管理", a.openPlugins)
 			ui.Spacer()
 			kit.Chip("doro 私有扩展", pink)
 		})

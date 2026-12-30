@@ -63,12 +63,16 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	}
 	runCtx = context.WithValue(runCtx, submissionKey{}, id)
 	runCtx = context.WithValue(runCtx, toolKey{}, toolOrigin{})
+	runCtx = context.WithValue(runCtx, execOriginKey{}, execOrigin{})
 	runCtx = context.WithValue(runCtx, agentInterruptKey{window: w.id}, nil)
 	var streamedText atomic.Bool
 	wrappedEmit := emit
 	if emit != nil {
 		events := console.Subscribe(func(ev console.WindowEvent) error {
 			ev.Submission = id
+			if ev.EventID == "" {
+				ev.EventID = w.nextEventID(subID)
+			}
 			if ev.Type == console.EventTextDelta && ev.Text != "" {
 				streamedText.Store(true)
 			}
@@ -155,12 +159,29 @@ func (w *Window) executeHumanTurn(
 		return console.SubmitOutcome{}, mode.ErrBusy
 	}
 
+	// Reserve the single monotonic logical TurnSeq BEFORE emitting EventInput so
+	// EventInput, EventToolCallResult, and outer/nested turns share exact causal IDs.
+	seq := w.record.NextSeq()
+	subID := w.submission(ctx).Number
+	if subID == 0 {
+		if sid, ok := ctx.Value(submissionKey{}).(console.SubmissionID); ok && sid.Window == w.id {
+			subID = sid.Number
+		}
+	}
+	inputEventID := w.nextEventID(subID)
+
 	// Emit EventInput before execution so PlainMode and structured consumers
 	// record human input consistently with interactive TTY echo.
 	if emit != nil {
 		_ = emit(console.WindowEvent{
 			Type:          console.EventInput,
+			SessionID:     sessionID,
+			VMGeneration:  gen,
+			EventID:       inputEventID,
+			TurnSeq:       seq,
+			ShowIndex:     int(seq),
 			Actor:         actor,
+			ActorKind:     console.ActorHuman,
 			FloorDepth:    floorDepth,
 			Code:          displayCode,
 			IsHuman:       true,
@@ -169,10 +190,16 @@ func (w *Window) executeHumanTurn(
 		})
 	}
 
-	// Reserve the single monotonic logical TurnSeq BEFORE executing so outer
-	// human turns always precede any nested doro/user turns in PublicRecord.
-	seq := w.record.NextSeq()
-	runCtx := w.withTurnActionApproval(ctx, actor, floorDepth, emit)
+	ctxWithOrigin := context.WithValue(ctx, execOriginKey{}, execOrigin{
+		window:    w.id,
+		eventID:   inputEventID,
+		turnSeq:   seq,
+		sessionID: sessionID,
+		vmGen:     gen,
+		actor:     actor,
+		actorKind: console.ActorHuman,
+	})
+	runCtx := w.withTurnActionApproval(ctxWithOrigin, actor, floorDepth, emit)
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	beforeDiffs := w.snapshotDiffVersions(runCtx)
 	execCtx := withTurnDiffSnapshot(runCtx, beforeDiffs)
@@ -219,9 +246,13 @@ func (w *Window) executeHumanTurn(
 	turn := PublicTurn{
 		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
 
+		SessionID:      sessionID,
+		VMGeneration:   gen,
+		EventID:        inputEventID,
 		TurnSeq:        seq,
 		VMSeq:          res.TurnSeq,
 		Actor:          actor,
+		ActorKind:      console.ActorHuman,
 		FloorDepth:     floorDepth,
 		Code:           displayCode,
 		CommentText:    commentText,
@@ -296,15 +327,20 @@ func (w *Window) executeHumanTurn(
 				turnIdx = int(res.TurnSeq)
 			}
 			_ = emit(console.WindowEvent{
-				Type:       console.EventToolCallResult,
-				Actor:      actor,
-				FloorDepth: floorDepth,
-				TurnIndex:  turnIdx,
-				ShowIndex:  int(seq),
-				SourceCode: displayCode,
-				ToolResult: tr,
-				Receipts:   cloneTurnSummary(turnReceipts),
-				FileDiffs:  turnDiffs,
+				Type:          console.EventToolCallResult,
+				SessionID:     sessionID,
+				VMGeneration:  gen,
+				ParentEventID: inputEventID,
+				TurnSeq:       seq,
+				Actor:         actor,
+				ActorKind:     console.ActorHuman,
+				FloorDepth:    floorDepth,
+				TurnIndex:     turnIdx,
+				ShowIndex:     int(seq),
+				SourceCode:    displayCode,
+				ToolResult:    tr,
+				Receipts:      cloneTurnSummary(turnReceipts),
+				FileDiffs:     turnDiffs,
 			})
 		}
 	}
@@ -312,7 +348,10 @@ func (w *Window) executeHumanTurn(
 	// Surface and record any background timer logs / unhandled promise rejections.
 	if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
 		w.record.Append(PublicTurn{
+			SessionID:      sessionID,
+			VMGeneration:   gen,
 			Actor:          actor,
+			ActorKind:      console.ActorHuman,
 			FloorDepth:     floorDepth,
 			IsHuman:        true,
 			Status:         mode.StatusCompleted,
@@ -323,9 +362,13 @@ func (w *Window) executeHumanTurn(
 		})
 		if emit != nil {
 			_ = emit(console.WindowEvent{
-				Type:       console.EventBackgroundLogs,
-				Actor:      actor,
-				FloorDepth: floorDepth,
+				Type:         console.EventBackgroundLogs,
+				SessionID:    sessionID,
+				VMGeneration: gen,
+				Actor:        actor,
+				ActorKind:    console.ActorHuman,
+				FloorDepth:   floorDepth,
+				Detached:     true,
 				BackgroundLogs: &agent.BackgroundLogsEvent{
 					Entries:   res.BackgroundLogs,
 					Truncated: res.BackgroundLogsTruncated,
@@ -338,9 +381,9 @@ func (w *Window) executeHumanTurn(
 	// Execute any deferred post-turn `session.reset()` or `session.close()`,
 	// or honor JS `exit(code?)` (which leaves the frontend without deleting host archive).
 	w.activeMu.RLock()
-	subID := w.activeSubmitID
+	activeSubID := w.activeSubmitID
 	w.activeMu.RUnlock()
-	pending := w.consumePendingAction(sess, subID)
+	pending := w.consumePendingAction(sess, activeSubID)
 	exited, exitCode := w.activeTurnExit()
 	outcome := console.SubmitOutcome{
 		Execution:     console.VMIdentity{SessionID: sessionID, Generation: gen},

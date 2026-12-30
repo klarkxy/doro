@@ -36,6 +36,10 @@ type BorrowOptions struct {
 
 // FloorFrameInfo is a read-only snapshot of a floor stack entry.
 type FloorFrameInfo struct {
+	FrameID       uint64 `json:"frame_id,omitempty"`
+	ParentFrameID uint64 `json:"parent_frame_id,omitempty"`
+	ParentTurnSeq int64  `json:"parent_turn_seq,omitempty"`
+	ParentActor   string `json:"parent_actor,omitempty"`
 	Actor         string `json:"actor,omitempty"`
 	Depth         int    `json:"depth"` // 0-based index on the floor stack
 	Borrowed      bool   `json:"borrowed"`
@@ -57,14 +61,18 @@ const (
 )
 
 // TurnEvent records session-internal turn attribution metadata (actor, monotonic TurnSeq,
-// 0-based floor depth, and final status). Higher-level adapters (such as internal/agent
-// or TUI/ACP frontends) map TurnEvent onto their own unified event stream.
+// 0-based floor depth, parent floor linkage, and final status). Higher-level adapters
+// (such as internal/agent or TUI/ACP frontends) map TurnEvent onto their own unified event stream.
 type TurnEvent struct {
 	Kind          TurnEventKind `json:"kind"`
 	SessionID     string        `json:"session_id"`
 	TurnSeq       int64         `json:"turn_seq"`
 	Actor         string        `json:"actor,omitempty"`
 	FloorDepth    int           `json:"floor_depth"`
+	FrameID       uint64        `json:"frame_id,omitempty"`
+	ParentFrameID uint64        `json:"parent_frame_id,omitempty"`
+	ParentTurnSeq int64         `json:"parent_turn_seq,omitempty"`
+	ParentActor   string        `json:"parent_actor,omitempty"`
 	Code          string        `json:"code,omitempty"`
 	Status        Status        `json:"status,omitempty"`
 	StatePartial  bool          `json:"state_partial,omitempty"`
@@ -97,6 +105,9 @@ func normalizeActor(actor string) string {
 
 type floorFrame struct {
 	id            uint64
+	parentFrameID uint64
+	parentTurnSeq int64
+	parentActor   string
 	actor         string
 	depth         int
 	borrowed      bool
@@ -112,6 +123,20 @@ type floorFrame struct {
 	poppedCh      chan struct{}
 }
 
+func (f *floorFrame) info() FloorFrameInfo {
+	return FloorFrameInfo{
+		FrameID:       f.id,
+		ParentFrameID: f.parentFrameID,
+		ParentTurnSeq: f.parentTurnSeq,
+		ParentActor:   f.parentActor,
+		Actor:         f.actor,
+		Depth:         f.depth,
+		Borrowed:      f.borrowed,
+		ActiveTurn:    f.activeTurn,
+		ActiveTurnSeq: f.activeTurnSeq,
+	}
+}
+
 // FloorTop returns a snapshot of the top entry on the floor stack, or false when idle.
 func (s *Session) FloorTop() (FloorFrameInfo, bool) {
 	s.mu.Lock()
@@ -119,14 +144,23 @@ func (s *Session) FloorTop() (FloorFrameInfo, bool) {
 	if len(s.floor) == 0 {
 		return FloorFrameInfo{}, false
 	}
-	top := s.floor[len(s.floor)-1]
-	return FloorFrameInfo{
-		Actor:         top.actor,
-		Depth:         top.depth,
-		Borrowed:      top.borrowed,
-		ActiveTurn:    top.activeTurn,
-		ActiveTurnSeq: top.activeTurnSeq,
-	}, true
+	return s.floor[len(s.floor)-1].info(), true
+}
+
+// FloorStack returns a read-only bottom-to-top snapshot of the active floor stack,
+// or nil when idle. Callers may inspect parent/child floor attribution without
+// mutating session state.
+func (s *Session) FloorStack() []FloorFrameInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.floor) == 0 {
+		return nil
+	}
+	out := make([]FloorFrameInfo, len(s.floor))
+	for i, f := range s.floor {
+		out[i] = f.info()
+	}
+	return out
 }
 
 // FloorDepth returns the current number of frames on the floor stack (0 when idle).
@@ -257,13 +291,16 @@ func (s *Session) BorrowFloor(ctx context.Context, opts BorrowOptions, fn func(c
 		turnID:    0,
 	})
 	frame := &floorFrame{
-		id:           frameID,
-		actor:        target,
-		depth:        len(s.floor),
-		borrowed:     true,
-		borrowCtx:    childCtx,
-		borrowCancel: borrowCancel,
-		poppedCh:     make(chan struct{}),
+		id:            frameID,
+		parentFrameID: top.id,
+		parentTurnSeq: top.activeTurnSeq,
+		parentActor:   top.actor,
+		actor:         target,
+		depth:         len(s.floor),
+		borrowed:      true,
+		borrowCtx:     childCtx,
+		borrowCancel:  borrowCancel,
+		poppedCh:      make(chan struct{}),
 	}
 	s.floor = append(s.floor, frame)
 	s.mu.Unlock()

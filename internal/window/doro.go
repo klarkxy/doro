@@ -741,12 +741,35 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	}
 	userMsgBuilder.WriteString(question)
 
+	sessID, vmGen := d.win.currentIdentity()
+	if sessID == "" && sess != nil {
+		sessID = sess.ID()
+	}
+	parentOrigin := d.win.currentExecOrigin(floorCtx)
+	var (
+		frameID       uint64
+		parentTurnSeq int64
+	)
+	if top, ok := sess.FloorTop(); ok {
+		frameID = top.FrameID
+		parentTurnSeq = top.ParentTurnSeq
+	}
+	if parentTurnSeq == 0 {
+		parentTurnSeq = parentOrigin.turnSeq
+	}
+	subID := d.win.submission(floorCtx).Number
+
 	runner := &windowFloorRunner{
-		win:        d.win,
-		sess:       sess,
-		actor:      d.name,
-		floorDepth: floorDepth,
-		emit:       emit,
+		win:           d.win,
+		sess:          sess,
+		actor:         d.name,
+		floorDepth:    floorDepth,
+		sessionID:     sessID,
+		vmGen:         vmGen,
+		frameID:       frameID,
+		parentEventID: parentOrigin.eventID,
+		parentTurnSeq: parentTurnSeq,
+		emit:          emit,
 	}
 
 	var initBaseline *agent.ContextBaselineSnapshot
@@ -787,6 +810,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		case agent.EventToolCallStart:
 			if ev.ToolCall != nil {
 				runner.recordCallStart(ev.ToolCall.CallID, ev.ToolCall.Code)
+				if runner.eventIDForCall(ev.ToolCall.CallID) == "" {
+					runner.recordCallEventID(ev.ToolCall.CallID, d.win.nextEventID(subID))
+				}
 			}
 		case agent.EventToolCallResult:
 			if ev.ToolResult != nil {
@@ -795,7 +821,15 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 					// or invalid arguments) yet rendered to screen -> record it in PublicRecord.
 					code := runner.codeForCall(ev.ToolResult.CallID)
 					turn := PublicTurn{
+						SessionID:      sessID,
+						VMGeneration:   vmGen,
+						EventID:        runner.eventIDForCall(ev.ToolResult.CallID),
+						ParentEventID:  parentOrigin.eventID,
+						CallID:         ev.ToolResult.CallID,
+						ParentTurnSeq:  parentTurnSeq,
+						FloorFrameID:   frameID,
 						Actor:          d.name,
+						ActorKind:      console.ActorAgent,
 						FloorDepth:     floorDepth,
 						Code:           code,
 						IsHuman:        false,
@@ -822,7 +856,12 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		case agent.EventBackgroundLogs:
 			if ev.BackgroundLogs != nil && (len(ev.BackgroundLogs.Entries) > 0 || ev.BackgroundLogs.Truncated || ev.BackgroundLogs.Dropped > 0) {
 				d.win.record.Append(PublicTurn{
+					SessionID:      sessID,
+					VMGeneration:   vmGen,
+					ParentTurnSeq:  parentTurnSeq,
+					FloorFrameID:   frameID,
 					Actor:          d.name,
+					ActorKind:      console.ActorAgent,
 					FloorDepth:     floorDepth,
 					IsHuman:        false,
 					Status:         mode.StatusCompleted,
@@ -838,27 +877,57 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 			return nil
 		}
 		we := console.FromAgentEvent(d.name, floorDepth, ev)
-		if ev.Type == agent.EventToolCallResult && ev.ToolResult != nil {
-			if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
-				we.ShowIndex = int(seq)
-				// The nested reply was already displayed. Keep the combined
-				// receipt on the original event for the model only.
-				if ev.ToolResult.HasBackgroundWarnings() {
-					if turn, ok := d.win.record.Get(seq); ok {
-						display := *ev.ToolResult
-						display.BackgroundWarnings = turn.BackgroundWarnings
-						we.ToolResult = &display
+		we.SessionID = sessID
+		if we.VMGeneration == 0 {
+			we.VMGeneration = vmGen
+		}
+		we.FloorFrameID = frameID
+		we.ParentTurnSeq = parentTurnSeq
+		switch ev.Type {
+		case agent.EventToolCallStart:
+			if ev.ToolCall != nil {
+				we.EventID = runner.eventIDForCall(ev.ToolCall.CallID)
+			}
+			we.ParentEventID = parentOrigin.eventID
+		case agent.EventToolCallResult:
+			if ev.ToolResult != nil {
+				we.ParentEventID = runner.eventIDForCall(ev.ToolResult.CallID)
+				if seq, ok := runner.turnSeqForCall(ev.ToolResult.CallID); ok {
+					we.TurnSeq = seq
+					we.ShowIndex = int(seq)
+					// The nested reply was already displayed. Keep the combined
+					// receipt on the original event for the model only.
+					if ev.ToolResult.HasBackgroundWarnings() {
+						if turn, ok := d.win.record.Get(seq); ok {
+							display := *ev.ToolResult
+							display.BackgroundWarnings = turn.BackgroundWarnings
+							we.ToolResult = &display
+						}
 					}
 				}
-			}
-			if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
-				if runner.valueBoundForCall(ev.ToolResult.CallID) {
-					we.TurnIndex = int(vmSeq)
+				if vmSeq, ok := runner.vmSeqForCall(ev.ToolResult.CallID); ok {
+					if runner.valueBoundForCall(ev.ToolResult.CallID) {
+						we.TurnIndex = int(vmSeq)
+					}
+				}
+				if diffs := runner.diffsForCall(ev.ToolResult.CallID); len(diffs) > 0 {
+					we.FileDiffs = diffs
 				}
 			}
-			if diffs := runner.diffsForCall(ev.ToolResult.CallID); len(diffs) > 0 {
-				we.FileDiffs = diffs
+		case agent.EventPermissionRequest:
+			if ev.PermissionRequest != nil {
+				we.ParentEventID = runner.eventIDForCall(ev.PermissionRequest.CallID)
 			}
+		case agent.EventPermissionReply:
+			if ev.PermissionReply != nil {
+				we.ParentEventID = runner.eventIDForCall(ev.PermissionReply.CallID)
+			}
+		case agent.EventBackgroundLogs:
+			if we.CallID == "" {
+				we.Detached = true
+			}
+		default:
+			we.ParentEventID = parentOrigin.eventID
 		}
 		return emit(we)
 	}
@@ -945,18 +1014,48 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 // the borrowed floor frame of a fixed *mode.Session, recording every turn in
 // PublicRecord and binding `_n` / `_`.
 type windowFloorRunner struct {
-	win        *Window
-	sess       *mode.Session
-	actor      string
-	floorDepth int
-	emit       func(console.WindowEvent) error
+	win           *Window
+	sess          *mode.Session
+	actor         string
+	floorDepth    int
+	sessionID     string
+	vmGen         int
+	frameID       uint64
+	parentEventID string
+	parentTurnSeq int64
+	emit          func(console.WindowEvent) error
 
 	mu           sync.Mutex
+	callEventID  map[string]string
 	callTurnSeq  map[string]int64
 	callVMSeq    map[string]int64
 	callCode     map[string]string
 	callValBound map[string]bool
 	callDiffs    map[string][]filediff.FileDiff
+}
+
+func (r *windowFloorRunner) recordCallEventID(callID, eventID string) {
+	if callID == "" || eventID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.callEventID == nil {
+		r.callEventID = make(map[string]string)
+	}
+	r.callEventID[callID] = eventID
+	r.mu.Unlock()
+}
+
+func (r *windowFloorRunner) eventIDForCall(callID string) string {
+	if callID == "" {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.callEventID == nil {
+		return ""
+	}
+	return r.callEventID[callID]
 }
 
 func (r *windowFloorRunner) diffsForCall(callID string) []filediff.FileDiff {
@@ -1066,9 +1165,27 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 
 	execDone := make(chan struct{})
 	defer close(execDone)
-	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{window: r.win.id, id: req.CallID, done: execDone})
-
 	seq := r.win.record.NextSeq()
+	callEvID := r.eventIDForCall(req.CallID)
+	ctx = context.WithValue(ctx, toolKey{}, toolOrigin{
+		window:    r.win.id,
+		id:        req.CallID,
+		eventID:   callEvID,
+		turnSeq:   seq,
+		sessionID: r.sessionID,
+		vmGen:     r.vmGen,
+		done:      execDone,
+	})
+	ctx = context.WithValue(ctx, execOriginKey{}, execOrigin{
+		window:    r.win.id,
+		eventID:   callEvID,
+		turnSeq:   seq,
+		sessionID: r.sessionID,
+		vmGen:     r.vmGen,
+		actor:     r.actor,
+		actorKind: console.ActorAgent,
+	})
+
 	runCtx := r.win.withTurnActionApproval(ctx, r.actor, r.floorDepth, r.emit)
 	runCtx, rCol := r.win.startChildTurnReceipts(runCtx)
 	beforeDiffs := r.win.snapshotDiffVersions(runCtx)
@@ -1187,9 +1304,17 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	turn := PublicTurn{
 		BackgroundWarnings: out.BackgroundWarnings,
 
+		SessionID:      r.sessionID,
+		VMGeneration:   r.vmGen,
+		EventID:        callEvID,
+		ParentEventID:  r.parentEventID,
+		CallID:         req.CallID,
 		TurnSeq:        seq,
 		VMSeq:          res.TurnSeq,
+		ParentTurnSeq:  r.parentTurnSeq,
+		FloorFrameID:   r.frameID,
 		Actor:          r.actor,
+		ActorKind:      console.ActorAgent,
 		FloorDepth:     r.floorDepth,
 		Code:           req.Code,
 		IsHuman:        false,

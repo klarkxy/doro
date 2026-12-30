@@ -29,16 +29,20 @@ const maxViewTimeout = 24 * time.Hour
 // ViewRequest carries a structured Deep View display or form payload delivered
 // from shared window JS (either human JS or Agent run_code) to the host.
 type ViewRequest struct {
-	Submission console.SubmissionID `json:"-"`
-	SessionID  string
-	ToolCallID string
-	FromActor  string
-	FloorDepth int
-	RequestID  string
-	Title      string
-	View       any
-	Blocking   bool
-	Timeout    time.Duration
+	Submission    console.SubmissionID `json:"-"`
+	SessionID     string
+	VMGeneration  int
+	ToolCallID    string
+	ParentEventID string
+	ParentTurnSeq int64
+	FloorFrameID  uint64
+	FromActor     string
+	FloorDepth    int
+	RequestID     string
+	Title         string
+	View          any
+	Blocking      bool
+	Timeout       time.Duration
 }
 
 // ViewHost handles non-blocking show_view and blocking ask_view calls from the
@@ -300,32 +304,58 @@ func (w *Window) showViewJS(ctx context.Context, args []any) (any, error) {
 		w.activeMu.RUnlock()
 	}
 	fromActor := ""
+	var (
+		frameID       uint64
+		parentTurnSeq int64
+	)
 	if top, ok := sess.FloorTop(); ok {
 		fromActor = top.Actor
+		frameID = top.FrameID
+		parentTurnSeq = top.ActiveTurnSeq
 	}
 	depth := sess.FloorDepth()
 	if depth > 0 {
 		depth--
 	}
-	sid, _ := w.currentIdentity()
+	sid, vmGen := w.currentIdentity()
+	if sid == "" {
+		sid = sess.ID()
+	}
 	tool, _ := ctx.Value(toolKey{}).(toolOrigin)
 	if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
 		tool = toolOrigin{}
 	}
+	parentOrigin := w.currentExecOrigin(ctx)
+	parentEventID := tool.eventID
+	if parentEventID == "" {
+		parentEventID = parentOrigin.eventID
+	}
+	if parentTurnSeq == 0 {
+		if tool.turnSeq > 0 {
+			parentTurnSeq = tool.turnSeq
+		} else {
+			parentTurnSeq = parentOrigin.turnSeq
+		}
+	}
 	replyCtx := context.WithValue(ctx, submissionKey{}, nil)
 	replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
+	replyCtx = context.WithValue(replyCtx, execOriginKey{}, nil)
 	replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
 
 	req := ViewRequest{
-		Submission: submission,
-		SessionID:  sid,
-		ToolCallID: tool.id,
-		FromActor:  fromActor,
-		FloorDepth: depth,
-		RequestID:  fmt.Sprintf("view-%d-%d", w.id, w.viewSeq.Add(1)),
-		Title:      title,
-		View:       view,
-		Blocking:   false,
+		Submission:    submission,
+		SessionID:     sid,
+		VMGeneration:  vmGen,
+		ToolCallID:    tool.id,
+		ParentEventID: parentEventID,
+		ParentTurnSeq: parentTurnSeq,
+		FloorFrameID:  frameID,
+		FromActor:     fromActor,
+		FloorDepth:    depth,
+		RequestID:     fmt.Sprintf("view-%d-%d", w.id, w.viewSeq.Add(1)),
+		Title:         title,
+		View:          view,
+		Blocking:      false,
 	}
 	return w.cfg.ViewHost.ShowView(replyCtx, req)
 }
@@ -349,7 +379,10 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 	if top, ok := sess.FloorTop(); ok {
 		fromActor = top.Actor
 	}
-	sid, _ := w.currentIdentity()
+	sid, vmGen := w.currentIdentity()
+	if sid == "" {
+		sid = sess.ID()
+	}
 
 	target := "__doro_view__"
 	if fromActor == target {
@@ -359,6 +392,14 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 		depth := sess.FloorDepth() - 1
 		if depth < 1 {
 			depth = 1
+		}
+		var (
+			frameID       uint64
+			parentTurnSeq int64
+		)
+		if top, ok := sess.FloorTop(); ok {
+			frameID = top.FrameID
+			parentTurnSeq = top.ParentTurnSeq
 		}
 		submission := w.submission(floorCtx)
 		tool, _ := floorCtx.Value(toolKey{}).(toolOrigin)
@@ -371,6 +412,18 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 		}
 		if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
 			tool = toolOrigin{}
+		}
+		parentOrigin := w.currentExecOrigin(floorCtx)
+		parentEventID := tool.eventID
+		if parentEventID == "" {
+			parentEventID = parentOrigin.eventID
+		}
+		if parentTurnSeq == 0 {
+			if tool.turnSeq > 0 {
+				parentTurnSeq = tool.turnSeq
+			} else {
+				parentTurnSeq = parentOrigin.turnSeq
+			}
 		}
 		if submission.Number != 0 {
 			w.activeMu.RLock()
@@ -391,19 +444,24 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 		}
 		replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
 		replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
+		replyCtx = context.WithValue(replyCtx, execOriginKey{}, nil)
 		replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
 
 		req := ViewRequest{
-			Submission: submission,
-			SessionID:  sid,
-			ToolCallID: tool.id,
-			FromActor:  fromActor,
-			FloorDepth: depth,
-			RequestID:  fmt.Sprintf("ask-%d-%d", w.id, w.viewSeq.Add(1)),
-			Title:      title,
-			View:       view,
-			Blocking:   true,
-			Timeout:    timeout,
+			Submission:    submission,
+			SessionID:     sid,
+			VMGeneration:  vmGen,
+			ToolCallID:    tool.id,
+			ParentEventID: parentEventID,
+			ParentTurnSeq: parentTurnSeq,
+			FloorFrameID:  frameID,
+			FromActor:     fromActor,
+			FloorDepth:    depth,
+			RequestID:     fmt.Sprintf("ask-%d-%d", w.id, w.viewSeq.Add(1)),
+			Title:         title,
+			View:          view,
+			Blocking:      true,
+			Timeout:       timeout,
 		}
 		val, err := w.cfg.ViewHost.AskView(replyCtx, req)
 		if err != nil {

@@ -75,13 +75,19 @@ type Participant interface {
 // UserAskRequest describes a `user.ask(question, opts?)` prompt delivered to
 // the active frontend (TUI, ACP, `--json`, or unattended).
 type UserAskRequest struct {
-	Submission console.SubmissionID `json:"-"`
-	SessionID  string
-	ToolCallID string
-	FromActor  string
-	FloorDepth int
-	Question   string
-	Secret     bool
+	Submission    console.SubmissionID `json:"-"`
+	SessionID     string
+	VMGeneration  int
+	EventID       string
+	ToolCallID    string
+	ParentEventID string
+	ParentTurnSeq int64
+	FloorFrameID  uint64
+	FromActor     string
+	FromActorKind console.ActorKind
+	FloorDepth    int
+	Question      string
+	Secret        bool
 }
 
 // UserAskReply carries the frontend's response to a `user.ask()` prompt.
@@ -180,11 +186,19 @@ func JSONEventUserAsker(emit func(console.WindowEvent) error, responder UserAske
 	return func(ctx context.Context, req UserAskRequest) (UserAskReply, error) {
 		if emit != nil {
 			if err := emit(console.WindowEvent{
-				Submission: req.Submission,
-				Type:       console.EventAskPrompt,
-				Timestamp:  time.Now().UTC(),
-				Actor:      req.FromActor,
-				FloorDepth: req.FloorDepth,
+				Submission:    req.Submission,
+				SessionID:     req.SessionID,
+				VMGeneration:  req.VMGeneration,
+				EventID:       req.EventID,
+				ParentEventID: req.ParentEventID,
+				CallID:        req.ToolCallID,
+				ParentTurnSeq: req.ParentTurnSeq,
+				FloorFrameID:  req.FloorFrameID,
+				Type:          console.EventAskPrompt,
+				Timestamp:     time.Now().UTC(),
+				Actor:         req.FromActor,
+				ActorKind:     req.FromActorKind,
+				FloorDepth:    req.FloorDepth,
 				AskPrompt: &console.AskPromptEvent{
 					FromActor: req.FromActor,
 					Question:  req.Question,

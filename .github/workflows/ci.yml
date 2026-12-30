@@ -243,26 +243,10 @@ jobs:
         run: go vet ./verify/...
 
       - name: Run offline verification suite (L0/L1/L3, catalog & attribution)
-        if: runner.os != 'Windows'
         env:
           DORO_VERIFY_COMMIT: ${{ github.sha }}
           DORO_VERIFY_EVIDENCE_OUT: ${{ runner.temp }}/doro-verify-evidence.json
         run: go test -count=1 -timeout 10m ./verify/...
-
-      - name: Run offline verification suite (Windows diagnostic)
-        if: runner.os == 'Windows'
-        env:
-          DORO_VERIFY_COMMIT: ${{ github.sha }}
-          DORO_VERIFY_EVIDENCE_OUT: ${{ runner.temp }}/doro-verify-evidence.json
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $out = & go test -count=1 -timeout 10m ./verify/... 2>&1
-          $rc = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host $_ }
-          if ($rc -ne 0) {
-            $out | ForEach-Object { "$_" } | Select-String -Pattern '(--- FAIL:|FAIL\s|\.go:\d+:|panic:|fatal error:)' | Select-Object -First 8 | ForEach-Object { Write-Host "::error::$($_.Line)" }
-            exit $rc
-          }
 
       - name: Upload verification evidence report
         if: always()

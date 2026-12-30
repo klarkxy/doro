@@ -84,6 +84,13 @@ func TestDoroModeLargeResults(t *testing.T) {
 	check("doro-mode/SKILL.md", "app.jsonl", "log", map[string]any{
 		"total": float64(n), "errors": float64(n / 8), "sample": sample,
 	}, errors)
+	if err := p.CloseGracefully(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy line-range paging example in large-results.md exercises --compat-legacy-fs.
+	p = startRealMCPSubprocess(t, ctx, bin, isolatedEnv(t), work,
+		"mcp", "--cap", "fs:read", "--compat-legacy-fs", "--workdir", ".", "--confine-workdir", "--no-archive")
 
 	// A line larger than a page must not poison its neighbours. The last
 	// record has no newline and the requested final line is missing.

@@ -166,9 +166,10 @@ func TestACPWave3_DispatchApprovalNonBypassableAndDiffLocationEmission(t *testin
 		//  - probe.mutate() is REJECTED at dispatch time -> 0 invocations!
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			code := `
-				const content = (await fs.read("app.go")).content;
+				const fsp = require("node:fs/promises");
+				const content = await fsp.readFile("app.go", "utf8");
 				let writeErr = "", probeErr = "";
-				try { await fs.write("denied.txt", "should-not-exist"); } catch (e) { writeErr = e.message; }
+				try { await fsp.writeFile("denied.txt", "should-not-exist"); } catch (e) { writeErr = e.message; }
 				try { await require("probe").mutate(); } catch (e) { probeErr = e.message; }
 				({ okRead: content.includes("const V = 1"), writeErr, probeErr })
 			`
@@ -184,9 +185,9 @@ func TestACPWave3_DispatchApprovalNonBypassableAndDiffLocationEmission(t *testin
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 			return llm.Response{Content: text, StopReason: llm.StopReasonEndTurn}, nil
 		},
-		// Turn 2: fs.edit("app.go", ...) is ALLOWED -> emits ToolDiffContent + ToolCallLocation + receipts!
+		// Turn 2: doro/edit("app.go", ...) is ALLOWED -> emits ToolDiffContent + ToolCallLocation + receipts!
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			code := `await fs.edit("app.go", "const V = 1", "const V = 2")`
+			code := `await require("doro/edit").edit("app.go", "const V = 1", "const V = 2")`
 			rawArgs, _ := json.Marshal(map[string]any{"code": code})
 			tc := llm.ToolCall{ID: "call_edit", Name: agent.DefaultToolName, Arguments: rawArgs}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})

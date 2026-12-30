@@ -238,16 +238,17 @@ func TestWave3_RunCodeReceiptsDiffSummaryAndFSDiffDrillDown(t *testing.T) {
 		t.Fatalf("pure JS turn should omit receipts/diff_summary, got receipts=%+v diff=%+v", out0.Receipts, out0.DiffSummary)
 	}
 
-	// Turn 2: fs.write + fs.edit + fs.read populates bounded, redacted Receipts and compact DiffSummary.
+	// Turn 2: node:fs/promises writeFile + doro/edit + readFile populates bounded, redacted Receipts and compact DiffSummary.
 	res1, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "dev",
 			"code": `
-await fs.write("app.txt", "line1\nline2\n");
-await fs.edit("app.txt", "line2", "line2-updated");
-const r = await fs.read("app.txt");
-r.content;
+const fsp = require("node:fs/promises");
+const { edit } = require("doro/edit");
+await fsp.writeFile("app.txt", "line1\nline2\n", "utf8");
+await edit("app.txt", { target: "line2", replacement: "line2-updated" });
+await fsp.readFile("app.txt", "utf8");
 `,
 		},
 	})
@@ -265,29 +266,29 @@ r.content;
 	if f0.Path != "app.txt" || f0.ChangeType != "created" || f0.Additions <= 0 {
 		t.Fatalf("unexpected diff_summary file entry: %+v", f0)
 	}
-	if !strings.Contains(out1.DiffSummary.DrillDownHint, "fs.diff(path)") {
-		t.Fatalf("diff_summary missing fs.diff drill-down hint: %q", out1.DiffSummary.DrillDownHint)
+	if !strings.Contains(out1.DiffSummary.DrillDownHint, "session.diff(path)") {
+		t.Fatalf("diff_summary missing session.diff drill-down hint: %q", out1.DiffSummary.DrillDownHint)
 	}
 
-	// Turn 3: Drill down into full bounded unified diff via `await fs.diff("app.txt")`.
+	// Turn 3: Drill down into full bounded unified diff via `await session.diff("app.txt")`.
 	res2, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "dev",
-			"code":    `await fs.diff("app.txt")`,
+			"code":    `await session.diff("app.txt")`,
 		},
 	})
 	if err != nil || res2.IsError {
-		t.Fatalf("fs.diff drill-down failed: err=%v res=%+v", err, res2)
+		t.Fatalf("session.diff drill-down failed: err=%v res=%+v", err, res2)
 	}
 	out2 := decodeRunCodeOutput(t, res2)
 	diffObj, ok := out2.Result.(map[string]any)
 	if !ok {
-		t.Fatalf("expected object from fs.diff, got %T: %#v", out2.Result, out2.Result)
+		t.Fatalf("expected object from session.diff, got %T: %#v", out2.Result, out2.Result)
 	}
 	unified, _ := diffObj["unified"].(string)
 	if !strings.Contains(unified, "+line2-updated") {
-		t.Fatalf("fs.diff unified diff missing updated line: %q", unified)
+		t.Fatalf("session.diff unified diff missing updated line: %q", unified)
 	}
 
 	// Turn 4: Secret redaction in receipts & diff_summary (attempt reading a missing path containing secret).
@@ -295,7 +296,7 @@ r.content;
 		Name: RunCodeToolName,
 		Arguments: map[string]any{
 			"session": "dev",
-			"code":    fmt.Sprintf(`try { await fs.read(%q); } catch (e) { return e.message; }`, "missing-"+synthSecret+".txt"),
+			"code":    fmt.Sprintf(`try { await require("node:fs/promises").readFile(%q, "utf8"); } catch (e) { return e.message; }`, "missing-"+synthSecret+".txt"),
 		},
 	})
 	if err != nil || res3.IsError {
@@ -329,8 +330,9 @@ r.content;
 		Arguments: map[string]any{
 			"session": "budget",
 			"code": `
+const fsp = require("node:fs/promises");
 for (let i = 0; i < 40; i++) {
-  await fs.write("f_" + i + ".txt", "content-" + i);
+  await fsp.writeFile("f_" + i + ".txt", "content-" + i, "utf8");
 }
 "done";
 `,
@@ -400,8 +402,9 @@ func TestWave3_Beat1ArchiveWakeSurfacesReconcileReportZeroExec(t *testing.T) {
 			"code": `
 const savedVal = { step: 1 };
 const fnBinding = () => 42;
-await fs.write("drift.txt", "from-doro\n");
-await fs.write("vanish.txt", "will-be-deleted\n");
+const fsp = require("node:fs/promises");
+await fsp.writeFile("drift.txt", "from-doro\n", "utf8");
+await fsp.writeFile("vanish.txt", "will-be-deleted\n", "utf8");
 const bg = await exec.start(inputs.exe, [], { env: { DORO_W3_HELPER: "bg-parent" } });
 const ready = await exec.waitReady(bg.id, { pattern: "READY", timeoutMs: 5000 });
 if (!ready.ready) throw new Error("bg-parent not ready");
@@ -645,7 +648,7 @@ func TestWave3_ApprovalMutatingAndAllZeroSideEffects(t *testing.T) {
 	// 1. In-workspace read succeeds under ModeMutating.
 	resRead, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      RunCodeToolName,
-		Arguments: map[string]any{"session": "appr", "code": `(await fs.read("readable.txt")).content`},
+		Arguments: map[string]any{"session": "appr", "code": `await require("node:fs/promises").readFile("readable.txt", "utf8")`},
 	})
 	if err != nil || resRead.IsError {
 		t.Fatalf("in-workspace read should succeed under mutating: err=%v res=%+v", err, resRead)
@@ -657,7 +660,7 @@ func TestWave3_ApprovalMutatingAndAllZeroSideEffects(t *testing.T) {
 	// 2. fs.write fails closed with status: approval_required + ErrNoChannel + 0 side effects.
 	resWrite, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      RunCodeToolName,
-		Arguments: map[string]any{"session": "appr", "code": `await fs.write("blocked.txt", "nope")`},
+		Arguments: map[string]any{"session": "appr", "code": `await require("node:fs/promises").writeFile("blocked.txt", "nope", "utf8")`},
 	})
 	if err != nil || !resWrite.IsError {
 		t.Fatalf("expected error on fs.write under mutating: err=%v res=%+v", err, resWrite)
@@ -727,7 +730,7 @@ func TestWave3_ApprovalMutatingAndAllZeroSideEffects(t *testing.T) {
 	defer closeCLIWired()
 	resCLIWrite, err := cliWiredCS.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      RunCodeToolName,
-		Arguments: map[string]any{"code": `await fs.write("blocked_cli_wired.txt", "nope")`},
+		Arguments: map[string]any{"code": `await require("node:fs/promises").writeFile("blocked_cli_wired.txt", "nope", "utf8")`},
 	})
 	if err != nil || !resCLIWrite.IsError {
 		t.Fatalf("expected error on cli-wired fs.write under mutating: err=%v res=%+v", err, resCLIWrite)
@@ -759,7 +762,7 @@ func TestWave3_ApprovalMutatingAndAllZeroSideEffects(t *testing.T) {
 	defer closeAll()
 	resAllRead, err := allCS.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      RunCodeToolName,
-		Arguments: map[string]any{"code": `await fs.read("readable.txt")`},
+		Arguments: map[string]any{"code": `await require("node:fs/promises").readFile("readable.txt", "utf8")`},
 	})
 	if err != nil || !resAllRead.IsError {
 		t.Fatalf("expected error on fs.read under approval=all: err=%v res=%+v", err, resAllRead)
@@ -1488,7 +1491,7 @@ func TestWave3_TruncatedReceiptsStillReapBGProc(t *testing.T) {
 			"inputs":  map[string]any{"exe": exe},
 			"code": `
 for (let i = 0; i < 12; i++) {
-  await fs.read("seed.txt");
+  await require("node:fs/promises").readFile("seed.txt", "utf8");
 }
 const bg = await exec.start(inputs.exe, [], { env: { DORO_W3_HELPER: "bg-parent" } });
 const ready = await exec.waitReady(bg.id, { pattern: "READY", timeoutMs: 5000 });

@@ -40,7 +40,7 @@ func TestTUIWave3_DispatchApprovalZeroSideEffectsAndDefaultYOLO(t *testing.T) {
 		var terminal bytes.Buffer
 		pilot := &auto.Pilot{Text: []string{
 			// 1. fs.write denied after bare Enter, IME "是", full-width "ｙ", stray "k", then "n"
-			`let err1 = ""; try { await fs.write("denied.txt", "should-not-exist"); } catch (e) { err1 = String(e.message || e); } err1`, keys.Enter,
+			`let err1 = ""; try { await require("node:fs/promises").writeFile("denied.txt", "should-not-exist"); } catch (e) { err1 = String(e.message || e); } err1`, keys.Enter,
 			keys.Enter,      // bare Enter -> rejected
 			"是", keys.Enter, // IME -> rejected
 			"ｙ", keys.Enter, // full-width -> rejected
@@ -50,7 +50,7 @@ func TestTUIWave3_DispatchApprovalZeroSideEffectsAndDefaultYOLO(t *testing.T) {
 			`let err2 = ""; try { await exec.run("echo", ["hello"], { secretEnv: { DEPLOY_TOK: "SYNTH_DEPLOY_TOKEN" } }); } catch (e) { err2 = String(e.message || e); } err2`, keys.Enter,
 			keys.Escape, // Esc -> deny once cleanly
 			// 3. fs.write allowed explicitly via "yes" -> file written!
-			`await fs.write("allowed.txt", "ok-written\n"); "WRITE_OK"`, keys.Enter,
+			`await require("node:fs/promises").writeFile("allowed.txt", "ok-written\n"); "WRITE_OK"`, keys.Enter,
 			"yes", keys.Enter,
 			`exit(0)`, keys.Enter,
 		}}
@@ -130,7 +130,7 @@ func TestTUIWave3_DispatchApprovalZeroSideEffectsAndDefaultYOLO(t *testing.T) {
 				tc := llm.ToolCall{
 					ID:        "tc-1",
 					Name:      "run_code",
-					Arguments: json.RawMessage(`{"code":"let m = 'WROTE'; try { await fs.write('confirm_blocked.txt', 'bad'); } catch (e) { m = 'DENIED:' + e.message; } m"}`),
+					Arguments: json.RawMessage(`{"code":"let m = 'WROTE'; try { await require('node:fs/promises').writeFile('confirm_blocked.txt', 'bad'); } catch (e) { m = 'DENIED:' + e.message; } m"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 				return llm.Response{Model: req.Model, ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
@@ -182,7 +182,7 @@ func TestTUIWave3_DispatchApprovalZeroSideEffectsAndDefaultYOLO(t *testing.T) {
 
 	t.Run("trusted_local_cli_default_remains_yolo", func(t *testing.T) {
 		wsDir := t.TempDir()
-		app, stdout, stderr := newTestApp(`await fs.write("yolo.txt", "fast"); "YOLO_OK"`+"\nexit(0)\n", emptyEnv)
+		app, stdout, stderr := newTestApp(`await require("node:fs/promises").writeFile("yolo.txt", "fast"); "YOLO_OK"`+"\nexit(0)\n", emptyEnv)
 		app.WorkDir = wsDir
 		if code := app.Run([]string{"--no-setup"}); code != ExitOK {
 			t.Fatalf("default YOLO exit=%d stderr=%q", code, stderr.String())
@@ -379,7 +379,7 @@ func TestTUIWave3_ReceiptsDiffsDotDiffDotUndoAndReconcileResume(t *testing.T) {
 
 	var terminal bytes.Buffer
 	pilot := &auto.Pilot{Text: []string{
-		`await fs.edit("app.txt", "old_line", "new_line"); "EDITED"`, keys.Enter,
+		`await require("doro/edit").edit("app.txt", "old_line", "new_line"); "EDITED"`, keys.Enter,
 		`.diff app.txt`, keys.Enter,
 		`.undo app.txt`, keys.Enter,
 		`exit(0)`, keys.Enter,
@@ -562,8 +562,8 @@ func TestTUIWave3_ApprovalCardRedactsVaultAndEnvSecrets(t *testing.T) {
 		const s1 = "doro-env-secret" + "-card-445566";
 		const s2 = "doro-vault-secret" + "-card-778899";
 		let r1 = "", r2 = "";
-		try { await fs.write("prefix-" + s1 + "-a.txt", "x"); } catch (e) { r1 = String(e.message || e); }
-		try { await fs.write("prefix-" + s2 + "-b.txt", "x"); } catch (e) { r2 = String(e.message || e); }
+		try { await require("node:fs/promises").writeFile("prefix-" + s1 + "-a.txt", "x"); } catch (e) { r1 = String(e.message || e); }
+		try { await require("node:fs/promises").writeFile("prefix-" + s2 + "-b.txt", "x"); } catch (e) { r2 = String(e.message || e); }
 		({ r1, r2 })
 	`
 	argsJSON, _ := json.Marshal(map[string]any{"code": jsCode})
@@ -650,9 +650,9 @@ func TestTUIWave3_PostResetWindowStateFileDiffsAndBGProcContinuity(t *testing.T)
 	var terminal bytes.Buffer
 	pilot := &auto.Pilot{Text: []string{
 		// Gen 1: write a file and schedule session.reset().
-		`await fs.write("before_reset.txt", "gen1\n"); session.reset(); "GEN1_RESET"`, keys.Enter,
+		`await require("node:fs/promises").writeFile("before_reset.txt", "gen1\n"); session.reset(); "GEN1_RESET"`, keys.Enter,
 		// Gen 2: write a new file -> WindowEvent.FileDiffs + `.diff` + `.undo` must reflect gen-2 WindowState!
-		`await fs.write("after_reset.txt", "gen2_line\n"); "GEN2_WRITE"`, keys.Enter,
+		`await require("node:fs/promises").writeFile("after_reset.txt", "gen2_line\n"); "GEN2_WRITE"`, keys.Enter,
 		`.diff after_reset.txt`, keys.Enter,
 		`.undo after_reset.txt`, keys.Enter,
 		// Gen 2: exec.start must succeed on fresh gen-2 bgproc.Manager (never ErrManagerClosed!).

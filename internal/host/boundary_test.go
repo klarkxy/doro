@@ -490,7 +490,9 @@ func TestModeVM_RestoreSlotsProtectsMountedHostModulesAndControls(t *testing.T) 
 	mvm := vm.(*host.ModeVM)
 
 	protectedNames := []string{
-		"fs", "workspace", "exec", "$", "process", "cd", "pwd", "glob",
+		"workspace", "exec", "$", "process", "cd", "pwd",
+		"global", "URL", "URLSearchParams", "AbortController", "AbortSignal",
+		"EventTarget", "Event", "DOMException", "performance",
 		"session", "doro", "user", "show_view", "ask_view",
 		"require", "help", "dir", "exit", "sleep", "_", "_1", "_error",
 		"setTimeout", "setImmediate", "clearImmediate", "__doro_internal",
@@ -1360,7 +1362,7 @@ func TestManagerWake_ExternalWindowStateReconcilesDeletedCWD(t *testing.T) {
 	if snap, ok := mgr.Get(key); !ok || snap.CWD != ws {
 		t.Fatalf("HostManager().Get(key).CWD = %q (ok=%t), want %q", snap.CWD, ok, ws)
 	}
-	beat2, err := mgr.Submit(ctx, key, mode.Request{Code: `const p = require("workspace").pwd(); const r = await require("fs").read("root.txt"); p + "|" + r.content`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
+	beat2, err := mgr.Submit(ctx, key, mode.Request{Code: `const p = require("workspace").pwd(); const r = await require("node:fs/promises").readFile("root.txt", "utf8"); p + "|" + r`}, host.SubmitOptions{WakePolicy: host.WakeTwoBeat})
 	if err != nil || beat2.Result.Status != mode.StatusCompleted {
 		t.Fatalf("Beat 2 relative read after fallback failed: res=%+v err=%v", beat2, err)
 	}

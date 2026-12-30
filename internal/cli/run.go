@@ -15,6 +15,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/npmpkg"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
 )
@@ -66,6 +67,7 @@ func (o *runUserOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, 
 }
 
 func (o *runUserOverlayRegistry) UnwrapModuleSources() mode.ModuleRegistry { return o.base }
+func (o *runUserOverlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry  { return o.base }
 
 func (o *runUserOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
 	return mode.LoadSourceWithOrigin(o.base, virtualPath)
@@ -436,6 +438,18 @@ waitLoop:
 	sess.Close()
 	opts.Control.drainAndCloseOutput(runOutputDrainTimeout)
 	res, runErr := out.res, out.err
+	// Preserve redacted actionable missing-package suggestions on host-side CLI
+	// failure output without leaking raw host errors into JS (#437 / #441).
+	var missingPkg *npmpkg.MissingPackageError
+	if res.Error != nil && errors.As(runErr, &missingPkg) && !strings.Contains(res.Error.Message, missingPkg.Error()) {
+		errCopy := *res.Error
+		if strings.TrimSpace(errCopy.Message) != "" {
+			errCopy.Message = errCopy.Message + " (" + missingPkg.Error() + ")"
+		} else {
+			errCopy.Message = missingPkg.Error()
+		}
+		res.Error = &errCopy
+	}
 	// `doro run` executes in an ephemeral window that is always closed before returning.
 	res.SessionClosed = true
 	if debuglog.Enabled && opts.DebugRecorder != nil {

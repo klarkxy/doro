@@ -90,7 +90,7 @@ func (r *doctorReport) probeMCP(ctx context.Context, cmd *exec.Cmd) {
 		return
 	}
 	r.pass("mcp tools", "Discovered only run_code.")
-	first, ok := doctorTurn(ctx, session, `let count = 41; JSON.stringify(require.available()) === '["session"]' && count`, 41)
+	first, ok := doctorTurn(ctx, session, `let count = 41; const avail = require.available(); const allowed = new Set(["session","assert","child_process","events","os","path","process","stream","string_decoder","timers","tty","url","util"]); avail.includes("session") && avail.every(n => allowed.has(n)) && count`, 41)
 	if !ok || first.TurnSeq != 1 || first.VMGeneration != 1 {
 		r.mcpFailure(ctx, "mcp run_code", "Check the default module set and structured run_code response.")
 		r.skip("mcp reuse", "Requires a successful first turn.")

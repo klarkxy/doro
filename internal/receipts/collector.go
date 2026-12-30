@@ -606,6 +606,7 @@ func sanitizeDiffStat(in *DiffStat, redactor *secrets.SecretScrubber) *DiffStat 
 		Additions:  max(0, in.Additions),
 		Deletions:  max(0, in.Deletions),
 		Binary:     in.Binary,
+		Reverted:   in.Reverted,
 		Version:    sanitizeField(in.Version, redactor, 128),
 		DiffID:     sanitizeToken(in.DiffID, 64),
 	}

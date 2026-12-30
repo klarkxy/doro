@@ -51,9 +51,9 @@ func directStats(t *testing.T, path, service string, minimum int) [4]int64 {
 
 const loadRows = `
 	const rows = await (async () => {
-		const file = await require("fs").read(path, {maxBytes: 8*1024*1024});
-		if (file.truncated || !file.content.endsWith("\n")) throw Error("partial file");
-		return file.content.trimEnd().split("\n").map(JSON.parse);
+		const content = await require("node:fs/promises").readFile(path, "utf8");
+		if (!content.endsWith("\n")) throw Error("partial file");
+		return content.trimEnd().split("\n").map(JSON.parse);
 	})();
 	if (rows.length !== 100000 || rows.some((r,i) => r.id !== i+1)) throw Error("row gap");
 `
@@ -106,12 +106,12 @@ func TestMissingFileRecovery(t *testing.T) {
 	paths, err := fs.Glob(os.DirFS(root), "*.jsonl")
 	check(t, err)
 	equal(t, paths, []string{"requests.jsonl"})
-	r, err := s.Submit(t.Context(), mode.Request{Code: `await require("fs").read("stale.jsonl")`})
-	if err == nil || r.Status != mode.StatusRuntimeError || r.Error == nil || !strings.Contains(r.Error.Message, "not found") || s.Closed() {
+	r, err := s.Submit(t.Context(), mode.Request{Code: `await require("node:fs/promises").readFile("stale.jsonl", "utf8")`})
+	if err == nil || r.Status != mode.StatusRuntimeError || r.Error == nil || (!strings.Contains(r.Error.Message, "ENOENT") && !strings.Contains(r.Error.Message, "no such file")) || s.Closed() {
 		t.Fatalf("expected recoverable missing file, status=%s, err=%v", r.Status, err)
 	}
 	const locate = `
-		const names = await require("fs").glob("*.jsonl");
+		const names = require("node:fs").globSync("*.jsonl");
 		if (names.length !== 1) throw Error("ambiguous input");
 		const path = names[0];
 	`
@@ -138,16 +138,19 @@ func TestDirectory(t *testing.T) {
 	direct := []int64{int64(len(entries)), csv, allBytes, csvBytes}
 	equal(t, direct, []int{5000, 1000, 27500, 3500})
 	window := turn(t, s, `
-		const items = await require("fs").list(".", {maxEntries: 5001});
-		items.sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+		const fsp = require("node:fs/promises");
+		const entries = await fsp.readdir(".", {withFileTypes: true});
+		entries.sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 		const totals = [0,0,0,0];
-		items.forEach((e,i) => {
+		for (let i = 0; i < entries.length; i++) {
+			const e = entries[i];
 			const csv = i%5 === 0;
 			const name = "job-" + String(i).padStart(4,"0") + (csv ? ".csv" : ".log");
-			if (e.isDir || e.name !== name || e.size !== i%10+1) throw Error("bad entry "+i);
-			totals[0]++; totals[2] += e.size;
-			if (csv) { totals[1]++; totals[3] += e.size; }
-		});
+			const st = await fsp.stat(e.name);
+			if (e.isDirectory() || e.name !== name || st.size !== i%10+1) throw Error("bad entry "+i);
+			totals[0]++; totals[2] += st.size;
+			if (csv) { totals[1]++; totals[3] += st.size; }
+		}
 		totals
 	`, nil)
 	equal(t, window, direct)
@@ -176,11 +179,11 @@ func TestSourceBatch(t *testing.T) {
 		direct[i] = hits
 	}
 	window := turn(t, s, `
-		const fs = require("fs");
+		const { grep } = require("doro/grep");
 		await Promise.all(inputs.patterns.map(async pattern => {
 			const hits = {};
 			for (let offset=0; offset<100; offset+=17) {
-				const page = await fs.grep(pattern, {glob:"**/*.go",mode:"count",maxMatches:17,offset});
+				const page = await grep(pattern, {glob:"**/*.go",mode:"count",maxMatches:17,offset});
 				for (const m of page.matches) {
 					if (m.path in hits) throw Error("duplicate path");
 					hits[m.path] = m.count;

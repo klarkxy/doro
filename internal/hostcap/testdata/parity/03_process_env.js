@@ -20,7 +20,7 @@ const childSawDelete = (await $`${exe} env PARITY_CUSTOM_VAR`.text()).trim();
 // 4. Documented OS-specific difference: Windows env keys are case-insensitive; Unix keys are case-sensitive.
 process.env.PARITY_CASE_KEY = "upper";
 const lowerLookup = process.env.parity_case_key;
-const caseBehaviorMatchesOS = process.platform === "windows"
+const caseBehaviorMatchesOS = process.platform === "win32"
   ? lowerLookup === "upper"
   : lowerLookup === undefined;
 

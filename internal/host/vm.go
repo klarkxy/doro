@@ -151,6 +151,19 @@ func (m *ModeVM) BindResumeState(ws *hostcap.WindowState, reg mode.ModuleRegistr
 	m.mu.Unlock()
 }
 
+// WindowStateAndRegistry returns the per-generation WindowState and bound
+// registry attached to m (if any).
+func (m *ModeVM) WindowStateAndRegistry() (*hostcap.WindowState, mode.ModuleRegistry) {
+	if m == nil {
+		return nil, nil
+	}
+	m.mu.RLock()
+	ws := m.windowState
+	reg := m.boundRegistry
+	m.mu.RUnlock()
+	return ws, reg
+}
+
 // MarkUnknownReceipt records that this VM generation had an interrupted or
 // timed-out mutating host action whose final outcome is unknown.
 func (m *ModeVM) MarkUnknownReceipt() {

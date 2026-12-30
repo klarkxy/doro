@@ -259,7 +259,7 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	for _, required := range []string{
 		"--cap fs:read",
 		"--cap fs,exec",
-		"fs.diff(",
+		"session.diff(",
 		"exec.start(",
 		"exec.waitReady(",
 		"exec.logs(",
@@ -292,7 +292,7 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 		t.Fatal(err)
 	}
 	migrationText := string(migrationRaw)
-	for _, tok := range []string{"doro.mcp.readonly.example.json", "doro.mcp.example.json", "agy plugin disable", "codex mcp list", "fs.diff(", "reconcile"} {
+	for _, tok := range []string{"doro.mcp.readonly.example.json", "doro.mcp.example.json", "agy plugin disable", "codex mcp list", "session.diff(", "reconcile"} {
 		if !strings.Contains(migrationText, tok) {
 			t.Errorf("integrations/MIGRATION.md missing %q", tok)
 		}
@@ -303,7 +303,7 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 		t.Fatal(err)
 	}
 	pluginReadmeText := string(pluginReadmeRaw)
-	for _, tok := range []string{"--cap fs:read", "--cap fs,exec", "fs.diff(", "exec.start", "receipts", "agy plugin disable", "Rollback"} {
+	for _, tok := range []string{"--cap fs:read", "--cap fs,exec", "session.diff(", "exec.start", "receipts", "agy plugin disable", "Rollback"} {
 		if !strings.Contains(pluginReadmeText, tok) {
 			t.Errorf("integrations/doro-plugin/README.md missing %q", tok)
 		}
@@ -329,7 +329,7 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 			t.Fatalf("%s $ documentation advertises nonexistent .cwd(...) chain method:\n%s", path, section)
 		}
 	}
-	checkDollarDocLine(srcSkillPath, skillText, "`require(\"$\")`")
+	checkDollarDocLine(srcSkillPath, skillText, "``$`cmd ${arg}` ``")
 	apiRaw, err := os.ReadFile("API.md")
 	if err != nil {
 		t.Fatalf("read API.md: %v", err)

@@ -167,7 +167,7 @@ func TestDoroModeReceipts(t *testing.T) {
 
 	// Check that this exact write is possible before using it as an external
 	// execution marker. A VM-local flag would disappear during a rebuild.
-	const marker = `await require("fs").write("marker.txt", inputs.value); return true;`
+	const marker = `await require("node:fs/promises").writeFile("marker.txt", inputs.value); return true;`
 	checkMarker := func() {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(work, "marker.txt"))

@@ -21,7 +21,7 @@ func TestMCPHostCallProfile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.jsonl")
 	rec := debuglog.Open(path, debuglog.Meta{Mode: "mcp"}, nil)
 	defer rec.Close()
-	build, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{WorkDir: dir, ConfineWorkDir: true}, nil)
+	build, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{WorkDir: dir, ConfineWorkDir: true, CompatLegacyFS: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

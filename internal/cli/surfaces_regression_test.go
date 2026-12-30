@@ -295,7 +295,7 @@ func TestACPSession_PreservesCWDAndEnvAcrossArchiveWake(t *testing.T) {
 				_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 				return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
 			}
-			readCode := `JSON.stringify({ cfg: JSON.parse((await fs.read("config.json")).content).where, env: process.env.ACP_PERSIST, removed: process.env.ACP_REMOVE === undefined })`
+			readCode := `JSON.stringify({ cfg: JSON.parse(await require("node:fs/promises").readFile("config.json", "utf8")).where, env: process.env.ACP_PERSIST, removed: process.env.ACP_REMOVE === undefined })`
 			mockClient := llm.NewMockClient(
 				makeToolTurn("tc_1", `require("workspace").cd("sub"); process.env.ACP_PERSIST = "kept"; delete process.env.ACP_REMOVE; "mutated"`),
 				captureResultTurn,
@@ -451,7 +451,7 @@ func TestACPSession_PinnedSymlinkWorkdirSurvivesRetargetAcrossArchiveWake(t *tes
 		_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 		return llm.Response{Content: "done", StopReason: llm.StopReasonEndTurn}, nil
 	}
-	readTag := `(await fs.read("tag.txt")).content`
+	readTag := `await require("node:fs/promises").readFile("tag.txt", "utf8")`
 	mockClient := llm.NewMockClient(
 		makeToolTurn("tc_1", readTag),
 		captureResultTurn,

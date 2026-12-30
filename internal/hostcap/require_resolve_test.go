@@ -15,7 +15,7 @@ func TestResolveMatchesMountedPresets(t *testing.T) {
 			live && !require.list().length && help().includes("require.resolve(name)") &&
 			(require.resolve("$") !== null) === names.includes("exec") &&
 			(require.resolve("exec") !== null) === names.includes("exec") &&
-			(require.resolve("fs") !== null) === (names.length > 0) && require.resolve("session") === null
+			(require.resolve("fs") !== null) === names.includes("fs") && require.resolve("session") === null
 		`)
 		if got != true {
 			t.Fatalf("unexpected capabilities for caps %s", caps)
@@ -31,7 +31,7 @@ func TestBootstrapShortcutHelpTracksOriginalBindings(t *testing.T) {
 		}
 		if got := helpTurn(t, s, `
 			const fields = dir();
-			["fs","cd","pwd","glob", ...require.available().filter(m => m !== "workspace")].every(k => fields.includes(k)) &&
+			["fs","cd","pwd","glob","process", ...(require.available().includes("exec") ? ["exec","$"] : [])].every(k => fields.includes(k)) &&
 			!fields.includes("session") && help().includes("Host globals") &&
 			require.resolve("pwd") === null && help(pwd).includes("pwd()")
 		`); got != true {

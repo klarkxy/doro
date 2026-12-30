@@ -169,8 +169,8 @@ func TestMCPToolDescription_DynamicPresetsModulesAndDownstreamMCP(t *testing.T) 
 	}
 	gotCaps := fmt.Sprint(m["host_caps"])
 	gotMods := fmt.Sprint(m["modules"])
-	if gotCaps != "[fs exec env]" || gotMods != "[exec fs workspace]" {
-		t.Fatalf("MCP session.status() host_caps=%s modules=%s, want [fs exec env] / [exec fs workspace]", gotCaps, gotMods)
+	if gotCaps != "[fs exec env]" || gotMods != "[exec workspace]" {
+		t.Fatalf("MCP session.status() host_caps=%s modules=%s, want [fs exec env] / [exec workspace]", gotCaps, gotMods)
 	}
 }
 
@@ -961,7 +961,7 @@ func TestServer_ConcurrentSameKeyBusyAndCWDMaterialization(t *testing.T) {
 
 	rA, err := csCWD.CallTool(ctx, &mcp.CallToolParams{
 		Name:      RunCodeToolName,
-		Arguments: map[string]any{"session": "cwd-test", "code": `(await require("fs").read("same.txt")).content`},
+		Arguments: map[string]any{"session": "cwd-test", "code": `await require("node:fs/promises").readFile("same.txt", "utf8")`},
 	})
 	if err != nil || rA.IsError || decodeRunCodeOutput(t, rA).Result != "from-A" {
 		t.Fatalf("expected default CWD wsA to read from-A: res=%+v err=%v", rA, err)
@@ -977,7 +977,7 @@ func TestServer_ConcurrentSameKeyBusyAndCWDMaterialization(t *testing.T) {
 	}
 	rB, err := csCWD.CallTool(ctx, &mcp.CallToolParams{
 		Name:      RunCodeToolName,
-		Arguments: map[string]any{"session": "cwd-test", "code": `(await require("fs").read("same.txt")).content`},
+		Arguments: map[string]any{"session": "cwd-test", "code": `await require("node:fs/promises").readFile("same.txt", "utf8")`},
 	})
 	if err != nil || rB.IsError || decodeRunCodeOutput(t, rB).Result != "from-B" {
 		t.Fatalf("expected updated CWD wsB to read from-B: res=%+v err=%v", rB, err)
@@ -1079,18 +1079,18 @@ func TestMCP_V01_CompletionCriterion3_And_LimitsE2E(t *testing.T) {
 			"code": `
 				const kept = "alive";
 				let counter = 10;
-				const fs = require("fs");
+				const fsp = require("node:fs/promises");
 				const avail = require.available();
 				const h = help();
-				const doc = await fs.read("big.log");
-				const errorLines = doc.content.split("\n").filter(l => l.startsWith("ERROR"));
+				const content = await fsp.readFile("big.log", "utf8");
+				const errorLines = content.split("\n").filter(l => l.startsWith("ERROR"));
 				function recurse(n) { return n <= 0 ? 0 : 1 + recurse(n - 1); }
 				const depth400 = recurse(400);
 				({
-					bytes: doc.content.length,
+					bytes: content.length,
 					errorCount: errorLines.length,
 					depth400,
-					hasFs: avail.includes("fs"),
+					hasFs: avail.includes("fs") && typeof fsp.readFile === "function",
 					hasHelp: typeof h === "string" && h.includes("fs")
 				})
 			`,
@@ -1254,7 +1254,7 @@ func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
 		fs: typeof fs,
 		exec: typeof exec,
 		cwd: pwd(),
-		files: await glob("*.txt")
+		files: await Array.fromAsync(require("node:fs/promises").glob("*.txt"))
 	})`
 
 	assertGlobals := func(t *testing.T, label string, res *mcp.CallToolResult, err error) {
@@ -1266,14 +1266,14 @@ func TestMCP_CodingPresetGlobals_NamedEphemeralResetAndWake(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s unexpected result type: %#v", label, decodeRunCodeOutput(t, res).Result)
 		}
-		if m["dollar"] != "function" || m["cd"] != "function" || m["pwd"] != "function" || m["glob"] != "function" || m["proc"] != "object" || m["fs"] != "object" || m["exec"] != "object" {
-			t.Fatalf("%s missing coding globals: %+v", label, m)
+		if m["dollar"] != "function" || m["cd"] != "function" || m["pwd"] != "function" || m["glob"] != "undefined" || m["proc"] != "object" || m["fs"] != "undefined" || m["exec"] != "object" {
+			t.Fatalf("%s unexpected coding globals (Node-first omits global fs/glob): %+v", label, m)
 		}
 		if cwdStr, _ := m["cwd"].(string); strings.TrimSpace(cwdStr) == "" {
 			t.Fatalf("%s pwd() returned empty string: %+v", label, m)
 		}
 		if files, _ := m["files"].([]any); len(files) != 1 || files[0] != "hello.txt" {
-			t.Fatalf("%s glob('*.txt') = %#v, want [hello.txt]", label, m["files"])
+			t.Fatalf("%s node:fs/promises.glob('*.txt') = %#v, want [hello.txt]", label, m["files"])
 		}
 	}
 

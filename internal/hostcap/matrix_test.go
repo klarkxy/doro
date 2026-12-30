@@ -54,29 +54,20 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 				}
 				defer res.Close()
 
-				// Registry must be nil ONLY when zero host modules and no loader.
-				wantRegistry := caps.HasFS() || caps.Exec || caps.HasProcess(runMode)
-				if (res.Registry != nil) != wantRegistry {
-					t.Fatalf("Registry != nil is %v, want %v", res.Registry != nil, wantRegistry)
+				// Registry is always non-nil (nodestdlib built-ins + globals are always mounted).
+				if res.Registry == nil {
+					t.Fatalf("expected non-nil Registry for %s (runMode=%v)", caps, runMode)
 				}
 
-				// Expected public modules in require.available().
-				var wantAvailable []string
-				if caps.Exec {
-					wantAvailable = append(wantAvailable, "$", "exec")
+				// BoundaryMetadataForRegistry and BuiltinHostCapsForRegistry must stay 100% accurate across all 9 combos!
+				if meta, ok := BoundaryMetadataForRegistry(res.Registry); !ok || !meta.Caps.Equal(caps) || !meta.ConfineWorkDir || meta.RunMode != runMode {
+					t.Fatalf("BoundaryMetadataForRegistry = (%+v, %t), want caps=%s confine=true runMode=%v", meta, ok, caps, runMode)
 				}
-				if caps.HasFS() {
-					wantAvailable = append(wantAvailable, "fs")
+				if gotCaps, ok := BuiltinHostCapsForRegistry(res.Registry); !ok || !gotCaps.Equal(caps) {
+					t.Fatalf("BuiltinHostCapsForRegistry = (%s, %t), want (%s, true)", gotCaps, ok, caps)
 				}
-				if caps.HasProcess(runMode) {
-					wantAvailable = append(wantAvailable, "process")
-				}
-				if caps.HasWorkspace() {
-					wantAvailable = append(wantAvailable, "workspace")
-				}
-				slices.Sort(wantAvailable)
 
-				// BootstrapScriptsForRegistry must produce the exact same script as Build.
+				// BootstrapScriptsForRegistry must produce the exact same scripts as Build.
 				if fromReg := BootstrapScriptsForRegistry(res.Registry); !slices.Equal(fromReg, res.BootstrapScripts) {
 					t.Fatalf("BootstrapScriptsForRegistry = %v, want %v", fromReg, res.BootstrapScripts)
 				}
@@ -91,72 +82,61 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 					t.Fatalf("BootstrapSession: %v", err)
 				}
 
-				// Verify require.available() strictly matches expected public modules,
-				// with zero leakage of coding, readonly, or doro/internal/process.
+				// Verify require.available() never leaks removed facades or private internal bridges.
 				availRes, err := sess.Submit(ctx, mode.Request{Code: `require.available()`})
 				if err != nil {
 					t.Fatalf("require.available(): %v", err)
 				}
 				gotAvail := toStringSlice(t, availRes.Value)
-				if !slices.Equal(gotAvail, wantAvailable) {
-					t.Fatalf("require.available() = %v, want %v", gotAvail, wantAvailable)
-				}
-				for _, forbidden := range []string{"coding", "readonly", internalProcessModuleName} {
+				for _, forbidden := range []string{
+					"coding", "readonly", internalProcessModuleName,
+					"doro/internal/fsbackend", "doro/internal/edit", "doro/internal/grep",
+					"doro/internal/nodestdlib/os", "doro/internal/nodestdlib/process",
+					"doro/internal/nodestdlib/child_process", "doro/internal/nodestdlib/clock",
+				} {
 					if slices.Contains(gotAvail, forbidden) {
 						t.Fatalf("forbidden module %q leaked into require.available(): %v", forbidden, gotAvail)
 					}
 				}
 
-				// Verify ListNative / mode.Capabilities also never leak internal process module.
-				if res.Registry != nil {
-					if slices.Contains(res.Registry.ListNative(), internalProcessModuleName) {
-						t.Fatalf("internal module %q leaked into ListNative()", internalProcessModuleName)
+				// Verify ListNative / mode.Capabilities also never leak internal bridge modules.
+				for _, modName := range res.Registry.ListNative() {
+					if IsReservedInternalModule(modName) {
+						t.Fatalf("internal module %q leaked into ListNative()", modName)
 					}
-					for _, capItem := range mode.Capabilities(res.Registry) {
-						if capItem.Module == internalProcessModuleName || capItem.Module == "coding" || capItem.Module == "readonly" {
-							t.Fatalf("forbidden module %q leaked into mode.Capabilities()", capItem.Module)
-						}
+				}
+				for _, capItem := range mode.Capabilities(res.Registry) {
+					if IsReservedInternalModule(capItem.Module) || capItem.Module == "coding" || capItem.Module == "readonly" {
+						t.Fatalf("forbidden module %q leaked into mode.Capabilities()", capItem.Module)
 					}
 				}
 
-				// Verify removed globals never exist.
+				// Verify removed globals and browser globals never exist (no fs/glob shadow pollution!).
 				checkJS(t, sess, `typeof globalThis.coding === "undefined" && typeof globalThis.readonly === "undefined"`, true)
+				checkJS(t, sess, `typeof globalThis.fs === "undefined" && typeof globalThis.glob === "undefined"`, true)
+				checkJS(t, sess, `typeof globalThis.window === "undefined" && typeof globalThis.self === "undefined"`, true)
+				checkJS(t, sess, `globalThis.global === globalThis && typeof URL === "function" && typeof AbortController === "function"`, true)
 
-				// 1. fs module & shortcuts
+				// 1. Node fs / node:fs/promises + doro/grep + doro/edit capability boundaries
 				if caps.HasFS() {
-					wantFSKeys := []string{"diff", "glob", "grep", "list", "read", "stat"}
+					checkJS(t, sess, `require("fs") === require("node:fs")`, true)
+					checkJS(t, sess, `require("fs").promises === require("node:fs/promises")`, true)
+					checkJS(t, sess, `await require("node:fs/promises").readFile("hello.txt", "utf8")`, "hello")
+					checkJS(t, sess, `typeof require("doro/grep").grep === "function"`, true)
 					if caps.HasFSWrite() {
-						wantFSKeys = []string{"diff", "edit", "glob", "grep", "list", "read", "remove", "stat", "write"}
+						checkJS(t, sess, `typeof require("doro/edit").edit === "function"`, true)
+					} else {
+						expectRequireError(t, sess, "doro/edit")
 					}
-					fsKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("fs")).sort()`})
-					if err != nil {
-						t.Fatalf("Object.keys(fs): %v", err)
-					}
-					if got := toStringSlice(t, fsKeysRes.Value); !slices.Equal(got, wantFSKeys) {
-						t.Fatalf("fs exports = %v, want %v", got, wantFSKeys)
-					}
-					if caps.FS == FSRead && caps.Exec {
-						fsHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("fs")`})
-						if err != nil {
-							t.Fatalf("help(fs): %v", err)
-						}
-						fsHelp := fsHelpRes.Value.(string)
-						if strings.Contains(strings.ToLower(fsHelp), "read-only") {
-							t.Errorf("help(\"fs\") under fs:read,exec must not say read-only: %q", fsHelp)
-						}
-						if !strings.Contains(fsHelp, "PathGuard") || !strings.Contains(fsHelp, "OS sandbox") {
-							t.Errorf("help(\"fs\") under fs:read,exec should distinguish PathGuard from OS sandbox: %q", fsHelp)
-						}
-					}
-					checkJS(t, sess, `globalThis.fs === require("fs")`, true)
-					checkJS(t, sess, `globalThis.glob === require("fs").glob`, true)
-					checkJS(t, sess, `(await fs.read("hello.txt")).content`, "hello")
 				} else {
-					checkJS(t, sess, `typeof globalThis.fs === "undefined" && typeof globalThis.glob === "undefined"`, true)
 					expectRequireError(t, sess, "fs")
+					expectRequireError(t, sess, "node:fs")
+					expectRequireError(t, sess, "node:fs/promises")
+					expectRequireError(t, sess, "doro/grep")
+					expectRequireError(t, sess, "doro/edit")
 				}
 
-				// 2. workspace module & shortcuts ({ cd, pwd } only; NO workdir!)
+				// 2. workspace module & shortcuts ({ cd, pwd } only; NO workdir!) converging with process.chdir/cwd
 				if caps.HasWorkspace() {
 					wsKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("workspace")).sort()`})
 					if err != nil {
@@ -170,6 +150,7 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 					checkJS(t, sess, `globalThis.cd === require("workspace").cd`, true)
 					checkJS(t, sess, `globalThis.pwd === require("workspace").pwd`, true)
 					checkJS(t, sess, `cd("sub").endsWith("/sub") && pwd().endsWith("/sub")`, true)
+					checkJS(t, sess, `process.cwd().replace(/\\/g, "/").endsWith("/sub")`, true)
 				} else {
 					checkJS(t, sess, `typeof globalThis.cd === "undefined" && typeof globalThis.pwd === "undefined"`, true)
 					expectRequireError(t, sess, "workspace")
@@ -194,88 +175,31 @@ func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 					expectRequireError(t, sess, "$")
 				}
 
-				// 4. process module & shortcuts
-				if caps.HasProcess(runMode) {
-					checkJS(t, sess, `globalThis.process === require("process")`, true)
-
-					var wantProcKeys []string
-					if runMode {
-						wantProcKeys = append(wantProcKeys, "argv", "cwd", "exit", "platform", "stdin")
-					} else {
-						wantProcKeys = append(wantProcKeys, "cwd", "platform")
-					}
-					if caps.Env {
-						wantProcKeys = append(wantProcKeys, "env")
-					}
-					slices.Sort(wantProcKeys)
-
-					procKeysRes, err := sess.Submit(ctx, mode.Request{Code: `Object.keys(require("process")).sort()`})
-					if err != nil {
-						t.Fatalf("Object.keys(process): %v", err)
-					}
-					if got := toStringSlice(t, procKeysRes.Value); !slices.Equal(got, wantProcKeys) {
-						t.Fatalf("process exports = %v, want %v", got, wantProcKeys)
-					}
-
-					checkJS(t, sess, `typeof process.platform === "string" && typeof process.cwd() === "string"`, true)
-
-					if caps.Env {
-						checkJS(t, sess, `"env" in process && process.env.MATRIX_VAR === "matrix-ok"`, true)
-					} else {
-						checkJS(t, sess, `process.env === undefined`, true)
-						checkJS(t, sess, `"env" in process`, false)
-						checkJS(t, sess, `Object.prototype.hasOwnProperty.call(process, "env")`, false)
-						checkJS(t, sess, `process.env?.HOME === undefined`, true)
-						checkJS(t, sess, `(process.env?.DEBUG ?? "0")`, "0")
-					}
-
-					if runMode {
-						checkJS(t, sess, `Array.isArray(process.argv) && process.argv[2] === "arg1"`, true)
-						checkJS(t, sess, `await process.stdin.text()`, "stdin-payload")
-						checkJS(t, sess, `typeof process.exit === "function"`, true)
-					} else {
-						checkJS(t, sess, `process.argv === undefined && !("argv" in process)`, true)
-						checkJS(t, sess, `process.stdin === undefined && !("stdin" in process)`, true)
-						checkJS(t, sess, `process.exit === undefined && !("exit" in process)`, true)
-					}
+				// 4. Unified Node.js process global (always present, env empty {} unless --cap env/--cap exec)
+				checkJS(t, sess, `globalThis.process === require("process") && require("process") === require("node:process")`, true)
+				checkJS(t, sess, `process.versions.node === "22.0.0" && typeof process.platform === "string" && typeof process.cwd() === "string"`, true)
+				if caps.Env {
+					checkJS(t, sess, `process.env.MATRIX_VAR === "matrix-ok"`, true)
 				} else {
-					checkJS(t, sess, `typeof globalThis.process === "undefined"`, true)
-					msg := expectRequireError(t, sess, "process")
-					if !strings.Contains(msg, "--cap env") || !strings.Contains(msg, "--cap exec") {
-						t.Errorf("require(\"process\") error missing --cap env/--cap exec hint: %q", msg)
-					}
-					if caps.HasWorkspace() && !strings.Contains(msg, "pwd()") {
-						t.Errorf("require(\"process\") error with workspace missing pwd() hint: %q", msg)
-					}
-					procHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("process")`})
-					if err != nil {
-						t.Fatalf("help(process): %v", err)
-					}
-					procHelp := procHelpRes.Value.(string)
-					if !strings.Contains(procHelp, "--cap env") || !strings.Contains(procHelp, "--cap exec") {
-						t.Errorf("help(\"process\") when absent missing --cap env/--cap exec hint: %q", procHelp)
-					}
-					if caps.HasWorkspace() && !strings.Contains(procHelp, "pwd()") {
-						t.Errorf("help(\"process\") with workspace missing pwd() hint: %q", procHelp)
-					}
-					envHelpRes, err := sess.Submit(ctx, mode.Request{Code: `help("process.env")`})
-					if err != nil {
-						t.Fatalf("help(process.env): %v", err)
-					}
-					if envHelp := envHelpRes.Value.(string); !strings.Contains(envHelp, "--cap env") || !strings.Contains(envHelp, "--cap exec") {
-						t.Errorf("help(\"process.env\") when absent missing --cap env/--cap exec hint: %q", envHelp)
-					}
+					checkJS(t, sess, `Object.keys(process.env).length === 0 && process.env.MATRIX_VAR === undefined`, true)
+				}
+				if runMode {
+					checkJS(t, sess, `Array.isArray(process.argv) && process.argv[2] === "arg1"`, true)
+					checkJS(t, sess, `await process.stdin.text()`, "stdin-payload")
+					checkJS(t, sess, `typeof process.exit === "function"`, true)
+				} else {
+					checkJS(t, sess, `(() => { try { process.exit(0); return "ok"; } catch (e) { return e.code; } })()`, "ERR_DORO_CAPABILITY_DENIED")
 				}
 
 				// 5. Legacy require("coding") and require("readonly") MUST return clear migration errors.
 				codingErr := expectRequireError(t, sess, "coding")
-				for _, wantTok := range []string{"fs", "exec", "workspace", "$"} {
+				for _, wantTok := range []string{"node:fs/promises", "doro/edit", "doro/grep", "exec", "workspace", "$"} {
 					if !strings.Contains(codingErr, wantTok) {
 						t.Errorf("require(\"coding\") error %q missing migration target %q", codingErr, wantTok)
 					}
 				}
 				readonlyErr := expectRequireError(t, sess, "readonly")
-				for _, wantTok := range []string{"fs", "workspace"} {
+				for _, wantTok := range []string{"node:fs/promises", "doro/grep", "workspace"} {
 					if !strings.Contains(readonlyErr, wantTok) {
 						t.Errorf("require(\"readonly\") error %q missing migration target %q", readonlyErr, wantTok)
 					}
@@ -432,10 +356,13 @@ func TestReservedInternalModuleAndOverlayFiltering(t *testing.T) {
 		t.Fatalf("public module incorrectly flagged as reserved internal")
 	}
 
-	if got := ReservedInternalModules(ReadOnly(), false); len(got) != 0 {
-		t.Fatalf("ReservedInternalModules(ReadOnly, false) = %v, want empty", got)
+	if got := ReservedInternalModules(None(), false); len(got) != 0 {
+		t.Fatalf("ReservedInternalModules(None, false) = %v, want empty", got)
 	}
-	if got := ReservedInternalModules(ReadOnly(), true); !slices.Equal(got, []string{internalProcessModuleName}) {
+	if got := ReservedInternalModules(ReadOnly(), false); !slices.Contains(got, "doro/internal/fsbackend") || !slices.Contains(got, "doro/internal/grep") {
+		t.Fatalf("ReservedInternalModules(ReadOnly, false) = %v, want fsbackend+grep internal bridges", got)
+	}
+	if got := ReservedInternalModules(ReadOnly(), true); !slices.Contains(got, internalProcessModuleName) {
 		t.Fatalf("ReservedInternalModules(ReadOnly, true) = %v, want [%s]", got, internalProcessModuleName)
 	}
 	if got := ReservedInternalModules(HostCaps{Env: true}, false); !slices.Equal(got, []string{internalProcessModuleName}) {
@@ -493,8 +420,8 @@ func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
 		t.Fatalf("BootstrapScriptsForRegistry = %v, want %v", scripts, res.BootstrapScripts)
 	}
 	joined := strings.Join(scripts, "\n")
-	if strings.Contains(joined, `require("process")`) || strings.Contains(joined, `require("$")`) {
-		t.Fatalf("ReadOnly bootstrap unexpectedly included process or $: %s", joined)
+	if strings.Contains(joined, `require("$")`) {
+		t.Fatalf("ReadOnly bootstrap unexpectedly included $: %s", joined)
 	}
 
 	// Verify typed-nil StaticRegistry does not panic.
@@ -509,8 +436,11 @@ func TestBootstrapScriptsForRegistryDoesNotTouchExternalLoader(t *testing.T) {
 	if loaderCalls != 0 {
 		t.Fatalf("ProtectedGlobalsForRegistry invoked external SourceLoader %d times, want 0", loaderCalls)
 	}
-	if slices.Contains(protected, "process") || slices.Contains(protected, "$") {
-		t.Fatalf("ReadOnly ProtectedGlobalsForRegistry unexpectedly protected process or $: %v", protected)
+	if slices.Contains(protected, "$") || slices.Contains(protected, "fs") || slices.Contains(protected, "glob") {
+		t.Fatalf("ReadOnly ProtectedGlobalsForRegistry unexpectedly protected $/fs/glob: %v", protected)
+	}
+	if !slices.Contains(protected, "process") || !slices.Contains(protected, "URL") {
+		t.Fatalf("ReadOnly ProtectedGlobalsForRegistry missing nodestdlib globals: %v", protected)
 	}
 }
 
@@ -525,17 +455,21 @@ func TestBuildResult_PreservesDirectStaticRegistryForLateModulesAndSubpathHelp(t
 	}
 	defer res.Close()
 
-	// Without process overlay, res.Registry must remain the direct *mode.StaticRegistry
-	// so post-startup native registrations remain discoverable in help.search / require.available.
-	if _, ok := res.Registry.(*mode.StaticRegistry); !ok {
-		t.Fatalf("ReadOnly BuildResult.Registry = %T, want direct *mode.StaticRegistry", res.Registry)
-	}
-	if res.Registry != res.Static {
-		t.Fatalf("ReadOnly BuildResult.Registry != BuildResult.Static")
+	// Build wraps Static with hostcap + nodestdlib overlays while preserving
+	// late registrations on res.Static and accurate BoundaryMetadata / BuiltinHostCaps.
+	if res.Static == nil || res.Registry == nil {
+		t.Fatalf("expected non-nil Static and Registry")
 	}
 	meta, ok := BoundaryMetadataForRegistry(res.Registry)
 	if !ok || meta.Caps != ReadOnly() || !meta.ConfineWorkDir {
 		t.Fatalf("BoundaryMetadataForRegistry = (%+v, %t), want ReadOnly+ConfineWorkDir", meta, ok)
+	}
+	if gotCaps, ok := BuiltinHostCapsForRegistry(res.Registry); !ok || gotCaps != ReadOnly() {
+		t.Fatalf("BuiltinHostCapsForRegistry = (%+v, %t), want ReadOnly", gotCaps, ok)
+	}
+
+	if err := res.Static.RegisterNativeWithDescription("late", "late registered module", map[string]any{"ping": "pong"}); err != nil {
+		t.Fatalf("RegisterNativeWithDescription: %v", err)
 	}
 
 	sess, err := mode.New(res.ApplyModeOptions(mode.Options{}))
@@ -544,9 +478,6 @@ func TestBuildResult_PreservesDirectStaticRegistryForLateModulesAndSubpathHelp(t
 	}
 	defer sess.Close()
 
-	if err := res.Static.RegisterNativeWithDescription("late", "late registered module", map[string]any{"ping": "pong"}); err != nil {
-		t.Fatalf("RegisterNativeWithDescription: %v", err)
-	}
 	checkJS(t, sess, `help.search("module:late:late").total`, int64(1))
 	checkJS(t, sess, `require.available().includes("late")`, true)
 
@@ -686,6 +617,15 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 		t.Fatalf("mixed interface+non-comparable overlay BootstrapScriptsForRegistry = %v, want %v", got, res.BootstrapScripts)
 	}
 
+	// Regression for #443 P2 2363f37b96ce: adjacent non-comparable overlays must not panic in BuiltinHostCapsForRegistry.
+	twoNonComp := nonComparableOverlay{
+		base: nonComparableOverlay{base: res.Registry, tags: []string{"inner"}},
+		tags: []string{"outer"},
+	}
+	if gotCaps, ok := BuiltinHostCapsForRegistry(twoNonComp); !ok || gotCaps != FullLocal() {
+		t.Fatalf("BuiltinHostCapsForRegistry(twoNonComp) = (%+v, %v), want (FullLocal, true)", gotCaps, ok)
+	}
+
 	// 3. Custom wrapper embedding *mode.StaticRegistry and overriding LoadSource
 	//    must NOT be trusted to eagerly bootstrap $ or process.
 	overridden := &loadSourceOverrideEmbed{StaticRegistry: res.Static}
@@ -693,8 +633,8 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	if strings.Contains(gotOverride, `require("$")`) || strings.Contains(gotOverride, `require("process")`) {
 		t.Fatalf("LoadSource-overriding embedded wrapper unexpectedly bootstrapped $ or process: %s", gotOverride)
 	}
-	if !strings.Contains(gotOverride, `require("exec")`) || !strings.Contains(gotOverride, `require("fs")`) {
-		t.Fatalf("LoadSource-overriding embedded wrapper should still bootstrap native exec/fs: %s", gotOverride)
+	if !strings.Contains(gotOverride, `require("exec")`) {
+		t.Fatalf("LoadSource-overriding embedded wrapper should still bootstrap native exec: %s", gotOverride)
 	}
 
 	// 4. Cyclic pointer, non-comparable, and NaN-containing overlays must terminate safely.
@@ -962,12 +902,12 @@ func TestRefreshModulesPreservesUnavailableHintsAcrossVMGenerations(t *testing.T
 	defer res.Close()
 	res.RefreshModules()
 
-	// BuildResult must retain original unavailable hints even while local process exists.
-	if len(res.UnavailableCapabilities) < 2 {
+	// BuildResult must retain unavailable capability hints (node:fs, exec, process.env)
+	// across VM generations regardless of external loader state.
+	if len(res.UnavailableCapabilities) < 3 {
 		t.Fatalf("RefreshModules prematurely pruned UnavailableCapabilities: %+v", res.UnavailableCapabilities)
 	}
 
-	// Gen 1: local process is present -> help() and help("process") show local module, not unavailable.
 	sess1, err := mode.New(res.ApplyModeOptions(mode.Options{}))
 	if err != nil {
 		t.Fatalf("gen1 mode.New: %v", err)
@@ -977,11 +917,10 @@ func TestRefreshModulesPreservesUnavailableHintsAcrossVMGenerations(t *testing.T
 	if err != nil {
 		t.Fatalf("gen1 help(): %v", err)
 	}
-	if strings.Contains(top1Res.Value.(string), "Unavailable capabilities:") {
-		t.Fatalf("gen1 help() should hide process/process.env while local process is mounted:\n%s", top1Res.Value)
+	if !strings.Contains(top1Res.Value.(string), "Unavailable capabilities:") {
+		t.Fatalf("gen1 help() should list unavailable capabilities:\n%s", top1Res.Value)
 	}
 
-	// Remove local process before Gen 2 -> unavailable hints MUST recover automatically.
 	loader.present = false
 	sess2, err := mode.New(res.ApplyModeOptions(mode.Options{}))
 	if err != nil {
@@ -993,11 +932,11 @@ func TestRefreshModulesPreservesUnavailableHintsAcrossVMGenerations(t *testing.T
 		t.Fatalf("gen2 help(): %v", err)
 	}
 	top2 := top2Res.Value.(string)
-	if !strings.Contains(top2, "process: unavailable") || !strings.Contains(top2, "process.env: unavailable") {
-		t.Fatalf("gen2 help() lost unavailable hints after local process removal:\n%s", top2)
+	if !strings.Contains(top2, "Unavailable capabilities:") || !strings.Contains(top2, "process.env: unavailable") || !strings.Contains(top2, "node:fs: unavailable") {
+		t.Fatalf("gen2 help() lost unavailable hints:\n%s", top2)
 	}
-	reqErr := expectRequireError(t, sess2, "process")
-	if !strings.Contains(reqErr, "--cap env") {
-		t.Fatalf("gen2 require(\"process\") lost misuse hint after local process removal: %q", reqErr)
+	reqErr := expectRequireError(t, sess2, "node:fs")
+	if !strings.Contains(reqErr, "--cap fs") {
+		t.Fatalf("gen2 require(\"node:fs\") lost misuse hint: %q", reqErr)
 	}
 }

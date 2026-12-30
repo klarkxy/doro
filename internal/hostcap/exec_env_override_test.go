@@ -195,7 +195,7 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 	trueVal := true
 	falseVal := false
 
-	// 1. Unit tests of ApplyCommandEnvOverrides across explicit caseFold=true (Windows)
+	// 1. Unit tests of applyCommandEnvOverrides across explicit caseFold=true (Windows)
 	//    and caseFold=false (Unix), running deterministically on every OS.
 	t.Run("case_folding_unit_matrix", func(t *testing.T) {
 		winState, err := NewWindowState(ApplyOptions{
@@ -213,7 +213,7 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 			"keep":     nil,
 		}, nil)
 		if err != nil {
-			t.Fatalf("ApplyCommandEnvOverrides(win): %v", err)
+			t.Fatalf("applyCommandEnvOverrides(win): %v", err)
 		}
 		if v, ok := mergedWin.EnvGet("path"); !ok || v != "/override/bin" {
 			t.Fatalf("win merged PATH = (%q, %v), want /override/bin", v, ok)
@@ -261,7 +261,7 @@ func TestWindowsAndUnixExecEnvOverrideCaseFoldingAndPATHPATHEXT(t *testing.T) {
 			"FOO": nil, // exact case -> deletes FOO
 		}, nil)
 		if err != nil {
-			t.Fatalf("ApplyCommandEnvOverrides(unix): %v", err)
+			t.Fatalf("applyCommandEnvOverrides(unix): %v", err)
 		}
 		if _, ok := mergedUnix.EnvGet("FOO"); ok {
 			t.Fatalf("unix FOO should be deleted")
@@ -563,9 +563,10 @@ func TestSharedRegistryWithWindowStateCombinesSecretsWithoutMutation(t *testing.
 		streamChunks []string
 	)
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
-		WorkDir:      wsDir,
-		TrustMode:    true,
-		SecretValues: []string{configSecret},
+		WorkDir:        wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		SecretValues:   []string{configSecret},
 		OnExecOutput: func(stream, chunk string) {
 			streamMu.Lock()
 			streamChunks = append(streamChunks, stream+":"+chunk)
@@ -1168,9 +1169,10 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 		}
 
 		res, err := Build(context.Background(), FullLocal(), ApplyOptions{
-			WorkDir:    wsDir,
-			TrustMode:  true,
-			InitialEnv: append(filteredHostEnv(secrets.DefaultSecretEnvVars...), parityHelperEnv+"=1"),
+			WorkDir:        wsDir,
+			TrustMode:      true,
+			CompatLegacyFS: true,
+			InitialEnv:     append(filteredHostEnv(secrets.DefaultSecretEnvVars...), parityHelperEnv+"=1"),
 		}, nil)
 		if err != nil {
 			t.Fatalf("Build: %v", err)
@@ -1473,7 +1475,7 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 		}
 
 		res1, err := Build(context.Background(), FullLocal(), ApplyOptions{
-			WorkDir: wsDir, TrustMode: true, WindowState: st,
+			WorkDir: wsDir, TrustMode: true, CompatLegacyFS: true, WindowState: st,
 		}, nil)
 		if err != nil {
 			t.Fatalf("Build gen1: %v", err)
@@ -1500,7 +1502,7 @@ func TestPR404Round3MargoHardening(t *testing.T) {
 
 		// Build gen2 reusing the same WindowState after DORO_API_KEY was cleared from host env.
 		res2, err := Build(context.Background(), FullLocal(), ApplyOptions{
-			WorkDir: wsDir, TrustMode: true, WindowState: st,
+			WorkDir: wsDir, TrustMode: true, CompatLegacyFS: true, WindowState: st,
 		}, nil)
 		if err != nil {
 			t.Fatalf("Build gen2: %v", err)

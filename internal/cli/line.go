@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
@@ -673,20 +674,69 @@ func resolvedHostCapsForPrompt(eff EffectiveConfig) hostcap.HostCaps {
 	return caps
 }
 
+type effectiveBoundaryRegistry struct {
+	*mode.StaticRegistry
+	boundary hostcap.BoundaryMetadata
+}
+
+func (r effectiveBoundaryRegistry) HostCapBoundary() hostcap.BoundaryMetadata {
+	return r.boundary
+}
+
+func buildDiscoveryCardForEffectiveConfig(eff EffectiveConfig, caps hostcap.HostCaps, mcpSubModules, customModules []string, hasOtherCaps bool) string {
+	reg := mode.NewStaticRegistry(nil)
+	// When eff.taskIndex was already generated from the real registry with the
+	// effective --max-summary-bytes budget, do not register custom/MCP modules
+	// into this synthetic registry so RenderCapabilityCard never emits a second
+	// unbudgeted Task index alongside eff.taskIndex.
+	if eff.taskIndex == "" {
+		for _, m := range mcpSubModules {
+			_ = reg.RegisterModule(mode.NativeModule{Name: m})
+		}
+		for _, m := range customModules {
+			_ = reg.RegisterModule(mode.NativeModule{Name: m})
+		}
+	}
+	workDirs := slices.Clone(eff.WorkDirs)
+	if len(workDirs) == 0 && strings.TrimSpace(eff.WorkDir) != "" {
+		workDirs = []string{eff.WorkDir}
+	}
+	wrapped := effectiveBoundaryRegistry{
+		StaticRegistry: reg,
+		boundary: hostcap.BoundaryMetadata{
+			Caps:           caps.Normalize(),
+			WorkDirs:       workDirs,
+			ConfineWorkDir: eff.ConfineWorkDir,
+			RunMode:        eff.Mode == ModeRun,
+		},
+	}
+	summaryBudget := eff.MaxSummaryBytes
+	if summaryBudget <= 0 {
+		summaryBudget = catalog.DefaultDiscoverySummaryBytes
+	}
+	discOpts := catalog.DiscoveryOptions{
+		SummaryBytes:   summaryBudget,
+		HasOtherCaps:   hasOtherCaps,
+		DynamicWorkDir: eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
+	}
+	if eff.Mode == modeACP {
+		noSession := false
+		discOpts.HasSessionControls = &noSession
+	}
+	snap := catalog.BuildDiscoverySnapshot(wrapped, discOpts)
+	return strings.TrimSpace(snap.RenderCapabilityCard())
+}
+
 func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	var sections []string
 
 	// Core persistent JS window guidance (always present, including zero-module mode).
 	sections = append(sections, strings.Join([]string{
-		"You have one tool: `run_code({ code, inputs? })`, executing JavaScript (with top-level `await`) in a persistent window.",
+		"You have one tool: `run_code({ code, inputs? })`, executing JavaScript (with top-level `await`, ESM `await import(...)`, and CJS `require(...)`) in a persistent window.",
 		"- Window state: top-level bindings persist across turns; `_` is the previous return value and `_<n>` references turn `n`'s untruncated value; `inputs` carries structured JSON arguments.",
-		"- Process, filter, and aggregate large data inside the window before returning concise results; inspect globals/modules with `help()`, `dir(x)`, and `require.available()`.",
+		"- Process, filter, and aggregate large data inside the window before returning concise results; use `help(name)` / `help.search(query)` only for unfamiliar MCP/local modules or uncommon options.",
 		"- Errors or interrupts may leave partial state from statements that ran before the failure—check existing bindings before retrying mutating steps.",
 	}, "\n"))
-
-	if eff.taskIndex != "" {
-		sections = append(sections, eff.taskIndex)
-	}
 
 	caps := resolvedHostCapsForPrompt(eff)
 
@@ -726,19 +776,18 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 	}
 	slices.Sort(customModules)
 	customModules = slices.Compact(customModules)
+	hasOtherCaps := hasMCP || len(customModules) > 0 || hasModulesDir
 
-	pctx := hostcap.PromptContext{
-		WorkDir:             eff.WorkDir,
-		WorkDirs:            eff.WorkDirs,
-		ConfineWorkDir:      eff.ConfineWorkDir,
-		DynamicWorkDir:      eff.Mode == modeACP && strings.TrimSpace(eff.WorkDir) == "",
-		GlobalsBootstrapped: true,
-		HasOtherCaps:        hasMCP || len(customModules) > 0 || hasModulesDir,
-	}
-
+	// Unified single-source #439 compact Capability Card (skip duplicate card
+	// in pure zero-cap mode where the explicit zero-cap guidance below applies).
 	var capParts []string
-	if sec := strings.TrimSpace(hostcap.PromptSection(caps, pctx)); sec != "" {
-		capParts = append(capParts, sec)
+	if !caps.IsEmpty() || hasOtherCaps {
+		if card := buildDiscoveryCardForEffectiveConfig(eff, caps, mcpSubModules, customModules, hasOtherCaps); card != "" {
+			capParts = append(capParts, card)
+		}
+	}
+	if eff.taskIndex != "" {
+		capParts = append(capParts, eff.taskIndex)
 	}
 
 	if hasMCP {
@@ -768,17 +817,24 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
 		}
 		if hasModulesDir {
-			sb.WriteString("\n- Virtual CommonJS modules from --modules-dir can be loaded directly via require(\"<pkg>\").")
+			sb.WriteString("\n- Virtual modules from --modules-dir can be loaded directly via `await import(\"<pkg>\")` or `require(\"<pkg>\")`.")
 		}
 		capParts = append(capParts, sb.String())
 	}
 
-	if len(capParts) == 0 {
-		sections = append(sections, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, environment, or MCP modules are mounted). If the user asks to read/edit files, run commands, or inspect host environment variables, explain that those host capabilities are not enabled in this window and tell them to rerun with the needed `--cap` flag (for example `--cap fs:read`, `--cap fs`, `--cap exec`, `--cap fs,exec`, or `--cap env`).")
-	} else {
-		if caps.IsEmpty() && eff.Mode == ModePrompt {
-			capParts = append([]string{zeroCapPromptNotice(customModules)}, capParts...)
-		}
+	if caps.HasFSWrite() || caps.Exec {
+		capParts = append(capParts, "- Workspace hygiene: for analysis, inspection, or review tasks, do not modify tracked files or leave temporary/untracked files in the workspace (keep scratch data in JS window memory; delete any temporary files before finishing).")
+	}
+	if !caps.IsEmpty() {
+		capParts = append(capParts, "- Reporting discipline: report only concrete issues and conclusions verified against code paths or execution evidence; stay scoped to the requested task or changes rather than flagging unrelated pre-existing code, intentional design trade-offs, or speculative style preferences as defects.")
+	}
+
+	if caps.IsEmpty() && !hasOtherCaps {
+		capParts = append(capParts, "Mounted capabilities: none (pure in-window JavaScript only; no host filesystem, command, environment, or MCP modules are mounted). If the user asks to read/edit files, run commands, or inspect host environment variables, explain that those host capabilities are not enabled in this window and tell them to rerun with the needed `--cap` flag (for example `--cap fs:read`, `--cap fs`, `--cap exec`, `--cap fs,exec`, or `--cap env`).")
+	} else if caps.IsEmpty() && eff.Mode == ModePrompt {
+		capParts = append([]string{zeroCapPromptNotice(customModules)}, capParts...)
+	}
+	if len(capParts) > 0 {
 		sections = append(sections, strings.Join(capParts, "\n"))
 	}
 
@@ -802,13 +858,17 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 		}
 	}
 
-	// Default coding Agent guidance (#57) tailored strictly to mounted capabilities.
+	// Default coding Agent guidance (#57/#439) tailored strictly to mounted capabilities.
 	if caps.HasFSWrite() || caps.Exec {
 		var workflow []string
 		workflow = append(workflow, "Coding workflow:")
 		workflow = append(workflow, "- Inspect the project structure, conventions, and any pre-existing user changes before modifying files.")
 		if caps.HasFSWrite() {
-			workflow = append(workflow, "- Read files with `fs.read` before editing; prefer `fs.edit` / `fs.write` (version-checked, formatting-preserving) and review changes with `fs.diff()`.")
+			if eff.Mode == modeACP {
+				workflow = append(workflow, "- Read files with `node:fs/promises` (`readFile`) before editing; prefer `doro/edit` or `writeFile` (atomic, conflict-checked, BOM/CRLF-preserving).")
+			} else {
+				workflow = append(workflow, "- Read files with `node:fs/promises` (`readFile`) before editing; prefer `doro/edit` or `writeFile` (atomic, conflict-checked, BOM/CRLF-preserving) and review changes with `session.diff()`.")
+			}
 		}
 		if caps.Exec {
 			workflow = append(workflow, "- Run relevant build, lint, or test checks after edits; if checks fail, diagnose and iterate until verified or report the exact remaining failure.")

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -576,8 +577,8 @@ func TestRun_CodingDefaultsArgvShebangExitStdinStreamingAndCtrlC(t *testing.T) {
 		t.Fatalf("write sample.txt: %v", err)
 	}
 	argvScript := writeScript("argv.js", `#!/usr/bin/env -S doro run
-const data = (await fs.read("sample.txt")).content;
-const files = await glob("*.txt");
+const data = await require("node:fs/promises").readFile("sample.txt", "utf8");
+const files = require("node:fs").globSync("*.txt");
 ({
   argv: process.argv,
   data,
@@ -912,8 +913,15 @@ const mods = require.available();
 					t.Fatalf("internal module %q leaked into require.available(): %v", internalRunUserModuleName, mods)
 				}
 			}
-			if tc.name == "zero_module_no_trust" && !reflect.DeepEqual(mods, tc.wantMods) {
-				t.Fatalf("zero-module run mode require.available() = %v, want %v", mods, tc.wantMods)
+			if tc.name == "zero_module_no_trust" {
+				if !slices.Contains(mods, any("process")) {
+					t.Fatalf("zero-module run mode require.available() missing process: %v", mods)
+				}
+				for _, item := range mods {
+					if item == "fs" || item == "exec" || item == "workspace" || item == "$" || item == "doro" {
+						t.Fatalf("zero-module run mode leaked host capability %q: %v", item, mods)
+					}
+				}
 			}
 		})
 	}
@@ -947,8 +955,8 @@ console.error("ZERO_ERR", { tok: "`+secret+`" });
 if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "undefined") {
   throw new Error("unexpected host capabilities mounted");
 }
-if (process.env !== undefined || ("env" in process)) {
-  throw new Error("process.env must be absent when env cap is disabled");
+if (typeof process.env !== "object" || process.env === null || Object.keys(process.env).length !== 0) {
+  throw new Error("process.env must be empty when env cap is disabled");
 }
 await sleep(250);
 console.log("ZERO_SECOND");

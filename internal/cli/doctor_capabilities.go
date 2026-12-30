@@ -133,8 +133,8 @@ func (a *App) readDoctorCapabilities(flags CommonFlags) (doctorCapabilities, str
 	if caps.IsEmpty() && len(packages) == 0 {
 		return c, ""
 	}
-	problem := c.inspectCatalog(flags, caps, packages, a)
-	c.filtered = len(builtinNative) + len(builtinPackages) + len(packages) - c.visible
+	problem := c.inspectCatalog(flags, caps, builtinNative, builtinPackages, packages, a)
+	c.filtered = max(0, len(builtinNative)+len(builtinPackages)+len(packages)-c.visible)
 	return c, problem
 }
 
@@ -147,16 +147,19 @@ func (c *doctorCapabilities) inspectRestricted(native []string, packages doctorP
 			return "Invalid built-in module name. Check this build."
 		}
 	}
-	c.restricted = c.countCatalog(reg)
-	c.filtered = len(native) + len(packages) - c.restricted
+	c.restricted = c.countCatalog(reg, nil)
+	c.filtered = max(0, len(native)+len(packages)-c.restricted)
 	return ""
 }
 
-func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, caps hostcap.HostCaps, packages doctorPackages, a *App) string {
+func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, caps hostcap.HostCaps, builtinNative, builtinPackages []string, packages doctorPackages, a *App) string {
 	// Never attach a bridge, bootstrap a VM or pass a directory loader to this snapshot.
 	snapshot, err := hostcap.Build(context.Background(), caps, hostcap.ApplyOptions{
-		TrustMode: flags.TrustMode, WorkDir: flags.PrimaryWorkDir(a.workDir()),
-		WorkDirs: flags.EffectiveWorkDirs(a.workDir()), InitialEnv: []string{},
+		TrustMode:      flags.TrustMode,
+		WorkDir:        flags.PrimaryWorkDir(a.workDir()),
+		WorkDirs:       flags.EffectiveWorkDirs(a.workDir()),
+		InitialEnv:     []string{},
+		CompatLegacyFS: CompatLegacyFSEnabled(flags),
 	}, packages)
 	if err != nil {
 		return "Cannot inspect built-in module metadata. Check the working directory."
@@ -166,13 +169,23 @@ func (c *doctorCapabilities) inspectCatalog(flags CommonFlags, caps hostcap.Host
 	if err := addCLIMetadata(snapshot.Static, flags, scrubber); err != nil {
 		return "Check CLI commands, descriptions and duplicate aliases."
 	}
-	c.visible = c.countCatalog(snapshot.Registry)
+	declared := make(map[string]bool, len(builtinNative)+len(builtinPackages)+len(packages))
+	for _, n := range builtinNative {
+		declared[n] = true
+	}
+	for _, n := range builtinPackages {
+		declared[n] = true
+	}
+	for _, n := range packages {
+		declared[n] = true
+	}
+	c.visible = c.countCatalog(snapshot.Registry, declared)
 	c.maxSummaryBytes = flags.MaxSummaryBytes
 	c.summaryBytes = len(catalog.CapabilitySummaryWithBudget(snapshot.Registry, scrubber.Redact, c.maxSummaryBytes))
 	return ""
 }
 
-func (c *doctorCapabilities) countCatalog(reg mode.ModuleRegistry) int {
+func (c *doctorCapabilities) countCatalog(reg mode.ModuleRegistry, declared map[string]bool) int {
 	var modules int
 	for _, item := range mode.Capabilities(reg) {
 		if !item.FitsWindowLimits() {
@@ -180,6 +193,9 @@ func (c *doctorCapabilities) countCatalog(reg mode.ModuleRegistry) int {
 		}
 		switch item.Source {
 		case "module", "package":
+			if declared != nil && !declared[item.Module] {
+				continue
+			}
 			modules++
 		case "cli":
 			switch item.Status {

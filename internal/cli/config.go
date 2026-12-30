@@ -74,6 +74,14 @@ type CommonFlags struct {
 	ApprovalMode       approval.Mode
 	ApprovalModeSet    bool
 	ExtraSecretEnvVars []string
+	CompatLegacyFS     bool
+	CompatLegacyFSSet  bool
+	NPM                NPMConfig
+	NPMCacheDirSet     bool
+	NPMLockfileSet     bool
+	NPMRegistrySet     bool
+	NPMOfflineSet      bool
+	NPMAutoFetchSet    bool
 	Timeout            time.Duration
 	MaxResultBytes     int
 	MaxLogBytes        int
@@ -255,6 +263,8 @@ type EffectiveConfig struct {
 	TrustModeReason    string                    `json:"trust_mode_reason"`
 	ApprovalMode       string                    `json:"approval_mode,omitempty"`
 	ExtraSecretEnvVars []string                  `json:"extra_secret_env_vars,omitempty"`
+	CompatLegacyFS     bool                      `json:"compat_legacy_fs,omitempty"`
+	NPM                *EffectiveNPMConfig       `json:"npm,omitempty"`
 	Nesting            NestingState              `json:"nesting"`
 	AllowNested        bool                      `json:"allow_nested,omitempty"`
 	Timeout            string                    `json:"timeout"`
@@ -308,6 +318,9 @@ func (f CommonFlags) Validate(m Mode) error {
 		return fmt.Errorf("--max-sessions must be > 0 (got %d)", f.MaxSessions)
 	}
 	if _, err := mcpbridge.ParseMCPServerSpecs(f.MCPServers); err != nil {
+		return err
+	}
+	if err := ValidateNPMConfig(f.NPM); err != nil {
 		return err
 	}
 	return nil
@@ -600,6 +613,12 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, capsFlag *capListFl
 		dst.ExtraSecretEnvVars = appendUniqueStrings(dst.ExtraSecretEnvVars, name)
 		return nil
 	}))
+	fs.BoolVar(&dst.CompatLegacyFS, "compat-legacy-fs", false, "enable legacy fs/glob compatibility globals alongside node:fs/promises (#436 rollback)")
+	fs.StringVar(&dst.NPM.CacheDir, "npm-cache-dir", "", "directory for cross-window SRI-verified npm package cache (default: user cache dir or DORO_NPM_CACHE_DIR)")
+	fs.StringVar(&dst.NPM.Lockfile, "npm-lockfile", "", "optional doro-lock.json lockfile path for deterministic offline package replay")
+	fs.StringVar(&dst.NPM.RegistryURL, "npm-registry", "", "default npm registry base URL (overrides https://registry.npmjs.org; never embed credentials)")
+	fs.BoolVar(&dst.NPM.Offline, "npm-offline", false, "disable npm network access (strict offline cache/lockfile replay only)")
+	fs.StringVar(&dst.NPM.AutoFetch, "npm-auto-fetch", "", "policy-gated on-demand import() auto-fetch mode: disabled | prompt | allowed (default: disabled)")
 	fs.DurationVar(&dst.Timeout, "timeout", dst.Timeout, "per-call JavaScript execution timeout (0 = unlimited)")
 	fs.IntVar(&dst.MaxResultBytes, "max-result-bytes", dst.MaxResultBytes, "maximum serialized result/preview size in bytes")
 	fs.IntVar(&dst.MaxLogBytes, "max-log-bytes", dst.MaxLogBytes, "maximum foreground and background log buffer size in bytes")
@@ -609,8 +628,31 @@ func registerCommonFlags(fs *flag.FlagSet, dst *CommonFlags, capsFlag *capListFl
 
 func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "confine-workdir" {
+		switch f.Name {
+		case "confine-workdir":
 			dst.ConfineWorkDirSet = true
+		case "compat-legacy-fs":
+			dst.CompatLegacyFSSet = true
+		case "npm-cache-dir":
+			dst.NPMCacheDirSet = true
+			dst.NPM.CacheDirSet = true
+			dst.NPM.Configured = true
+		case "npm-lockfile":
+			dst.NPMLockfileSet = true
+			dst.NPM.LockfileSet = true
+			dst.NPM.Configured = true
+		case "npm-registry":
+			dst.NPMRegistrySet = true
+			dst.NPM.RegistryURLSet = true
+			dst.NPM.Configured = true
+		case "npm-offline":
+			dst.NPMOfflineSet = true
+			dst.NPM.OfflineSet = true
+			dst.NPM.Configured = true
+		case "npm-auto-fetch":
+			dst.NPMAutoFetchSet = true
+			dst.NPM.AutoFetchSet = true
+			dst.NPM.Configured = true
 		}
 	})
 }
@@ -653,6 +695,28 @@ func (a *App) applyWorkspaceConfigWithOptions(m Mode, flags *CommonFlags, fallba
 	flags.Guardrails.ProtectedWritePaths = appendUniqueStrings(flags.Guardrails.ProtectedWritePaths, wsCfg.Guardrails.ProtectedWritePaths...)
 	flags.Guardrails.AllowedPaths = appendUniqueStrings(flags.Guardrails.AllowedPaths, wsCfg.Guardrails.AllowedPaths...)
 	flags.ExtraSecretEnvVars = appendUniqueStrings(flags.ExtraSecretEnvVars, wsCfg.ExtraSecretEnvVars...)
+	if !flags.CompatLegacyFSSet && wsCfg.CompatLegacyFSSet {
+		flags.CompatLegacyFS = wsCfg.CompatLegacyFS
+	}
+	if wsCfg.NPM.Enabled() {
+		cliOrMCP := flags.NPM.Clone()
+		if flags.NPMCacheDirSet {
+			cliOrMCP.CacheDirSet = true
+		}
+		if flags.NPMLockfileSet {
+			cliOrMCP.LockfileSet = true
+		}
+		if flags.NPMRegistrySet {
+			cliOrMCP.RegistryURLSet = true
+		}
+		if flags.NPMOfflineSet {
+			cliOrMCP.OfflineSet = true
+		}
+		if flags.NPMAutoFetchSet {
+			cliOrMCP.AutoFetchSet = true
+		}
+		flags.NPM = overlayNPMConfig(wsCfg.NPM, cliOrMCP)
+	}
 	flags.applyUserHostCaps(m, wsCfg)
 	return nil
 }
@@ -735,6 +799,7 @@ func (a *App) resolveMCPArchiveScopeWithMount(common CommonFlags, pool MCPPoolFl
 			customModules = append(customModules, "native:"+name)
 		}
 	}
+	customModules = append(customModules, NPMArchiveCustomModules(protected.NPM, protected.CompatLegacyFS, a.getenv)...)
 	modReal := protected.ModulesDir
 	modConfigured := ""
 	if mount != nil {
@@ -838,6 +903,11 @@ func (a *App) effectiveConfigWithResolvedFlags(ctx context.Context, m Mode, flag
 		slices.Sort(registeredModules)
 		registeredModules = slices.Compact(registeredModules)
 	}
+	if flags.NPM.Enabled() && (flags.TrustMode || flags.NPM.Offline) {
+		registeredModules = append(registeredModules, "npm")
+		slices.Sort(registeredModules)
+		registeredModules = slices.Compact(registeredModules)
+	}
 	if extraNames, err := validateExtraNativeModules(a.ExtraNativeModules); err != nil {
 		return EffectiveConfig{}, flags, err
 	} else if len(extraNames) > 0 {
@@ -890,6 +960,12 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.Ho
 			Reason:   "downstream --mcp-server endpoints require --trust-mode before approval (#17) is implemented",
 		}
 	}
+	if !policy.Required && flags.NPM.Enabled() && !flags.NPM.Offline {
+		policy = TrustPolicy{
+			Required: true,
+			Reason:   "online npm registry access requires --trust-mode (use --npm-offline for zero-network lockfile replay)",
+		}
+	}
 	nesting := DetectNesting(a.getenv)
 
 	workDirs := flags.EffectiveWorkDirs(a.workDir())
@@ -936,6 +1012,8 @@ func (a *App) assembleEffectiveConfig(m Mode, flags CommonFlags, caps hostcap.Ho
 		TrustModeReason:    policy.Reason,
 		ApprovalMode:       approvalMode,
 		ExtraSecretEnvVars: slices.Clone(flags.ExtraSecretEnvVars),
+		CompatLegacyFS:     flags.CompatLegacyFS,
+		NPM:                effectiveNPMConfigSummary(flags.NPM, a.getenv),
 		Nesting:            nesting,
 		AllowNested:        flags.AllowNested,
 		Timeout:            flags.Timeout.String(),

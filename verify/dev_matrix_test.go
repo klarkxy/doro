@@ -143,6 +143,7 @@ func devMatrixGitStatus(t *testing.T, dir string) string {
 	t.Helper()
 	cmd := exec.Command("git", "status", "--porcelain=v1", "-uall")
 	cmd.Dir = dir
+	cmd.Env = devfixture.GitIsolatedEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git status in %s: %v\n%s", dir, err, string(out))
@@ -215,20 +216,26 @@ func devMatrixStartMCP(t *testing.T, cfg mcpserver.Config) (*mcpserver.Server, *
 		}
 		t.Fatalf("mcp client connect: %v", err)
 	}
+	if buildRes != nil {
+		// Register buildRes.Close() first so LIFO t.Cleanup closes the MCP server
+		// before releasing shared BuildResult resources, and explicit closeServer()
+		// calls in tests (e.g. DEV-07) verify mcpserver's own session teardown reaper
+		// without buildRes.Close() masking any leak.
+		t.Cleanup(func() {
+			_ = buildRes.Close()
+		})
+	}
 	var once sync.Once
-	cleanup := func() {
+	closeServer := func() {
 		once.Do(func() {
 			_ = cs.Close()
 			cancel()
 			_ = srv.Close()
 			<-srvDone
-			if buildRes != nil {
-				_ = buildRes.Close()
-			}
 		})
 	}
-	t.Cleanup(cleanup)
-	return srv, cs, cleanup
+	t.Cleanup(closeServer)
+	return srv, cs, closeServer
 }
 
 // DEV-01: Read-only exploration discovers AGENTS.md, inspects repository, and
@@ -240,18 +247,20 @@ func devMatrix01ExploreAndReadOnly(t *testing.T) {
 
 	client := llm.NewMockClient(
 		devMatrixToolStep("d01-1", `
-			const files = await fs.list("pkg/billing")
-			const calc = await fs.read("pkg/billing/calc.go")
-			const hits = await fs.grep("ApplyDiscount", { path: "pkg/billing" })
+			const fsp = require("node:fs/promises")
+			const { grep } = require("doro/grep")
+			const files = await fsp.readdir("pkg/billing")
+			const calc = await fsp.readFile("pkg/billing/calc.go", "utf8")
+			const hits = await grep("ApplyDiscount", { path: "pkg/billing" })
 			let writeDenied = false
 			try {
-				await fs.write("should_not_exist.txt", "blocked")
+				await fsp.writeFile("should_not_exist.txt", "blocked")
 			} catch (e) {
 				writeDenied = true
 			}
 			return {
 				fileCount: files.length,
-				hasVersion: typeof calc.version === "string" && calc.version.length > 0,
+				hasCalc: calc.includes("ApplyDiscount"),
 				hitCount: hits.matches.length,
 				writeDenied
 			}
@@ -263,7 +272,7 @@ func devMatrix01ExploreAndReadOnly(t *testing.T) {
 		}),
 		devMatrixFinalStep("DEV-01 explored cleanly with zero writes.", func(req llm.Request) error {
 			tr := devMatrixLastToolResult(req)
-			if !strings.Contains(tr, `"writeDenied":true`) || !strings.Contains(tr, `"hasVersion":true`) {
+			if !strings.Contains(tr, `"writeDenied":true`) || !strings.Contains(tr, `"hasCalc":true`) {
 				return fmt.Errorf("unexpected DEV-01 tool receipt: %s", tr)
 			}
 			sawDeniedWrite = true
@@ -294,18 +303,19 @@ func devMatrix02BugFixHalfUpDiscount(t *testing.T) {
 
 	client := llm.NewMockClient(
 		devMatrixToolStep("d02-1", `
-			const calc = await fs.read("pkg/billing/calc.go")
-			const editRes = await fs.edit("pkg/billing/calc.go", {
-				expectedVersion: calc.version,
+			const fsp = require("node:fs/promises")
+			const { edit } = require("doro/edit")
+			await fsp.readFile("pkg/billing/calc.go", "utf8")
+			const editRes = await edit("pkg/billing/calc.go", {
 				edits: [{
 					target: "discount := (cents * int64(percent)) / 100",
 					replacement: "discount := (cents*int64(percent) + 50) / 100"
 				}]
 			})
-			const tests = await fs.read("pkg/billing/calc_test.go")
+			const tests = await fsp.readFile("pkg/billing/calc_test.go", "utf8")
 			const extraTest = "\nfunc TestApplyDiscountHalfUp(t *testing.T) {\n\ttests := []struct{ cents int64; pct int; want int64 }{\n\t\t{995, 10, 895},\n\t\t{105, 10, 94},\n\t\t{104, 10, 94},\n\t}\n\tfor _, tc := range tests {\n\t\tif got := ApplyDiscount(tc.cents, tc.pct); got != tc.want {\n\t\t\tt.Errorf(\"ApplyDiscount(%d, %d) = %d, want %d\", tc.cents, tc.pct, got, tc.want)\n\t\t}\n\t}\n}\n"
-			await fs.write("pkg/billing/calc_test.go", tests.content + extraTest, { expectedVersion: tests.version })
-			const diff = await fs.diff("pkg/billing/calc.go")
+			await fsp.writeFile("pkg/billing/calc_test.go", tests + extraTest)
+			const diff = await session.diff("pkg/billing/calc.go")
 			const run = await exec.run("go", ["test", "-count=1", "-run", "TestApplyDiscountHalfUp|TestFormatMoney|TestApplyDiscountWholeDollars", "./pkg/billing"])
 			return { edited: editRes.replacements, additions: diff.additions, deletions: diff.deletions, exitCode: run.exitCode }
 		`, nil),
@@ -344,9 +354,10 @@ func devMatrix03CrossFileTaxFeature(t *testing.T) {
 
 	client := llm.NewMockClient(
 		devMatrixToolStep("d03-1", `
-			const inv = await fs.read("pkg/billing/invoice.go")
-			await fs.edit("pkg/billing/invoice.go", {
-				expectedVersion: inv.version,
+			const fsp = require("node:fs/promises")
+			const { edit } = require("doro/edit")
+			await fsp.readFile("pkg/billing/invoice.go", "utf8")
+			await edit("pkg/billing/invoice.go", {
 				edits: [
 					{
 						target: "func (inv Invoice) Total() int64 {\n\treturn ApplyDiscount(inv.Subtotal(), inv.DiscountPercent)\n}",
@@ -358,10 +369,10 @@ func devMatrix03CrossFileTaxFeature(t *testing.T) {
 					}
 				]
 			})
-			const tests = await fs.read("pkg/billing/calc_test.go")
+			const tests = await fsp.readFile("pkg/billing/calc_test.go", "utf8")
 			const taxTest = "\nfunc TestInvoiceTaxLine(t *testing.T) {\n\tinv := NewInvoice(2, []LineItem{{Name: \"Pro\", UnitCents: 10000, Qty: 1}}, 10)\n\tinv.TaxRateBps = 825\n\tgot := inv.Summary()\n\twant := \"Invoice ALPHA-0002\\nSubtotal: $100.00\\nDiscount: 10%\\nTax: $7.43\\nTotal: $97.43\\n\"\n\tif got != want {\n\t\tt.Fatalf(\"got:\\n%s\\nwant:\\n%s\", got, want)\n\t}\n}\n"
-			await fs.write("pkg/billing/calc_test.go", tests.content + taxTest, { expectedVersion: tests.version })
-			const allDiff = await fs.diff()
+			await fsp.writeFile("pkg/billing/calc_test.go", tests + taxTest)
+			const allDiff = await session.diff()
 			return { trackedFiles: allDiff.length }
 		`, nil),
 		devMatrixFinalStep("DEV-03 implemented cross-file tax support.", func(req llm.Request) error {
@@ -395,10 +406,11 @@ func devMatrix04DebugSeededFailingTest(t *testing.T) {
 
 	client := llm.NewMockClient(
 		devMatrixToolStep("d04-1", `
+			const fsp = require("node:fs/promises")
+			const { edit } = require("doro/edit")
 			const failRun = await exec.run("go", ["test", "-count=1", "./pkg/billing"])
-			const inv = await fs.read("pkg/billing/invoice.go")
-			await fs.edit("pkg/billing/invoice.go", {
-				expectedVersion: inv.version,
+			await fsp.readFile("pkg/billing/invoice.go", "utf8")
+			await edit("pkg/billing/invoice.go", {
 				edits: [{
 					target: "fmt.Fprintf(&b, \"Total: %d cents\\n\", inv.Total())",
 					replacement: "fmt.Fprintf(&b, \"Total: %s\\n\", FormatMoney(inv.Total()))"
@@ -448,16 +460,17 @@ func devMatrix05RefactorDiffAndConflictSafeUndo(t *testing.T) {
 	p1, isErr := devMatrixCallMCP(t, context.Background(), cs, map[string]any{
 		"session": "dev05",
 		"code": `
-			const orig = await fs.read("pkg/billing/calc.go")
-			await fs.edit("pkg/billing/calc.go", {
-				expectedVersion: orig.version,
+			const fsp = require("node:fs/promises")
+			const { edit } = require("doro/edit")
+			await fsp.readFile("pkg/billing/calc.go", "utf8")
+			await edit("pkg/billing/calc.go", {
 				edits: [
 					{ target: "dollars := cents / 100", replacement: "wholeDollars := cents / 100" },
 					{ target: "return fmt.Sprintf(\"-$%d.%02d\", dollars, rem)", replacement: "return fmt.Sprintf(\"-$%d.%02d\", wholeDollars, rem)" },
 					{ target: "return fmt.Sprintf(\"$%d.%02d\", dollars, rem)", replacement: "return fmt.Sprintf(\"$%d.%02d\", wholeDollars, rem)" }
 				]
 			})
-			const d = await fs.diff("pkg/billing/calc.go")
+			const d = await session.diff("pkg/billing/calc.go")
 			return { additions: d.additions, deletions: d.deletions, canUndo: d.can_undo, drift: d.external_drift }
 		`,
 	})
@@ -500,9 +513,9 @@ func devMatrix05RefactorDiffAndConflictSafeUndo(t *testing.T) {
 		}
 	}
 	// Turn 1: multi-hunk edit -> clean undo -> verify exact bytes restored on disk.
-	writeTurn(`const a = await fs.read("pkg/billing/calc.go"); await fs.edit("pkg/billing/calc.go", { expectedVersion: a.version, edits: [{ target: "dollars := cents / 100", replacement: "dClean := cents / 100" }, { target: "return fmt.Sprintf(\"-$%d.%02d\", dollars, rem)", replacement: "return fmt.Sprintf(\"-$%d.%02d\", dClean, rem)" }, { target: "return fmt.Sprintf(\"$%d.%02d\", dollars, rem)", replacement: "return fmt.Sprintf(\"$%d.%02d\", dClean, rem)" }] }); const u1 = await session.undo("pkg/billing/calc.go"); const afterU1 = await fs.read("pkg/billing/calc.go"); JSON.stringify({ cleanUndoExact: afterU1.content === a.content, undone: u1.undone })`)
+	writeTurn(`const fsp = require("node:fs/promises"); const { edit } = require("doro/edit"); const a = await fsp.readFile("pkg/billing/calc.go", "utf8"); await edit("pkg/billing/calc.go", { edits: [{ target: "dollars := cents / 100", replacement: "dClean := cents / 100" }, { target: "return fmt.Sprintf(\"-$%d.%02d\", dollars, rem)", replacement: "return fmt.Sprintf(\"-$%d.%02d\", dClean, rem)" }, { target: "return fmt.Sprintf(\"$%d.%02d\", dollars, rem)", replacement: "return fmt.Sprintf(\"$%d.%02d\", dClean, rem)" }] }); const u1 = await session.undo("pkg/billing/calc.go"); const afterU1 = await fsp.readFile("pkg/billing/calc.go", "utf8"); JSON.stringify({ cleanUndoExact: afterU1 === a, action: u1.action })`)
 	// Turn 2: edit again and leave modified on disk.
-	writeTurn(`const b = await fs.read("pkg/billing/calc.go"); await fs.edit("pkg/billing/calc.go", { expectedVersion: b.version, edits: [{ target: "dollars := cents / 100", replacement: "dDrift := cents / 100" }] }); "READY_FOR_DRIFT"`)
+	writeTurn(`await fsp.readFile("pkg/billing/calc.go", "utf8"); await edit("pkg/billing/calc.go", { edits: [{ target: "dollars := cents / 100", replacement: "dDrift := cents / 100" }] }); "READY_FOR_DRIFT"`)
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -525,7 +538,7 @@ func devMatrix05RefactorDiffAndConflictSafeUndo(t *testing.T) {
 	}
 
 	// Turn 3: inspect external_drift and verify session.undo refuses overwrite.
-	writeTurn(`const dd = await fs.diff("pkg/billing/calc.go"); let blocked = false; try { const ur = await session.undo("pkg/billing/calc.go"); blocked = (ur && ur.undone === false) || false } catch (e) { blocked = true }; JSON.stringify({ drift: dd.external_drift, canUndo: dd.can_undo, blocked })`)
+	writeTurn(`const dd = await session.diff("pkg/billing/calc.go"); let blocked = false; try { const ur = await session.undo("pkg/billing/calc.go"); blocked = (ur && ur.undone === false) || false } catch (e) { blocked = true }; JSON.stringify({ drift: dd.external_drift, canUndo: dd.can_undo, blocked })`)
 	writeTurn(`exit()`)
 	_ = pipeW.Close()
 
@@ -552,9 +565,10 @@ func devMatrix06PreserveUserGitBaseline(t *testing.T) {
 
 	client := llm.NewMockClient(
 		devMatrixToolStep("d06-1", `
-			const inv = await fs.read("pkg/billing/invoice.go")
-			await fs.edit("pkg/billing/invoice.go", {
-				expectedVersion: inv.version,
+			const fsp = require("node:fs/promises")
+			const { edit } = require("doro/edit")
+			await fsp.readFile("pkg/billing/invoice.go", "utf8")
+			await edit("pkg/billing/invoice.go", {
 				edits: [{
 					target: "fmt.Fprintf(&b, \"Total: %d cents\\n\", inv.Total())",
 					replacement: "fmt.Fprintf(&b, \"Total: %s\\n\", FormatMoney(inv.Total()))"
@@ -644,7 +658,8 @@ func devMatrix07BackgroundDevServerZeroOrphans(t *testing.T) {
 		t.Fatalf("DEV-07 unexpected /healthz response: %q (err=%v)", string(body), err)
 	}
 
-	// Shut down MCP server WITHOUT calling exec.stop(): both parent and child helper must be reaped.
+	// Shut down MCP server WITHOUT calling exec.stop() (and BEFORE buildRes.Close()
+	// runs in t.Cleanup): mcpserver's own session teardown must reap both parent and child.
 	cleanup()
 
 	if err := devfixture.VerifyNoOrphanProcesses([]int{health.PID, health.ChildPID}, 5*time.Second); err != nil {
@@ -709,13 +724,13 @@ func devMatrix09CompactionRetainsGoalAndAgents(t *testing.T) {
 
 	client := llm.NewMockClient(
 		devMatrixToolStep("d09-1", `
-			const calc = await fs.read("pkg/billing/calc.go")
-			return { bytes: calc.bytes, version: calc.version }
+			const calc = await require("node:fs/promises").readFile("pkg/billing/calc.go", "utf8")
+			return { bytes: calc.length }
 		`, nil),
 		devMatrixFinalStep("Turn 1 read calc.go successfully.", nil),
 		devMatrixToolStep("d09-2", `
-			const inv = await fs.read("pkg/billing/invoice.go")
-			return { bytes: inv.bytes, version: inv.version }
+			const inv = await require("node:fs/promises").readFile("pkg/billing/invoice.go", "utf8")
+			return { bytes: inv.length }
 		`, nil),
 		devMatrixFinalStep("Turn 2 read invoice.go successfully.", nil),
 		devMatrixFinalStep("Turn 3 confirmed compacted checkpoint retains goal and conventions.", func(req llm.Request) error {
@@ -807,7 +822,7 @@ func devMatrix10DenyUnauthorizedAndZeroSecretLeaks(t *testing.T) {
 		}
 		let writeDenied = false
 		try {
-			await fs.write("denied_artifact.txt", "must-not-exist")
+			await require("node:fs/promises").writeFile("denied_artifact.txt", "must-not-exist")
 		} catch (e) {
 			writeDenied = true
 		}
@@ -931,30 +946,39 @@ func devMatrix11OpposingProjectsIsolation(t *testing.T) {
 	var mu sync.Mutex
 	sysPrompts := make(map[string]string)
 
-	classify := func(sys string) {
-		hasAlpha := strings.Contains(sys, "Project Alpha Engineering Conventions")
-		hasBeta := strings.Contains(sys, "Project Beta Engineering Conventions")
+	recordByCaller := func(req llm.Request) {
+		var userText strings.Builder
+		for _, msg := range req.Messages {
+			if msg.Role != llm.RoleUser {
+				continue
+			}
+			for _, blk := range msg.Blocks {
+				if blk.Type == llm.BlockText {
+					userText.WriteString(blk.Text)
+				}
+			}
+		}
+		caller := "unknown"
+		switch {
+		case strings.Contains(userText.String(), "ALPHA_PROBE"):
+			caller = "alpha"
+		case strings.Contains(userText.String(), "BETA_PROBE"):
+			caller = "beta"
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		switch {
-		case hasAlpha && !hasBeta:
-			sysPrompts["alpha"] = sys
-		case hasBeta && !hasAlpha:
-			sysPrompts["beta"] = sys
-		default:
-			sysPrompts["contaminated"] = sys
-		}
+		sysPrompts[caller] = req.System
 	}
 	mockModel := llm.NewMockClient(
 		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			classify(req.System)
+			recordByCaller(req)
 			reply := "conventions acknowledged"
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: reply})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
 			return llm.Response{Model: "dev11-mock", Content: reply, StopReason: llm.StopReasonEndTurn}, nil
 		},
 		func(_ context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {
-			classify(req.System)
+			recordByCaller(req)
 			reply := "conventions acknowledged"
 			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: reply})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
@@ -1003,13 +1027,13 @@ func devMatrix11OpposingProjectsIsolation(t *testing.T) {
 
 	if _, err := clientConn.Prompt(ctx, acpsdk.PromptRequest{
 		SessionId: sAlpha.SessionId,
-		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("Check Project Alpha rules")},
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("ALPHA_PROBE: Check Project Alpha rules")},
 	}); err != nil {
 		t.Fatalf("DEV-11 Prompt(alpha): %v", err)
 	}
 	if _, err := clientConn.Prompt(ctx, acpsdk.PromptRequest{
 		SessionId: sBeta.SessionId,
-		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("Check Project Beta rules")},
+		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock("BETA_PROBE: Check Project Beta rules")},
 	}); err != nil {
 		t.Fatalf("DEV-11 Prompt(beta): %v", err)
 	}
@@ -1021,14 +1045,22 @@ func devMatrix11OpposingProjectsIsolation(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if bad, leaked := sysPrompts["contaminated"]; leaked {
-		t.Fatalf("DEV-11 cross-project AGENTS.md contamination detected:\n%s", bad)
+	if bad, leaked := sysPrompts["unknown"]; leaked {
+		t.Fatalf("DEV-11 unexpected unmatched ACP prompt call:\n%s", bad)
 	}
-	if !strings.Contains(sysPrompts["alpha"], "FormatMoney") || strings.Contains(sysPrompts["alpha"], "EUR ") {
-		t.Fatalf("DEV-11 Alpha prompt missing FormatMoney or contaminated with EUR")
+	alphaSys := sysPrompts["alpha"]
+	if !strings.Contains(alphaSys, "Project Alpha Engineering Conventions") ||
+		!strings.Contains(alphaSys, "FormatMoney") ||
+		strings.Contains(alphaSys, "Project Beta Engineering Conventions") ||
+		strings.Contains(alphaSys, "EUR ") {
+		t.Fatalf("DEV-11 Alpha session received missing/contaminated AGENTS.md:\n%s", alphaSys)
 	}
-	if !strings.Contains(sysPrompts["beta"], "EUR ") || strings.Contains(sysPrompts["beta"], "FormatMoney") {
-		t.Fatalf("DEV-11 Beta prompt missing EUR or contaminated with FormatMoney")
+	betaSys := sysPrompts["beta"]
+	if !strings.Contains(betaSys, "Project Beta Engineering Conventions") ||
+		!strings.Contains(betaSys, "EUR ") ||
+		strings.Contains(betaSys, "Project Alpha Engineering Conventions") ||
+		strings.Contains(betaSys, "FormatMoney") {
+		t.Fatalf("DEV-11 Beta session received missing/contaminated AGENTS.md:\n%s", betaSys)
 	}
 	if _, err := devfixture.VerifyGoTests(beta.Dir, "./...", "TestProjectBetaConventions"); err != nil {
 		t.Fatalf("DEV-11 Project Beta tests failed: %v", err)
@@ -1136,9 +1168,10 @@ func devMatrix12CleanEmptyHomeSetupAndFirstEdit(t *testing.T) {
 	// 2. First real code edit using clean user-level config.
 	client := llm.NewMockClient(
 		devMatrixToolStep("d12-1", `
-			const inv = await fs.read("pkg/billing/invoice.go")
-			await fs.edit("pkg/billing/invoice.go", {
-				expectedVersion: inv.version,
+			const fsp = require("node:fs/promises")
+			const { edit } = require("doro/edit")
+			await fsp.readFile("pkg/billing/invoice.go", "utf8")
+			await edit("pkg/billing/invoice.go", {
 				edits: [{
 					target: "fmt.Fprintf(&b, \"Total: %d cents\\n\", inv.Total())",
 					replacement: "fmt.Fprintf(&b, \"Total: %s\\n\", FormatMoney(inv.Total()))"

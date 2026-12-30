@@ -3,57 +3,60 @@ package hostcap
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 
+	"github.com/klarkxy/doro/internal/nodestdlib"
 	"github.com/klarkxy/doro/mode"
 )
 
 // GlobalsBootstrapJS generates the convenience global shortcut bootstrap script
-// for the given HostCaps and RunMode. Every installed global points directly to
-// the real export of its mounted neutral module (e.g. globalThis.fs === require("fs"),
-// globalThis.glob === require("fs").glob, globalThis.cd === require("workspace").cd).
+// for the given HostCaps and RunMode under default Node-first mode (cd/pwd,
+// exec, $, without polluting globalThis.fs / globalThis.glob; process and Web/
+// Node globals are installed by nodestdlib bootstrap).
 func GlobalsBootstrapJS(caps HostCaps, runMode bool) string {
 	caps = caps.Normalize()
 	return generateGlobalsBootstrapJS(
-		caps.HasFS(),
+		false,
 		caps.HasWorkspace(),
 		caps.Exec,
 		caps.Exec,
-		caps.HasProcess(runMode),
+		false,
 	)
 }
 
 type registryBuiltinGlobals struct {
-	hasFS        bool
-	hasWorkspace bool
-	hasExec      bool
-	hasDollar    bool
-	hasProcess   bool
+	hasLegacyFS    bool
+	hasWorkspace   bool
+	hasExec        bool
+	hasDollar      bool
+	hasProcess     bool
+	hasNodeStdlib  bool
+	nodeBootstraps []string
 }
 
 func detectRegistryBuiltinGlobals(reg mode.ModuleRegistry) registryBuiltinGlobals {
 	if reg == nil {
 		return registryBuiltinGlobals{}
 	}
-	_, hasFS := reg.LookupNative("fs")
+	_, hasNativeFS := reg.LookupNative("fs")
 	_, hasWorkspace := reg.LookupNative("workspace")
 	_, hasExec := reg.LookupNative("exec")
 	_, hasInternalProc := reg.LookupNative(internalProcessModuleName)
-	var (
-		hasDollar  bool
-		hasProcess bool
-	)
-	if hasExec || hasInternalProc {
-		sr, rec := unwrapBuiltinHost(reg)
-		hasDollar = hasExec && rec.hasDollar && hasBuiltinPackage(reg, sr, "$", rec.dollarPkgJSON, rec.dollarSource)
-		hasProcess = hasInternalProc && rec.hasProcess && hasBuiltinPackage(reg, sr, "process", rec.procPkgJSON, rec.procSource)
-	}
+
+	sr, rec := unwrapBuiltinHost(reg)
+	hasDollar := hasExec && rec.hasDollar && hasBuiltinPackage(reg, sr, "$", rec.dollarPkgJSON, rec.dollarSource)
+	hasProcess := !rec.hasNodeStdlib && hasInternalProc && rec.hasProcess && hasBuiltinPackage(reg, sr, "process", rec.procPkgJSON, rec.procSource)
+	hasLegacyFS := hasNativeFS && (!rec.hasNodeStdlib || rec.hasLegacyFS)
+
 	return registryBuiltinGlobals{
-		hasFS:        hasFS,
-		hasWorkspace: hasWorkspace,
-		hasExec:      hasExec,
-		hasDollar:    hasDollar,
-		hasProcess:   hasProcess,
+		hasLegacyFS:    hasLegacyFS,
+		hasWorkspace:   hasWorkspace,
+		hasExec:        hasExec,
+		hasDollar:      hasDollar,
+		hasProcess:     hasProcess,
+		hasNodeStdlib:  rec.hasNodeStdlib,
+		nodeBootstraps: slices.Clone(rec.nodeBootstraps),
 	}
 }
 
@@ -63,7 +66,10 @@ func detectRegistryBuiltinGlobals(reg mode.ModuleRegistry) registryBuiltinGlobal
 func ProtectedGlobalsForRegistry(reg mode.ModuleRegistry) []string {
 	g := detectRegistryBuiltinGlobals(reg)
 	var out []string
-	if g.hasFS {
+	if g.hasNodeStdlib {
+		out = append(out, nodestdlib.ProtectedGlobals()...)
+	}
+	if g.hasLegacyFS {
 		out = append(out, "fs", "glob")
 	}
 	if g.hasWorkspace {
@@ -75,7 +81,7 @@ func ProtectedGlobalsForRegistry(reg mode.ModuleRegistry) []string {
 	if g.hasDollar {
 		out = append(out, "$")
 	}
-	if g.hasProcess {
+	if g.hasProcess && !slices.Contains(out, "process") {
 		out = append(out, "process")
 	}
 	return out
@@ -90,11 +96,14 @@ func BootstrapScriptsForRegistry(reg mode.ModuleRegistry) []string {
 		return nil
 	}
 	g := detectRegistryBuiltinGlobals(reg)
-	script := generateGlobalsBootstrapJS(g.hasFS, g.hasWorkspace, g.hasExec, g.hasDollar, g.hasProcess)
-	if script == "" {
-		return nil
+	var out []string
+	if g.hasNodeStdlib && len(g.nodeBootstraps) > 0 {
+		out = append(out, g.nodeBootstraps...)
 	}
-	return []string{script}
+	if script := generateGlobalsBootstrapJS(g.hasLegacyFS, g.hasWorkspace, g.hasExec, g.hasDollar, g.hasProcess); script != "" {
+		out = append(out, script)
+	}
+	return out
 }
 
 const maxUnwrapOverlayDepth = 4096
@@ -176,13 +185,13 @@ func BootstrapSession(ctx context.Context, sess *mode.Session, scripts []string)
 	return nil
 }
 
-func generateGlobalsBootstrapJS(hasFS, hasWorkspace, hasExec, hasDollar, hasProcess bool) string {
-	if !hasFS && !hasWorkspace && !hasExec && !hasDollar && !hasProcess {
+func generateGlobalsBootstrapJS(hasLegacyFS, hasWorkspace, hasExec, hasDollar, hasProcess bool) string {
+	if !hasLegacyFS && !hasWorkspace && !hasExec && !hasDollar && !hasProcess {
 		return ""
 	}
 	var sb strings.Builder
 	sb.WriteString("\"use strict\";\n(function () {\n")
-	if hasFS {
+	if hasLegacyFS {
 		sb.WriteString("  const __fs = require(\"fs\");\n")
 		sb.WriteString("  globalThis.fs = __fs;\n")
 		sb.WriteString("  if (typeof __fs.glob === \"function\") {\n")

@@ -117,6 +117,7 @@ func TestSeedUserChangesAndVerifyGitBaselinePreserved(t *testing.T) {
 		repo, base := newSeeded(t)
 		cmd := exec.Command("git", "add", "USER_NOTES.md")
 		cmd.Dir = repo.Dir
+		cmd.Env = devfixture.GitIsolatedEnv()
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git add USER_NOTES.md: %v\n%s", err, out)
 		}
@@ -428,5 +429,47 @@ func TestVerifyZeroSecretLeaks(t *testing.T) {
 	}
 	if err := devfixture.VerifyZeroSecretLeaks([]string{"driver error: password auth failed for synthpass9988"}, vals); err == nil {
 		t.Fatal("expected standalone embedded DSN password leak to be detected")
+	}
+}
+
+func TestVerifyGoTestsRejectsSpoofedStdoutAndSkippedTests(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/spoofcheck\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	testSrc := `package spoofcheck
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestRealPass(t *testing.T) {
+	fmt.Println("--- PASS: TestSpoofedFake (0.00s)")
+}
+
+func TestSkippedNotPassing(t *testing.T) {
+	t.Skip("intentionally skipped")
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "spoof_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatalf("write spoof_test.go: %v", err)
+	}
+
+	res, err := devfixture.VerifyGoTests(dir, "./...", "TestRealPass")
+	if err != nil {
+		t.Fatalf("expected TestRealPass to pass: %v\n%s", err, res.Output)
+	}
+	if slices.Contains(res.PassedTests, "TestSpoofedFake") {
+		t.Fatalf("spoofed stdout line falsely counted in PassedTests: %v", res.PassedTests)
+	}
+	if slices.Contains(res.PassedTests, "TestSkippedNotPassing") {
+		t.Fatalf("skipped test falsely counted in PassedTests: %v", res.PassedTests)
+	}
+	if _, err := devfixture.VerifyGoTests(dir, "./...", "TestSpoofedFake"); err == nil {
+		t.Fatal("expected VerifyGoTests to reject spoofed required test")
+	}
+	if _, err := devfixture.VerifyGoTests(dir, "./...", "TestSkippedNotPassing"); err == nil {
+		t.Fatal("expected VerifyGoTests to reject skipped required test")
 	}
 }

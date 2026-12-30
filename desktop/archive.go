@@ -375,7 +375,7 @@ func (a *workspace) closeSheet(windowID string) error {
 			var legacyErr error
 			if archiveKey != expectedKey {
 				legacyErr = a.archiveStore.Delete(context.Background(), archiveKey)
-				if legacyErr == nil {
+				if newErr == nil && legacyErr == nil {
 					p.legacyArchiveKey = host.SessionKey{}
 					p.legacyPresets = nil
 				}
@@ -457,6 +457,10 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		p.project = prevProject
 		p.boundary = prevBoundary
 		p.sessionKey = prevKey
+		if latest := a.projectByID(p.projectID); latest != nil {
+			a.refreshArchiveBoundary(p, latest.Boundary)
+			a.bumpSearchRevIfActive()
+		}
 		return openErr
 	}
 	p.sessionLease = lease

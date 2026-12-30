@@ -666,6 +666,7 @@ func (a *workspace) updateProjectBoundary(projectID string, boundary capabilityB
 			a.refreshArchiveBoundary(s, p.Boundary)
 		}
 	}
+	a.bumpSearchRevIfActive()
 	a.persistState()
 }
 

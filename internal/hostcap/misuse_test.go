@@ -42,7 +42,7 @@ func TestFileMisuseRecovery(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, "notes.txt"), []byte("alpha\nbeta\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			reg, err := Build(t.Context(), caps, ApplyOptions{WorkDir: root, TrustMode: true}, nil)
+			reg, err := Build(t.Context(), caps, ApplyOptions{WorkDir: root, TrustMode: true, CompatLegacyFS: true}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -88,7 +88,8 @@ func TestFileMisuseRecovery(t *testing.T) {
 			}
 
 			check(`help.search("fs.read").matches[0].id`, "function:fs:read")
-			misuse(`require("node:fs/promises")`, `require("fs")`, `help("fs")`)
+			// Under CompatLegacyFS: true, node:fs/promises is ALSO mounted alongside legacy fs.
+			check(`typeof require("node:fs/promises").readFile`, "function")
 			misuse(`const fs = require("fs"); fs.readFileSync("private", "utf8")`, "await fs.read(path)", ".content", "help(fs.read)", "truncated", "startLine", "endLine")
 			check(`help(fs.read).includes("content")`, true)
 			check(`const path = "notes.txt"; (await fs.read(path)).content`, "alpha\nbeta\n")
@@ -113,7 +114,7 @@ func TestFileMisuseRecovery(t *testing.T) {
 				t.Fatal(msg)
 			}
 			if !caps.HasFSWrite() {
-				for _, code := range []string{`fs.write("private", "x")`, `fs.writeFileSync("private", "x")`, `fs.unlinkSync("private")`, `require("child_process")`} {
+				for _, code := range []string{`fs.write("private", "x")`, `fs.writeFileSync("private", "x")`, `fs.unlinkSync("private")`} {
 					msg := misuse(code, "help.search")
 					if strings.Contains(msg, "fs.write(") || strings.Contains(msg, "fs.remove(") || strings.Contains(msg, `require("exec")`) {
 						t.Fatal(msg)

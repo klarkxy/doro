@@ -110,9 +110,9 @@ func (s *memoryArchiveStore) counts() (saves, loads, deletes int) {
 
 // trackingVM wraps a real or stub VM to verify Close() invariants and inspect VMSpec.
 type trackingVM struct {
-	inner  host.VM
-	closed atomic.Bool
-	spec   host.VMSpec
+	inner   host.VM
+	closed  atomic.Bool
+	spec    host.VMSpec
 	onClose func()
 }
 
@@ -672,9 +672,9 @@ func TestManager_FullPoolLRUDemotionAndBusyPoolOverload(t *testing.T) {
 // Acceptance Criterion 4: Ephemeral execution never enters named registry, never triggers archive hooks, closes VM immediately, and works even when named pool is 100% busy.
 func TestManager_EphemeralExecution(t *testing.T) {
 	var (
-		archiveEvents atomic.Int32
+		archiveEvents   atomic.Int32
 		ephemeralClosed atomic.Bool
-		seenSpec      host.VMSpec
+		seenSpec        host.VMSpec
 	)
 	store := newMemoryArchiveStore()
 
@@ -798,10 +798,10 @@ func TestManager_TwoBeatWakeArchiveStoreResetAndLifecycle(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		wokenCount     int
-		archivedCount  int
-		observedSpecs  []host.VMSpec
+		mu            sync.Mutex
+		wokenCount    int
+		archivedCount int
+		observedSpecs []host.VMSpec
 	)
 
 	makeManager := func() *host.Manager {
@@ -1288,7 +1288,6 @@ func TestManager_CloseBusySessionAndCloseManagerWhileBusy(t *testing.T) {
 	}
 }
 
-
 // ctxOnlyVM blocks in Submit strictly on ctx.Done() and does NOT interrupt Submit in Close(),
 // verifying Manager.Close cancels Submit and RunEphemeral via closeCtx (P1 #1).
 type ctxOnlyVM struct {
@@ -1685,7 +1684,7 @@ func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) 
 	}
 
 	r1, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+		Code: `const fsp = require("node:fs/promises"); await fsp.readFile("marker.txt", "utf8")`,
 	}, host.SubmitOptions{
 		CWD: dirA,
 		Env: map[string]string{"DORO_TEST_TAG": "gen1"},
@@ -1713,7 +1712,7 @@ func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) 
 	}
 
 	r2, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+		Code: `const fsp = require("node:fs/promises"); await fsp.readFile("marker.txt", "utf8")`,
 	}, host.SubmitOptions{WakePolicy: host.WakeDirect})
 	if err != nil {
 		t.Fatalf("gen 2 fs.read: %v", err)
@@ -1737,7 +1736,7 @@ func TestHostCapsVMFactory_MaterializesCWDAndEnvAcrossGenerations(t *testing.T) 
 		t.Fatalf("Reset: %v", err)
 	}
 	r3, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `const fs = require("fs"); fs.read("marker.txt")`,
+		Code: `const fsp = require("node:fs/promises"); await fsp.readFile("marker.txt", "utf8")`,
 	}, host.SubmitOptions{})
 	if err != nil {
 		t.Fatalf("gen 3 fs.read: %v", err)

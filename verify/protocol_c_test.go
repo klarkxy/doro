@@ -633,9 +633,9 @@ func TestVerify_C04(t *testing.T) {
 		Arguments: map[string]any{
 			"session": "wake-c04",
 			"code": `
-				const fs = require("fs");
-				const cur = parseInt((await fs.read("exec_ledger.txt")).content.trim(), 10);
-				await fs.write("exec_ledger.txt", String(cur + 1));
+				const fsp = require("node:fs/promises");
+				const cur = parseInt((await fsp.readFile("exec_ledger.txt", "utf8")).trim(), 10);
+				await fsp.writeFile("exec_ledger.txt", String(cur + 1));
 				cur + 1
 			`,
 		},
@@ -663,9 +663,9 @@ func TestVerify_C04(t *testing.T) {
 		Arguments: map[string]any{
 			"session": "wake-c04",
 			"code": `
-				const fs = require("fs");
-				const cur = parseInt((await fs.read("exec_ledger.txt")).content.trim(), 10);
-				await fs.write("exec_ledger.txt", String(cur + 1));
+				const fsp = require("node:fs/promises");
+				const cur = parseInt((await fsp.readFile("exec_ledger.txt", "utf8")).trim(), 10);
+				await fsp.writeFile("exec_ledger.txt", String(cur + 1));
 
 				const arch = await session.archive();
 				const beforeRestoreNumType = typeof restoredNum;
@@ -1477,7 +1477,7 @@ func TestVerify_C08(t *testing.T) {
 		if err := os.WriteFile(ledgerPath, []byte("0"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		toolCode := `const fs=require('fs');const n=parseInt((await fs.read('retry_ledger.txt')).content.trim(),10)+1;await fs.write('retry_ledger.txt',String(n));n`
+		toolCode := `const fsp=require('node:fs/promises');const n=parseInt((await fsp.readFile('retry_ledger.txt','utf8')).trim(),10)+1;await fsp.writeFile('retry_ledger.txt',String(n));n`
 		argsJSON, _ := json.Marshal(map[string]string{"code": toolCode})
 		argsQuoted, _ := json.Marshal(string(argsJSON))
 
@@ -1835,7 +1835,7 @@ func TestVerify_C09(t *testing.T) {
 		_ = os.WriteFile(ledgerPath, []byte("0"), 0o600)
 		outOK := filepath.Join(wsDir, "repaired.json")
 
-		incJS := `const fs=require('fs');const n=parseInt((await fs.read('schema_ledger.txt')).content.trim(),10)+1;await fs.write('schema_ledger.txt',String(n));42`
+		incJS := `const fsp=require('node:fs/promises');const n=parseInt((await fsp.readFile('schema_ledger.txt','utf8')).trim(),10)+1;await fsp.writeFile('schema_ledger.txt',String(n));42`
 		repHandler := llm.NewMockHandler(
 			responsesToolCallStep("r1", "c1", incJS, 15, 10),
 			responsesTextStep("r2", `Answer: {"value":42}`, 20, 8),

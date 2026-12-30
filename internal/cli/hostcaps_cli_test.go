@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -48,9 +49,9 @@ func TestHostCapsEntryDefaultsAndShowConfig(t *testing.T) {
 		wantCaps []string
 		wantMods []string
 	}{
-		{"doro", []string{"--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
-		{"repl", []string{"repl", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
-		{"run", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
+		{"doro", []string{"--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
+		{"repl", []string{"repl", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
+		{"run", []string{"run", "--show-config"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
 		{"prompt", []string{"-p", "hi", "--show-config"}, []string{}, []string{}},
 		{"mcp", []string{"mcp", "--show-config"}, []string{}, []string{}},
 		{"acp", []string{"acp", "--show-config"}, []string{}, []string{}},
@@ -128,8 +129,8 @@ func TestHostCapsCLIOverrideMergeAndNoneIsolation(t *testing.T) {
 		if !reflect.DeepEqual(eff.HostCaps, []string{"fs:read"}) {
 			t.Fatalf("args %v: host_caps = %v, want [fs:read] (no residual exec/env)", args, eff.HostCaps)
 		}
-		if !reflect.DeepEqual(eff.RegisteredModules, []string{"fs", "workspace"}) {
-			t.Fatalf("args %v: registered_modules = %v, want [fs workspace]", args, eff.RegisteredModules)
+		if !reflect.DeepEqual(eff.RegisteredModules, []string{"workspace"}) {
+			t.Fatalf("args %v: registered_modules = %v, want [workspace]", args, eff.RegisteredModules)
 		}
 	}
 
@@ -139,14 +140,15 @@ func TestHostCapsCLIOverrideMergeAndNoneIsolation(t *testing.T) {
 	}
 	checkScript := filepath.Join(wsDir, "check_replace.js")
 	scriptBody := `
-		let execErr = "";
+		const fsp = require("node:fs/promises");
+		let execErr = "", writeErr = "";
 		try { require("exec"); } catch (e) { execErr = String(e.message || e); }
+		try { await fsp.writeFile("blocked.txt", "no"); } catch (e) { writeErr = String(e.code || e.message || e); }
 		({
-			content: (await fs.read("note.txt")).content,
-			hasWrite: typeof fs.write,
+			content: await fsp.readFile("note.txt", "utf8"),
+			writeErr,
 			hasDollar: typeof globalThis.$,
-			hasEnvProp: "env" in process,
-			envVal: typeof process.env,
+			envCount: Object.keys(process.env || {}).length,
 			execErr
 		})
 	`
@@ -158,7 +160,7 @@ func TestHostCapsCLIOverrideMergeAndNoneIsolation(t *testing.T) {
 	if code := appRun.Run([]string{"run", "--cap", "fs:read", "--json", checkScript}); code != ExitOK {
 		t.Fatalf("run --cap fs:read exit=%d stderr=%q", code, errRun.String())
 	}
-	for _, want := range []string{`"content":"ok"`, `"hasWrite":"undefined"`, `"hasDollar":"undefined"`, `"hasEnvProp":false`, `"envVal":"undefined"`} {
+	for _, want := range []string{`"content":"ok"`, `"writeErr":"EROFS"`, `"hasDollar":"undefined"`, `"envCount":0`} {
 		if !strings.Contains(outRun.String(), want) {
 			t.Fatalf("run --cap fs:read missing %q in output:\n%s", want, outRun.String())
 		}
@@ -359,9 +361,10 @@ func TestHostCapsTrustModeMatrixAndNoSilentDegrade(t *testing.T) {
 	}
 	readScript := filepath.Join(wsDir, "read_check.js")
 	if err := os.WriteFile(readScript, []byte(`
-		const ok = (await fs.read("ok.txt")).content;
+		const fsp = require("node:fs/promises");
+		const ok = await fsp.readFile("ok.txt", "utf8");
 		let envBlocked = false;
-		try { await fs.read(".env"); } catch (e) { envBlocked = true; }
+		try { await fsp.readFile(".env", "utf8"); } catch (e) { envBlocked = true; }
 		({ ok, envBlocked })
 	`), 0o600); err != nil {
 		t.Fatal(err)
@@ -380,7 +383,7 @@ func TestHostCapsTrustModeMatrixAndNoSilentDegrade(t *testing.T) {
 	})
 
 	t.Run("doro_no_model_fs_read_no_trust_with_pathguard", func(t *testing.T) {
-		app, stdout, stderr := newTestApp(`(await fs.read("ok.txt")).content`+"\n"+`(() => { return fs.read(".env").then(() => "BAD", () => "GUARDED"); })()`+"\nexit(0)\n", emptyEnv)
+		app, stdout, stderr := newTestApp(`await require("node:fs/promises").readFile("ok.txt", "utf8")`+"\n"+`(() => { return require("node:fs/promises").readFile(".env", "utf8").then(() => "BAD", () => "GUARDED"); })()`+"\nexit(0)\n", emptyEnv)
 		app.WorkDir = wsDir
 		if code := app.Run([]string{"--trust-mode=false", "--cap", "fs:read", "--no-setup"}); code != ExitOK {
 			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
@@ -657,8 +660,8 @@ func TestSessionStatusHostCapsAndModulesNoDuplicateCapabilities(t *testing.T) {
 		wantCaps []string
 		wantMods []string
 	}{
-		{"default_full_local", []string{"--no-setup"}, []string{"fs", "exec", "env"}, []string{"exec", "fs", "workspace"}},
-		{"explicit_fs_read", []string{"--no-setup", "--cap", "fs:read"}, []string{"fs:read"}, []string{"fs", "workspace"}},
+		{"default_full_local", []string{"--no-setup"}, []string{"fs", "exec", "env"}, []string{"exec", "workspace"}},
+		{"explicit_fs_read", []string{"--no-setup", "--cap", "fs:read"}, []string{"fs:read"}, []string{"workspace"}},
 		{"explicit_none", []string{"--no-setup", "--cap", "none"}, []string{}, []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -712,8 +715,8 @@ console.error("CAP_NONE_ERR");
 if (typeof fs !== "undefined" || typeof exec !== "undefined" || typeof $ !== "undefined") {
   throw new Error("unexpected host globals under --cap none");
 }
-if (process.env !== undefined || ("env" in process)) {
-  throw new Error("process.env must be absent under --cap none");
+if (typeof process.env !== "object" || process.env === null || Object.keys(process.env).length !== 0) {
+  throw new Error("process.env must be empty under --cap none");
 }
 const line = (await process.stdin.text()).trim();
 console.log("CAP_NONE_AFTER_STDIN", line);
@@ -1030,5 +1033,184 @@ func TestBuildAgentSystemPrompt_ExplicitEmptyHostCapsDoesNotInferBuiltinModules(
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt dropped custom module %s when HostCaps is explicitly empty:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestHardening_RelativeHOMEFallsThroughToAbsoluteUSERPROFILE(t *testing.T) {
+	wsDir := t.TempDir()
+	profileDir := t.TempDir()
+	cfgDir := filepath.Join(profileDir, ".doro")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"host_caps":{"run":[]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := mapEnv(map[string]string{
+		"HOME":            ".",
+		"USERPROFILE":     profileDir,
+		"XDG_CONFIG_HOME": "",
+		"APPDATA":         "",
+	})
+
+	if got := UserDoroConfigPath(env, true); got != filepath.Join(profileDir, ".doro", "config.json") {
+		t.Fatalf("UserDoroConfigPath = %q, want %q", got, filepath.Join(profileDir, ".doro", "config.json"))
+	}
+
+	eff, _ := runShowConfigRaw(t, wsDir, env, "run", "--show-config")
+	if len(eff.HostCaps) != 0 {
+		t.Fatalf("relative HOME shadowed USERPROFILE host_caps.run=[]: got %v, want []", eff.HostCaps)
+	}
+}
+
+func TestHardening_UserConfigStatErrorFailsClosed(t *testing.T) {
+	wsDir := t.TempDir()
+	var env func(string) string
+	if runtime.GOOS == "windows" {
+		// On Windows, an invalid path character in an absolute HOME triggers
+		// ERROR_INVALID_NAME from os.Stat (not os.ErrNotExist).
+		env = mapEnv(map[string]string{
+			"HOME":            `C:\doro-invalid<>home`,
+			"USERPROFILE":     "",
+			"XDG_CONFIG_HOME": "",
+			"APPDATA":         "",
+		})
+	} else {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permission checks")
+		}
+		homeDir := t.TempDir()
+		doroDir := filepath.Join(homeDir, ".doro")
+		if err := os.MkdirAll(doroDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(doroDir, "config.json"), []byte(`{"host_caps":{"run":[]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(doroDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(doroDir, 0o700) })
+		env = mapEnv(map[string]string{
+			"HOME":            homeDir,
+			"USERPROFILE":     homeDir,
+			"XDG_CONFIG_HOME": "",
+			"APPDATA":         "",
+		})
+	}
+
+	if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+		WorkDir:         wsDir,
+		FallbackWorkDir: wsDir,
+		Getenv:          env,
+	}); err == nil {
+		t.Fatalf("ResolveWorkspaceConfig silently ignored non-ErrNotExist stat error")
+	}
+
+	app, stdout, stderr := newTestApp("", env)
+	app.WorkDir = wsDir
+	if code := app.Run([]string{"run", "--show-config"}); code == ExitOK {
+		t.Fatalf("doro run --show-config succeeded despite user config stat error (stdout=%q stderr=%q)", stdout.String(), stderr.String())
+	}
+
+	if _, err := ResolveModelConfigWithOptions(ModelConfigOptions{
+		WorkDir:         wsDir,
+		FallbackWorkDir: wsDir,
+		Getenv:          env,
+	}); err == nil {
+		t.Fatalf("ResolveModelConfigWithOptions silently ignored non-ErrNotExist stat error")
+	}
+}
+
+func TestHardening_DuplicateHostCapsAndCaseVariantGuardrailsRejected(t *testing.T) {
+	wsDir := t.TempDir()
+
+	// 1. Duplicate case-variant host_caps in user config must be rejected rather than silently dropping restrictions.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"case_variant_host_caps", `{"host_caps":{"run":[]},"HOST_CAPS":{"prompt":["fs:read"]}}`},
+		{"duplicate_exact_host_caps", `{"host_caps":{"run":[]},"host_caps":{"prompt":["fs:read"]}}`},
+		{"duplicate_entrypoint_key", `{"host_caps":{"run":[],"run":["fs","exec"]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			cfgDir := filepath.Join(homeDir, ".doro")
+			if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir, "XDG_CONFIG_HOME": homeDir})
+			if _, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+				WorkDir:         wsDir,
+				FallbackWorkDir: wsDir,
+				Getenv:          env,
+			}); err == nil {
+				t.Fatalf("%s: expected error for duplicate host_caps, got nil", tc.name)
+			}
+		})
+	}
+
+	// 2. Workspace .doro.json with multiple case-variant guardrails containing null/[] allowed_paths must be rejected.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"case_variant_null_allowed_paths", `{"guardrails":{},"GUARDRAILS":{"allowed_paths":null}}`},
+		{"case_variant_empty_allowed_paths", `{"guardrails":{},"GUARDRAILS":{"allowed_paths":[]}}`},
+		{"duplicate_guardrails_upper_allowed_paths", `{"guardrails":{"protected_paths":["/x"]},"guardrails":{"ALLOWED_PATHS":null}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subWS := t.TempDir()
+			wsFile := filepath.Join(subWS, ".doro.json")
+			if err := os.WriteFile(wsFile, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			homeDir := t.TempDir()
+			env := mapEnv(map[string]string{"HOME": homeDir, "USERPROFILE": homeDir, "XDG_CONFIG_HOME": homeDir})
+			_, err := ResolveWorkspaceConfig(WorkspaceConfigOptions{
+				WorkDir:         subWS,
+				FallbackWorkDir: subWS,
+				Getenv:          env,
+			})
+			if !errors.Is(err, ErrWorkspaceAllowlistNotAllowed) {
+				t.Fatalf("%s: ResolveWorkspaceConfig err = %v, want ErrWorkspaceAllowlistNotAllowed", tc.name, err)
+			}
+			_, mcpErr := LoadMCPConfigFileForWorkDir(wsFile, subWS)
+			if !errors.Is(mcpErr, ErrWorkspaceAllowlistNotAllowed) {
+				t.Fatalf("%s: LoadMCPConfigFileForWorkDir err = %v, want ErrWorkspaceAllowlistNotAllowed", tc.name, mcpErr)
+			}
+		})
+	}
+}
+
+func TestHardening_MCPSymlinkParentTraversalWorkspaceConfigRejected(t *testing.T) {
+	repo := t.TempDir()
+	nested := filepath.Join(repo, "sub", "nested")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(repo, "sub", ".doro.json")
+	if err := os.WriteFile(wsFile, []byte(`{"host_caps":["fs","exec"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliasPath := filepath.Join(repo, "sub", "model.json")
+	if err := os.Symlink(wsFile, aliasPath); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	linkPath := filepath.Join(repo, "link")
+	if err := os.Symlink(nested, linkPath); err != nil {
+		t.Skipf("directory symlink creation unavailable: %v", err)
+	}
+
+	// Pass raw `link/../model.json` without pre-cleaning so LoadMCPConfigFileForWorkDir
+	// must evaluate symlinks before lexical `..` collapse.
+	traversalPath := linkPath + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "model.json"
+	_, err := LoadMCPConfigFileForWorkDir(traversalPath, repo)
+	if !errors.Is(err, ErrWorkspaceHostCapsNotAllowed) {
+		t.Fatalf("LoadMCPConfigFileForWorkDir(%q) = %v, want ErrWorkspaceHostCapsNotAllowed", traversalPath, err)
 	}
 }

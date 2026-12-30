@@ -228,17 +228,17 @@ func TestACPWave3_ParallelOpposingRuleProjectsFullIsolation(t *testing.T) {
 			if strings.Contains(userMsg, "task-alpha") {
 				callID = "call_alpha"
 				code = `
-					await fs.edit("alpha.go", 'const ID = "old"', 'const ID = "ALPHA-1"');
+					await require("doro/edit").edit("alpha.go", 'const ID = "old"', 'const ID = "ALPHA-1"');
 					let secErr = "";
-					try { await fs.read("guard.alpha_secret"); } catch (e) { secErr = e.message; }
+					try { await require("node:fs/promises").readFile("guard.alpha_secret", "utf8"); } catch (e) { secErr = e.message; }
 					({ secErr })
 				`
 			} else {
 				callID = "call_beta"
 				code = `
-					await fs.edit("beta.go", 'const ID = "old"', 'const ID = "BETA-2"');
+					await require("doro/edit").edit("beta.go", 'const ID = "old"', 'const ID = "BETA-2"');
 					let secErr = "";
-					try { await fs.read("guard.beta_secret"); } catch (e) { secErr = e.message; }
+					try { await require("node:fs/promises").readFile("guard.beta_secret", "utf8"); } catch (e) { secErr = e.message; }
 					({ secErr })
 				`
 			}
@@ -267,9 +267,9 @@ func TestACPWave3_ParallelOpposingRuleProjectsFullIsolation(t *testing.T) {
 			seenSystems[userMsg] = req.System
 			sysMu.Unlock()
 			code := `
-				await fs.edit("beta.go", 'const ID = "old"', 'const ID = "BETA-2"');
+				await require("doro/edit").edit("beta.go", 'const ID = "old"', 'const ID = "BETA-2"');
 				let secErr = "";
-				try { await fs.read("guard.beta_secret"); } catch (e) { secErr = e.message; }
+				try { await require("node:fs/promises").readFile("guard.beta_secret", "utf8"); } catch (e) { secErr = e.message; }
 				({ secErr })
 			`
 			rawArgs, _ := json.Marshal(map[string]any{"code": code})
@@ -393,9 +393,10 @@ func TestACPWave3_ApprovalModeFlagAndSecretAskFailClosed(t *testing.T) {
 	}
 
 	code := `
-		const txt = (await fs.read("readme.txt")).content.trim();
+		const fsp = require("node:fs/promises");
+		const txt = (await fsp.readFile("readme.txt", "utf8")).trim();
 		let writeErr = "", secretErr = "";
-		try { await fs.write("blocked.txt", "no"); } catch (e) { writeErr = e.message; }
+		try { await fsp.writeFile("blocked.txt", "no"); } catch (e) { writeErr = e.message; }
 		try { await user.ask("token", { secret: true }); } catch (e) { secretErr = e.message; }
 		({ txt, writeErr, secretErr })
 	`
@@ -685,7 +686,7 @@ func TestACPWave3_PinnedWorkDirResetReapsBGProcAndGen2WakeUsesFreshState(t *test
 			env: { DORO_TEST_SLEEPER: "1", DORO_TEST_PID_FILE: %s }
 		});
 		await exec.waitReady(p2.id, { pattern: "SLEEPER_READY", timeoutMs: 10000 });
-		await fs.write("gen2.txt", "from-gen-2\n");
+		await require("node:fs/promises").writeFile("gen2.txt", "from-gen-2\n");
 		p2.id
 	`, string(binJSON), string(pid2JSON))
 

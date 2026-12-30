@@ -20,7 +20,7 @@ func helpWindow(t *testing.T, root string, caps HostCaps) *mode.Session {
 func helpWindowBuild(t *testing.T, root string, caps HostCaps) (*mode.Session, *BuildResult) {
 	t.Helper()
 	build, err := Build(t.Context(), caps, ApplyOptions{
-		WorkDir: root, ConfineWorkDir: true, TrustMode: caps.RequiresTrustMode(),
+		WorkDir: root, ConfineWorkDir: true, TrustMode: caps.RequiresTrustMode(), CompatLegacyFS: true,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestFSHelpFromPublicMembersAndSearch(t *testing.T) {
 
 func TestFSHelpAbsentWithoutPreset(t *testing.T) {
 	s := helpWindow(t, t.TempDir(), None())
-	if got := helpTurn(t, s, `[require.available(), help.search("fs.list").total, help("fs").includes("maxEntries"), help("function:fs:list").includes("maxEntries")]`); !reflect.DeepEqual(got, []any{[]any{}, int64(0), false, false}) {
+	if got := helpTurn(t, s, `[require.available().includes("fs"), help.search("fs.list").total, help("fs").includes("maxEntries"), help("function:fs:list").includes("maxEntries")]`); !reflect.DeepEqual(got, []any{false, int64(0), false, false}) {
 		t.Fatal(got)
 	}
 }

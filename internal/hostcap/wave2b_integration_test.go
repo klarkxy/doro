@@ -95,10 +95,11 @@ func TestWave2B_ApprovalDispatchNonBypassable(t *testing.T) {
 	}
 
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
-		WorkDir:     wsDir,
-		TrustMode:   true,
-		WindowState: ws,
-		Approval:    eng,
+		WorkDir:        wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WindowState:    ws,
+		Approval:       eng,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -261,9 +262,10 @@ func TestWave2B_SafeFileOpsDiffAndUndo(t *testing.T) {
 		t.Fatalf("NewWindowState: %v", err)
 	}
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
-		WorkDir:     wsDir,
-		TrustMode:   true,
-		WindowState: ws,
+		WorkDir:        wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WindowState:    ws,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -646,9 +648,10 @@ func TestWave2B_BackgroundProcessLifecycleAndCleanup(t *testing.T) {
 	defer ws.CloseResources()
 
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
-		WorkDir:     wsDir,
-		TrustMode:   true,
-		WindowState: ws,
+		WorkDir:        wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WindowState:    ws,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -820,9 +823,10 @@ func TestWave2B_ReceiptsCorrelation(t *testing.T) {
 	}
 
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
-		WorkDir:    wsDir,
-		TrustMode:  true,
-		InitialEnv: append(os.Environ(), parityHelperEnv+"=1"),
+		WorkDir:        wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		InitialEnv:     append(os.Environ(), parityHelperEnv+"=1"),
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -1152,6 +1156,7 @@ func TestWave2B_AuditRegressions(t *testing.T) {
 			WorkDir:        wsDir,
 			ConfineWorkDir: true,
 			TrustMode:      true,
+			CompatLegacyFS: true,
 			Approval:       eng,
 			InitialEnv: append(
 				filteredHostEnv("GITHUB_TOKEN"),

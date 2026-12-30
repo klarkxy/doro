@@ -16,6 +16,7 @@ import (
 	"github.com/nyaosorg/go-ttyadapter"
 	"golang.org/x/term"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/console"
 )
 
@@ -46,6 +47,11 @@ type ReadlineConfig struct {
 	Color bool
 	// Highlight optionally overrides the syntax highlight rules when Color is true.
 	Highlight []readline.Highlight
+	// Completer optionally supplies a static capability-scoped Completer for Tab completion.
+	Completer *Completer
+	// CompleterProvider optionally builds/returns the current Completer dynamically on Tab
+	// so mount changes, resets, and cold wakes are reflected immediately.
+	CompleterProvider func() *Completer
 }
 
 // readlineHighlightMu guards go-readline-ny's global escape sequence registry
@@ -75,6 +81,21 @@ type ReadlineEditor struct {
 	// Unread keys peeked while checking for split bracketed-paste prefixes
 	// across editLine boundaries (guarded by mu).
 	unread []string
+
+	// Capability-scoped Tab completion provider and active cycling state.
+	completerMu       sync.RWMutex
+	completer         *Completer
+	completerProvider func() *Completer
+	allowTabComplete  bool
+	tabState          tabCompletionState
+}
+
+type tabCompletionState struct {
+	line      string
+	cursor    int
+	startCell int
+	matches   []catalog.CompletionCandidate
+	index     int
 }
 
 type pendingKey struct {
@@ -121,12 +142,180 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		ed.DefaultColor = ""
 	}
 	return &ReadlineEditor{
-		readSem:   make(chan struct{}, 1),
-		editor:    ed,
-		history:   hist,
-		aiHistory: simplehistory.New(),
-		colored:   cfg.Color,
+		readSem:           make(chan struct{}, 1),
+		editor:            ed,
+		history:           hist,
+		aiHistory:         simplehistory.New(),
+		colored:           cfg.Color,
+		completer:         cfg.Completer,
+		completerProvider: cfg.CompleterProvider,
 	}
+}
+
+// SetCompleter updates the static fallback Completer used for Tab completion.
+func (e *ReadlineEditor) SetCompleter(c *Completer) {
+	if e == nil {
+		return
+	}
+	e.completerMu.Lock()
+	e.completer = c
+	e.completerMu.Unlock()
+}
+
+// SetCompleterProvider updates the dynamic Completer provider invoked on Tab.
+func (e *ReadlineEditor) SetCompleterProvider(fn func() *Completer) {
+	if e == nil {
+		return
+	}
+	e.completerMu.Lock()
+	e.completerProvider = fn
+	e.completerMu.Unlock()
+}
+
+func (e *ReadlineEditor) hasCompleter() bool {
+	if e == nil {
+		return false
+	}
+	e.completerMu.RLock()
+	has := e.completerProvider != nil || e.completer != nil
+	e.completerMu.RUnlock()
+	return has
+}
+
+func (e *ReadlineEditor) activeCompleter() *Completer {
+	if e == nil {
+		return nil
+	}
+	e.completerMu.RLock()
+	provider := e.completerProvider
+	static := e.completer
+	e.completerMu.RUnlock()
+	if provider != nil {
+		return provider()
+	}
+	return static
+}
+
+func (e *ReadlineEditor) completeCapability(_ context.Context, b *readline.Buffer) readline.Result {
+	if !e.allowTabComplete {
+		return readline.CONTINUE
+	}
+	line := b.String()
+	cursorCell := b.Cursor
+	if len(e.tabState.matches) > 1 && e.tabState.line == line && e.tabState.cursor == cursorCell {
+		e.tabState.index = (e.tabState.index + 1) % len(e.tabState.matches)
+		replaceCompletionRange(b, e.tabState.startCell, e.tabState.matches[e.tabState.index].Label)
+		e.tabState.line = b.String()
+		e.tabState.cursor = b.Cursor
+		return readline.CONTINUE
+	}
+	e.tabState = tabCompletionState{}
+
+	comp := e.activeCompleter()
+	if comp == nil {
+		return readline.CONTINUE
+	}
+	prefix := b.SubString(0, b.Cursor)
+	cursorByte := len(prefix)
+	startByte, matches := comp.CompleteInput(line, cursorByte)
+	if len(matches) == 0 {
+		return readline.CONTINUE
+	}
+	startCell, aligned := byteOffsetToCellExact(b, startByte)
+	if !aligned {
+		// startByte fell inside a multi-rune cell (e.g. ZWJ sequence); align to
+		// the enclosing cell boundary only if that whole-cell token still matches,
+		// otherwise abort completion rather than appending after the token.
+		if startCell < 0 || startCell >= b.Cursor {
+			return readline.CONTINUE
+		}
+		cellToken := b.SubString(startCell, b.Cursor)
+		matches = comp.Complete(cellToken)
+		if len(matches) == 0 {
+			return readline.CONTINUE
+		}
+		token := cellToken
+		if len(matches) == 1 {
+			replaceCompletionRange(b, startCell, matches[0].Label)
+			return readline.CONTINUE
+		}
+		lcp := longestCommonCompletionPrefix(matches)
+		if len(lcp) > len(token) && strings.HasPrefix(strings.ToLower(lcp), strings.ToLower(token)) {
+			replaceCompletionRange(b, startCell, lcp)
+			return readline.CONTINUE
+		}
+		idx := 0
+		if strings.EqualFold(matches[0].Label, token) {
+			idx = 1
+		}
+		replaceCompletionRange(b, startCell, matches[idx].Label)
+		e.tabState = tabCompletionState{
+			line:      b.String(),
+			cursor:    b.Cursor,
+			startCell: startCell,
+			matches:   matches,
+			index:     idx,
+		}
+		return readline.CONTINUE
+	}
+	token := line[startByte:cursorByte]
+
+	if len(matches) == 1 {
+		replaceCompletionRange(b, startCell, matches[0].Label)
+		return readline.CONTINUE
+	}
+
+	lcp := longestCommonCompletionPrefix(matches)
+	if len(lcp) > len(token) && strings.HasPrefix(strings.ToLower(lcp), strings.ToLower(token)) {
+		replaceCompletionRange(b, startCell, lcp)
+		return readline.CONTINUE
+	}
+
+	idx := 0
+	if strings.EqualFold(matches[0].Label, token) {
+		idx = 1
+	}
+	replaceCompletionRange(b, startCell, matches[idx].Label)
+	e.tabState = tabCompletionState{
+		line:      b.String(),
+		cursor:    b.Cursor,
+		startCell: startCell,
+		matches:   matches,
+		index:     idx,
+	}
+	return readline.CONTINUE
+}
+
+func byteOffsetToCellExact(b *readline.Buffer, targetByte int) (int, bool) {
+	if targetByte <= 0 {
+		return 0, targetByte == 0
+	}
+	acc := 0
+	for i := 0; i < b.Cursor && i < len(b.Buffer); i++ {
+		if acc == targetByte {
+			return i, true
+		}
+		cellLen := len(b.SubString(i, i+1))
+		if targetByte < acc+cellLen {
+			return i, false
+		}
+		acc += cellLen
+	}
+	if acc == targetByte {
+		return b.Cursor, true
+	}
+	return b.Cursor, false
+}
+
+func replaceCompletionRange(b *readline.Buffer, startCell int, replacement string) {
+	if tty, ok := b.Tty.(*promptTTY); ok && tty.hasTabs {
+		tty.stageEdit()
+	}
+	if startCell >= b.Cursor {
+		b.InsertAndRepaint(replacement)
+		return
+	}
+	b.ReplaceAndRepaint(startCell, replacement)
 }
 
 func (e *ReadlineEditor) acquireTerminal(ctx context.Context) error {
@@ -209,6 +398,16 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 // editLine runs with the editor lock held.
 func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lineInput) (string, error) {
 	mode, first := input.mode, input.first
+	e.allowTabComplete = !input.confirm && mode != aiInput && e.hasCompleter()
+	e.tabState = tabCompletionState{}
+	if e.allowTabComplete {
+		e.editor.BindKey(keys.CtrlI, &readline.GoCommand{Name: "CAPABILITY_COMPLETE", Func: e.completeCapability})
+		defer e.editor.BindKey(keys.CtrlI, nil)
+	}
+	defer func() {
+		e.allowTabComplete = false
+		e.tabState = tabCompletionState{}
+	}()
 	if input.prompt != nil || mode != "" || input.confirm {
 		input.readline = e
 		defer installPromptKeys(ctx, e.editor, input)()

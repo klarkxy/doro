@@ -19,6 +19,7 @@ type BoundaryMetadata struct {
 	ConfineWorkDir       bool
 	Guardrails           pathguard.PathGuardConfig
 	RunMode              bool
+	CompatLegacyFS       bool
 	HasSourceLoader      bool
 	ModulesDirConfigured string
 	ModulesDirReal       string
@@ -37,6 +38,7 @@ func cloneBoundaryMetadata(in BoundaryMetadata) BoundaryMetadata {
 			UserConfigDir:       in.Guardrails.UserConfigDir,
 		},
 		RunMode:              in.RunMode,
+		CompatLegacyFS:       in.CompatLegacyFS,
 		HasSourceLoader:      in.HasSourceLoader,
 		ModulesDirConfigured: in.ModulesDirConfigured,
 		ModulesDirReal:       in.ModulesDirReal,
@@ -92,6 +94,14 @@ func BoundaryMetadataForRegistry(reg mode.ModuleRegistry) (BoundaryMetadata, boo
 			HostCapBoundary() BoundaryMetadata
 		}); ok {
 			return cloneBoundaryMetadata(provider.HostCapBoundary()), true
+		}
+		if optProvider, ok := cur.(interface {
+			HostCapBoundaryOptional() (BoundaryMetadata, bool)
+		}); ok {
+			if meta, found := optProvider.HostCapBoundaryOptional(); found {
+				return cloneBoundaryMetadata(meta), true
+			}
+			return BoundaryMetadata{}, false
 		}
 		if isComparableRegistry(cur) {
 			if raw, ok := boundaryMetaStore.Load(cur); ok {

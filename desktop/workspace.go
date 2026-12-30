@@ -69,6 +69,7 @@ type workspace struct {
 	autoOfferOnboarding         bool
 	configPathFn                func() string
 	configGetenv                func(string) string
+	extraCLIArgs                []string
 	probeHTTPClient             *http.Client
 	renameOpen                  *ui.Signal[bool]
 	renameTargetID              string
@@ -133,7 +134,8 @@ func saveLayout(path string, l layout) error {
 }
 
 type workspaceOptions struct {
-	Boundary *capabilityBoundary
+	Boundary     *capabilityBoundary
+	ExtraCLIArgs []string
 }
 
 func newWorkspace(dir, path string) (*workspace, error) {
@@ -142,6 +144,99 @@ func newWorkspace(dir, path string) (*workspace, error) {
 
 func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 	return workspaceWithOptions(dir, path, open, workspaceOptions{})
+}
+
+func workspaceWithStartupArgs(dir, path string, open openWindow, osArgs []string) (*workspace, error) {
+	return workspaceWithOptions(dir, path, open, workspaceOptions{
+		ExtraCLIArgs: parseDesktopStartupCLIArgs(osArgs),
+	})
+}
+
+// parseDesktopStartupCLIArgs extracts supported CLI runtime/npm/compat flags
+// from Desktop process argv (ignoring OS launcher arguments such as macOS -psn_*).
+func parseDesktopStartupCLIArgs(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	valueFlags := map[string]bool{
+		"npm-cache-dir":     true,
+		"npm-lockfile":      true,
+		"npm-registry":      true,
+		"npm-auto-fetch":    true,
+		"config":            true,
+		"modules-dir":       true,
+		"cap":               true,
+		"approval":          true,
+		"mcp-server":        true,
+		"mcp-hint":          true,
+		"cli":               true,
+		"secret-env":        true,
+		"timeout":           true,
+		"max-result-bytes":  true,
+		"max-log-bytes":     true,
+		"max-summary-bytes": true,
+	}
+	boolFlags := map[string]bool{
+		"npm-offline":      true,
+		"compat-legacy-fs": true,
+		"trust-mode":       true,
+		"confine-workdir":  true,
+		"allow-nested":     true,
+	}
+
+	var out []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		trimmed := strings.TrimPrefix(arg, "--")
+		if trimmed == arg {
+			trimmed = strings.TrimPrefix(arg, "-")
+		}
+		name, val, hasEq := strings.Cut(trimmed, "=")
+		if boolFlags[name] {
+			if hasEq {
+				out = append(out, "--"+name+"="+val)
+			} else {
+				out = append(out, "--"+name)
+			}
+			continue
+		}
+		if valueFlags[name] {
+			if hasEq {
+				out = append(out, "--"+name+"="+val)
+			} else if i+1 < len(args) {
+				out = append(out, "--"+name, args[i+1])
+				i++
+			}
+		}
+	}
+	return out
+}
+
+// extractExtraCLIArgValue returns the last value passed for --<flagName> in args.
+func extractExtraCLIArgValue(args []string, flagName string) string {
+	var found string
+	prefix := "--" + flagName
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == prefix && i+1 < len(args) {
+			found = args[i+1]
+			i++
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, prefix+"="); ok {
+			found = v
+		}
+	}
+	return strings.TrimSpace(found)
 }
 
 func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptions) (*workspace, error) {
@@ -164,7 +259,8 @@ func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptio
 	a := &workspace{
 		dir: canonDir, path: path, statePath: workspaceStatePath(path),
 		open: open, archiveStore: store,
-		closeCtx: closeCtx, closeCancel: closeCancel,
+		extraCLIArgs: slices.Clone(opts.ExtraCLIArgs),
+		closeCtx:     closeCtx, closeCancel: closeCancel,
 		panels: ui.NewSignalFunc([]*panel{}, nil), panel: ui.NewSignal[*panel](nil),
 		projects: ui.NewSignalFunc([]*projectRecord{}, nil), selectedProject: ui.NewSignal(""),
 		sheets: ui.NewSignalFunc([]*sheet{}, nil), current: ui.NewSignal(""),

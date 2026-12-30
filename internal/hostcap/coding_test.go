@@ -16,6 +16,7 @@ import (
 
 func buildCodingSessionWithOpts(t *testing.T, applyOpts ApplyOptions, modeOpts ...mode.Options) (*mode.Session, func()) {
 	t.Helper()
+	applyOpts.CompatLegacyFS = true
 	res, err := Build(context.Background(), FullLocal(), applyOpts, nil)
 	if err != nil {
 		t.Fatalf("Build FullLocal: %v", err)
@@ -55,6 +56,9 @@ func buildConfinedCodingSession(t *testing.T, workDirs ...string) (*mode.Session
 
 func TestCodingBootstrapUsesOnlyPresetSources(t *testing.T) {
 	loader := mode.SourceLoaderFunc(func(p string) ([]byte, error) {
+		if p == "/package.json" {
+			return nil, mode.ErrModuleNotFound
+		}
 		t.Errorf("unexpected local source probe: %s", p)
 		return nil, mode.ErrInvalidSpecifier
 	})
@@ -74,7 +78,7 @@ func TestCodingBootstrapUsesOnlyPresetSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := sess.Submit(t.Context(), mode.Request{Code: `
-		for (const name of ["$", "process"]) {
+		for (const name of ["$"]) {
 			const source = require(name);
 			if (source !== require(name + "/index") || source !== require(name + "/index.js")) {
 				throw new Error("unexpected host package entry: " + name);
@@ -83,7 +87,7 @@ func TestCodingBootstrapUsesOnlyPresetSources(t *testing.T) {
 			try { require(name + "/local"); } catch { denied = true; }
 			if (!denied) throw new Error("unexpected local subpath: " + name);
 		}
-		typeof $ === "function" && typeof process.cwd === "function"
+		require("process") === require("node:process") && typeof $ === "function" && typeof process.cwd === "function"
 	`})
 	if err != nil || result.Value != true {
 		t.Fatalf("host package entry points: %+v, %v", result, err)

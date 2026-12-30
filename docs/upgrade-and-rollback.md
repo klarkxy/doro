@@ -71,7 +71,7 @@ Pass `--compat-legacy-fs` on the command line or set `"compat_legacy_fs": true` 
 
 ### What `--compat-legacy-fs` Preserves
 
-- Re-enables legacy `fs` (`read`, `write`, `edit`, `grep`, `list`, `glob`, `stat`, `remove`, `diff`) and global `fs` / `glob` shortcuts, backed by the **exact same `PathGuard`, `approval.Engine`, `receipts`, and `filediff.Tracker` safety pipeline**.
+- Re-enables legacy `fs` (`read`, `write`, `edit`, `grep`, `list`, `glob`, `stat`, `remove`, `diff`) and global `fs` / `glob` shortcuts according to your active `--cap` level (`--cap fs:read` mounts read-only legacy `fs` where writes fail `EROFS`; `--cap none` omits `fs`), backed by the **exact same `PathGuard`, `approval.Engine`, `receipts`, and `filediff.Tracker` safety pipeline**.
 - Keeps `node:fs/promises`, `doro/edit`, `doro/grep`, `session.diff()`, `session.undo()`, and all other `nodestdlib` built-ins available in parallel so you can migrate scripts incrementally. *(Note: under `--compat-legacy-fs`, bare `fs` resolves to the legacy native `fs` module and `node:fs` is intentionally not registered; use `node:fs/promises` for Node-standard file calls during migration.)*
 - Does **not** relax `HostCaps`, `PathGuard`, `--confine-workdir`, approval modes, or secret scrubbing.
 
@@ -80,4 +80,4 @@ Pass `--compat-legacy-fs` on the command line or set `"compat_legacy_fs": true` 
 If you also need to revert an Antigravity plugin, Codex Skill bundle, or offline npm workspace to a prior release:
 1. Move the updated bundle/Skill completely outside all discovery roots (never overlay old and new bundles).
 2. Restore your backed-up pre-upgrade binary, Skill/plugin bundle, MCP registration, and (if using `--npm-lockfile` / `--npm-offline`) the matching pre-upgrade `doro-lock.json` and `--npm-cache-dir` directory.
-3. Verify zero duplicate registrations (`codex mcp list --json` or `agy plugin list --json` + `agy mcp list`), rerun the two-turn sanity check in [integrations/MIGRATION.md](../integrations/MIGRATION.md), and (for offline npm configs) start with `--npm-offline --npm-lockfile <restored-lock> --npm-cache-dir <restored-cache>` and import a locked package to confirm offline replay succeeds.
+3. Verify zero duplicate registrations (`codex mcp list --json` or `agy plugin list --json` + `agy mcp list`), rerun the two-turn sanity check in [integrations/MIGRATION.md](../integrations/MIGRATION.md), and (when rolling back to a release that already supports `--npm-offline` / `--npm-lockfile`) start with `--npm-offline --npm-lockfile <restored-lock> --npm-cache-dir <restored-cache>` and import a locked package to confirm offline replay succeeds.

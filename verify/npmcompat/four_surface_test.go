@@ -292,8 +292,7 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 		sum := sha512.Sum512(tgz)
 		sri := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
 
-		var srvURL string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/offline-esm-pkg":
 				w.Header().Set("Content-Type", "application/json")
@@ -307,7 +306,7 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 							"type":    "module",
 							"exports": map[string]string{".": "./index.js"},
 							"dist": map[string]any{
-								"tarball":   srvURL + "/tarballs/offline-esm-pkg-1.0.0.tgz",
+								"tarball":   "http://" + r.Host + "/tarballs/offline-esm-pkg-1.0.0.tgz",
 								"integrity": sri,
 							},
 						},
@@ -320,7 +319,9 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 				http.NotFound(w, r)
 			}
 		}))
-		srvURL = srv.URL
+		srv.Start()
+		defer srv.Close()
+		srvURL := srv.URL
 
 		cacheDir := filepath.Join(t.TempDir(), "npm-cache")
 		cache := npmpkg.NewCache(cacheDir, npmpkg.DefaultUnpackLimits())
@@ -553,8 +554,7 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 		sum := sha512.Sum512(tgz)
 		sri := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
 
-		var srvURL string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/surface-pkg":
 				w.Header().Set("Content-Type", "application/json")
@@ -568,7 +568,7 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 							"type":    "module",
 							"exports": map[string]string{".": "./index.js"},
 							"dist": map[string]any{
-								"tarball":   srvURL + "/tarballs/surface-pkg-1.0.0.tgz",
+								"tarball":   "http://" + r.Host + "/tarballs/surface-pkg-1.0.0.tgz",
 								"integrity": sri,
 							},
 						},
@@ -581,8 +581,9 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 				http.NotFound(w, r)
 			}
 		}))
-		srvURL = srv.URL
+		srv.Start()
 		defer srv.Close()
+		srvURL := srv.URL
 
 		isolatedEnv := func(key string) string {
 			if key == "PATH" {
@@ -851,6 +852,17 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 			_ = s2cW.Close()
 			exitCh <- code
 		}()
+		var acpStopped bool
+		t.Cleanup(func() {
+			_ = c2sW.Close()
+			if !acpStopped {
+				select {
+				case <-exitCh:
+				case <-time.After(5 * time.Second):
+				}
+			}
+			_ = s2cR.Close()
+		})
 
 		client := &acceptACPClient{}
 		conn := acpsdk.NewClientSideConnection(client, c2sW, s2cR)
@@ -872,9 +884,13 @@ func TestAcceptance440_NoNodeMultiWindowEndToEnd(t *testing.T) {
 		if err != nil || pResp.StopReason != acpsdk.StopReasonEndTurn {
 			t.Fatalf("ACP Prompt: resp=%+v err=%v stderr=%q", pResp, err, acpErr.String())
 		}
+		// Close client->server writer first and wait for doro acp to finish
+		// draining/exiting cleanly before closing server->client reader.
 		_ = c2sW.Close()
+		code := <-exitCh
+		acpStopped = true
 		_ = s2cR.Close()
-		if code := <-exitCh; code != 0 {
+		if code != 0 {
 			t.Fatalf("doro acp exit=%d stderr=%q", code, acpErr.String())
 		}
 		if got := client.text(); !strings.Contains(got, "hello,acp:updated=true") || !strings.Contains(got, `"kind":"fs.edit"`) {

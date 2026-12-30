@@ -1,12 +1,17 @@
 # Node.js & npm Compatibility Matrix (`#428` / `#440`)
 
-This document records the **honest, empirically verified** Node.js built-in module, ESM/CJS loader, and unmodified npm package compatibility matrix for `doro` (pinned at integration commit `679b3b1`). Every passing entry below was executed inside `doro`'s pure-Go `mode.Session` (`CGO_ENABLED=0`, **zero Node.js runtime fallback**) and differentially compared against reference **Node.js `v26.10.0`**.
+This document records the **honest, empirically verified** Node.js built-in module, ESM/CJS loader, and unmodified npm package compatibility matrix for `doro` (covering the `#428` / `#440` Node-first runtime stack). Every passing entry below executes inside `doro`'s pure-Go `mode.Session` (`CGO_ENABLED=0`, **zero Node.js runtime fallback**) against reference **Node.js `v26.10.0`** baselines recorded in `verify/npmcompat/testdata/golden.json`.
 
-- **Verified Environments**: Windows `amd64` (full live execution + Node `v26.10.0` differential parity + no-Node `PATH` E2E); Linux `amd64` (`GOOS=linux GOARCH=amd64` cross-build + test binary compilation).
-- **Offline Reproducibility**: All 10 root / 73 transitive packages are stored unmodified in `verify/npmcompat/testdata/` with constant-time SRI `sha512` verification and recorded `golden.json`. Re-run with:
-  ```sh
-  DORO_NPMCOMPAT_OFFLINE=1 go test -v -count=1 ./verify/npmcompat/...
-  ```
+- **Verified Environments**:
+  - **Windows `amd64`**: full live execution + Node `v26.10.0` differential parity + no-Node `PATH` four-surface E2E (`TestAcceptance440_NoNodeMultiWindowEndToEnd`).
+  - **Linux `amd64`**: `GOOS=linux GOARCH=amd64` cross-build + test compilation verified locally, and full `./verify/...` execution (including `verify/npmcompat`) runs on both `ubuntu-latest` and `windows-latest` in GitHub Actions CI (`verification-suite` in `.github/workflows/ci.yml`).
+- **Evidence Categories & Reproducibility**:
+  - **Deterministic offline & no-Node E2E tests**: All 10 root packages (73 unique packages total including roots and transitive dependencies) are stored unmodified in `verify/npmcompat/testdata/` with constant-time SRI `sha512` verification and recorded `golden.json` from reference Node.js `v26.10.0`. Run offline without `node` via:
+    ```sh
+    DORO_NPMCOMPAT_OFFLINE=1 go test -v -count=1 ./verify/npmcompat/...
+    ```
+  - **Live Node.js `v26.10.0` differential runs**: Running `go test -v -count=1 ./verify/npmcompat/...` (without `DORO_NPMCOMPAT_OFFLINE=1`) on a host with Node.js `v26.10.0` on `PATH` runs live side-by-side differential comparisons against `node` (and falls back cleanly to recorded `golden.json` when `node` is absent or a different version).
+  - **Real-model / interactive smoke & limitations index**: Zero failing matrix cases (`12 / 12` baseline cases PASS); intentional capability-gated or unsupported Node built-ins and FS methods are indexed explicitly in **§2.2** (`unsupported` / `permission_denied`) and **§3** (`ERR_METHOD_NOT_IMPLEMENTED` / `ERR_DORO_SYNC_APPROVAL_REQUIRED`).
 
 ---
 

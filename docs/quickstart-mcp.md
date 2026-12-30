@@ -4,6 +4,8 @@
 
 ## 1. Launch with Explicit Capabilities
 
+> **Headless Approval Boundary**: `doro mcp` runs over stdio without an interactive confirmation prompt channel. `--approval readonly` denies all writes/subprocesses, and `--approval mutating`/`all` fail closed on actions that would require interactive confirmation; configure explicit capabilities + `--confine-workdir` (or `--approval readonly` for strict read-only inspection).
+
 ```sh
 # Read-only workspace inspection (strictly confined, zero writes/subprocesses)
 doro mcp --cap fs:read --workdir . --confine-workdir --approval readonly

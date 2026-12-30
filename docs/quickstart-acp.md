@@ -25,30 +25,44 @@ doro acp --cap fs,exec --workdir . --confine-workdir --approval mutating
 doro acp --cap fs:read --workdir . --npm-lockfile ./doro-lock.json --npm-offline
 ```
 
+Register `doro acp` in your ACP-compatible editor/client as a stdio agent command, for example:
+
+```json
+{
+  "command": "doro",
+  "args": ["acp", "--cap", "fs:read", "--workdir", ".", "--confine-workdir", "--approval", "readonly"]
+}
+```
+
 ## 3. What the ACP Agent Sees
 
 - **Single tool (`run_code`)**: exposes only `code` and `inputs` (the ACP session binds a persistent `session_id` automatically).
 - **Compact Capability Card**: advertises only mounted capabilities (`node:fs/promises`, `node:path`, `doro/edit` on write, `doro/grep` on read+, `exec`/`$`, installed npm packages) without dumping large static catalogs, and attaches redacted host receipts and compact diff metadata to `run_code` tool results.
 - **Interactive confirmation & questions**:
   - Dispatch-time approval requests map to ACP `session/request_permission` (single-use gates; `*Sync` FS/exec calls never deadlock the event loop and fail closed with `ERR_DORO_SYNC_APPROVAL_REQUIRED` if interactive confirmation is needed).
-  - `await user.ask("...")` maps directly to client questioning.
+  - `await user.ask("...")` maps plain prompts to client questioning; secret prompts (`await user.ask("...", { secret: true })`) fail closed whenever the ACP client cannot guarantee non-echoing secret capture (never falling back to plaintext echo).
 - **Subagent boundary**: `doro acp` does not expose built-in subagents (`doro.new`/`doro.fork`); orchestration belongs to the upstream ACP client.
 
 ## 4. Standard Node & Doro Helpers Inside Turns
 
+Read-only inspection (`--cap fs:read` or `--cap fs`):
+
 ```js
 import fs from "node:fs/promises";
 import { grep } from "doro/grep";
-import { edit } from "doro/edit";
 
 const hits = await grep("TODO", { glob: "**/*.go" });
-// Surgical edit (fails closed on 0-match, ambiguity, or external drift);
-// structured receipts & diff metadata are attached to the run_code tool result.
+```
+
+Surgical edits require write filesystem capability (`--cap fs`; `doro/edit` is omitted under `--cap none` and `--cap fs:read`), and attach structured `receipts` & `diff` metadata to the `run_code` tool result:
+
+```js
+import { edit } from "doro/edit";
 await edit("notes.txt", { target: "old line", replacement: "new line" });
 ```
 
 ## 5. Safety & Rollback
 
-- Workspace `.doro.json` can never enable `host_caps`, `trust_mode`, `npm_auto_fetch`, or weaken `PathGuard`.
+- Workspace `.doro.json` can never enable `host_caps`, `trust_mode`, `npm` settings (`npm.auto_fetch`, registries, lockfile/cache overrides), `compat_legacy_fs`, or weaken `PathGuard`.
 - `PathGuard` is an in-process guardrail, not an OS sandbox; `--cap exec` allows subprocesses to access OS resources outside `PathGuard`.
 - Need legacy `fs.*` globals during migration? Pass `--compat-legacy-fs` (see [Upgrade and Rollback](upgrade-and-rollback.md)).

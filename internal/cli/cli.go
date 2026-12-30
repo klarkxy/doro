@@ -1438,6 +1438,7 @@ func (a *App) runMCP(args []string) int {
 	}
 
 	baseNoNPM := protectedCommon
+	baseNoNPM.ExtraSecretEnvVars = effectiveSecretEnvVars(protectedCommon)
 	baseNoNPM.NPM = NPMConfig{}
 	buildRes, mount, _, err := a.buildModulesWithNPM(ctx, baseNoNPM, nil)
 	if err != nil {

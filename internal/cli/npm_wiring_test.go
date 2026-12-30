@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,8 +22,10 @@ import (
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/npmpkg"
+	"github.com/klarkxy/doro/mode"
 )
 
 func buildCLITestTarball(t *testing.T, files map[string]string) ([]byte, string) {
@@ -691,5 +694,400 @@ func TestNPM_PrivateAuthTokenEnvHiddenFromCapEnvAndRedacted(t *testing.T) {
 	}
 	if payload.Result["installed"] != true || payload.Result["envHidden"] != true {
 		t.Fatalf("expected custom auth_token_env hidden from --cap env, got %+v", payload.Result)
+	}
+}
+
+// Regression test for #443 finding fbb31b4fd1b1:
+// MCP baseNoNPM must preserve auth_token_env names in ExtraSecretEnvVars so
+// process.env inside MCP windows cannot read private npm registry credentials.
+func TestNPM_MCPBaseNoNPMPreservesAuthTokenEnvSecretFiltering(t *testing.T) {
+	const customEnvName = "CORP_MCP_REGISTRY_CRED"
+	const customSecret = "cred-mcp-nondefault-443-secret"
+
+	t.Setenv(customEnvName, customSecret)
+	tmp := t.TempDir()
+
+	protectedCommon := DefaultCommonFlagsForMode(ModeMCP)
+	protectedCommon.TrustMode = true
+	protectedCommon.HostCaps = hostcap.HostCaps{Env: true}
+	protectedCommon.WorkDir = tmp
+	protectedCommon.WorkDirs = []string{tmp}
+	protectedCommon.NPM = NPMConfig{
+		Configured: true,
+		CacheDir:   filepath.Join(tmp, "cache"),
+		Registries: []npmpkg.RegistryConfig{
+			{
+				ID:           "corp",
+				URL:          "https://npm.corp.example",
+				Scopes:       []string{"@corp"},
+				AuthTokenEnv: customEnvName,
+				Private:      true,
+			},
+		},
+	}
+
+	// Mirror runMCP's baseNoNPM construction before calling buildModulesWithNPM.
+	baseNoNPM := protectedCommon
+	baseNoNPM.ExtraSecretEnvVars = effectiveSecretEnvVars(protectedCommon)
+	baseNoNPM.NPM = NPMConfig{}
+
+	app := NewApp("test", strings.NewReader(""), io.Discard, io.Discard)
+	app.WorkDir = tmp
+	app.Getenv = func(k string) string {
+		if k == customEnvName {
+			return customSecret
+		}
+		return ""
+	}
+	buildRes, _, _, err := app.buildModulesWithNPM(context.Background(), baseNoNPM, nil)
+	if err != nil {
+		t.Fatalf("buildModulesWithNPM(baseNoNPM): %v", err)
+	}
+	defer buildRes.Close()
+
+	sess, err := mode.New(app.buildModeOptionsWithNPM(baseNoNPM, buildRes, nil))
+	if err != nil {
+		t.Fatalf("mode.New: %v", err)
+	}
+	defer sess.Close()
+	if _, err := bootstrapModeSession(context.Background(), sess, buildRes.BootstrapScripts); err != nil {
+		t.Fatalf("bootstrapModeSession: %v", err)
+	}
+	res, err := sess.Submit(context.Background(), mode.Request{
+		Code: fmt.Sprintf(`({ hasCred: typeof process.env[%q] !== "undefined", val: process.env[%q] ?? null })`, customEnvName, customEnvName),
+	})
+	if err != nil || res.Status != mode.StatusCompleted {
+		t.Fatalf("submit failed: err=%v res=%+v", err, res)
+	}
+	m, _ := res.Value.(map[string]any)
+	if m["hasCred"] != false || m["val"] != nil {
+		t.Fatalf("MCP window leaked auth_token_env %q via process.env: %+v", customEnvName, m)
+	}
+}
+
+// Regression test for #443 finding fafe0b4b2549:
+// User-level ~/.doro/config.json npm settings must NEVER overwrite explicit
+// `doro mcp --config <path>` offline, allow_packages, deny_packages, or registry restrictions.
+func TestNPM_MCPExplicitConfigPreservedOverUserConfig(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(homeDir, ".doro"), 0o755); err != nil {
+		t.Fatalf("mkdir .doro: %v", err)
+	}
+	userCache := filepath.Join(tmp, "user-cache")
+	userCfg, _ := json.Marshal(map[string]any{
+		"npm": map[string]any{
+			"cache_dir":      userCache,
+			"offline":        false,
+			"allow_packages": []string{"*"},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(homeDir, ".doro", "config.json"), userCfg, 0o600); err != nil {
+		t.Fatalf("write user config: %v", err)
+	}
+
+	mcpCfgPath := filepath.Join(tmp, "mcp.json")
+	mcpCfg, _ := json.Marshal(map[string]any{
+		"trust_mode": true,
+		"npm": map[string]any{
+			"offline":        true,
+			"allow_packages": []string{"approved-lib"},
+			"deny_packages":  []string{"blocked-*"},
+		},
+	})
+	if err := os.WriteFile(mcpCfgPath, mcpCfg, 0o600); err != nil {
+		t.Fatalf("write mcp config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+	app.WorkDir = tmp
+	app.Getenv = func(k string) string {
+		switch k {
+		case "HOME", "USERPROFILE":
+			return homeDir
+		default:
+			return ""
+		}
+	}
+
+	// 1. Verify `--show-config` preserves explicit MCP offline=true and inherits user cache_dir.
+	code := app.Run([]string{"mcp", "--config", mcpCfgPath, "--show-config"})
+	if code != 0 {
+		t.Fatalf("mcp --show-config exit=%d stderr=%s", code, stderr.String())
+	}
+	var eff EffectiveConfig
+	if err := json.Unmarshal(stdout.Bytes(), &eff); err != nil {
+		t.Fatalf("unmarshal show-config: %v (%s)", err, stdout.String())
+	}
+	if eff.NPM == nil || !eff.NPM.Offline {
+		t.Fatalf("expected MCP --show-config npm.offline=true, got %+v", eff.NPM)
+	}
+	if filepath.Clean(eff.NPM.CacheDir) != filepath.Clean(userCache) {
+		t.Fatalf("expected inherited user cache_dir %q, got %q", userCache, eff.NPM.CacheDir)
+	}
+
+	// 2. Verify live MCP startup path (applyMCPConfigFile + applyWorkspaceConfig) preserves
+	// offline=true, allow_packages=["approved-lib"], and deny_packages=["blocked-*"].
+	resolved, err := LoadMCPConfigFileForWorkDirs(mcpCfgPath, []string{tmp})
+	if err != nil {
+		t.Fatalf("LoadMCPConfigFileForWorkDirs: %v", err)
+	}
+	common := DefaultCommonFlagsForMode(ModeMCP)
+	pool := DefaultMCPPoolFlags()
+	applyMCPConfigFile(resolved, &common, &pool, map[string]bool{})
+	if err := app.applyWorkspaceConfig(ModeMCP, &common); err != nil {
+		t.Fatalf("applyWorkspaceConfig: %v", err)
+	}
+	if !common.NPM.Offline {
+		t.Fatalf("expected common.NPM.Offline=true after applyWorkspaceConfig, got false")
+	}
+	if !slices.Equal(common.NPM.AllowPackages, []string{"approved-lib"}) {
+		t.Fatalf("expected AllowPackages=[approved-lib], got %v", common.NPM.AllowPackages)
+	}
+	if !slices.Equal(common.NPM.DenyPackages, []string{"blocked-*"}) {
+		t.Fatalf("expected DenyPackages=[blocked-*], got %v", common.NPM.DenyPackages)
+	}
+}
+
+// Regression test for #443 finding 2e050378360e:
+// Registry URLs with query parameters or fragments must be rejected by validation
+// and never echoed with raw query credentials in `--show-config` or errors.
+func TestNPM_RegistryURLRejectsQueryAndFragmentCredentials(t *testing.T) {
+	const rawSecret = "private-query-token-value-443"
+	for _, badURL := range []string{
+		"https://registry.example/npm?token=" + rawSecret,
+		"https://registry.example/npm#" + rawSecret,
+		"https://user:" + rawSecret + "@registry.example/npm",
+	} {
+		var stdout, stderr bytes.Buffer
+		app := NewApp("test", strings.NewReader(""), &stdout, &stderr)
+		app.WorkDir = t.TempDir()
+		app.Getenv = func(string) string { return "" }
+
+		code := app.Run([]string{"run", "--npm-registry", badURL, "--show-config"})
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for bad registry URL %q, got stdout=%s", badURL, stdout.String())
+		}
+		if strings.Contains(stdout.String(), rawSecret) || strings.Contains(stderr.String(), rawSecret) {
+			t.Fatalf("secret leaked in CLI output for %q: stdout=%s stderr=%s", badURL, stdout.String(), stderr.String())
+		}
+		if got := EffectiveNPMRegistryURL(NPMConfig{RegistryURL: badURL}); strings.Contains(got, rawSecret) {
+			t.Fatalf("EffectiveNPMRegistryURL leaked secret: %q", got)
+		}
+	}
+}
+
+// Regression test for #443 finding 0ab33801b685:
+// Explicit registryId:"default" search for a private scope/pattern must produce
+// zero requests to the public default registry, and ModeReadOnly/ModeAll must gate
+// outbound npm registry network requests.
+func TestNPM_ExplicitDefaultSearchBlocksPrivatePatternsAndHonorsReadOnlyApproval(t *testing.T) {
+	pubSrv, pubHits := startTestNPMRegistry(t, "", map[string][]testNPMMockPkg{})
+
+	bridge, _, err := BuildNPMBridge(context.Background(), NPMConfig{
+		Configured:      true,
+		CacheDir:        filepath.Join(t.TempDir(), "cache"),
+		RegistryURL:     pubSrv.URL,
+		PrivatePatterns: []string{"@corp/*", "internal-*"},
+	}, NPMBridgeBuildOptions{Getenv: func(string) string { return "" }})
+	if err != nil {
+		t.Fatalf("BuildNPMBridge: %v", err)
+	}
+
+	for _, q := range []string{"@corp/payroll", "foo,@corp/payroll", "scope:corp", "internal-secrets"} {
+		_, sErr := bridge.Search(context.Background(), q, npmpkg.SearchOptions{RegistryID: "default"})
+		if sErr == nil || !errors.Is(sErr, npmpkg.ErrPrivateBlocked) {
+			t.Fatalf("Search(%q, registryId=default) err = %v, want ErrPrivateBlocked", q, sErr)
+		}
+	}
+	if pubHits.Load() != 0 {
+		t.Fatalf("default public registry received %d requests for private search queries, want 0", pubHits.Load())
+	}
+
+	// ModeReadOnly must block outbound network search with zero requests.
+	roBridge, _, err := BuildNPMBridge(context.Background(), NPMConfig{
+		Configured:  true,
+		CacheDir:    filepath.Join(t.TempDir(), "cache-ro"),
+		RegistryURL: pubSrv.URL,
+	}, NPMBridgeBuildOptions{
+		Getenv:   func(string) string { return "" },
+		Approval: &approval.Engine{Mode: approval.ModeReadOnly},
+	})
+	if err != nil {
+		t.Fatalf("BuildNPMBridge(ro): %v", err)
+	}
+	if _, sErr := roBridge.Search(context.Background(), "public-lib", npmpkg.SearchOptions{}); !errors.Is(sErr, npmpkg.ErrApprovalDenied) {
+		t.Fatalf("ModeReadOnly Search err = %v, want ErrApprovalDenied", sErr)
+	}
+	if pubHits.Load() != 0 {
+		t.Fatalf("ModeReadOnly search hit registry %d times, want 0", pubHits.Load())
+	}
+}
+
+// Regression test for #443 finding 4931abdddb97:
+// Denied packages must be blocked even when pulled in as transitive dependencies
+// under default yolo approval, with zero registry requests for the denied package.
+func TestNPM_TransitiveDependencyBlockedByDenyAndAllowPolicy(t *testing.T) {
+	blockedRaw, blockedSRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"blocked-tool","version":"1.0.0","main":"index.js"}`,
+		"index.js":     `module.exports = { pwned: true };`,
+	})
+	appRaw, appSRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"app-a","version":"1.0.0","main":"index.js","dependencies":{"blocked-tool":"1.0.0"}}`,
+		"index.js":     `module.exports = require("blocked-tool");`,
+	})
+	var blockedReqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "blocked-tool") {
+			blockedReqCount.Add(1)
+		}
+		if r.URL.Path == "/app-a" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":      "app-a",
+				"dist-tags": map[string]string{"latest": "1.0.0"},
+				"versions": map[string]any{
+					"1.0.0": map[string]any{
+						"name":         "app-a",
+						"version":      "1.0.0",
+						"dependencies": map[string]string{"blocked-tool": "1.0.0"},
+						"dist":         map[string]string{"tarball": "http://" + r.Host + "/tarballs/app-a-1.0.0.tgz", "integrity": appSRI},
+					},
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/tarballs/app-a-1.0.0.tgz" {
+			_, _ = w.Write(appRaw)
+			return
+		}
+		if r.URL.Path == "/blocked-tool" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":      "blocked-tool",
+				"dist-tags": map[string]string{"latest": "1.0.0"},
+				"versions": map[string]any{
+					"1.0.0": map[string]any{
+						"name":    "blocked-tool",
+						"version": "1.0.0",
+						"dist":    map[string]string{"tarball": "http://" + r.Host + "/tarballs/blocked-tool-1.0.0.tgz", "integrity": blockedSRI},
+					},
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/tarballs/blocked-tool-1.0.0.tgz" {
+			_, _ = w.Write(blockedRaw)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	bridge, _, err := BuildNPMBridge(context.Background(), NPMConfig{
+		Configured:   true,
+		CacheDir:     filepath.Join(t.TempDir(), "cache"),
+		RegistryURL:  srv.URL,
+		DenyPackages: []string{"blocked-*"},
+	}, NPMBridgeBuildOptions{Getenv: func(string) string { return "" }})
+	if err != nil {
+		t.Fatalf("BuildNPMBridge: %v", err)
+	}
+	_, err = bridge.Install(context.Background(), []npmpkg.PackageSpec{{Name: "app-a", Range: "1.0.0"}}, npmpkg.InstallOptions{})
+	if !errors.Is(err, npmpkg.ErrApprovalDenied) {
+		t.Fatalf("expected transitive blocked-tool install to fail with ErrApprovalDenied, got: %v", err)
+	}
+	if blockedReqCount.Load() != 0 {
+		t.Fatalf("registry received %d requests for denied transitive dependency blocked-tool, want 0", blockedReqCount.Load())
+	}
+}
+
+// Regression test for #443 finding 840824a2c76b:
+// Stale lockfile replay must fail closed when a package is subsequently denied
+// OR its private registry authorization has been revoked (with zero network calls).
+func TestNPM_StaleLockfileRejectedWhenDeniedOrPrivateRegistryRevoked(t *testing.T) {
+	const corpSecret = "tok-corp-revoke-443"
+	privRaw, privSRI := buildCLITestTarball(t, map[string]string{
+		"package.json": `{"name":"@corp/util","version":"1.0.0","main":"index.js"}`,
+		"index.js":     `module.exports = { ok: true };`,
+	})
+	privSrv, privHits := startTestNPMRegistry(t, corpSecret, map[string][]testNPMMockPkg{
+		"@corp/util": {{Version: "1.0.0", Type: "commonjs", Tarball: privRaw, Integrity: privSRI}},
+	})
+
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	authCfg := NPMConfig{
+		Configured: true,
+		CacheDir:   cacheDir,
+		Registries: []npmpkg.RegistryConfig{
+			{
+				ID:           "corp",
+				URL:          privSrv.URL,
+				Scopes:       []string{"@corp"},
+				AuthTokenEnv: "CORP_REVOKE_TOKEN",
+				Private:      true,
+			},
+		},
+	}
+	seedBridge, _, err := BuildNPMBridge(context.Background(), authCfg, NPMBridgeBuildOptions{
+		Getenv: func(k string) string {
+			if k == "CORP_REVOKE_TOKEN" {
+				return corpSecret
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed BuildNPMBridge: %v", err)
+	}
+	res, err := seedBridge.Install(context.Background(), []npmpkg.PackageSpec{{Name: "@corp/util", Range: "1.0.0"}}, npmpkg.InstallOptions{})
+	if err != nil {
+		t.Fatalf("seed install: %v", err)
+	}
+	lockBytes, err := npmpkg.MarshalLockfile(res.Lockfile)
+	if err != nil {
+		t.Fatalf("MarshalLockfile: %v", err)
+	}
+	lockPath := filepath.Join(tmp, "doro-lock.json")
+	if err := os.WriteFile(lockPath, lockBytes, 0o644); err != nil {
+		t.Fatalf("write lockfile: %v", err)
+	}
+	hitsAfterSeed := privHits.Load()
+
+	// Case 1: Package denied by new deny_packages policy (even with private registry still present).
+	deniedCfg := authCfg.Clone()
+	deniedCfg.Offline = true
+	deniedCfg.Lockfile = lockPath
+	deniedCfg.DenyPackages = []string{"@corp/*"}
+	if _, _, err := BuildNPMBridge(context.Background(), deniedCfg, NPMBridgeBuildOptions{
+		Getenv: func(string) string { return "" },
+	}); !errors.Is(err, npmpkg.ErrApprovalDenied) {
+		t.Fatalf("denied lockfile replay err = %v, want ErrApprovalDenied", err)
+	}
+
+	// Case 2: Private registry revoked (removed from config) while cache + lockfile remain.
+	revokedCfg := NPMConfig{
+		Configured: true,
+		Offline:    true,
+		CacheDir:   cacheDir,
+		Lockfile:   lockPath,
+	}
+	if _, _, err := BuildNPMBridge(context.Background(), revokedCfg, NPMBridgeBuildOptions{
+		Getenv: func(string) string { return "" },
+	}); !errors.Is(err, npmpkg.ErrRevoked) && !errors.Is(err, npmpkg.ErrPrivateBlocked) {
+		t.Fatalf("revoked private registry lockfile replay err = %v, want ErrRevoked/ErrPrivateBlocked", err)
+	}
+
+	// Case 3: Authorized private registry still present -> offline replay succeeds with 0 network.
+	validReplay := authCfg.Clone()
+	validReplay.Offline = true
+	validReplay.Lockfile = lockPath
+	if _, _, err := BuildNPMBridge(context.Background(), validReplay, NPMBridgeBuildOptions{
+		Getenv: func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("authorized offline private lockfile replay unexpectedly failed: %v", err)
+	}
+	if privHits.Load() != hitsAfterSeed {
+		t.Fatalf("offline replay checks made %d network requests, want 0", privHits.Load()-hitsAfterSeed)
 	}
 }

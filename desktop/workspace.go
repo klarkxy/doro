@@ -146,6 +146,78 @@ func workspaceWith(dir, path string, open openWindow) (*workspace, error) {
 	return workspaceWithOptions(dir, path, open, workspaceOptions{})
 }
 
+func workspaceWithStartupArgs(dir, path string, open openWindow, osArgs []string) (*workspace, error) {
+	return workspaceWithOptions(dir, path, open, workspaceOptions{
+		ExtraCLIArgs: parseDesktopStartupCLIArgs(osArgs),
+	})
+}
+
+// parseDesktopStartupCLIArgs extracts supported CLI runtime/npm/compat flags
+// from Desktop process argv (ignoring OS launcher arguments such as macOS -psn_*).
+func parseDesktopStartupCLIArgs(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	valueFlags := map[string]bool{
+		"npm-cache-dir":     true,
+		"npm-lockfile":      true,
+		"npm-registry":      true,
+		"npm-auto-fetch":    true,
+		"config":            true,
+		"modules-dir":       true,
+		"cap":               true,
+		"approval":          true,
+		"mcp-server":        true,
+		"mcp-hint":          true,
+		"cli":               true,
+		"secret-env":        true,
+		"timeout":           true,
+		"max-result-bytes":  true,
+		"max-log-bytes":     true,
+		"max-summary-bytes": true,
+	}
+	boolFlags := map[string]bool{
+		"npm-offline":      true,
+		"compat-legacy-fs": true,
+		"trust-mode":       true,
+		"confine-workdir":  true,
+		"allow-nested":     true,
+	}
+
+	var out []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		trimmed := strings.TrimPrefix(arg, "--")
+		if trimmed == arg {
+			trimmed = strings.TrimPrefix(arg, "-")
+		}
+		name, val, hasEq := strings.Cut(trimmed, "=")
+		if boolFlags[name] {
+			if hasEq {
+				out = append(out, "--"+name+"="+val)
+			} else {
+				out = append(out, "--"+name)
+			}
+			continue
+		}
+		if valueFlags[name] {
+			if hasEq {
+				out = append(out, "--"+name+"="+val)
+			} else if i+1 < len(args) {
+				out = append(out, "--"+name, args[i+1])
+				i++
+			}
+		}
+	}
+	return out
+}
+
 func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptions) (*workspace, error) {
 	l := loadLayout(path)
 	var store host.ArchiveStore

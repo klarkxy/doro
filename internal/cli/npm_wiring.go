@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -28,6 +29,9 @@ const (
 
 	// ActionNPMInstall identifies dispatch-time approval actions for npm installs/mounts.
 	ActionNPMInstall approval.ActionKind = "npm.install"
+
+	// ActionNPMNetwork identifies dispatch-time approval actions for outbound npm registry requests.
+	ActionNPMNetwork approval.ActionKind = "npm.network"
 )
 
 // ErrWorkspaceNPMConfigNotAllowed indicates an untrusted workspace .doro.json
@@ -37,16 +41,25 @@ var ErrWorkspaceNPMConfigNotAllowed = errors.New("workspace .doro.json must not 
 // NPMConfig holds validated, credential-free npm package acquisition and replay
 // configuration shared across CLI, TUI, REPL, Run, MCP, ACP, and Desktop.
 type NPMConfig struct {
-	Configured      bool                    `json:"-"`
-	CacheDir        string                  `json:"cache_dir,omitempty"`
-	Lockfile        string                  `json:"lockfile,omitempty"`
-	RegistryURL     string                  `json:"registry,omitempty"`
-	Registries      []npmpkg.RegistryConfig `json:"registries,omitempty"`
-	PrivatePatterns []string                `json:"private_patterns,omitempty"`
-	Offline         bool                    `json:"offline,omitempty"`
-	AutoFetch       string                  `json:"auto_fetch,omitempty"` // disabled | prompt | allowed
-	AllowPackages   []string                `json:"allow_packages,omitempty"`
-	DenyPackages    []string                `json:"deny_packages,omitempty"`
+	Configured         bool                    `json:"-"`
+	CacheDir           string                  `json:"cache_dir,omitempty"`
+	CacheDirSet        bool                    `json:"-"`
+	Lockfile           string                  `json:"lockfile,omitempty"`
+	LockfileSet        bool                    `json:"-"`
+	RegistryURL        string                  `json:"registry,omitempty"`
+	RegistryURLSet     bool                    `json:"-"`
+	Registries         []npmpkg.RegistryConfig `json:"registries,omitempty"`
+	RegistriesSet      bool                    `json:"-"`
+	PrivatePatterns    []string                `json:"private_patterns,omitempty"`
+	PrivatePatternsSet bool                    `json:"-"`
+	Offline            bool                    `json:"offline,omitempty"`
+	OfflineSet         bool                    `json:"-"`
+	AutoFetch          string                  `json:"auto_fetch,omitempty"` // disabled | prompt | allowed
+	AutoFetchSet       bool                    `json:"-"`
+	AllowPackages      []string                `json:"allow_packages,omitempty"`
+	AllowPackagesSet   bool                    `json:"-"`
+	DenyPackages       []string                `json:"deny_packages,omitempty"`
+	DenyPackagesSet    bool                    `json:"-"`
 }
 
 // NPMUserConfigJSON is the strict JSON schema accepted in trusted user-level
@@ -155,8 +168,35 @@ func ParseAutoFetchPolicy(raw string) (npmpkg.AutoFetchPolicy, string, error) {
 	}
 }
 
-// ValidateNPMConfig checks registry URLs (rejecting embedded credentials),
-// auto-fetch enum values, auth_token_env syntax, and lockfile path sanity.
+// validateNPMRegistryBaseURL strictly validates a registry base URL, rejecting
+// embedded credentials, query strings, and fragments so tokens can never be
+// passed via URL parameters or printed in diagnostics.
+func validateNPMRegistryBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("registry URL must not be empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid registry URL %q", sanitizeNPMRegistryURLForError(trimmed))
+	}
+	if u.User != nil {
+		return "", errors.New("registry URL must not embed credentials; use auth_token_env")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || strings.ContainsAny(trimmed, "?#") {
+		return "", errors.New("registry URL must not contain query parameters or fragments; use auth_token_env")
+	}
+	rc := npmpkg.RegistryConfig{ID: "default", URL: trimmed}
+	norm, err := rc.NormalizedURL()
+	if err != nil {
+		return "", errors.New(redactSecretErrorText(err.Error()))
+	}
+	return norm, nil
+}
+
+// ValidateNPMConfig checks registry URLs (rejecting embedded credentials,
+// query strings, and fragments), auto-fetch enum values, auth_token_env
+// syntax, and lockfile path sanity.
 func ValidateNPMConfig(cfg NPMConfig) error {
 	if !cfg.Enabled() {
 		return nil
@@ -165,8 +205,7 @@ func ValidateNPMConfig(cfg NPMConfig) error {
 		return err
 	}
 	if regURL := strings.TrimSpace(cfg.RegistryURL); regURL != "" {
-		rc := npmpkg.RegistryConfig{ID: "default", URL: regURL}
-		if _, err := rc.NormalizedURL(); err != nil {
+		if _, err := validateNPMRegistryBaseURL(regURL); err != nil {
 			return fmt.Errorf("--npm-registry: %s", redactSecretErrorText(err.Error()))
 		}
 	}
@@ -180,7 +219,7 @@ func ValidateNPMConfig(cfg NPMConfig) error {
 			return fmt.Errorf("npm.registries[%d]: duplicate registry id %q", i, id)
 		}
 		seenID[id] = struct{}{}
-		if _, err := r.NormalizedURL(); err != nil {
+		if _, err := validateNPMRegistryBaseURL(r.URL); err != nil {
 			return fmt.Errorf("npm.registries[%d] (%s): %s", i, id, redactSecretErrorText(err.Error()))
 		}
 		if envName := strings.TrimSpace(r.AuthTokenEnv); envName != "" {
@@ -221,14 +260,14 @@ func ResolveNPMCacheDir(cfg NPMConfig, getenv func(string) string) string {
 	return filepath.Join(os.TempDir(), "doro-npm-cache")
 }
 
-// EffectiveNPMRegistryURL returns the normalized default registry URL.
+// EffectiveNPMRegistryURL returns the normalized, sanitized default registry URL
+// (stripping any userinfo, query parameters, or fragments as defense-in-depth).
 func EffectiveNPMRegistryURL(cfg NPMConfig) string {
 	if u := strings.TrimSpace(cfg.RegistryURL); u != "" {
-		rc := npmpkg.RegistryConfig{ID: "default", URL: u}
-		if norm, err := rc.NormalizedURL(); err == nil {
+		if norm, err := validateNPMRegistryBaseURL(u); err == nil {
 			return norm
 		}
-		return strings.TrimRight(u, "/")
+		return sanitizeNPMRegistryURLForError(u)
 	}
 	return npmpkg.DefaultRegistryURL
 }
@@ -252,8 +291,8 @@ func NPMBoundaryDigest(cfg NPMConfig, getenv func(string) string) string {
 	}
 	regs := make([]regFP, 0, len(cfg.Registries))
 	for _, r := range cfg.Registries {
-		u := strings.TrimRight(strings.TrimSpace(r.URL), "/")
-		if norm, err := r.NormalizedURL(); err == nil {
+		u := sanitizeNPMRegistryURLForError(r.URL)
+		if norm, err := validateNPMRegistryBaseURL(r.URL); err == nil {
 			u = norm
 		}
 		regs = append(regs, regFP{
@@ -372,22 +411,39 @@ func parseNPMUserConfigJSON(raw json.RawMessage, cfgPath, cfgDir string) (NPMCon
 	if err := dec.Decode(&parsed); err != nil {
 		return NPMConfig{}, fmt.Errorf("config %q: field \"npm\": %s", cfgPath, redactSecretErrorText(err.Error()))
 	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawFields); err != nil {
+		return NPMConfig{}, fmt.Errorf("config %q: field \"npm\": %s", cfgPath, redactSecretErrorText(err.Error()))
+	}
+	hasField := func(k string) bool {
+		v, ok := rawFields[k]
+		return ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+	}
 	cfg := NPMConfig{
-		Configured:      true,
-		RegistryURL:     strings.TrimSpace(parsed.Registry),
-		PrivatePatterns: appendUniqueStrings(nil, parsed.PrivatePatterns...),
-		AutoFetch:       strings.TrimSpace(parsed.AutoFetch),
-		AllowPackages:   appendUniqueStrings(nil, parsed.AllowPackages...),
-		DenyPackages:    appendUniqueStrings(nil, parsed.DenyPackages...),
+		Configured:         true,
+		RegistryURL:        strings.TrimSpace(parsed.Registry),
+		RegistryURLSet:     hasField("registry") && strings.TrimSpace(parsed.Registry) != "",
+		PrivatePatterns:    appendUniqueStrings(nil, parsed.PrivatePatterns...),
+		PrivatePatternsSet: hasField("private_patterns"),
+		AutoFetch:          strings.TrimSpace(parsed.AutoFetch),
+		AutoFetchSet:       hasField("auto_fetch") && strings.TrimSpace(parsed.AutoFetch) != "",
+		AllowPackages:      appendUniqueStrings(nil, parsed.AllowPackages...),
+		AllowPackagesSet:   hasField("allow_packages"),
+		DenyPackages:       appendUniqueStrings(nil, parsed.DenyPackages...),
+		DenyPackagesSet:    hasField("deny_packages"),
+		RegistriesSet:      hasField("registries"),
 	}
 	if parsed.Offline != nil {
 		cfg.Offline = *parsed.Offline
+		cfg.OfflineSet = true
 	}
 	if cd := strings.TrimSpace(parsed.CacheDir); cd != "" {
 		cfg.CacheDir = resolveConfigPath(cd, cfgDir)
+		cfg.CacheDirSet = true
 	}
 	if lf := strings.TrimSpace(parsed.Lockfile); lf != "" {
 		cfg.Lockfile = resolveConfigPath(lf, cfgDir)
+		cfg.LockfileSet = true
 	}
 	for _, r := range parsed.Registries {
 		cfg.Registries = append(cfg.Registries, npmpkg.RegistryConfig{
@@ -405,47 +461,87 @@ func parseNPMUserConfigJSON(raw json.RawMessage, cfgPath, cfgDir string) (NPMCon
 	return cfg, nil
 }
 
+// overlayNPMConfig merges higher-priority npm settings (over) onto lower-priority
+// settings (base), preserving explicit field presence so explicit MCP config and
+// CLI flags always take precedence over user defaults without losing offline mode,
+// private registries, or allow/deny package restrictions.
+func overlayNPMConfig(base, over NPMConfig) NPMConfig {
+	if !over.Enabled() {
+		return base.Clone()
+	}
+	if !base.Enabled() {
+		return over.Clone()
+	}
+	out := base.Clone()
+	out.Configured = out.Configured || over.Configured
+	if over.CacheDirSet || strings.TrimSpace(over.CacheDir) != "" {
+		out.CacheDir = over.CacheDir
+		out.CacheDirSet = true
+	}
+	if over.LockfileSet || strings.TrimSpace(over.Lockfile) != "" {
+		out.Lockfile = over.Lockfile
+		out.LockfileSet = true
+	}
+	if over.RegistryURLSet || strings.TrimSpace(over.RegistryURL) != "" {
+		out.RegistryURL = over.RegistryURL
+		out.RegistryURLSet = true
+	}
+	if over.RegistriesSet || len(over.Registries) > 0 {
+		if over.RegistriesSet {
+			out.Registries = make([]npmpkg.RegistryConfig, len(over.Registries))
+			for i, r := range over.Registries {
+				cp := r
+				cp.Scopes = slices.Clone(r.Scopes)
+				cp.PrivatePatterns = slices.Clone(r.PrivatePatterns)
+				out.Registries[i] = cp
+			}
+			out.RegistriesSet = true
+		} else {
+			byID := make(map[string]int, len(out.Registries))
+			for i, r := range out.Registries {
+				byID[r.ID] = i
+			}
+			for _, r := range over.Registries {
+				cp := r
+				cp.Scopes = slices.Clone(r.Scopes)
+				cp.PrivatePatterns = slices.Clone(r.PrivatePatterns)
+				if idx, ok := byID[r.ID]; ok {
+					out.Registries[idx] = cp
+				} else {
+					byID[r.ID] = len(out.Registries)
+					out.Registries = append(out.Registries, cp)
+				}
+			}
+		}
+	}
+	if len(over.PrivatePatterns) > 0 || over.PrivatePatternsSet {
+		out.PrivatePatterns = appendUniqueStrings(out.PrivatePatterns, over.PrivatePatterns...)
+		out.PrivatePatternsSet = out.PrivatePatternsSet || over.PrivatePatternsSet
+	}
+	if over.OfflineSet || over.Offline {
+		out.Offline = over.Offline
+		out.OfflineSet = true
+	}
+	if over.AutoFetchSet || strings.TrimSpace(over.AutoFetch) != "" {
+		out.AutoFetch = over.AutoFetch
+		out.AutoFetchSet = true
+	}
+	if over.AllowPackagesSet || len(over.AllowPackages) > 0 {
+		out.AllowPackages = slices.Clone(over.AllowPackages)
+		out.AllowPackagesSet = true
+	}
+	if len(over.DenyPackages) > 0 || over.DenyPackagesSet {
+		out.DenyPackages = appendUniqueStrings(out.DenyPackages, over.DenyPackages...)
+		out.DenyPackagesSet = out.DenyPackagesSet || over.DenyPackagesSet
+	}
+	return out
+}
+
 func mergeNPMConfig(dst *NPMConfig, src NPMConfig) {
 	if dst == nil || !src.Enabled() {
 		return
 	}
-	dst.Configured = dst.Configured || src.Configured
-	if strings.TrimSpace(src.CacheDir) != "" {
-		dst.CacheDir = src.CacheDir
-	}
-	if strings.TrimSpace(src.Lockfile) != "" {
-		dst.Lockfile = src.Lockfile
-	}
-	if strings.TrimSpace(src.RegistryURL) != "" {
-		dst.RegistryURL = src.RegistryURL
-	}
-	if len(src.Registries) > 0 {
-		// Merge registries by ID so higher-priority config overrides matching IDs.
-		byID := make(map[string]int, len(dst.Registries))
-		for i, r := range dst.Registries {
-			byID[r.ID] = i
-		}
-		for _, r := range src.Registries {
-			cp := r
-			cp.Scopes = slices.Clone(r.Scopes)
-			cp.PrivatePatterns = slices.Clone(r.PrivatePatterns)
-			if idx, ok := byID[r.ID]; ok {
-				dst.Registries[idx] = cp
-			} else {
-				byID[r.ID] = len(dst.Registries)
-				dst.Registries = append(dst.Registries, cp)
-			}
-		}
-	}
-	dst.PrivatePatterns = appendUniqueStrings(dst.PrivatePatterns, src.PrivatePatterns...)
-	if src.Offline {
-		dst.Offline = true
-	}
-	if strings.TrimSpace(src.AutoFetch) != "" {
-		dst.AutoFetch = src.AutoFetch
-	}
-	dst.AllowPackages = appendUniqueStrings(dst.AllowPackages, src.AllowPackages...)
-	dst.DenyPackages = appendUniqueStrings(dst.DenyPackages, src.DenyPackages...)
+	*dst = overlayNPMConfig(*dst, src)
 }
 
 // NPMBridgeBuildOptions supplies runtime hooks when constructing a window's npm Bridge.
@@ -496,16 +592,34 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 		Registries:      slices.Clone(cfg.Registries),
 		PrivatePatterns: slices.Clone(cfg.PrivatePatterns),
 	}
+	allowCopy := slices.Clone(cfg.AllowPackages)
+	denyCopy := slices.Clone(cfg.DenyPackages)
+	baseEng := opts.Approval
+
 	regClient := &npmpkg.RegistryClient{
-		Router:  router,
+		Router: router,
+		HTTPClient: &http.Client{
+			Timeout: npmpkg.DefaultRegistryBudgets().RequestTimeout,
+			Transport: &npmPolicyTransport{
+				base:         http.DefaultTransport,
+				router:       router,
+				allow:        allowCopy,
+				deny:         denyCopy,
+				baseApproval: baseEng,
+			},
+		},
 		Getenv:  getenv,
 		Offline: cfg.Offline,
 	}
 	cacheDir := ResolveNPMCacheDir(cfg, getenv)
 	cache := npmpkg.NewCache(cacheDir, npmpkg.DefaultUnpackLimits())
 
-	baseEng := opts.Approval
 	approveFn := func(aCtx context.Context, req npmpkg.InstallApprovalRequest) error {
+		// Enforce allow_packages / deny_packages for EVERY direct, transitive,
+		// optional, and replayed package regardless of approval mode (even yolo).
+		if err := checkCLIPackagePolicy(req.Package, allowCopy, denyCopy); err != nil {
+			return err
+		}
 		eng := approval.FromContext(aCtx)
 		if eng == nil {
 			eng = baseEng
@@ -579,6 +693,9 @@ func BuildNPMBridge(ctx context.Context, cfg NPMConfig, opts NPMBridgeBuildOptio
 		lock, pErr := npmpkg.ParseLockfile(raw)
 		if pErr != nil {
 			return nil, nil, fmt.Errorf("parse --npm-lockfile %q: %w", lfPath, pErr)
+		}
+		if vErr := validateLockfileAgainstPolicy(lock, cfg, router); vErr != nil {
+			return nil, nil, fmt.Errorf("replay --npm-lockfile %q: %w", lfPath, vErr)
 		}
 		if _, sErr := bridge.SeedLockfile(ctx, lock); sErr != nil {
 			return nil, nil, fmt.Errorf("replay --npm-lockfile %q: %w", lfPath, sErr)
@@ -779,7 +896,8 @@ func splitNPMNodeModulesRel(rest string) (pkgName, relPath string, ok bool) {
 	return parts[0], parts[1], true
 }
 
-// sanitizeNPMRegistryURLForError redacts any embedded userinfo or query tokens in URLs.
+// sanitizeNPMRegistryURLForError redacts any embedded userinfo, query tokens,
+// or URL fragments before emitting URLs in errors or config summaries.
 func sanitizeNPMRegistryURLForError(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -787,5 +905,340 @@ func sanitizeNPMRegistryURLForError(raw string) string {
 	}
 	u.User = nil
 	u.RawQuery = ""
-	return u.String()
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+func cliPkgScope(name string) string {
+	if !strings.HasPrefix(name, "@") {
+		return ""
+	}
+	if idx := strings.IndexByte(name, '/'); idx > 1 {
+		return strings.ToLower(name[:idx])
+	}
+	return ""
+}
+
+func matchCLIPackagePattern(pattern, pkgName string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	n := strings.ToLower(strings.TrimSpace(pkgName))
+	if p == "" || n == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "@") && !strings.Contains(p, "/") {
+		return cliPkgScope(n) == p
+	}
+	if strings.HasSuffix(p, "/*") && strings.HasPrefix(p, "@") {
+		scopePat := strings.TrimSuffix(p, "/*")
+		if strings.ContainsAny(scopePat, "*?[") {
+			ok, err := path.Match(scopePat, cliPkgScope(n))
+			return err == nil && ok
+		}
+		return cliPkgScope(n) == scopePat
+	}
+	ok, err := path.Match(p, n)
+	return err == nil && ok
+}
+
+func checkCLIPackagePolicy(pkgName string, allow, deny []string) error {
+	for _, pat := range deny {
+		if matchCLIPackagePattern(pat, pkgName) {
+			return fmt.Errorf("%w: package %q blocked by deny policy %q", npmpkg.ErrApprovalDenied, pkgName, pat)
+		}
+	}
+	if len(allow) > 0 {
+		allowed := false
+		for _, pat := range allow {
+			if matchCLIPackagePattern(pat, pkgName) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("%w: package %q not matched by allow policy", npmpkg.ErrApprovalDenied, pkgName)
+		}
+	}
+	return nil
+}
+
+func checkCLISearchNotPrivateForDefault(router *npmpkg.RegistryRouter, query string) error {
+	if router == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var candidates []string
+	addCand := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		candidates = append(candidates, s)
+	}
+	addCand(query)
+	for _, tok := range strings.Fields(query) {
+		trimmed := strings.Trim(tok, `"'(),;[]{}<>`)
+		addCand(trimmed)
+		if strings.HasPrefix(strings.ToLower(trimmed), "scope:") {
+			sc := strings.TrimSpace(trimmed[len("scope:"):])
+			if sc != "" {
+				if !strings.HasPrefix(sc, "@") {
+					sc = "@" + sc
+				}
+				addCand(sc)
+			}
+		}
+		for _, sub := range strings.FieldsFunc(trimmed, func(r rune) bool {
+			switch r {
+			case ',', ';', '(', ')', '[', ']', '{', '}', '"', '\'', '<', '>':
+				return true
+			}
+			return false
+		}) {
+			addCand(sub)
+		}
+	}
+
+	matchesScope := func(scope, cand string) bool {
+		norm := strings.ToLower(strings.TrimSpace(scope))
+		if norm == "" {
+			return false
+		}
+		if !strings.HasPrefix(norm, "@") {
+			norm = "@" + norm
+		}
+		lc := strings.ToLower(strings.TrimSpace(cand))
+		if strings.ContainsAny(norm, "*?[") {
+			if ok, err := path.Match(norm, lc); err == nil && ok {
+				return true
+			}
+			if idx := strings.IndexByte(lc, '/'); idx > 1 {
+				if ok, err := path.Match(norm, lc[:idx]); err == nil && ok {
+					return true
+				}
+			}
+			return false
+		}
+		return lc == norm || strings.HasPrefix(lc, norm+"/")
+	}
+
+	for _, cand := range candidates {
+		for i := range router.Registries {
+			reg := &router.Registries[i]
+			for _, sc := range reg.Scopes {
+				if matchesScope(sc, cand) {
+					return fmt.Errorf("%w: search query matches private scope %q and cannot query default registry", npmpkg.ErrPrivateBlocked, sc)
+				}
+			}
+			for _, pat := range reg.PrivatePatterns {
+				if matchCLIPackagePattern(pat, cand) || (strings.HasPrefix(strings.TrimSpace(pat), "@") && matchesScope(strings.TrimSuffix(strings.TrimSpace(pat), "/*"), cand)) {
+					return fmt.Errorf("%w: search query matches private pattern %q and cannot query default registry", npmpkg.ErrPrivateBlocked, pat)
+				}
+			}
+		}
+		for _, pat := range router.PrivatePatterns {
+			if matchCLIPackagePattern(pat, cand) || (strings.HasPrefix(strings.TrimSpace(pat), "@") && matchesScope(strings.TrimSuffix(strings.TrimSpace(pat), "/*"), cand)) {
+				return fmt.Errorf("%w: search query matches private pattern %q and cannot query default registry", npmpkg.ErrPrivateBlocked, pat)
+			}
+		}
+	}
+	return nil
+}
+
+// validateLockfileAgainstPolicy re-validates every locked package against the
+// window's current allow/deny rules and private registry routing/cache domains
+// strictly offline (zero network) before mounting cached bytes.
+func validateLockfileAgainstPolicy(lock *npmpkg.Lockfile, cfg NPMConfig, router *npmpkg.RegistryRouter) error {
+	if lock == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(lock.Packages))
+	for id := range lock.Packages {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	explicitDefaultRegistry := strings.TrimSpace(cfg.RegistryURL) != ""
+	for _, id := range ids {
+		pkg := lock.Packages[id]
+		if err := checkCLIPackagePolicy(pkg.Name, cfg.AllowPackages, cfg.DenyPackages); err != nil {
+			return err
+		}
+		routed, err := router.Route(pkg.Name)
+		if err != nil {
+			return fmt.Errorf("%w: locked package %s@%s is not authorized by current registry routing", npmpkg.ErrPrivateBlocked, pkg.Name, pkg.Version)
+		}
+		if routed == nil {
+			return fmt.Errorf("%w: locked package %s@%s has no authorized registry", npmpkg.ErrPrivateBlocked, pkg.Name, pkg.Version)
+		}
+		lockedPrivate := strings.HasPrefix(pkg.CacheDomain, "priv_") || pkg.RegistryID != "default"
+		if lockedPrivate || routed.IsPrivate() {
+			if routed.ID != pkg.RegistryID || npmpkg.CacheDomainKey(routed) != pkg.CacheDomain {
+				return fmt.Errorf("%w: locked package %s@%s (registry %q) is not authorized by current private registry configuration", npmpkg.ErrRevoked, pkg.Name, pkg.Version, pkg.RegistryID)
+			}
+			continue
+		}
+		// Public default registry entry.
+		if !strings.HasPrefix(pkg.CacheDomain, "pub_") {
+			return fmt.Errorf("%w: locked package %s@%s has invalid public cache domain", npmpkg.ErrRevoked, pkg.Name, pkg.Version)
+		}
+		if explicitDefaultRegistry && npmpkg.CacheDomainKey(routed) != pkg.CacheDomain {
+			return fmt.Errorf("%w: locked package %s@%s does not match configured default registry", npmpkg.ErrRevoked, pkg.Name, pkg.Version)
+		}
+	}
+	return nil
+}
+
+type npmPolicyTransport struct {
+	base         http.RoundTripper
+	router       *npmpkg.RegistryRouter
+	allow        []string
+	deny         []string
+	baseApproval *approval.Engine
+}
+
+func (t *npmPolicyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("invalid npm HTTP request")
+	}
+	isDefault, relEscaped := t.classifyTarget(req.URL)
+
+	// 1. Block private search queries sent to the default public registry (even
+	// when JS explicitly passed registryId: "default").
+	if isDefault && relEscaped == "/-/v1/search" {
+		if err := checkCLISearchNotPrivateForDefault(t.router, req.URL.Query().Get("text")); err != nil {
+			return nil, err
+		}
+	}
+
+	// 2. Enforce allow/deny package policies and private routing BEFORE any
+	// packument or tarball request leaves the host (covers transitive deps).
+	if pkgName := extractPackageFromRegistryPath(relEscaped); pkgName != "" {
+		if err := checkCLIPackagePolicy(pkgName, t.allow, t.deny); err != nil {
+			return nil, err
+		}
+		if isDefault && t.router != nil {
+			routed, err := t.router.Route(pkgName)
+			if err != nil || routed == nil || routed != t.router.DefaultRegistry {
+				return nil, fmt.Errorf("%w: package %q cannot query default public registry", npmpkg.ErrPrivateBlocked, pkgName)
+			}
+		}
+	}
+
+	// 3. Enforce approval policy on outbound network requests for ModeReadOnly
+	// (always deny outbound network) and ModeAll (prompt on every host action).
+	eng := approval.FromContext(req.Context())
+	if eng == nil {
+		eng = t.baseApproval
+	}
+	if eng != nil && (eng.Mode == approval.ModeReadOnly || eng.Mode == approval.ModeAll) {
+		act := approval.Action{
+			Kind:           ActionNPMNetwork,
+			Mutating:       false,
+			OutOfWorkspace: true,
+			Target:         sanitizeNPMRegistryURLForError(req.URL.String()),
+			Detail:         fmt.Sprintf("%s %s", req.Method, sanitizeNPMRegistryURLForError(req.URL.String())),
+		}
+		if err := eng.Check(req.Context(), act, nil); err != nil {
+			return nil, fmt.Errorf("%w: %v", npmpkg.ErrApprovalDenied, err)
+		}
+	}
+
+	rt := t.base
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return rt.RoundTrip(req)
+}
+
+func canonicalURLOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else if scheme == "http" {
+			port = "80"
+		}
+	}
+	return scheme + "://" + host + ":" + port
+}
+
+func (t *npmPolicyTransport) classifyTarget(u *url.URL) (isDefault bool, relEscaped string) {
+	if u == nil || t.router == nil {
+		return false, ""
+	}
+	reqOrigin := canonicalURLOrigin(u)
+	reqEscPath := u.EscapedPath()
+	matchBase := func(rawBase string) (string, bool) {
+		bu, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
+		if err != nil {
+			return "", false
+		}
+		if reqOrigin != canonicalURLOrigin(bu) {
+			return "", false
+		}
+		bPath := strings.TrimRight(bu.EscapedPath(), "/")
+		if bPath == "" {
+			return reqEscPath, true
+		}
+		if reqEscPath == bPath {
+			return "/", true
+		}
+		if strings.HasPrefix(reqEscPath, bPath+"/") {
+			return reqEscPath[len(bPath):], true
+		}
+		return "", false
+	}
+
+	// Check configured private/named registries first (longest path match).
+	bestPrivLen := -1
+	bestPrivRel := ""
+	for i := range t.router.Registries {
+		if rel, ok := matchBase(t.router.Registries[i].URL); ok {
+			if l := len(t.router.Registries[i].URL); l > bestPrivLen {
+				bestPrivLen = l
+				bestPrivRel = rel
+			}
+		}
+	}
+	if bestPrivLen >= 0 {
+		return false, bestPrivRel
+	}
+	if t.router.DefaultRegistry != nil {
+		if rel, ok := matchBase(t.router.DefaultRegistry.URL); ok {
+			return true, rel
+		}
+	}
+	return false, reqEscPath
+}
+
+func extractPackageFromRegistryPath(relEscaped string) string {
+	if !strings.HasPrefix(relEscaped, "/") || strings.HasPrefix(relEscaped, "/-/") {
+		return ""
+	}
+	trimmed := strings.TrimPrefix(relEscaped, "/")
+	if idx := strings.Index(trimmed, "/-/"); idx > 0 {
+		trimmed = trimmed[:idx]
+	}
+	if trimmed == "" {
+		return ""
+	}
+	unescaped, err := url.PathUnescape(trimmed)
+	if err != nil || unescaped == "" {
+		return ""
+	}
+	if npmpkg.ValidatePackageName(unescaped) != nil {
+		return ""
+	}
+	return unescaped
 }

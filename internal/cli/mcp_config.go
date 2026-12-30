@@ -763,26 +763,23 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 		common.CompatLegacyFSSet = true
 	}
 	if cfg.NPM.Enabled() {
-		merged := cfg.NPM.Clone()
+		cliNPM := common.NPM.Clone()
 		if visited["npm-cache-dir"] {
-			merged.CacheDir = common.NPM.CacheDir
+			cliNPM.CacheDirSet = true
 		}
 		if visited["npm-lockfile"] {
-			merged.Lockfile = common.NPM.Lockfile
+			cliNPM.LockfileSet = true
 		}
 		if visited["npm-registry"] {
-			merged.RegistryURL = common.NPM.RegistryURL
+			cliNPM.RegistryURLSet = true
 		}
 		if visited["npm-offline"] {
-			merged.Offline = common.NPM.Offline
+			cliNPM.OfflineSet = true
 		}
 		if visited["npm-auto-fetch"] {
-			merged.AutoFetch = common.NPM.AutoFetch
+			cliNPM.AutoFetchSet = true
 		}
-		if common.NPM.Configured {
-			merged.Configured = true
-		}
-		common.NPM = merged
+		common.NPM = overlayNPMConfig(cfg.NPM, cliNPM)
 	}
 	if !visited["timeout"] && cfg.Timeout != nil {
 		common.Timeout = *cfg.Timeout

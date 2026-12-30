@@ -635,18 +635,23 @@ func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
 			dst.CompatLegacyFSSet = true
 		case "npm-cache-dir":
 			dst.NPMCacheDirSet = true
+			dst.NPM.CacheDirSet = true
 			dst.NPM.Configured = true
 		case "npm-lockfile":
 			dst.NPMLockfileSet = true
+			dst.NPM.LockfileSet = true
 			dst.NPM.Configured = true
 		case "npm-registry":
 			dst.NPMRegistrySet = true
+			dst.NPM.RegistryURLSet = true
 			dst.NPM.Configured = true
 		case "npm-offline":
 			dst.NPMOfflineSet = true
+			dst.NPM.OfflineSet = true
 			dst.NPM.Configured = true
 		case "npm-auto-fetch":
 			dst.NPMAutoFetchSet = true
+			dst.NPM.AutoFetchSet = true
 			dst.NPM.Configured = true
 		}
 	})
@@ -694,26 +699,23 @@ func (a *App) applyWorkspaceConfigWithOptions(m Mode, flags *CommonFlags, fallba
 		flags.CompatLegacyFS = wsCfg.CompatLegacyFS
 	}
 	if wsCfg.NPM.Enabled() {
-		merged := wsCfg.NPM.Clone()
+		cliOrMCP := flags.NPM.Clone()
 		if flags.NPMCacheDirSet {
-			merged.CacheDir = flags.NPM.CacheDir
+			cliOrMCP.CacheDirSet = true
 		}
 		if flags.NPMLockfileSet {
-			merged.Lockfile = flags.NPM.Lockfile
+			cliOrMCP.LockfileSet = true
 		}
 		if flags.NPMRegistrySet {
-			merged.RegistryURL = flags.NPM.RegistryURL
+			cliOrMCP.RegistryURLSet = true
 		}
 		if flags.NPMOfflineSet {
-			merged.Offline = flags.NPM.Offline
+			cliOrMCP.OfflineSet = true
 		}
 		if flags.NPMAutoFetchSet {
-			merged.AutoFetch = flags.NPM.AutoFetch
+			cliOrMCP.AutoFetchSet = true
 		}
-		if flags.NPM.Configured {
-			merged.Configured = true
-		}
-		flags.NPM = merged
+		flags.NPM = overlayNPMConfig(wsCfg.NPM, cliOrMCP)
 	}
 	flags.applyUserHostCaps(m, wsCfg)
 	return nil

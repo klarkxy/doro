@@ -149,11 +149,11 @@ func TestNormalizeExecResult(t *testing.T) {
 			wantNotice: "Execution was interrupted. The JS window is closed.",
 		},
 		{
-			name:       "interrupted mid-turn",
-			out:        ExecResult{Status: string(mode.StatusInterrupted), StatePartial: true},
-			res:        mode.Result{Status: mode.StatusInterrupted, StatePartial: true},
-			wantStatus: string(mode.StatusInterrupted),
-			wantNotice: "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed.",
+			name:             "interrupted mid-turn",
+			out:              ExecResult{Status: string(mode.StatusInterrupted), StatePartial: true},
+			res:              mode.Result{Status: mode.StatusInterrupted, StatePartial: true},
+			wantStatus:       string(mode.StatusInterrupted),
+			wantNotice:       "Execution interrupted mid-turn; the JS window and variables were preserved, though partial state may have changed.",
 			wantStatePartial: true,
 		},
 		{

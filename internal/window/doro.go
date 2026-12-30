@@ -1157,67 +1157,6 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 	pendingAct := r.win.pendingActionForSession(sess)
 	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && err == nil && hasNumberedResult(res) && pendingAct == ""
 
-	var toolErr *agent.ToolError
-	if res.Error != nil {
-		toolErr = &agent.ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
-	} else if err != nil {
-		toolErr = &agent.ToolError{
-			Status:  string(res.Status),
-			Message: err.Error(),
-		}
-	}
-
-	turn := PublicTurn{
-		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
-
-		TurnSeq:        seq,
-		VMSeq:          res.TurnSeq,
-		Actor:          r.actor,
-		FloorDepth:     r.floorDepth,
-		Code:           req.Code,
-		IsHuman:        false,
-		Status:         res.Status,
-		HasResult:      res.HasResult,
-		Result:         res.Value,
-		ValueAvailable: valueBound,
-		IsNull:         res.IsNull,
-		IsUndefined:    res.IsUndefined,
-		Preview:        res.Preview,
-		Truncated:      res.Truncated,
-		Logs:           res.Logs,
-		LogsTruncated:  res.LogsTruncated,
-		LogsDropped:    res.LogsDropped,
-		Error:          toolErr,
-		Receipts:       turnReceipts,
-		Notice:         res.AppendSourceNotice(""),
-	}
-	if toolErr != nil {
-		turn.ErrorMessage = toolErr.Message
-	}
-	seq = r.win.record.appendVM(sess.ID(), turn)
-
-	r.mu.Lock()
-	if r.callTurnSeq == nil {
-		r.callTurnSeq = make(map[string]int64)
-	}
-	if r.callVMSeq == nil {
-		r.callVMSeq = make(map[string]int64)
-	}
-	if r.callValBound == nil {
-		r.callValBound = make(map[string]bool)
-	}
-	r.callTurnSeq[req.CallID] = seq
-	r.callVMSeq[req.CallID] = res.TurnSeq
-	r.callValBound[req.CallID] = valueBound
-	r.mu.Unlock()
-
 	turnIndex := res.TurnSeq
 	if res.HasResult && !res.IsUndefined && !valueBound {
 		turnIndex = 0
@@ -1238,31 +1177,63 @@ func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) 
 		notice = "session.close() is scheduled after this turn; the window will close and further run_code calls are disabled."
 	}
 
-	out := agent.ExecResult{
-		SessionID:               res.SessionID,
-		Index:                   turnIndex,
-		VMGeneration:            vmGen,
-		Status:                  string(res.Status),
-		HasResult:               res.HasResult,
-		Value:                   res.Value,
-		Preview:                 res.Preview,
-		Truncated:               res.Truncated,
-		IsNull:                  res.IsNull,
-		IsUndefined:             res.IsUndefined,
-		Logs:                    res.Logs,
-		LogsTruncated:           res.LogsTruncated,
-		LogsDropped:             res.LogsDropped,
-		BackgroundLogs:          res.BackgroundLogs,
-		BackgroundLogsTruncated: res.BackgroundLogsTruncated,
-		BackgroundLogsDropped:   res.BackgroundLogsDropped,
-		BackgroundWarnings:      r.win.record.toolWarnings(seq),
-		Receipts:                cloneTurnSummary(turnReceipts),
-		StatePartial:            res.StatePartial,
-		SessionClosed:           sessClosed,
-		SessionRebuilt:          sessRebuilt,
-		Notice:                  notice,
-		Error:                   toolErr,
+	out := agent.ExecResultFromMode(res, vmGen, sessClosed)
+	if out.Error == nil && err != nil {
+		out.Error = &agent.ToolError{
+			Status:  string(res.Status),
+			Message: err.Error(),
+		}
 	}
+
+	turn := PublicTurn{
+		BackgroundWarnings: out.BackgroundWarnings,
+
+		TurnSeq:        seq,
+		VMSeq:          res.TurnSeq,
+		Actor:          r.actor,
+		FloorDepth:     r.floorDepth,
+		Code:           req.Code,
+		IsHuman:        false,
+		Status:         res.Status,
+		HasResult:      res.HasResult,
+		Result:         res.Value,
+		ValueAvailable: valueBound,
+		IsNull:         res.IsNull,
+		IsUndefined:    res.IsUndefined,
+		Preview:        res.Preview,
+		Truncated:      res.Truncated,
+		Logs:           res.Logs,
+		LogsTruncated:  res.LogsTruncated,
+		LogsDropped:    res.LogsDropped,
+		Error:          out.Error,
+		Receipts:       turnReceipts,
+		Notice:         res.AppendSourceNotice(""),
+	}
+	if out.Error != nil {
+		turn.ErrorMessage = out.Error.Message
+	}
+	seq = r.win.record.appendVM(sess.ID(), turn)
+
+	r.mu.Lock()
+	if r.callTurnSeq == nil {
+		r.callTurnSeq = make(map[string]int64)
+	}
+	if r.callVMSeq == nil {
+		r.callVMSeq = make(map[string]int64)
+	}
+	if r.callValBound == nil {
+		r.callValBound = make(map[string]bool)
+	}
+	r.callTurnSeq[req.CallID] = seq
+	r.callVMSeq[req.CallID] = res.TurnSeq
+	r.callValBound[req.CallID] = valueBound
+	r.mu.Unlock()
+
+	out.Index = turnIndex
+	out.BackgroundWarnings = r.win.record.toolWarnings(seq)
+	out.Receipts = cloneTurnSummary(turnReceipts)
+	out.SessionRebuilt = sessRebuilt
+	out.Notice = notice
 	out.ApplySourceWarnings(res)
 	return out, err
 }

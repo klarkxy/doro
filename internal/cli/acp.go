@@ -237,8 +237,8 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 	client := a.LLMClient
 	modelName := strings.TrimSpace(modelCfg.Model)
 	resolvedMaxTokens := modelCfg.MaxTokens
-	resolvedEffort := modelCfg.Effort
 	var (
+		resolvedEffort llm.ReasoningEffort
 		resolvedProto  llm.Protocol
 		resolvedCaps   llm.Capabilities
 		resolvedCompat llm.CompatConfig
@@ -693,7 +693,7 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 				opts = bindACPVMContext(opts, vmApproval)
 			}
 			baseClose := perSessRes.Close
-			var cleanup func() error = baseClose
+			cleanup := baseClose
 			if vmWS != nil {
 				wsToClose := vmWS
 				cleanup = func() error {

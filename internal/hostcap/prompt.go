@@ -38,25 +38,25 @@ func PromptSection(caps HostCaps, ctx PromptContext) string {
 		} else {
 			boundary = "read-only filesystem profile via PathGuard (not an OS sandbox); no file-write, edit, remove, or command-execution modules are mounted"
 		}
-		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (%s; %s):\n", strings.Join(caps.Names(), ", "), boundary, wsScope))
+		fmt.Fprintf(&sb, "Host capabilities [%s] (%s; %s):\n", strings.Join(caps.Names(), ", "), boundary, wsScope)
 	case caps.FS == FSRead && caps.Exec:
 		extra := ""
 		if ctx.HasOtherCaps {
 			extra = "; other mounted modules/MCP tools below may also have side effects"
 		}
-		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (FS is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files%s; %s):\n", strings.Join(caps.Names(), ", "), extra, wsScope))
+		fmt.Fprintf(&sb, "Host capabilities [%s] (FS is inspection-only via PathGuard, while exec runs local host subprocesses without an OS sandbox and may modify files%s; %s):\n", strings.Join(caps.Names(), ", "), extra, wsScope)
 	case caps.FS == FSRead && caps.Env:
 		extra := ""
 		if ctx.HasOtherCaps {
 			extra = "; other mounted modules/MCP tools below may also have side effects"
 		}
-		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (FS is read-only via PathGuard, not an OS sandbox, plus host process.env access%s; %s):\n", strings.Join(caps.Names(), ", "), extra, wsScope))
+		fmt.Fprintf(&sb, "Host capabilities [%s] (FS is read-only via PathGuard, not an OS sandbox, plus host process.env access%s; %s):\n", strings.Join(caps.Names(), ", "), extra, wsScope)
 	default:
 		extra := ""
 		if caps.Exec {
 			extra = "exec subprocesses are NOT OS-sandboxed; "
 		}
-		sb.WriteString(fmt.Sprintf("Host capabilities [%s] (%s%s):\n", strings.Join(caps.Names(), ", "), extra, wsScope))
+		fmt.Fprintf(&sb, "Host capabilities [%s] (%s%s):\n", strings.Join(caps.Names(), ", "), extra, wsScope)
 	}
 
 	if caps.HasFS() {

@@ -645,7 +645,7 @@ func TestWave2B_BackgroundProcessLifecycleAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
 		WorkDir:        wsDir,
@@ -1014,7 +1014,7 @@ func TestWave2B_AuditRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewWindowState A: %v", err)
 		}
-		defer stA.CloseResources()
+		defer func() { _ = stA.CloseResources() }()
 
 		buildRes, err := Build(context.Background(), FullLocal(), ApplyOptions{
 			WorkDir:      wsDir,
@@ -1034,7 +1034,7 @@ func TestWave2B_AuditRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewWindowState B: %v", err)
 		}
-		defer stB.CloseResources()
+		defer func() { _ = stB.CloseResources() }()
 		compositeHandle := stB.Vault().Put("auth_hdr", "Bearer "+sharedModelKey)
 
 		sessB, err := mode.New(buildRes.ApplyModeOptions(mode.Options{

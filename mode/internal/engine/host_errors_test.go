@@ -184,7 +184,7 @@ func TestSyncFuncWithTypedNilBranch(t *testing.T) {
 	// Deep (>1024) slice-wrapper chain sharing a node with a shallow path must still exit.
 	deepSharedExit := NewSyncFunc("deepSharedExit", func(ctx context.Context, _ []any) (any, error) {
 		shared := errors.Join(wrapSliceErr{RequestExit(ctx, 41)})
-		var deep error = shared
+		deep := shared
 		for range 1030 {
 			deep = wrapSliceErr{deep}
 		}

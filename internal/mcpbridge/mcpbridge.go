@@ -741,7 +741,7 @@ func formatMCPApprovalMap(m map[string]any, depth int, maxBytes int, scrub func(
 		}
 		if buf.Len()+len(sep)+len(entry)+reserve > maxBytes {
 			if i > 0 {
-				buf.WriteString(fmt.Sprintf(", +%d more}", len(keys)-i))
+				fmt.Fprintf(&buf, ", +%d more}", len(keys)-i)
 				return buf.String()
 			}
 			// Even the first entry exceeds maxBytes; bound it cleanly.
@@ -754,7 +754,7 @@ func formatMCPApprovalMap(m map[string]any, depth int, maxBytes int, scrub func(
 			}
 			buf.WriteString(secrets.TruncateUTF8Bytes(entry, avail))
 			if remainingAfter > 0 {
-				buf.WriteString(fmt.Sprintf("..., +%d more}", remainingAfter))
+				fmt.Fprintf(&buf, "..., +%d more}", remainingAfter)
 			} else {
 				buf.WriteString("...}")
 			}
@@ -789,7 +789,7 @@ func formatMCPApprovalSlice(items []any, depth int, maxBytes int, scrub func(str
 		}
 		if buf.Len()+len(sep)+len(valStr)+reserve > maxBytes {
 			if i > 0 {
-				buf.WriteString(fmt.Sprintf(", +%d more]", len(items)-i))
+				fmt.Fprintf(&buf, ", +%d more]", len(items)-i)
 				return buf.String()
 			}
 			avail := maxBytes - buf.Len() - len("...]")
@@ -801,7 +801,7 @@ func formatMCPApprovalSlice(items []any, depth int, maxBytes int, scrub func(str
 			}
 			buf.WriteString(secrets.TruncateUTF8Bytes(valStr, avail))
 			if remainingAfter > 0 {
-				buf.WriteString(fmt.Sprintf("..., +%d more]", remainingAfter))
+				fmt.Fprintf(&buf, "..., +%d more]", remainingAfter)
 			} else {
 				buf.WriteString("...]")
 			}
@@ -874,7 +874,7 @@ func isPlainMCPArgKey(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' && c != '.' {
 			return false
 		}
 	}

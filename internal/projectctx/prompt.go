@@ -97,7 +97,7 @@ func (c *Context) PromptSection() string {
 			sb.WriteByte('\n')
 		}
 		for _, d := range c.Diagnostics {
-			sb.WriteString(fmt.Sprintf("- [%s] %s", d.Reason, d.Path))
+			fmt.Fprintf(&sb, "- [%s] %s", d.Reason, d.Path)
 			if d.Detail != "" {
 				sb.WriteString(": ")
 				sb.WriteString(d.Detail)

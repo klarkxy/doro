@@ -724,7 +724,7 @@ func (s *jsonResultState) preview(v moejs.Value) ExecResult {
 			}
 		}
 	}
-	if s.oversized && !trunc && !(s.tryMixed && f.mixed) {
+	if s.oversized && !trunc && (!s.tryMixed || !f.mixed) {
 		if !s.samplePreviews {
 			text = forceTruncateUTF8(text, limit)
 		}

@@ -44,7 +44,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 	if err := os.Chmod(root, 0300); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(root, 0700)
+	defer func() { _ = os.Chmod(root, 0700) }()
 	if st, err := os.Stat(root); err != nil {
 		t.Fatal(err)
 	} else if st.Mode().Perm() != 0300 {
@@ -79,7 +79,7 @@ func TestDoctorScopePermissions(t *testing.T) {
 	if err := os.Chmod(archiveFile, 0000); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(archiveFile, 0600)
+	defer func() { _ = os.Chmod(archiveFile, 0600) }()
 	checkDoctorStorage(t, root, 1)
 }
 
@@ -95,7 +95,7 @@ func TestDoctorMCP_UnixNonTraversableWorkdirSkipsStorageCount(t *testing.T) {
 	if err := os.Chmod(ws, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(ws, 0o700)
+	defer func() { _ = os.Chmod(ws, 0o700) }()
 	if st, err := os.Stat(ws); err != nil {
 		t.Fatal(err)
 	} else if st.Mode().Perm() != 0o600 {

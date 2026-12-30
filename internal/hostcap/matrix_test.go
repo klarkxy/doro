@@ -598,7 +598,7 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 	defer res.Close()
 
 	// 1. Deep (300-layer) pointer delegation chain must still discover $ and process.
-	var deep mode.ModuleRegistry = res.Registry
+	deep := res.Registry
 	for range 300 {
 		deep = &ptrSourceOverlay{base: deep}
 	}
@@ -608,7 +608,7 @@ func TestBootstrapScriptsForRegistryDelegationEdgeCases(t *testing.T) {
 
 	// 2. Deep (300-layer) non-comparable struct wrappers AND outer interface-field struct
 	//    holding a non-comparable concrete value must NOT panic or miss $ / process.
-	var deepNonComp mode.ModuleRegistry = res.Registry
+	deepNonComp := res.Registry
 	for range 300 {
 		deepNonComp = nonComparableOverlay{base: deepNonComp, tags: []string{"layer"}}
 	}

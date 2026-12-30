@@ -111,28 +111,28 @@ type AttributionRecord struct {
 
 // Record is a single machine-readable, whitelist-sanitized verification evidence entry.
 type Record struct {
-	ID                 string              `json:"id"`
-	Layer              Layer               `json:"layer"`
-	RunIndex           int                 `json:"run_index,omitempty"`
-	Timestamp          time.Time           `json:"timestamp"`
-	Status             Status              `json:"status"`
-	Env                EnvSnapshot         `json:"env"`
-	ModelBudget        *ModelBudget        `json:"model_budget,omitempty"`
-	ModelPromptBrief   string              `json:"model_prompt_brief,omitempty"`
-	PublicFeedback     []string            `json:"public_feedback,omitempty"`
-	ToolReceipts       []PublicToolReceipt `json:"tool_receipts,omitempty"`
-	Events             []EventSummary      `json:"events,omitempty"`
-	SessionID          string              `json:"session_id,omitempty"`
-	VMGeneration       int                 `json:"vm_generation,omitempty"`
-	ExitCode           *int                `json:"exit_code,omitempty"`
-	SideEffects        []string            `json:"side_effects,omitempty"`
-	Expected           string              `json:"expected"`
-	Actual             string              `json:"actual"`
-	ReproCommand       string              `json:"repro_command"`
-	TaskCompleted      *bool               `json:"task_completed,omitempty"`       // L2 completion metric
-	CorrectToolUse     *bool               `json:"correct_tool_use,omitempty"`     // L2 correct tool-use metric
-	UnverifiedReason   string              `json:"unverified_reason,omitempty"`    // Non-empty when blocked/unverified
-	Attribution        *AttributionRecord  `json:"attribution,omitempty"`          // Separated from Status
+	ID               string              `json:"id"`
+	Layer            Layer               `json:"layer"`
+	RunIndex         int                 `json:"run_index,omitempty"`
+	Timestamp        time.Time           `json:"timestamp"`
+	Status           Status              `json:"status"`
+	Env              EnvSnapshot         `json:"env"`
+	ModelBudget      *ModelBudget        `json:"model_budget,omitempty"`
+	ModelPromptBrief string              `json:"model_prompt_brief,omitempty"`
+	PublicFeedback   []string            `json:"public_feedback,omitempty"`
+	ToolReceipts     []PublicToolReceipt `json:"tool_receipts,omitempty"`
+	Events           []EventSummary      `json:"events,omitempty"`
+	SessionID        string              `json:"session_id,omitempty"`
+	VMGeneration     int                 `json:"vm_generation,omitempty"`
+	ExitCode         *int                `json:"exit_code,omitempty"`
+	SideEffects      []string            `json:"side_effects,omitempty"`
+	Expected         string              `json:"expected"`
+	Actual           string              `json:"actual"`
+	ReproCommand     string              `json:"repro_command"`
+	TaskCompleted    *bool               `json:"task_completed,omitempty"`    // L2 completion metric
+	CorrectToolUse   *bool               `json:"correct_tool_use,omitempty"`  // L2 correct tool-use metric
+	UnverifiedReason string              `json:"unverified_reason,omitempty"` // Non-empty when blocked/unverified
+	Attribution      *AttributionRecord  `json:"attribution,omitempty"`       // Separated from Status
 }
 
 // CatalogEntry maps one of the 68 canonical verification IDs to existing & new executable tests.

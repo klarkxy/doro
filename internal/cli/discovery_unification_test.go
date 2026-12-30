@@ -152,7 +152,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		list, err := cs.ListTools(ctx, nil)
@@ -242,7 +243,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		list, err := cs.ListTools(ctx, nil)
@@ -297,7 +299,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		list, err := cs.ListTools(ctx, nil)
@@ -370,7 +373,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 				defer func() {
 					_ = cs.Close()
 					cancel()
-					<-srvErr
+					err := <-srvErr
+					_ = err
 				}()
 
 				list, err := cs.ListTools(ctx, nil)
@@ -426,7 +430,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 			defer func() {
 				_ = cs.Close()
 				cancel2()
-				<-srvErr
+				err := <-srvErr
+				_ = err
 			}()
 
 			list, err := cs.ListTools(ctx2, nil)
@@ -485,7 +490,8 @@ func TestFSReadExecHonestBoundaryAcrossDoctorMCPHelpAndPrompt(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		list, err := cs.ListTools(ctx, nil)
@@ -587,7 +593,8 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		res, err := cs.CallTool(runCtx, &mcp.CallToolParams{
@@ -649,7 +656,8 @@ func TestMissingCapabilityGuidanceProcessAndPromptZeroCaps(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		res, err := cs.CallTool(runCtx, &mcp.CallToolParams{

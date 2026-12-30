@@ -268,7 +268,7 @@ func TestMCPBridgeApprovalZeroCallsOnDenyCancelAndNoChannel(t *testing.T) {
 		t.Fatalf("downstream MCP server invoked after cancel! calls=%d", calls.Load())
 	}
 	s5b := col5b.Finalize(true)
-	if s5b.HasUnknownWrite || (s5b.Denied != 1 && !(s5b.Failed == 1 && len(s5b.Items) == 1 && s5b.Items[0].ErrorCategory == "canceled")) {
+	if s5b.HasUnknownWrite || (s5b.Denied != 1 && (s5b.Failed != 1 || len(s5b.Items) != 1 || s5b.Items[0].ErrorCategory != "canceled")) {
 		t.Fatalf("expected denied or pre-start canceled receipt without unknown write, got %+v", s5b)
 	}
 

@@ -114,6 +114,34 @@ jobs:
             done
           done
 
+      - name: Check formatting (gofmt)
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "ERROR: unformatted Go files detected (run 'gofmt -w .'):"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Lint (root module)
+        uses: golangci/golangci-lint-action@v7
+        env:
+          GOTOOLCHAIN: local
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+
+      - name: Lint (mode module)
+        uses: golangci/golangci-lint-action@v7
+        env:
+          GOTOOLCHAIN: local
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+          working-directory: mode
+          args: --config=../.golangci.yml
+
       - name: Vet (root and mode modules)
         run: |
           set -euo pipefail

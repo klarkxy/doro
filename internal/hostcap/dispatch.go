@@ -314,7 +314,7 @@ func formatExecApprovalDetail(execTarget string, args []string, displayCWD strin
 		if argsBuf.Len()+len(quoted) > maxArgsSummaryBytes {
 			truncatedArgs = true
 			if i > 0 {
-				argsBuf.WriteString(fmt.Sprintf("+%d more", len(args)-i))
+				fmt.Fprintf(&argsBuf, "+%d more", len(args)-i)
 			} else {
 				argsBuf.WriteString(secrets.TruncateUTF8Bytes(quoted, maxArgsSummaryBytes-16))
 				argsBuf.WriteString("...")

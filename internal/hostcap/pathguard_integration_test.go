@@ -15,6 +15,7 @@ import (
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
+
 func TestPathGuardCustomPatternsAndAllowlistWithSymlinkSafety(t *testing.T) {
 	wsDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(wsDir, "secrets"), 0o755); err != nil {
@@ -785,5 +786,3 @@ func TestPathGuardDotDoroJSONAndColdSessionArchives(t *testing.T) {
 		t.Fatalf("unexpected AllowedPaths override results: %#v", am)
 	}
 }
-
-

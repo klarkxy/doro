@@ -53,10 +53,6 @@ type promptTTY struct {
 	resize        func(int, int)
 }
 
-func readWithPrompt(ctx context.Context, ed *readline.Editor, prompt string) (string, error) {
-	return readWithPromptAttached(ctx, ed, prompt, nil)
-}
-
 func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt string, onAttach func(*promptTTY)) (string, error) {
 	ed.Init() // Resolve the default TTY and install readline's own render hooks.
 	// readline positions the input relative to the last prompt row.
@@ -67,7 +63,7 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 		onAttach(term)
 		defer onAttach(nil)
 	}
-	coloring := ed.Coloring
+	coloring := ed.Coloring //nolint:staticcheck // SA1019: preserves caller's readline.Coloring hook across stagedPaint.
 	writer, render, after := ed.PromptWriter, ed.OnAfterRender, ed.AfterCommand
 	ed.Tty, ed.PromptWriter = term, term.writePrompt
 	ed.OnAfterRender = func(b *readline.Buffer, available int) {
@@ -85,7 +81,7 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 		term.buffer = b
 		term.inCommand = nil
 		if term.oldPrefix != nil {
-			b.Out, b.Coloring = term.out, coloring
+			b.Out, b.Coloring = term.out, coloring //nolint:staticcheck // SA1019: restores readline.Coloring after stagedPaint.
 		}
 		term.mu.Unlock()
 		if after != nil {
@@ -97,7 +93,7 @@ func readWithPromptAttached(ctx context.Context, ed *readline.Editor, prompt str
 		term.waiting = false
 		term.buffer = nil
 		term.mu.Unlock()
-		ed.Out, ed.Coloring = term.out, coloring
+		ed.Out, ed.Coloring = term.out, coloring //nolint:staticcheck // SA1019: restores readline.Coloring on exit.
 		ed.Tty, ed.PromptWriter = term.Tty, writer
 		ed.OnAfterRender, ed.AfterCommand = render, after
 	}()
@@ -256,7 +252,7 @@ func (t *promptTTY) readKey() (key string, err error) {
 func (t *promptTTY) stageEdit() {
 	t.oldPrefix = cursorPrefix(t.buffer)
 	t.buffer.Out = bufio.NewWriter(io.Discard)
-	t.buffer.Coloring = stagedPaint{t}
+	t.buffer.Coloring = stagedPaint{t} //nolint:staticcheck // SA1019: uses Coloring.Init to fit cells before refreshColor.
 }
 
 func (t *promptTTY) GetKey() (string, error) {
@@ -415,7 +411,7 @@ func (t *promptTTY) redraw() {
 		b.Out = out
 	}
 	if t.wrapped {
-		b.Out.WriteString(t.labelLine())
+		_, _ = b.Out.WriteString(t.labelLine())
 	}
 	t.resize(width, t.pendingHeight)
 	b.Out.Flush()
@@ -461,7 +457,7 @@ func renderedCell(m readline.Moji) reflowCell {
 		return reflowCell{console.RuneWidth(rune(v)), true}
 	case moji.ModifierSequence:
 		var text strings.Builder
-		v.WriteTo(&text)
+		_, _ = v.WriteTo(&text)
 		return reflowCell{console.DisplayWidth(text.String()), true}
 	}
 	return reflowCell{width: int(m.Width())}
@@ -513,5 +509,5 @@ func (t *promptTTY) clearPrompt(next int) {
 	if up > 0 {
 		fmt.Fprintf(t.out, "\x1b[%dA", up)
 	}
-	t.out.WriteString("\r\x1b[0J")
+	_, _ = t.out.WriteString("\r\x1b[0J")
 }

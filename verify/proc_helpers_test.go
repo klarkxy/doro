@@ -329,7 +329,8 @@ func (p *mcpSubprocess) CloseGracefully(timeout time.Duration) error {
 		return err
 	case <-time.After(timeout):
 		_ = p.cmd.Process.Kill()
-		<-waitCh
+		err := <-waitCh
+		_ = err
 		return fmt.Errorf("doro mcp subprocess did not exit within %s", timeout)
 	}
 }
@@ -532,7 +533,8 @@ func (p *acpSubprocess) CloseAndWait(timeout time.Duration) error {
 		return err
 	case <-time.After(timeout):
 		_ = p.cmd.Process.Kill()
-		<-waitCh
+		err := <-waitCh
+		_ = err
 		return fmt.Errorf("doro acp subprocess did not exit within %s (stderr=%q)", timeout, p.stderr.String())
 	}
 }

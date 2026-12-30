@@ -1006,7 +1006,7 @@ func TestVerify_H09(t *testing.T) {
 		t.Fatalf("post-restart beat2 value: %#v", b2.Result.Value)
 	}
 
-	actual = fmt.Sprintf("mgr1.Close -> disk archive (reason=host_shutdown) -> mgr2 resumed same SessionID vm_gen=2 Turn=3 sum=30 histLen=2")
+	actual = "mgr1.Close -> disk archive (reason=host_shutdown) -> mgr2 resumed same SessionID vm_gen=2 Turn=3 sum=30 histLen=2"
 }
 
 // TestVerify_H10 verifies CloseSession tombstone on hot and archived sessions

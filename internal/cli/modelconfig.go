@@ -1312,18 +1312,6 @@ func hasJSONKey(m map[string]json.RawMessage, name string) bool {
 	return false
 }
 
-func jsonKeyRaw(m map[string]json.RawMessage, name string) (json.RawMessage, bool) {
-	if v, ok := m[name]; ok {
-		return v, true
-	}
-	for k, v := range m {
-		if strings.EqualFold(k, name) {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
 type jsonObjectMember struct {
 	key string
 	raw json.RawMessage

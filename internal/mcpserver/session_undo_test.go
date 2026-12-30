@@ -65,7 +65,8 @@ func TestMCPSessionUndoParityAndFailClosed(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		// Turn 1: edit app.txt and create created.txt, verify diff + single-file undo + PathGuard block on .env.
@@ -165,7 +166,8 @@ func TestMCPSessionUndoParityAndFailClosed(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
@@ -238,7 +240,8 @@ func TestMCPSessionUndoParityAndFailClosed(t *testing.T) {
 		defer func() {
 			_ = cs.Close()
 			cancel()
-			<-srvErr
+			err := <-srvErr
+			_ = err
 		}()
 
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{

@@ -64,10 +64,10 @@ func (a *App) defaultRunAgent(ctx context.Context, opts agentRunOptions) int {
 
 	client := a.LLMClient
 	modelName := strings.TrimSpace(opts.ModelConfig.Model)
-	maxTokens := opts.ModelConfig.MaxTokens
-	effort := opts.ModelConfig.Effort
 
 	var (
+		maxTokens    int
+		effort       llm.ReasoningEffort
 		historyProto llm.Protocol
 		caps         llm.Capabilities
 		compat       llm.CompatConfig
@@ -643,10 +643,6 @@ func exitCodeForStopReason(reason agent.StopReason) int {
 	}
 }
 
-func (a *App) buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
-	return buildAgentSystemPrompt(eff, extra)
-}
-
 func (a *App) buildAgentSystemPromptWithConfig(eff EffectiveConfig, sp ResolvedSystemPrompt, legacyExtra string) string {
 	if sp.IsZero() {
 		return buildAgentSystemPrompt(eff, legacyExtra)
@@ -801,7 +797,7 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 				sb.WriteString("\n- More MCP sources via help.search(query).")
 				break
 			}
-			sb.WriteString(fmt.Sprintf("\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m))
+			fmt.Fprintf(&sb, "\n- require(%q) -> { name, async tools(), async call(toolName, args?) }", m)
 		}
 		capParts = append(capParts, sb.String())
 	}
@@ -814,7 +810,7 @@ func buildAgentSystemPrompt(eff EffectiveConfig, extra string) string {
 				sb.WriteString("\n- More modules via help.search(query).")
 				break
 			}
-			sb.WriteString(fmt.Sprintf("\n- require(%q)", m))
+			fmt.Fprintf(&sb, "\n- require(%q)", m)
 		}
 		if hasModulesDir {
 			sb.WriteString("\n- Virtual modules from --modules-dir can be loaded directly via `await import(\"<pkg>\")` or `require(\"<pkg>\")`.")

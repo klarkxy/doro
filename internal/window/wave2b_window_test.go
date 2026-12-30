@@ -63,7 +63,7 @@ func TestWave2B_UserAskSecretHandleAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	var receivedSecretArg any
 	probeReg := mode.NewStaticRegistry(nil)
@@ -169,7 +169,7 @@ func TestWave2B_SessionUndoApprovalSaveAndReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	var (
 		mu             sync.Mutex
@@ -346,7 +346,7 @@ func TestWave2B_ProjectContextStatusRefreshAndDoroCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	// Seed a tracked edit so TaskStateProvider includes CompletedEdits in DevCompactor checkpoint.
 	targetA := filepath.Join(projA, "main.go")

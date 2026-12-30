@@ -107,19 +107,6 @@ func setProp(r *moejs.Realm, obj *moejs.Object, name string, val moejs.Value) er
 	return obj.SetProp(r, r.KeyFromGoString(name), val)
 }
 
-// deleteProp deletes an own property from obj.
-func deleteProp(r *moejs.Realm, obj *moejs.Object, name string) bool {
-	if obj == nil {
-		return false
-	}
-	return obj.Delete(r, r.KeyFromGoString(name))
-}
-
-// callJS calls a JS callable through rt.CallFunction (with panic guard and job drain when outermost).
-func callJS(rt *moejs.Runtime, fn moejs.Value, this moejs.Value, args ...moejs.Value) (moejs.Value, error) {
-	return rt.CallFunction(fn, this, args...)
-}
-
 // callObj invokes a callable *moejs.Object directly on r without bypassing HoldJobs.
 func callObj(r *moejs.Realm, fn *moejs.Object, this moejs.Value, args ...moejs.Value) (moejs.Value, error) {
 	if fn == nil {
@@ -146,21 +133,6 @@ func isCallable(v moejs.Value) bool {
 	return moejsengine.IsCallable(v)
 }
 
-// isArray reports whether v is a JS Array object.
-func isArray(v moejs.Value) bool {
-	return moejsengine.IsArray(v)
-}
-
-// isPlainObject reports whether obj is an ordinary JS object whose prototype
-// is either nil or the realm's original Object.prototype.
-func isPlainObject(r *moejs.Realm, obj *moejs.Object) bool {
-	if obj == nil || obj.Class() != moejsengine.ClassObject {
-		return false
-	}
-	proto := obj.Proto()
-	return proto == nil || proto == r.ObjectPrototype
-}
-
 // nativePromise returns obj if v is a native Promise object, else nil.
 func nativePromise(v moejs.Value) *moejs.Object {
 	if !v.IsObject() {
@@ -178,19 +150,9 @@ func sameValue(a, b moejs.Value) bool {
 	return moejsengine.SameValue(a, b)
 }
 
-// strictEquals implements ECMAScript ===.
-func strictEquals(a, b moejs.Value) bool {
-	return moejsengine.StrictEquals(a, b)
-}
-
 // toBoolean implements ECMAScript ToBoolean (never throws).
 func toBoolean(v moejs.Value) bool {
 	return moejsengine.ToBoolean(v)
-}
-
-// toStringSafe formats a moejs.Value without running user code or panicking.
-func toStringSafe(v moejs.Value) string {
-	return safeValueString(v)
 }
 
 // safeValueString renders v safely without invoking getters, Proxy traps, or throwing toString().
@@ -227,36 +189,6 @@ func safeValueString(v moejs.Value) string {
 	}
 }
 
-// valueToString tries ECMAScript ToString on r, falling back to safeValueString on error.
-func valueToString(r *moejs.Realm, v moejs.Value) (string, error) {
-	if v.IsString() {
-		return v.AsString().GoString(), nil
-	}
-	if v.IsUndefined() || v.IsHole() {
-		return "undefined", nil
-	}
-	if v.IsNull() {
-		return "null", nil
-	}
-	if v.IsBool() {
-		if v.AsBool() {
-			return "true", nil
-		}
-		return "false", nil
-	}
-	if v.IsNumber() {
-		return moejsengine.NumberToGoString(v.AsNumber()), nil
-	}
-	s, err := r.ToString(v)
-	if err != nil {
-		if _, isInt := err.(*moejs.InterruptedError); isInt {
-			return "", err
-		}
-		return safeValueString(v), nil
-	}
-	return s.GoString(), nil
-}
-
 // valueToInt64 extracts an exact int64 from a finite integral JS Number.
 func valueToInt64(v moejs.Value) (int64, bool) {
 	if !v.IsNumber() {
@@ -290,40 +222,14 @@ func valueToInteger(v moejs.Value) int64 {
 	return int64(math.Trunc(f))
 }
 
-// newJSError creates a standard Error object on r.
-func newJSError(r *moejs.Realm, msg string) *moejs.Object {
-	return r.NewError(moejsengine.KindError, "%s", msg)
-}
-
 // newTypeError creates a TypeError object on r.
 func newTypeError(r *moejs.Realm, format string, args ...any) *moejs.Object {
 	return r.NewError(moejsengine.KindTypeError, format, args...)
 }
 
-// newRangeError creates a RangeError object on r.
-func newRangeError(r *moejs.Realm, format string, args ...any) *moejs.Object {
-	return r.NewError(moejsengine.KindRangeError, format, args...)
-}
-
 // throwTypeError returns a thrown TypeError *moejs.Exception for use in NativeFunc returns.
 func throwTypeError(r *moejs.Realm, format string, args ...any) error {
 	return r.TypeError(format, args...)
-}
-
-// throwRangeError returns a thrown RangeError *moejs.Exception for use in NativeFunc returns.
-func throwRangeError(r *moejs.Realm, format string, args ...any) error {
-	return r.RangeError(format, args...)
-}
-
-// wrapGoError converts a Go error into a JS value suitable for throwing or rejecting.
-func wrapGoError(r *moejs.Realm, err error) moejs.Value {
-	if err == nil {
-		return moejs.Undefined()
-	}
-	if v, ok := r.ThrownValue(err); ok {
-		return v
-	}
-	return moejsengine.ObjectValue(r.NewError(moejsengine.KindError, "%s", err.Error()))
 }
 
 // objVal converts an *moejs.Object to moejs.Value (or Undefined if nil).

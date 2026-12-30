@@ -44,7 +44,7 @@ func newTestBackend(t *testing.T, dirs []string, confine bool, access capstate.F
 	return b, tr
 }
 
-func assertFSErrorCode(t *testing.T, err error, wantCode string) *FSError {
+func assertFSErrorCode(t *testing.T, err error, wantCode string) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("expected FSError %q, got nil", wantCode)
@@ -56,7 +56,6 @@ func assertFSErrorCode(t *testing.T, err error, wantCode string) *FSError {
 	if fsErr.Code != wantCode {
 		t.Fatalf("expected FSError code %q, got %q (msg=%q)", wantCode, fsErr.Code, fsErr.Message)
 	}
-	return fsErr
 }
 
 func TestBackend_HostCapsMatrix(t *testing.T) {

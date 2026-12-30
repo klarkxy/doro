@@ -101,7 +101,7 @@ func hideArgumentPaths(msg string, err error, covered map[string]int) string {
 // BoundArgumentDiagnostic applies the budget after whole-message redaction.
 // Never splice unredacted text back in, even when the hint itself expanded.
 func BoundArgumentDiagnostic(original, redacted string) string {
-	if !(strings.HasPrefix(original, "TypeError: host function ") || strings.HasPrefix(original, "GoError: host function ")) ||
+	if (!strings.HasPrefix(original, "TypeError: host function ") && !strings.HasPrefix(original, "GoError: host function ")) ||
 		!strings.Contains(original, " (hint: ") {
 		return redacted
 	}

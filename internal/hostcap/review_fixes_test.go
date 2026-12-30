@@ -98,7 +98,7 @@ func TestExecLogsCrossChunkDynamicSecretRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
 		TrustMode:      true,
@@ -257,7 +257,7 @@ func TestExecWaitReadyNetProbeApprovalAndModeAllQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	var mu sync.Mutex
 	var seenKinds []approval.ActionKind
@@ -373,7 +373,7 @@ func TestCloseBoundWindowReapsBGProcAndUntracksSpawnedState(t *testing.T) {
 
 	bind1, close1 := BindWindowWithCleanup(BindWindowOptions{CWD: dir, VMGeneration: 1})
 	bind2, close2 := BindWindowWithCleanup(BindWindowOptions{CWD: dir, VMGeneration: 2})
-	defer close2()
+	defer func() { _ = close2() }()
 
 	ctx1 := bind1(t.Context())
 	ctx2 := bind2(t.Context())

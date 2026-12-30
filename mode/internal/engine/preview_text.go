@@ -197,21 +197,6 @@ func (r *Runtime) stringEdges(js *moejsengine.String, limit int, scope *evalScop
 	return first, last, w
 }
 
-// Move an inner cut only if it splits a valid multi-byte rune. Standalone
-// continuation bytes each represent one JS replacement character.
-func previewByteCut(s string, cut int, tail bool) int {
-	for i := cut - 1; i >= 0 && cut-i < utf8.UTFMax; i-- {
-		_, width := utf8.DecodeRuneInString(s[i:])
-		if i+width > cut {
-			if tail {
-				return i + width
-			}
-			return i
-		}
-	}
-	return cut
-}
-
 // Repair any invalid UTF-8 bytes to U+FFFD for safe JSON egress.
 func previewUTF8(s string) string {
 	if utf8.ValidString(s) {

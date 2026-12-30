@@ -268,7 +268,7 @@ func isValidURLScheme(scheme string) bool {
 	for i := 0; i < len(scheme); i++ {
 		c := scheme[i]
 		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 				return false
 			}
 			continue

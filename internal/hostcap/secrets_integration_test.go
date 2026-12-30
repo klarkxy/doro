@@ -14,6 +14,7 @@ import (
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
+
 func TestFsReadAndExecTruncateAfterSecretRedaction(t *testing.T) {
 	wsDir := t.TempDir()
 	const secret = "sk-boundary-secret-token-98765"
@@ -560,4 +561,3 @@ func main() {
 		t.Fatalf("expected 512 KiB untruncated stdout, got len=%v truncated=%v", lm["len"], lm["truncated"])
 	}
 }
-

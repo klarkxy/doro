@@ -237,7 +237,7 @@ func TestEventLoop_PromiseRejectionTrackerHook(t *testing.T) {
 
 	var sawReject, sawHandle bool
 	deadline := time.After(2 * time.Second)
-	for !(sawReject && sawHandle) {
+	for !sawReject || !sawHandle {
 		select {
 		case evt := <-eventCh:
 			if !evt.Handled {
@@ -535,12 +535,14 @@ func TestInspectionCancellationJoinsClaimedJob(t *testing.T) {
 	<-started
 	cancel()
 	select {
-	case <-done:
-		t.Fatal("returned while VM still being inspected")
+	case err := <-done:
+		t.Fatalf("returned while VM still being inspected (err=%v)", err)
 	case <-time.After(20 * time.Millisecond):
 	}
 	unblock()
-	<-done
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
 	select {
 	case <-finished:
 	default:

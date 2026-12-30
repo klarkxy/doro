@@ -428,7 +428,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	if !opts.Common.ApprovalModeSet && opts.Confirm && a.Frontend == nil {
 		effectiveApproval = approval.ModeMutating
 	}
-	var actionDecider approval.Decider = a.ActionDecider
+	actionDecider := a.ActionDecider
 	if actionDecider == nil && a.Frontend == nil && effectiveApproval != "" && effectiveApproval != approval.ModeYOLO {
 		startupDecider := opts.ActionDecider
 		if startupDecider == nil && (interactive || opts.ForcePrompt) {
@@ -1294,7 +1294,7 @@ func buildPrintModeWindowRunner(
 	emitJSON func(any) error,
 	debugRec *debuglog.Recorder,
 ) (*window.Window, *printModeWindowRunner, error) {
-	var asker window.UserAsker = window.UnattendedUserAsker("-p")
+	var asker = window.UnattendedUserAsker("-p")
 	if jsonMode && emitJSON != nil {
 		asker = window.JSONEventUserAsker(func(ev console.WindowEvent) error {
 			return emitJSON(ev)

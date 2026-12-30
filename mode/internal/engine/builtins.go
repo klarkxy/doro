@@ -343,10 +343,6 @@ type ownPropInfo struct {
 	readErr        error
 }
 
-func (r *Runtime) safeOwnPropNamesWithSurrogates(vm *moejs.Runtime, obj *moejs.Object, limit int) ([]string, map[int]bool, int, bool) {
-	return r.readOwnPropNames(vm, obj, limit, false)
-}
-
 func (r *Runtime) readOwnPropNames(vm *moejs.Runtime, obj *moejs.Object, limit int, forHelp bool) ([]string, map[int]bool, int, bool) {
 	if obj == nil || isJSProxy(obj) {
 		return nil, nil, 0, false

@@ -233,11 +233,12 @@ func TestReadOnlyMCPInferredBootstrap(t *testing.T) {
 					.filter(k => typeof globalThis[k] !== "undefined").join(",")`, tc.want)
 				c.want(t, name, `String(typeof require("node:fs/promises").readFile === "function")`, "true")
 			}
-			if tc.name == "inferred" {
+			switch tc.name {
+			case "inferred":
 				c.want(t, "task", `String(_2===_ && pwd()===require("workspace").pwd() && typeof require("doro/grep").grep === "function")`, "true")
 				c.run(t, "task", `await session.reset()`)
 				c.want(t, "task", `[typeof _1,typeof _2,typeof globalThis.fs,typeof pwd].join("|")`, "undefined|undefined|undefined|function")
-			} else if tc.name == "explicit" {
+			case "explicit":
 				c.want(t, "task", `fromHost`, "ok")
 			}
 		})

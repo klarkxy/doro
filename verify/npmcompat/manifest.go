@@ -243,7 +243,7 @@ func extractTarGzBytes(raw []byte, destDir string) error {
 			if err := os.MkdirAll(targetDir, 0o755); err != nil {
 				return fmt.Errorf("mkdir %s: %w", cleanRel, err)
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			entryCount++
 			if entryCount > maxExtractFiles {
 				return fmt.Errorf("tar archive exceeded max entry count %d", maxExtractFiles)

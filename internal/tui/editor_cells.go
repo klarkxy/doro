@@ -62,7 +62,7 @@ func fitTab(m readline.Moji, column int) (readline.Moji, bool) {
 func (m fittedTab) PrintTo(w io.Writer) {
 	if _, ok := w.(*strings.Builder); ok {
 		// Count original bytes for highlighting, including any joined runes.
-		m.WriteTo(w)
+		_, _ = m.WriteTo(w)
 		return
 	}
 	if tab, ok := m.Moji.(*moji.Tab); ok {
@@ -77,7 +77,7 @@ func (m fittedTab) PrintTo(w io.Writer) {
 	if m.base != nil && strings.ContainsRune(text, '\t') {
 		text = strings.Replace(text, "\t", strings.Repeat(" ", int(m.base.Width())), 1)
 	}
-	io.WriteString(w, text)
+	_, _ = io.WriteString(w, text)
 }
 
 // Coloring.Init runs before refreshColor walks newly created cells, even
@@ -85,6 +85,7 @@ func (m fittedTab) PrintTo(w io.Writer) {
 // only for the discarded edit pass. The visible pass uses normal highlights.
 type stagedPaint struct{ tty *promptTTY }
 
+//nolint:staticcheck // SA1019: intentionally implements readline.Coloring.Init to fit cells before refreshColor.
 func (p stagedPaint) Init() readline.ColorSequence {
 	// Composition can repaint between deleting the base and reinserting
 	// it. Until the command releases readline's lock we cannot resize
@@ -93,6 +94,7 @@ func (p stagedPaint) Init() readline.ColorSequence {
 	return 0
 }
 
+//nolint:staticcheck // SA1019: required by readline.Coloring interface.
 func (stagedPaint) Next(rune) readline.ColorSequence { return 0 }
 
 // Keep WriteTo and Len intact for submission, history, undo and composition.
@@ -105,10 +107,10 @@ func (m clippedMoji) PrintTo(w io.Writer) {
 	// to advance through the original UTF-8 highlight map. Only the actual
 	// terminal paint (a bufio.Writer) should see the placeholder.
 	if _, ok := w.(*strings.Builder); ok {
-		m.WriteTo(w)
+		_, _ = m.WriteTo(w)
 		return
 	}
-	io.WriteString(w, "?")
+	_, _ = io.WriteString(w, "?")
 }
 
 func originalMoji(m readline.Moji) readline.Moji {
@@ -173,7 +175,7 @@ func editClippedWord(b *readline.Buffer, cmd *readline.GoCommand) {
 			prefix.Buffer[i].Moji = originalMoji(prefix.Buffer[i].Moji)
 		}
 		pos = prefix.CurrentWordTop()
-		b.Clipboard.Write(b.SubString(pos, b.Cursor))
+		_ = b.Clipboard.Write(b.SubString(pos, b.Cursor))
 	} else {
 		for pos > 0 && !space(pos-1) {
 			pos--

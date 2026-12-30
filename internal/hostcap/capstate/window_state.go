@@ -869,7 +869,7 @@ func (s *WindowState) EnvGet(key string) (string, bool) {
 
 // EnvSet sets or updates an environment variable in the window's private env map.
 func (s *WindowState) EnvSet(key, val string) error {
-	return s.EnvSetWithScrubber(nil, key, val, s.secrets)
+	return s.EnvSetWithScrubber(context.Background(), key, val, s.secrets)
 }
 
 // ValidateEnvKey validates an environment variable key name.
@@ -919,7 +919,7 @@ func (s *WindowState) EnvSetWithScrubber(ctx context.Context, key, val string, s
 
 // EnvDelete removes an environment variable from the window's private env map.
 func (s *WindowState) EnvDelete(key string) {
-	s.EnvDeleteCtx(nil, key)
+	s.EnvDeleteCtx(context.Background(), key)
 }
 
 // EnvDeleteCtx removes an environment variable and notifies ctx observer.

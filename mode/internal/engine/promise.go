@@ -235,10 +235,9 @@ const promiseReactionJS = `
 `
 
 type asyncScopeFrame struct {
-	prevExec       asyncScope
-	prevRunning    int64
-	scope          int64
-	nativeResolver bool
+	prevExec    asyncScope
+	prevRunning int64
+	scope       int64
 }
 
 // pendingReaction tracks an ordinary Promise reaction, thenable adoption,

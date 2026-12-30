@@ -245,7 +245,6 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 				// EOF: flush any buffered multiline input before exiting.
 				if len(bufLines) > 0 {
 					code := strings.Join(bufLines, "\n")
-					bufLines = nil
 					if strings.TrimSpace(code) != "" {
 						codeExit, _ := submitCode(code)
 						return codeExit

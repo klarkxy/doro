@@ -60,7 +60,7 @@ func (m *Manager) finishArchive(ctx context.Context, w archiveWork) (SessionSnap
 	defer func() {
 		// A panicking observer or store must not strand a VM or a waiter.
 		if published == nil {
-			m.closeAndPublishArchive(w, nil, ResumeMetadata{}, false, nil)
+			_, _, _ = m.closeAndPublishArchive(w, nil, ResumeMetadata{}, false, nil)
 		}
 	}()
 

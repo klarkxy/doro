@@ -341,10 +341,6 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 	hints := misuseHintsFor(caps, opts.RunMode, opts.CompatLegacyFS)
 	unavail := unavailableCapabilitiesFor(caps, opts.RunMode, opts.CompatLegacyFS)
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	static := mode.NewStaticRegistry(sourceLoader)
 	var cleanups []func() error
 	applyOpts := opts

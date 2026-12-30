@@ -101,7 +101,8 @@ func connectTestClient(t *testing.T, srv *Server) (*mcp.ClientSession, *jsonRPCV
 		_ = clientToServerW.Close()
 		_ = serverToClientR.Close()
 		select {
-		case <-srvDone:
+		case err := <-srvDone:
+			_ = err
 		case <-time.After(3 * time.Second):
 			cancel()
 			t.Errorf("server did not exit cleanly after client close")

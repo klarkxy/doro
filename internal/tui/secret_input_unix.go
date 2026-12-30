@@ -18,10 +18,6 @@ import (
 	"golang.org/x/term"
 )
 
-func readTTYPassword(ctx context.Context, f *os.File, pw io.Writer, prompt string) (string, error) {
-	return readTTYPasswordWithBanner(ctx, f, pw, prompt, nil)
-}
-
 func readTTYPasswordWithBanner(ctx context.Context, f *os.File, pw io.Writer, prompt string, beforePrompt func() error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -215,10 +211,9 @@ func consumeOptionalLF(fd int) {
 		return
 	}
 	// Only consume an immediate trailing '\n' paired with '\r' when already buffered.
+	// Cannot push back into kernel TTY buffer; ignore any non-LF byte read.
 	var peek [1]byte
-	if n, err := unix.Read(fd, peek[:]); err == nil && n == 1 && peek[0] != '\n' {
-		// Cannot push back into kernel TTY buffer; ignore non-LF.
-	}
+	_, _ = unix.Read(fd, peek[:])
 	clear(peek[:])
 }
 

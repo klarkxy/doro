@@ -20,7 +20,7 @@ const (
 	// after pruning.
 	DefaultWarnThreshold = 0.90
 
-	defaultReservedOutputTokens  = 4096
+	defaultReservedOutputTokens   = 4096
 	anthropicMinReservedOutTokens = 4096
 )
 

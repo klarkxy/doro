@@ -782,8 +782,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		return "", err
 	}
 
-	var agentEmit func(agent.Event) error
-	agentEmit = func(ev agent.Event) error {
+	agentEmit := func(ev agent.Event) error {
 		switch ev.Type {
 		case agent.EventToolCallStart:
 			if ev.ToolCall != nil {

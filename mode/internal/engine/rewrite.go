@@ -347,18 +347,6 @@ func newTurnRewriter(wrapped, origUserCode string, fnLit *syntax.Function, hoist
 	}
 }
 
-func freshIdent(src, base string) string {
-	if !strings.Contains(src, base) {
-		return base
-	}
-	for i := 0; ; i++ {
-		cand := fmt.Sprintf("%s_%d", base, i)
-		if !strings.Contains(src, cand) {
-			return cand
-		}
-	}
-}
-
 func (rw *turnRewriter) nextSeq() int {
 	rw.editSeq++
 	return rw.editSeq
@@ -1166,7 +1154,7 @@ func findAssignAfter(src string, start, limit int) int {
 			}
 			if src[i+1] == '*' {
 				i += 2
-				for i+1 < limit && !(src[i] == '*' && src[i+1] == '/') {
+				for i+1 < limit && (src[i] != '*' || src[i+1] != '/') {
 					i++
 				}
 				if i+1 < limit {
@@ -1311,10 +1299,6 @@ func mapSyntaxPosition(line, col, userLineCount, inlinePrefix int) (int, int) {
 		}
 	}
 	return line, col
-}
-
-func mapSyntaxError(filename string, userLineCount int, err error) *EvalError {
-	return mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
 }
 
 func mapSyntaxErrorWithPrefix(filename string, userLineCount, inlinePrefix int, err error) *EvalError {

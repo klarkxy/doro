@@ -937,7 +937,9 @@ func TestManagerReset_FromArchivedSanitizesCWDAndDiscardsEnv(t *testing.T) {
 
 	if _, err := mgr.Acquire(ctx, key, host.AcquireOptions{}); !errors.Is(err, host.ErrPoolBusy) {
 		close(blockCh)
-		<-doneBusy
+		if busyErr := <-doneBusy; busyErr != nil {
+			t.Logf("busyKey returned: %v", busyErr)
+		}
 		t.Fatalf("expected ErrPoolBusy while hot slot occupied, got %v", err)
 	}
 	close(blockCh)

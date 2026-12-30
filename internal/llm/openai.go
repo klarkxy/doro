@@ -333,9 +333,7 @@ func (c *openAIClient) Stream(ctx context.Context, req Request, emit func(Event)
 						name = meta.name
 					}
 				}
-				var err error
-				slot, err = toolBuf.startChecked(ProtocolOpenAI, part.ID, name, idx)
-				if err != nil {
+				if _, err := toolBuf.startChecked(ProtocolOpenAI, part.ID, name, idx); err != nil {
 					return err
 				}
 				slot, ok = toolBuf.delta(part.ID, delta)

@@ -354,9 +354,7 @@ func sanitizeCapSpecError(specs []string, err error) error {
 		if strings.TrimSpace(spec) == "" {
 			return fmt.Errorf("%w: empty capability specification (valid: fs:read, fs, exec, env, none)", hostcap.ErrInvalidHostCap)
 		}
-		for _, part := range strings.Split(spec, ",") {
-			tokens = append(tokens, part)
-		}
+		tokens = append(tokens, strings.Split(spec, ",")...)
 	}
 	for _, tok := range tokens {
 		trimmed := strings.TrimSpace(tok)
@@ -424,9 +422,7 @@ func extractLegacyPresetValue(fs *flag.FlagSet, args []string) (string, bool) {
 			break
 		}
 		trimmed := arg[1:]
-		if strings.HasPrefix(trimmed, "-") {
-			trimmed = trimmed[1:]
-		}
+		trimmed = strings.TrimPrefix(trimmed, "-")
 		if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "=") {
 			break
 		}
@@ -659,10 +655,6 @@ func markVisitedCommonFlags(fs *flag.FlagSet, dst *CommonFlags) {
 
 func (a *App) applyWorkspaceConfig(m Mode, flags *CommonFlags) error {
 	return a.applyWorkspaceConfigWithOptions(m, flags, a.workDir(), false)
-}
-
-func (a *App) applyWorkspaceConfigWithFallback(m Mode, flags *CommonFlags, fallbackWD string) error {
-	return a.applyWorkspaceConfigWithOptions(m, flags, fallbackWD, false)
 }
 
 func (a *App) applyWorkspaceConfigWithOptions(m Mode, flags *CommonFlags, fallbackWD string, ignoreMissingExplicit bool) error {

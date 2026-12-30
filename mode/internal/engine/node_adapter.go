@@ -54,12 +54,4 @@ func (a *nodeLoopAdapter) Hold() func() {
 	}
 }
 
-// nodeHoldCount reports outstanding moejs/node asynchronous holds (test/diagnostics).
-func (l *EventLoop) nodeHoldCount() int64 {
-	if l == nil {
-		return 0
-	}
-	return l.nodeHolds.Load()
-}
-
 var _ atomic.Int64

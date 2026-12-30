@@ -162,7 +162,6 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			vault := w.activeVault(ctx)
 			label := sanitizeSecretLabel(question)
 			handle := vault.Put(label, secretVal)
-			secretVal = ""
 			return map[string]any{
 				askSentinelSecretHandle: true,
 				"id":                    handle.ID,

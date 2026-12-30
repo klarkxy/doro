@@ -446,7 +446,7 @@ func TestExternalWindowStateReusedAcrossBuildsIsolatesBGProc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
 	}
-	defer ws.CloseResources()
+	defer func() { _ = ws.CloseResources() }()
 
 	// Generation 1: mutate cwd/env and start a background process, then close gen 1.
 	b1, err := Build(t.Context(), FullLocal(), ApplyOptions{

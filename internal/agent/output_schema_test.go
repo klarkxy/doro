@@ -437,8 +437,10 @@ func TestLoopOutputSchema_RepairDisallowsToolCallsAndRespectsBudgets(t *testing.
 		})
 
 		loop, err := NewLoop(Config{
-			Client:       client,
-			Runner:       RunnerFunc(func(_ context.Context, _ ExecRequest) (ExecResult, error) { return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil }),
+			Client: client,
+			Runner: RunnerFunc(func(_ context.Context, _ ExecRequest) (ExecResult, error) {
+				return ExecResult{Status: StatusCompleted, HasResult: true, Value: 1}, nil
+			}),
 			OutputSchema: schema,
 			Budget:       Budget{MaxSteps: 4},
 		})

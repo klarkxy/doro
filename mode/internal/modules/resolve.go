@@ -476,9 +476,10 @@ func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault boo
 			if _, seen := visited[subMain]; !seen {
 				visited[subMain] = struct{}{}
 				subESM := isESMDefault
-				if subPkg.Type == "module" {
+				switch subPkg.Type {
+				case "module":
 					subESM = true
-				} else if subPkg.Type == "commonjs" {
+				case "commonjs":
 					subESM = false
 				}
 				mod, err := resolveFileOrDir(reg, subMain, pkgRoot, subESM, visited)

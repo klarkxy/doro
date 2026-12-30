@@ -145,9 +145,8 @@ func TestCheckDenyNilChannelCancelAndZeroSideEffects(t *testing.T) {
 	sideEffects := 0
 	if err := engNoChan.Check(ctx, Action{Kind: ActionFSWrite, Target: "a.go"}, rh); !errors.Is(err, ErrNoChannel) {
 		t.Fatalf("expected ErrNoChannel, got %v", err)
-	} else {
-		// Side effect not executed.
 	}
+	// Side effect not executed.
 	if sideEffects != 0 || col.Finalize(false).Denied != 1 {
 		t.Fatalf("expected 0 side effects and 1 denied receipt")
 	}

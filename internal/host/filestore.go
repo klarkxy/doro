@@ -979,7 +979,7 @@ func scopeVersionFromNamespace(namespace string) int {
 	}
 	for i := 0; i < len(hexPart); i++ {
 		c := hexPart[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return 0
 		}
 	}
@@ -1012,7 +1012,7 @@ func isArchiveScopeDir(name string) bool {
 		return false
 	}
 	for _, c := range name[3:] {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -1025,7 +1025,7 @@ func isArchiveFileName(name string) bool {
 	}
 	for i := 0; i < 32; i++ {
 		c := name[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

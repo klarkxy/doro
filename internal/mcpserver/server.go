@@ -1659,7 +1659,7 @@ func (s *Server) handleRunCode(ctx context.Context, _ *mcp.CallToolRequest, in R
 		if subRes.Result.Status == mode.StatusTimeout || subRes.Result.Status == mode.StatusInterrupted {
 			notice = strings.TrimSpace(notice + " The session was reset after this turn. Previous variables were cleared.")
 		}
-	} else if subRes.Result.SessionClosed && subRes.State != host.StateClosed && !(subRes.State == host.StateHot && subRes.Result.Status == mode.StatusCompleted) {
+	} else if subRes.Result.SessionClosed && subRes.State != host.StateClosed && (subRes.State != host.StateHot || subRes.Result.Status != mode.StatusCompleted) {
 		reason := "was destroyed"
 		switch subRes.Result.Status {
 		case mode.StatusTimeout:

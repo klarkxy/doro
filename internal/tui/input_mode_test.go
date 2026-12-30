@@ -103,7 +103,7 @@ func TestInputModeReadline(t *testing.T) {
 	if got := ed.aiHistory.Len(); got != 3 {
 		t.Errorf("AI history has %d entries, want 3", got)
 	}
-	if _, bound := ed.editor.KeyMap.Lookup(keys.CtrlUnderbar); bound || len(ed.editor.Highlight) == 0 {
+	if _, bound := ed.editor.Lookup(keys.CtrlUnderbar); bound || len(ed.editor.Highlight) == 0 {
 		t.Error("mode-specific key or highlighting leaked out of the submission")
 	}
 }

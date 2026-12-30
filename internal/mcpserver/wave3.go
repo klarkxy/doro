@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -593,13 +592,4 @@ func summarizeReceiptsNotice(out *RunCodeOutput, summary receipts.TurnSummary, s
 	if dsNotice := formatDownstreamFailureNotice(summary, sources); dsNotice != "" {
 		appendNoticeField(&out.Notice, dsNotice)
 	}
-}
-
-func sortStringsUnique(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := slices.Clone(in)
-	slices.Sort(out)
-	return slices.Compact(out)
 }

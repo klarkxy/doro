@@ -1793,7 +1793,7 @@ func TestAnthropicFantasyMessageStopKeepAliveAndPostStopDisconnect(t *testing.T)
 				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 			}, "")
 			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-			_, _ = rw.WriteString(fmt.Sprintf("%x\r\n%s\r\n", len(body), body))
+			_, _ = fmt.Fprintf(rw, "%x\r\n%s\r\n", len(body), body)
 			_ = rw.Flush()
 			// Abruptly close TCP without sending terminating "0\r\n\r\n" chunk.
 		}))

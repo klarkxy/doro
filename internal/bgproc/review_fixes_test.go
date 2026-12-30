@@ -104,9 +104,9 @@ func TestManagerInstanceIDsNeverCollideAcrossWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	mA := NewManager(1, 4, nil)
-	defer mA.CloseAll(time.Second)
+	defer func() { _ = mA.CloseAll(time.Second) }()
 	mB := NewManager(1, 4, nil)
-	defer mB.CloseAll(time.Second)
+	defer func() { _ = mB.CloseAll(time.Second) }()
 
 	spec := StartSpec{
 		Command: exe,
@@ -145,7 +145,7 @@ func TestExitedLeaderWithChildCompletesAndReapsChild(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			pidFile := filepath.Join(t.TempDir(), "child.pid")
 			mgr := NewManager(1, 4, nil)
-			defer mgr.CloseAll(time.Second)
+			defer func() { _ = mgr.CloseAll(time.Second) }()
 
 			info, err := mgr.Start(context.Background(), StartSpec{
 				Command: exe,
@@ -309,7 +309,7 @@ func TestManagerSpecOmitsEnvAndStdin(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := NewManager(1, 4, nil)
-	defer mgr.CloseAll(time.Second)
+	defer func() { _ = mgr.CloseAll(time.Second) }()
 
 	info, err := mgr.Start(context.Background(), StartSpec{
 		Command: exe,

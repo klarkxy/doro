@@ -897,7 +897,8 @@ func TestVerify_I07(t *testing.T) {
 	}
 	if grandchildPID <= 0 {
 		cancelExec()
-		<-execDone
+		err := <-execDone
+		_ = err
 		actual = "grandchild PID file was never written"
 		t.Fatalf("grandchild PID file was never written")
 	}
@@ -910,7 +911,8 @@ func TestVerify_I07(t *testing.T) {
 	// Confirm grandchild is alive before cancellation.
 	if !iIsProcessAlive(grandchildPID) {
 		cancelExec()
-		<-execDone
+		err := <-execDone
+		_ = err
 		actual = fmt.Sprintf("grandchild pid %d not alive before cancel", grandchildPID)
 		t.Fatalf("grandchild pid %d not alive before cancel", grandchildPID)
 	}
@@ -918,7 +920,8 @@ func TestVerify_I07(t *testing.T) {
 	// Cancel execution context -> must terminate BOTH child and grandchild!
 	cancelExec()
 	select {
-	case <-execDone:
+	case err := <-execDone:
+		_ = err
 	case <-time.After(5 * time.Second):
 		actual = "$/exec did not exit promptly after cancel"
 		t.Fatalf("$/exec did not exit promptly after cancel")

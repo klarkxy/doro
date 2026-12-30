@@ -445,15 +445,6 @@ func (r *Runtime) checkConsoleAbort(rm *moejs.Realm) error {
 	return nil
 }
 
-// A saved Promise can outlive the request that started it. Keep the decorated
-// parent and the original absolute deadline, releasing the timer in cleanup.
-func (h *hostLifetime) newCallContext(parent context.Context) (context.Context, context.CancelFunc) {
-	if h != nil && h.timed {
-		return context.WithDeadline(parent, h.deadline)
-	}
-	return context.WithCancel(parent)
-}
-
 // Check on the loop, immediately before settlement. The host deadline timer
 // may fire before the eval watcher gets scheduled. In that case an active
 // turn must be interrupted, not resumed via a catchable rejection. After a

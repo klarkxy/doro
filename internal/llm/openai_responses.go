@@ -308,9 +308,7 @@ func (c *openAIResponsesClient) Stream(ctx context.Context, req Request, emit fu
 			}
 			slot, ok := toolBuf.delta(part.ID, delta)
 			if !ok {
-				var err error
-				slot, err = toolBuf.startChecked(ProtocolOpenAIResponses, part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID))
-				if err != nil {
+				if _, err := toolBuf.startChecked(ProtocolOpenAIResponses, part.ID, part.ToolCallName, inspector.toolOutputIndex(part.ID)); err != nil {
 					return err
 				}
 				slot, ok = toolBuf.delta(part.ID, delta)

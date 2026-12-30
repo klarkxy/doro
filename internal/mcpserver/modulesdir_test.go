@@ -327,7 +327,7 @@ func TestDirPackagesLimitInvalidCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
+	defer func() { _ = cleanup() }()
 	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"a"}) {
 		t.Errorf("candidate budget: %v", names)
 	}
@@ -405,7 +405,7 @@ func TestDirPackagesLimitManifestReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
+	defer func() { _ = cleanup() }()
 	if names := reg.ListSourcePackages(); !slices.Equal(names, []string{"b", "d"}) {
 		t.Errorf("manifest budget: %v", names)
 	}
@@ -477,7 +477,7 @@ func TestDirPackageLongNameFallsBackToIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
+	defer func() { _ = cleanup() }()
 	if _, err := reg.LoadSource("/node_modules/" + name + ".js"); !errors.Is(err, mode.ErrModuleNotFound) {
 		t.Fatalf("overlong extension probe: %v", err)
 	}
@@ -512,7 +512,7 @@ func TestDirSourceFollowsLinkComponentsInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
+	defer func() { _ = cleanup() }()
 	for _, name := range []string{"entry.js", "absolute.js"} {
 		src, origin, err := mode.LoadSourceWithOrigin(reg, "/node_modules/"+name)
 		if err != nil || string(src) != "correct" || origin != name+"\x00real/value.js" {
@@ -553,7 +553,7 @@ func TestDirSourceRejectsLinkLeavingAndReenteringMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
+	defer func() { _ = cleanup() }()
 	if _, err := reg.LoadSource("/node_modules/outside.js"); !errors.Is(err, mode.ErrInvalidSpecifier) {
 		t.Errorf("expected denial at intermediate link: %v", err)
 	}
@@ -778,7 +778,7 @@ func TestServerModuleMountOwnership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer cleanup()
+		defer func() { _ = cleanup() }()
 		srv, err := New(Config{
 			TrustMode: true, ModulesDir: filepath.Join(dir, "unused"),
 			Modules: callerOwnedRegistry{reg, cleanup}, HasLocalModules: true,

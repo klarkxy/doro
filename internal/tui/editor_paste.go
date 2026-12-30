@@ -170,7 +170,7 @@ func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInpu
 	tty, after, out := ed.Tty, ed.AfterCommand, ed.Out
 	standard := isStandardTty(tty)
 	if standard {
-		out.WriteString("\x1b[?2004h")
+		_, _ = out.WriteString("\x1b[?2004h")
 	}
 	ed.Tty = &promptKeys{Tty: tty, input: input, ctx: ctx}
 	ed.AfterCommand = func(b *readline.Buffer) {
@@ -185,7 +185,7 @@ func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInpu
 	return func() {
 		ed.Tty, ed.AfterCommand = tty, after
 		if standard {
-			out.WriteString("\x1b[?2004l")
+			_, _ = out.WriteString("\x1b[?2004l")
 			out.Flush()
 		}
 	}
@@ -195,11 +195,6 @@ func installPromptKeys(ctx context.Context, ed *readline.Editor, input *lineInpu
 // tty10pe returns ESC [ 2 0 0 and the final '~' as separate keys. Other
 // adapters can deliver entire markers, single-byte escape fragments, or
 // a single, already grouped event.
-func readTerminalKey(tty ttyadapter.Tty) (string, error) {
-	key, _, err := readTerminalKeyWithUnread(tty, false)
-	return key, err
-}
-
 func readTerminalKeyWithUnread(tty ttyadapter.Tty, allowStandaloneEsc bool) (string, []string, error) {
 	var (
 		key string

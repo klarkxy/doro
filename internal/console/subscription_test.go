@@ -5,7 +5,7 @@ import "testing"
 func TestDetachDrainsOnlyInflightMessages(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	s := Subscribe(func(WindowEvent) error { close(started); <-release; return nil })
-	go s.Emit(WindowEvent{})
+	go func() { _ = s.Emit(WindowEvent{}) }()
 	<-started
 	drained := s.Detach()
 	select {

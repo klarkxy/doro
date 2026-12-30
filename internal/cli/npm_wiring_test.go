@@ -588,7 +588,8 @@ func TestNPM_ACPServerInstallAndDynamicImport(t *testing.T) {
 	t.Cleanup(func() {
 		_ = c2sW.Close()
 		_ = s2cR.Close()
-		<-serveDone
+		err := <-serveDone
+		_ = err
 	})
 
 	client := &wave3ACPClient{}

@@ -401,7 +401,6 @@ func (b *logBuffer) read(id string, status State, opts LogsOptions, scrubber *se
 		if cut != "" {
 			ch.Text = cut
 			bounded = append(bounded, ch)
-			usedBytes += len(cut)
 		}
 		truncated = true
 		break

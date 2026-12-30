@@ -67,7 +67,6 @@ func TestAgent_ThreeWayParityLineModePrintJSONAndInProcess(t *testing.T) {
 		finalText      string
 		sideEffectSum  int64
 		permissionHits int32
-		toolResults    []string
 	}
 
 	makeStoreModule := func(sum *atomic.Int64) mode.NativeModule {

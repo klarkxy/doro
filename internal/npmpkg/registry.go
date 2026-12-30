@@ -163,11 +163,6 @@ func matchPrivatePatternWithErr(pattern, pkgName string) (bool, error) {
 	return path.Match(p, n)
 }
 
-func matchPrivatePattern(pattern, pkgName string) bool {
-	ok, err := matchPrivatePatternWithErr(pattern, pkgName)
-	return err == nil && ok
-}
-
 // Route returns the RegistryConfig that owns pkgName. Private package names or
 // scopes never fall back to DefaultRegistry. Invalid private glob patterns fail closed.
 func (r *RegistryRouter) Route(pkgName string) (*RegistryConfig, error) {

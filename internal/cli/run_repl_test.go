@@ -178,7 +178,7 @@ func TestRun_HumanOutputConversionsPreviewAndTruncation(t *testing.T) {
 	}
 
 	// Oversized string triggers truncation marker.
-	app, stdout, stderr = newTestApp(`"x".repeat(300)`, emptyEnv)
+	app, _, stderr = newTestApp(`"x".repeat(300)`, emptyEnv)
 	if code := app.Run([]string{"run", "--max-result-bytes", "64", "-"}); code != ExitOK {
 		t.Fatalf("run truncated exit = %d, stderr = %q", code, stderr.String())
 	}

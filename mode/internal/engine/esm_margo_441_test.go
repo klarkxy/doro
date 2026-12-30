@@ -1657,7 +1657,8 @@ func TestMargo441_R2_08_SharedTLATimerSurvivesFirstSubscriberCancel(t *testing.T
 
 	time.Sleep(25 * time.Millisecond)
 	cancelA()
-	<-doneA
+	err = <-doneA
+	_ = err
 
 	select {
 	case e := <-errB:
@@ -1747,7 +1748,8 @@ func TestMargo441_R2_09_SharedTLAHostCallAndPostTLARequestExit(t *testing.T) {
 
 	time.Sleep(25 * time.Millisecond)
 	cancelA()
-	<-doneA
+	err = <-doneA
+	_ = err
 
 	select {
 	case e := <-doneB:

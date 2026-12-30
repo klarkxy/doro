@@ -445,7 +445,7 @@ func scanIncompleteJS(src string, interactive bool) bool {
 			i += consumed - 1
 			prevWasDot = (op == "." || op == "?.")
 			// Keep pendingHeaderParen across generator `function* foo(...)`.
-			if !(op == "*" && headerCanHaveName) {
+			if op != "*" || !headerCanHaveName {
 				pendingHeaderParen = false
 				headerCanHaveName = false
 			}
@@ -664,9 +664,10 @@ func ClassifyInput(src string) InputClassification {
 		}
 	}
 
-	if state == lexLineComment {
+	switch state {
+	case lexLineComment:
 		comments = append(comments, strings.TrimSpace(src[commentStart:]))
-	} else if state == lexBlockComment {
+	case lexBlockComment:
 		comments = append(comments, cleanBlockComment(src[commentStart:]))
 	}
 

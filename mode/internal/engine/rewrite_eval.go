@@ -11,19 +11,15 @@ import (
 
 const evalGuardGlobalExpr = `globalThis["` + awaitGuardName + `"]`
 
-// rewriteEvalSource parses a direct eval() source string with MoeJS's AST
-// parser and rewrites `await`, `for await`, async `return` / async arrow
-// expression bodies, and nested direct `eval(...)` calls to route through
+// rewriteEvalSourceWithReferrer parses a direct eval() source string with
+// MoeJS's AST parser and rewrites `await`, `for await`, async `return` / async
+// arrow expression bodies, and nested direct `eval(...)` calls to route through
 // globalThis["<doro:await>"] (strictly isolated, zero bearer capability).
 //
 // Top-level statements, completion values, directive prologues, var/function
 // hoisting, this, arguments, and line numbers are preserved untouched.
 // Syntax errors return src unchanged so native eval throws the exact native
 // SyntaxError.
-func rewriteEvalSource(src string) string {
-	return rewriteEvalSourceWithReferrer(src, "")
-}
-
 func rewriteEvalSourceWithReferrer(src, referrerID string) string {
 	if !strings.Contains(src, "await") && !strings.Contains(src, "eval") && !strings.Contains(src, "import") {
 		return src

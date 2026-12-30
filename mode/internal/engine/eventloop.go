@@ -648,10 +648,6 @@ func (l *EventLoop) IsBackgroundExecution() bool {
 	return bg
 }
 
-func (l *EventLoop) currentOwnerScope() int64 {
-	return l.CurrentExecScope()
-}
-
 // SelfInterrupt requests an immediate VM interrupt on the event loop goroutine
 // scoped to the currently executing scope (e.g. builtin exit()). The interrupt
 // flag is guaranteed to be cleared as soon as scope exits if not already consumed.

@@ -1520,7 +1520,8 @@ func TestManager_CloseUnblocksBlockedReaperAndBoundsShutdownArchive(t *testing.T
 	go func() { closeDone <- mgr.Close() }()
 
 	select {
-	case <-closeDone:
+	case err := <-closeDone:
+		_ = err
 	case <-time.After(2 * time.Second):
 		t.Fatalf("Manager.Close deadlocked with reaper blocked in ArchiveStore.Save")
 	}

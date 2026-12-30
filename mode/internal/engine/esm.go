@@ -1253,27 +1253,6 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 	return ns, nil
 }
 
-// turnReferrer returns a lightweight *moejs.Script referrer representing top-level
-// interactive turn code so import() inside turns receives a valid moejs.Referrer.
-func (e *esmLoader) turnReferrer(filename string) *moejs.Script {
-	if e == nil {
-		return nil
-	}
-	if e.turnRefScript != nil {
-		return e.turnRefScript
-	}
-	name := filename
-	if name == "" {
-		name = "<turn>"
-	}
-	if s, err := moejs.CompileScript(name, ""); err == nil {
-		e.turnRefScript = s
-		e.scriptRefs[s] = esmReferrerInfo{}
-		return s
-	}
-	return nil
-}
-
 // cjsReferrer returns a *moejs.Script referrer keyed to a CommonJS module's
 // virtual path and package root so import("./rel.mjs") inside CJS resolves
 // relative to that CJS module.

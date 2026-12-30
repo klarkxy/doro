@@ -131,7 +131,7 @@ func TestCountScopeArchives_UnixUnreadableFilePropagatesError(t *testing.T) {
 	if err := os.Chmod(archiveFile, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(archiveFile, 0o600)
+	defer func() { _ = os.Chmod(archiveFile, 0o600) }()
 	if st, err := os.Stat(archiveFile); err != nil {
 		t.Fatal(err)
 	} else if st.Mode().Perm() != 0o000 {

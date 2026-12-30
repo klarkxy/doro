@@ -484,11 +484,9 @@ func (t *Tracker) RecordMutation(absPath, displayPath, changeType string, oldRaw
 			Truncated: true,
 		}
 	} else {
-		baseBytes := oldRaw
+		var baseBytes []byte
 		if tf.baselineExisted {
 			baseBytes = tf.baselineRaw
-		} else {
-			baseBytes = nil
 		}
 		diffRes = ComputeUnifiedDiff(tf.displayPath, baseBytes, newRaw, DiffOptions{
 			MaxLines: t.maxDiffLines,

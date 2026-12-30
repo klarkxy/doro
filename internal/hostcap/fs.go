@@ -17,6 +17,7 @@ import (
 	"github.com/klarkxy/doro/internal/bgproc"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/filediff"
+	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
@@ -191,18 +192,11 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 		// bound via WithWindowState on a shared Build. Still register shared config
 		// model keys in place on state's own scrubber and vault (so concurrent
 		// operations watching state.secrets observe them).
-		if state.secrets != nil {
-			for _, v := range modelKeyValues {
-				state.secrets.RegisterValue(v)
-			}
-		}
-		if state.vault != nil && len(opts.SecretValues) > 0 {
-			state.vault.RegisterModelKey(opts.SecretValues...)
-		}
+		state.RegisterModelKeyValues(modelKeyValues, opts.SecretValues)
 		if opts.Approval != nil && state.ApprovalEngine() == nil {
 			state.SetApprovalEngine(opts.Approval)
 		}
-		buildBGProc, buildBGSecrets, closeBuildBGProc = state.attachBuildBGProc(opts.VMGeneration, opts.MaxBGProcs, scrubber)
+		buildBGProc, buildBGSecrets, closeBuildBGProc = state.AttachBuildBGProc(opts.VMGeneration, opts.MaxBGProcs, scrubber)
 	}
 
 	return &workspace{
@@ -282,10 +276,10 @@ func (w *workspace) detectGitState(ctx context.Context, absPath string) filediff
 		extraNames = append(extraNames, w.extraSecretNames...)
 	}
 	if st := w.activeState(ctx); st != nil {
-		extraNames = append(extraNames, st.allExtraSecretNames()...)
+		extraNames = append(extraNames, st.AllExtraSecretNames()...)
 	}
 	if w.state != nil {
-		extraNames = append(extraNames, w.state.allExtraSecretNames()...)
+		extraNames = append(extraNames, w.state.AllExtraSecretNames()...)
 	}
 	return filediff.DetectGitStateWithSecrets(ctx, absPath, w.guard, w.activeSecrets(ctx), extraNames)
 }
@@ -300,26 +294,18 @@ func sameResolvedPath(a, b string) bool {
 }
 
 func (w *workspace) activeState(ctx context.Context) *WindowState {
-	if ctx != nil {
-		if b, ok := ctx.Value(windowStateCtxKey{}).(*windowBinding); ok {
-			return b.resolve(w.state, w.externalState, w.trackSpawnedState)
-		}
-	}
-	if ws := WindowStateFromContext(ctx); ws != nil {
-		return ws
-	}
-	return w.state
+	return capstate.ResolveFromContext(ctx, w.state, w.externalState, w.trackSpawnedState)
 }
 
 func (w *workspace) activeSecrets(ctx context.Context) *secrets.SecretScrubber {
 	st := w.activeState(ctx)
-	if st == nil || st.secrets == nil || st.secrets == w.secrets {
+	if st == nil || st.Secrets() == nil || st.Secrets() == w.secrets {
 		return w.secrets
 	}
 	if w.secrets == nil {
-		return st.secrets
+		return st.Secrets()
 	}
-	return w.secrets.Merge(st.secrets)
+	return w.secrets.Merge(st.Secrets())
 }
 
 func (w *workspace) liveSecrets(ctx context.Context) *liveSecretScrubber {
@@ -327,7 +313,7 @@ func (w *workspace) liveSecrets(ctx context.Context) *liveSecretScrubber {
 	if st == nil {
 		return newLiveSecretScrubber(w.secrets)
 	}
-	return newLiveSecretScrubber(w.secrets, st.secrets)
+	return newLiveSecretScrubber(w.secrets, st.Secrets())
 }
 
 func (w *workspace) withActiveCWD(ctx context.Context) context.Context {

@@ -89,6 +89,9 @@ func StartupCatalogWithBudget(reg mode.ModuleRegistry, redact func(string) strin
 	items := mode.Capabilities(reg)
 	visible := items[:0]
 	for _, c := range items {
+		if isReservedInternalModule(c.Module) || isReservedInternalModule(c.Name) {
+			continue
+		}
 		if redact != nil {
 			// Native module status is synthesized by Capabilities after the
 			// window checks the original fields. Provider statuses are explicit.

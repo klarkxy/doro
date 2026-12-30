@@ -178,12 +178,12 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		// without copying window-private secrets onto w.secrets.
 		w.secrets.AddFromEnv(hostEnv)
 	}
-	if state != nil && state.secrets != nil && state.secrets != w.secrets {
-		state.secrets.AddFromEnv(hostEnv)
+	if state != nil && state.Secrets() != nil && state.Secrets() != w.secrets {
+		state.Secrets().AddFromEnv(hostEnv)
 	}
 	liveScrubber := w.liveSecrets(ctx)
 	scrubber := liveScrubber.current()
-	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
+	childState, err := state.ApplyCommandEnvOverrides(envOverrides, scrubber)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +256,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	cmd.Dir = cwdAbs
-	cmd.Env = injectSecretEnv(liveScrubber.current().ScrubEnv(w.childEnv(windowEnv)), secretValues, state.caseFold)
+	cmd.Env = injectSecretEnv(liveScrubber.current().ScrubEnv(w.childEnv(windowEnv)), secretValues, state.CaseFold())
 	cmd.WaitDelay = execProcessWaitDelay
 
 	procTree := prepareProcessTree(cmd)
@@ -434,7 +434,7 @@ func resolveCommandPath(cmdName, cwdAbs string, state *WindowState, scrubber *se
 		return ""
 	}
 	return lookupCommand(cmdName, cwdAbs, func(key string) (string, bool) {
-		return state.envGetFiltered(key, scrubber)
+		return state.EnvGetFiltered(key, scrubber)
 	})
 }
 

@@ -691,3 +691,114 @@ func TestTrackerLookupAndRedactedTextsByID(t *testing.T) {
 		t.Fatalf("RedactedTextsByID returned complete=true despite exceeding maxBytes=4")
 	}
 }
+
+func TestMargo442_f065ee32cf97_SingleFileDeleteNeverRecreatesMovedParent(t *testing.T) {
+	ws := t.TempDir()
+	oldDir := filepath.Join(ws, "project", "old")
+	newDir := filepath.Join(ws, "project", "new")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(oldDir, "a.txt")
+	orig := []byte("original-data\n")
+	if err := os.WriteFile(target, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(guard, nil)
+	tr.CaptureBaselineOnce(target, "project/old/a.txt", orig, 0o644, true, GitStateNonGit)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	// Single-file delete: RecordRemovedDir is NOT called for project/old.
+	tr.RecordMutation(target, "project/old/a.txt", "deleted", orig, nil, "")
+
+	// User externally renames project/old -> project/new.
+	if err := os.Rename(oldDir, newDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if d, ok := tr.GetDiff(target); !ok || d.CanUndo || !d.ExternalDrift {
+		t.Fatalf("expected CanUndo=false ExternalDrift=true after external parent rename, got %+v", d)
+	}
+	if _, err := tr.Undo(context.Background(), target); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("expected ErrUndoConflict for externally moved parent, got %v", err)
+	}
+	if _, statErr := os.Stat(oldDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Undo recreated externally moved directory %q (statErr=%v)", oldDir, statErr)
+	}
+}
+
+func TestMargo442_f672c624877f_RecursiveDeleteUndoPreservesDirPerm(t *testing.T) {
+	ws := t.TempDir()
+	privDir := filepath.Join(ws, "private")
+	if err := os.MkdirAll(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(privDir, 0o700)
+	target := filepath.Join(privDir, "data.txt")
+	orig := []byte("confidential\n")
+	if err := os.WriteFile(target, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := NewTracker(guard, nil)
+	tr.CaptureBaselineOnce(target, "private/data.txt", orig, 0o644, true, GitStateNonGit)
+	if err := os.RemoveAll(privDir); err != nil {
+		t.Fatal(err)
+	}
+	tr.RecordMutation(target, "private/data.txt", "deleted", orig, nil, "")
+	tr.RecordRemovedDir(privDir, 0o700)
+
+	if _, err := tr.Undo(context.Background(), target); err != nil {
+		t.Fatalf("Undo after recorded recursive dir removal failed: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != string(orig) {
+		t.Fatalf("restored file = %q (err=%v), want %q", string(got), err, string(orig))
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(privDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Fatalf("recreated private dir perm = %#o, want 0700", info.Mode().Perm())
+		}
+	}
+}
+
+func TestMargo442_8d0d6ff45f0f_AnchoredUndoRejectsNonDirOrSymlinkSegment(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+
+	// Case 1: Concurrent regular file placed where missing directory segment "tree" was expected.
+	if err := os.WriteFile(filepath.Join(ws, "tree"), []byte("blocker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := writeFileAnchoredAtomic(context.Background(), ws, []string{"tree", "sub"}, []os.FileMode{0o700, 0o700}, "a.txt", []byte("hi"), 0o644)
+	if !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("expected ErrUndoConflict for non-directory segment, got %v", err)
+	}
+
+	// Case 2: Concurrent symlink/junction pointing outside workspace at "linktree".
+	linkPath := filepath.Join(ws, "linktree")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Skipf("symlink creation unavailable in this environment: %v", err)
+	}
+	err = writeFileAnchoredAtomic(context.Background(), ws, []string{"linktree"}, []os.FileMode{0o700}, "escape.txt", []byte("pwned"), 0o644)
+	if !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("expected ErrUndoConflict for concurrent symlink segment, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "escape.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("writeFileAnchoredAtomic wrote through concurrent symlink into outside dir!")
+	}
+}

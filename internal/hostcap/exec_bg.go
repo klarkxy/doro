@@ -122,12 +122,12 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 	state := w.activeState(ctx)
 	// Register shared Build model keys in place on this window's bgproc scrubber
 	// before WaitReady pattern/regex probes can inspect logs, without mutating w.secrets.
-	if state != nil && state.secrets != nil {
-		w.registerModelKeysInto(state.secrets)
+	if state != nil && state.Secrets() != nil {
+		w.registerModelKeysInto(state.Secrets())
 	}
 	scrubber := w.activeSecrets(ctx).Clone()
 	scrubber.AddFromEnv(os.Environ())
-	childState, err := state.applyCommandEnvOverrides(envOverrides, scrubber)
+	childState, err := state.ApplyCommandEnvOverrides(envOverrides, scrubber)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 	}
 
 	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
-	childEnv := injectSecretEnv(scrubber.ScrubEnv(w.childEnv(windowEnv)), secretValues, state.caseFold)
+	childEnv := injectSecretEnv(scrubber.ScrubEnv(w.childEnv(windowEnv)), secretValues, state.CaseFold())
 
 	rh.MarkStarted(&receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
 	info, err := bgMgr.Start(ctx, bgproc.StartSpec{
@@ -197,7 +197,7 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 		})
 		return nil, safeErr
 	}
-	w.activeBGSecrets(ctx).record(info.ID, secretEnvNames)
+	w.activeBGSecrets(ctx).Record(info.ID, secretEnvNames)
 	rh.MarkCompleted(nil, &receipts.CommandMeta{
 		Command:   cmdBase,
 		ArgCount:  len(cmdArgs),
@@ -584,7 +584,7 @@ func (w *workspace) execRestart(ctx context.Context, args []any) (any, error) {
 	}
 
 	scrubber := w.activeSecrets(ctx)
-	secretNames := w.activeBGSecrets(ctx).get(id)
+	secretNames := w.activeBGSecrets(ctx).Get(id)
 	outOfWS := false
 	detail := fmt.Sprintf("restart background process %s", id)
 	if spec, specErr := bgMgr.Spec(id); specErr == nil {
@@ -613,7 +613,7 @@ func (w *workspace) execRestart(ctx context.Context, args []any) (any, error) {
 		rh.MarkFailed(receiptErrorCategory(err, "exec_error"), safeErr.Error(), &receipts.CommandMeta{ProcessID: id})
 		return nil, safeErr
 	}
-	w.activeBGSecrets(ctx).record(info.ID, secretNames)
+	w.activeBGSecrets(ctx).Record(info.ID, secretNames)
 	rh.MarkCompleted(nil, &receipts.CommandMeta{
 		Command:   info.Command,
 		ProcessID: info.ID,

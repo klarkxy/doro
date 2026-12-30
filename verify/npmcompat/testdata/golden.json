@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "reference_node_version": "v26.10.0",
+  "cases": {
+    "cjs_ms_basic": {
+      "turn1_json": "{\"longFmt\":\"1 minute\",\"oneHour\":3600000,\"shortFmt\":\"10m\",\"twoDays\":172800000}",
+      "turn2_json": "{\"sameInstance\":true,\"tenSec\":10000}",
+      "init_count": 1
+    },
+    "cjs_ms_esm_import": {
+      "turn1_json": "{\"formatted\":\"1 hour\",\"halfDay\":43200000}",
+      "turn2_json": "{\"fiveMin\":300000,\"sameModule\":true}",
+      "init_count": 1
+    },
+    "cjs_picocolors_basic": {
+      "turn1_json": "{\"boldLen\":13,\"hasAnsi\":true,\"plainExact\":\"err\"}",
+      "turn2_json": "{\"cyan\":\"cached\",\"sameInstance\":true}",
+      "init_count": 1
+    },
+    "cjs_semver_ranges": {
+      "turn1_json": "{\"coerced\":\"42.6.7\",\"maxMatch\":\"1.9.0\",\"rejectsPrerelease\":false,\"satisfiesCaret\":true,\"sorted\":[\"1.0.0-alpha.1\",\"1.0.0\",\"1.2.3\",\"2.0.0\"]}",
+      "turn2_json": "{\"gt\":true,\"sameInstance\":true}",
+      "init_count": 1
+    },
+    "csv_parse_stream": {
+      "turn1_json": "{\"count\":2,\"rows\":[{\"id\":1,\"val\":100},{\"id\":2,\"val\":200}]}",
+      "turn2_json": "{\"sameInstance\":true}",
+      "init_count": 1
+    },
+    "csv_parse_sync": {
+      "turn1_json": "{\"count\":2,\"rows\":[{\"count\":1,\"name\":\"alpha\",\"note\":\"hello, world\"},{\"count\":2,\"name\":\"beta\",\"note\":\"ok\"}]}",
+      "turn2_json": "{\"rows2\":[{\"k\":\"x\",\"v\":10}],\"sameInstance\":true}",
+      "init_count": 1
+    },
+    "globby_14_async_gitignore": {
+      "turn1_json": "{\"asyncFiles\":[\"src/a.js\",\"src/sub/b.js\"],\"syncFiles\":[\"src/a.js\",\"src/sub/b.js\"]}",
+      "turn2_json": "{\"again\":[\"src/a.js\"],\"sameInstance\":true}",
+      "init_count": 1,
+      "side_effects": {
+        "globby-out.json": "{\"asyncFiles\":[\"src/a.js\",\"src/sub/b.js\"],\"syncFiles\":[\"src/a.js\",\"src/sub/b.js\"]}\n"
+      }
+    },
+    "globby_14_permission_denied": {
+      "turn1_json": "{\"files\":[\"node_modules/@nodelib/fs.scandir/out/adapters/fs.js\",\"node_modules/@nodelib/fs.scandir/out/constants.js\",\"node_modules/@nodelib/fs.scandir/out/index.js\",\"node_modules/@nodelib/fs.scandir/out/providers/async.js\",\"node_modules/@nodelib/fs.scandir/out/providers/common.js\",\"node_modules/@nodelib/fs.scandir/out/providers/sync.js\",\"node_modules/@nodelib/fs.scandir/out/settings.js\",\"node_modules/@nodelib/fs.scandir/out/types/index.js\",\"node_modules/@nodelib/fs.scandir/out/utils/fs.js\",\"node_modules/@nodelib/fs.scandir/out/utils/index.js\",\"node_modules/@nodelib/fs.stat/out/adapters/fs.js\",\"node_modules/@nodelib/fs.stat/out/index.js\",\"node_modules/@nodelib/fs.stat/out/providers/async.js\",\"node_modules/@nodelib/fs.stat/out/providers/sync.js\",\"node_modules/@nodelib/fs.stat/out/settings.js\",\"node_modules/@nodelib/fs.stat/out/types/index.js\",\"node_modules/@nodelib/fs.walk/out/index.js\",\"node_modules/@nodelib/fs.walk/out/providers/async.js\",\"node_modules/@nodelib/fs.walk/out/providers/index.js\",\"node_modules/@nodelib/fs.walk/out/providers/stream.js\",\"node_modules/@nodelib/fs.walk/out/providers/sync.js\",\"node_modules/@nodelib/fs.walk/out/readers/async.js\",\"node_modules/@nodelib/fs.walk/out/readers/common.js\",\"node_modules/@nodelib/fs.walk/out/readers/reader.js\",\"node_modules/@nodelib/fs.walk/out/readers/sync.js\",\"node_modules/@nodelib/fs.walk/out/settings.js\",\"node_modules/@nodelib/fs.walk/out/types/index.js\",\"node_modules/@sindresorhus/merge-streams/index.js\",\"node_modules/braces/index.js\",\"node_modules/braces/lib/compile.js\",\"node_modules/braces/lib/constants.js\",\"node_modules/braces/lib/expand.js\",\"node_modules/braces/lib/parse.js\",\"node_modules/braces/lib/stringify.js\",\"node_modules/braces/lib/utils.js\",\"node_modules/fast-glob/out/index.js\",\"node_modules/fast-glob/out/managers/tasks.js\",\"node_modules/fast-glob/out/providers/async.js\",\"node_modules/fast-glob/out/providers/filters/deep.js\",\"node_modules/fast-glob/out/providers/filters/entry.js\",\"node_modules/fast-glob/out/providers/filters/error.js\",\"node_modules/fast-glob/out/providers/matchers/matcher.js\",\"node_modules/fast-glob/out/providers/matchers/partial.js\",\"node_modules/fast-glob/out/providers/provider.js\",\"node_modules/fast-glob/out/providers/stream.js\",\"node_modules/fast-glob/out/providers/sync.js\",\"node_modules/fast-glob/out/providers/transformers/entry.js\",\"node_modules/fast-glob/out/readers/async.js\",\"node_modules/fast-glob/out/readers/reader.js\",\"node_modules/fast-glob/out/readers/stream.js\",\"node_modules/fast-glob/out/readers/sync.js\",\"node_modules/fast-glob/out/settings.js\",\"node_modules/fast-glob/out/types/index.js\",\"node_modules/fast-glob/out/utils/array.js\",\"node_modules/fast-glob/out/utils/errno.js\",\"node_modules/fast-glob/out/utils/fs.js\",\"node_modules/fast-glob/out/utils/index.js\",\"node_modules/fast-glob/out/utils/path.js\",\"node_modules/fast-glob/out/utils/pattern.js\",\"node_modules/fast-glob/out/utils/stream.js\",\"node_modules/fast-glob/out/utils/string.js\",\"node_modules/fastq/queue.js\",\"node_modules/fill-range/index.js\",\"node_modules/glob-parent/index.js\",\"node_modules/globby/ignore.js\",\"node_modules/globby/index.js\",\"node_modules/globby/utilities.js\",\"node_modules/ignore/index.js\",\"node_modules/ignore/legacy.js\",\"node_modules/is-extglob/index.js\",\"node_modules/is-glob/index.js\",\"node_modules/is-number/index.js\",\"node_modules/merge2/index.js\",\"node_modules/micromatch/index.js\",\"node_modules/path-type/index.js\",\"node_modules/picomatch/index.js\",\"node_modules/picomatch/lib/constants.js\",\"node_modules/picomatch/lib/parse.js\",\"node_modules/picomatch/lib/picomatch.js\",\"node_modules/picomatch/lib/scan.js\",\"node_modules/picomatch/lib/utils.js\",\"node_modules/queue-microtask/index.js\",\"node_modules/reusify/benchmarks/createNoCodeFunction.js\",\"node_modules/reusify/benchmarks/fib.js\",\"node_modules/reusify/benchmarks/reuseNoCodeFunction.js\",\"node_modules/reusify/eslint.config.js\",\"node_modules/reusify/reusify.js\",\"node_modules/reusify/test.js\",\"node_modules/run-parallel/index.js\",\"node_modules/slash/index.js\",\"node_modules/to-regex-range/index.js\",\"node_modules/unicorn-magic/default.js\",\"node_modules/unicorn-magic/node.js\",\"secret.js\"]}",
+      "turn2_json": "{\"ok\":true}",
+      "init_count": 1
+    },
+    "unified_remark_parse": {
+      "turn1_json": "{\"childTypes\":[\"heading\",\"list\",\"paragraph\"],\"headingText\":\"Doro\",\"listItems\":2,\"rootType\":\"root\"}",
+      "turn2_json": "{\"depth\":2,\"sameInstance\":true,\"text\":\"Second\"}",
+      "init_count": 1
+    },
+    "yaml_and_diff_roundtrip": {
+      "turn1_json": "{\"appliedMatches\":true,\"hasHunk\":true,\"ports\":[8080,8443],\"service\":\"doro\"}",
+      "turn2_json": "{\"dumped\":\"ok: true\",\"sameDiff\":true,\"sameYaml\":true}",
+      "init_count": 1
+    },
+    "zod_v3_cjs": {
+      "turn1_json": "{\"badIssueCount\":2,\"badSuccess\":false,\"okData\":{\"count\":3,\"name\":\"doro\",\"tags\":[]},\"okSuccess\":true}",
+      "turn2_json": "{\"parsed\":{\"count\":7,\"name\":\"mode\",\"tags\":[\"npm\"]},\"sameInstance\":true}",
+      "init_count": 1
+    },
+    "zod_v3_esm": {
+      "turn1_json": "{\"parsed\":{\"id\":\"t1\",\"score\":99},\"v3String\":\"compat\"}",
+      "turn2_json": "{\"boolVal\":true,\"sameInstance\":true}",
+      "init_count": 1
+    }
+  }
+}

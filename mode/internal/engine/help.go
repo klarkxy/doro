@@ -187,34 +187,16 @@ func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); direct &&
 			!visible && r.publicName(name) && !strings.Contains(name, ":") && modules.ValidCatalogName(name) && r.modLoader.resolvedPackage(name) {
 			info = modules.ModuleInfo{Name: name, Kind: "package"}
+			if pkgHelp, _, ok := modules.LookupInMemorySourceHelp(r.modLoader.reg, name); ok && pkgHelp != nil {
+				info.Help = pkgHelp
+			}
 			visible = true
 		}
 		if visible {
-			if nm != nil {
-				return r.formatNativeModuleSpecHelp(info, nm)
-			}
-			if info.Help != nil {
-				status := r.modLoader.availableStatus(info)
-				if status == "" {
-					status = "not yet loaded"
-				}
-				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, r.moduleSummary(info)), r.helpText(info.Help.Detail))
-			}
-			if mod, ok := r.modLoader.lookupLoadedPackage(name); ok && mod.moduleObj != nil {
-				exp := r.safeOwnPropDesc(vm, mod.moduleObj, "exports")
-				switch {
-				case exp.readErr != nil || !exp.exists:
-					return fmt.Sprintf("module %q (package, loaded): [Unreadable]", name)
-				case exp.isAccessor:
-					return fmt.Sprintf("module %q (package, loaded): exports not inspected %s", name, exp.accessorLabel)
-				}
-				if exp.value.IsObject() && !isJSProxy(exp.value.AsObject()) {
-					info.Kind = "package, loaded"
-					return r.formatLoadedModuleHelp(vm, exp.value.AsObject(), info)
-				}
-				return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value))
-			}
-			return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", name, info.Kind, name)
+			return r.formatVisibleCatalogModuleHelp(vm, name, info, nm)
+		}
+		if detail, found := r.formatSubpathOrNodeHelp(vm, name); found {
+			return detail
 		}
 		if obj := r.helpGlobal(vm, name); obj != nil {
 			return r.formatLoadedModuleHelp(vm, obj, modules.ModuleInfo{Name: name, Kind: "global"})
@@ -257,6 +239,118 @@ func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 	visiting := make(map[*moejs.Object]struct{})
 	r.writeSafeInspect(vm, &b, v, 0, visiting)
 	return boundedHelp(b.String(), "Use dir(value) or inspect a smaller value.")
+}
+
+func (r *Runtime) formatVisibleCatalogModuleHelp(vm *moejs.Runtime, displayName string, info modules.ModuleInfo, nm *modules.NativeModule) string {
+	if nm != nil {
+		return r.formatNativeModuleSpecHelp(info, nm)
+	}
+	if info.Help != nil {
+		status := r.modLoader.availableStatus(info)
+		if status == "" {
+			status = "not yet loaded"
+		}
+		return joinHelp(fmt.Sprintf("module %q (package, %s): %s", displayName, status, r.moduleSummary(info)), r.helpText(info.Help.Detail))
+	}
+	if mod, ok := r.modLoader.lookupLoadedPackage(info.Name); ok && mod.moduleObj != nil {
+		exp := r.safeOwnPropDesc(vm, mod.moduleObj, "exports")
+		switch {
+		case exp.readErr != nil || !exp.exists:
+			return fmt.Sprintf("module %q (package, loaded): [Unreadable]", displayName)
+		case exp.isAccessor:
+			return fmt.Sprintf("module %q (package, loaded): exports not inspected %s", displayName, exp.accessorLabel)
+		}
+		if exp.value.IsObject() && !isJSProxy(exp.value.AsObject()) {
+			info.Name = displayName
+			info.Kind = "package, loaded"
+			return r.formatLoadedModuleHelp(vm, exp.value.AsObject(), info)
+		}
+		return fmt.Sprintf("module %q (package, loaded): %s", displayName, r.safeTypeSummary(vm, exp.value))
+	}
+	return fmt.Sprintf("module %q (%s, not yet loaded): load with require(%q)", displayName, info.Kind, displayName)
+}
+
+func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (string, bool) {
+	if name == "" || !r.publicName(name) {
+		return "", false
+	}
+	bare, hadNodePrefix := strings.CutPrefix(name, "node:")
+	if bare == "" || !r.publicName(bare) {
+		return "", false
+	}
+
+	// 1. Top-level "node:<builtin>" (e.g. help("node:fs"), help("node:path")).
+	if hadNodePrefix && !strings.Contains(bare, "/") {
+		if _, isBuiltin := modules.LookupBuiltinSource(r.modLoader.reg, bare); !isBuiltin {
+			return "", false
+		}
+		info, nm, visible := r.modLoader.catalogModule(bare)
+		if !visible {
+			return "", false
+		}
+		return r.formatVisibleCatalogModuleHelp(vm, name, info, nm), true
+	}
+
+	// 2. Package subpath or "node:<pkg>/<subpath>" (e.g. help("doro/edit"),
+	// help("doro/grep"), help("node:fs/promises"), help("fs/promises")).
+	if !strings.Contains(bare, "/") {
+		return "", false
+	}
+	rootPkg := bare
+	if strings.HasPrefix(bare, "@") {
+		parts := strings.SplitN(bare, "/", 3)
+		if len(parts) < 3 {
+			return "", false
+		}
+		rootPkg = parts[0] + "/" + parts[1]
+	} else {
+		rootPkg, _, _ = strings.Cut(bare, "/")
+	}
+
+	pkgHelp, _, ok := modules.LookupInMemorySourceHelp(r.modLoader.reg, name)
+	if !ok {
+		return "", false
+	}
+	// Preserve overlay visibility: allow subpaths whose root package is visible
+	// in this window's catalog, or in-memory entries with explicit opt-in
+	// PackageHelp (e.g. doro/edit, doro/grep where root "doro" has no "." export).
+	_, _, rootVisible := r.modLoader.catalogModule(rootPkg)
+	if !rootVisible && pkgHelp == nil {
+		return "", false
+	}
+
+	var loadedMod *cjsModule
+	if m, found := r.modLoader.lookupLoadedPackage(name); found && m.moduleObj != nil {
+		loadedMod = m
+	} else if m, found := r.modLoader.lookupLoadedPackage(bare); found && m.moduleObj != nil {
+		loadedMod = m
+	}
+
+	if pkgHelp != nil {
+		status := "not yet loaded"
+		if loadedMod != nil {
+			status = "loaded"
+		}
+		summary := r.helpText(pkgHelp.Summary)
+		if summary == "" {
+			summary = fmt.Sprintf("load with require(%q)", name)
+		}
+		return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, summary), r.helpText(pkgHelp.Detail)), true
+	}
+	if loadedMod != nil {
+		exp := r.safeOwnPropDesc(vm, loadedMod.moduleObj, "exports")
+		switch {
+		case exp.readErr != nil || !exp.exists:
+			return fmt.Sprintf("module %q (package, loaded): [Unreadable]", name), true
+		case exp.isAccessor:
+			return fmt.Sprintf("module %q (package, loaded): exports not inspected %s", name, exp.accessorLabel), true
+		}
+		if exp.value.IsObject() && !isJSProxy(exp.value.AsObject()) {
+			return r.formatLoadedModuleHelp(vm, exp.value.AsObject(), modules.ModuleInfo{Name: name, Kind: "package, loaded"}), true
+		}
+		return fmt.Sprintf("module %q (package, loaded): %s", name, r.safeTypeSummary(vm, exp.value)), true
+	}
+	return fmt.Sprintf("module %q (package, not yet loaded): load with require(%q) or await import(%q)", name, name, name), true
 }
 
 // Keep long usage notes out of module lists and recursive value previews.
@@ -761,6 +855,11 @@ func (r *Runtime) requireHint(spec string) string {
 
 func (r *Runtime) enrichRuntimeError(ev *EvalError) {
 	if ev == nil || ev.Kind != ErrKindRuntime || ev.Message == "" || strings.Contains(ev.Message, "(hint:") {
+		return
+	}
+	if strings.Contains(ev.Message, "its evaluation was interrupted") {
+		ev.Message += " (hint: this ES module's asynchronous initialization was interrupted and remains failed in the current VM; reset the window/VM to reload it)"
+		ev.HintAdded = true
 		return
 	}
 	if hint := r.runtimeHint(ev.Message); hint != "" {

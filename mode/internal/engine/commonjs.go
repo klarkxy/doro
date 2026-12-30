@@ -325,13 +325,89 @@ func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
 	return hostFunction(mod.Exports[member])
 }
 
+func (m *moduleLoader) resolveForRequire(key resolveKey) (*modules.ResolvedModule, error) {
+	spec := key.spec
+	explicitNodeScheme := strings.HasPrefix(spec, "node:")
+	var pkgCtx *modules.PackageContext
+	if m.rt != nil {
+		pkgCtx = m.rt.pkgCtx
+	}
+
+	resolved, err := modules.ResolveUnified(m.reg, modules.ResolveRequest{
+		Referrer:        key.fromID,
+		ReferrerPkgRoot: key.fromPkgRoot,
+		Specifier:       spec,
+		Mode:            modules.ModeRequire,
+		PackageContext:  pkgCtx,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if resolved.Format == modules.FormatBuiltin {
+		if len(resolved.Source) > 0 {
+			resolved.Kind = modules.KindJS
+			resolved.ID = "node:" + resolved.BuiltinName
+			resolved.PackageRoot = "/"
+			return resolved, nil
+		}
+		if resolved.BuiltinName == "buffer" {
+			if resolved.Native != nil && (!explicitNodeScheme || resolved.Native.Name == "node:buffer") {
+				resolved.Kind = modules.KindNative
+				resolved.ID = "native:" + resolved.Native.Name
+				resolved.Format = modules.FormatNative
+				return resolved, nil
+			}
+			// Handled by runtime-provided node:buffer object.
+			return resolved, nil
+		}
+		if explicitNodeScheme {
+			if resolved.Native != nil && resolved.Native.Name == "node:"+resolved.BuiltinName {
+				resolved.Kind = modules.KindNative
+				resolved.ID = "native:" + resolved.Native.Name
+				resolved.Format = modules.FormatNative
+				return resolved, nil
+			}
+			return nil, fmt.Errorf("%w: Node.js built-in %q is not provided by host", modules.ErrModuleNotFound, spec)
+		}
+		if resolved.Native != nil {
+			resolved.Kind = modules.KindNative
+			resolved.ID = "native:" + resolved.Native.Name
+			resolved.Format = modules.FormatNative
+			return resolved, nil
+		}
+		// Bare built-in name not mounted as native: fall back to virtual npm polyfill packages.
+		return modules.ResolveUnified(m.reg, modules.ResolveRequest{
+			Referrer:        key.fromID,
+			ReferrerPkgRoot: key.fromPkgRoot,
+			Specifier:       spec,
+			Mode:            modules.ModeRequire,
+			PackageContext:  pkgCtx,
+			Builtins:        []string{},
+		})
+	}
+	return resolved, nil
+}
+
 func (m *moduleLoader) requireFrom(vm *moejs.Runtime, key resolveKey) (moejs.Value, error) {
 	if cached := m.boundModule(key); cached != nil {
 		return m.cachedExports(vm.Realm(), cached)
 	}
-	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
+	resolved, err := m.resolveForRequire(key)
 	if err != nil {
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, err))}
+	}
+	if resolved.Format == modules.FormatBuiltin && resolved.BuiltinName == "buffer" && resolved.Native == nil {
+		if m.rt != nil && m.rt.nodeBufferObj != nil {
+			return objVal(m.rt.nodeBufferObj), nil
+		}
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, fmt.Errorf("%w: node:buffer unavailable", modules.ErrModuleNotFound)))}
+	}
+	if resolved.Format == modules.FormatESM {
+		if m.rt != nil && m.rt.esmLoader != nil {
+			return m.rt.esmLoader.requireESM(vm, resolved)
+		}
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, fmt.Errorf("%w: ESM loader unavailable", modules.ErrUnsupportedFormat)))}
 	}
 	if cached := m.cache[resolved.ID]; cached != nil {
 		exports, err := m.cachedExports(vm.Realm(), cached)
@@ -342,6 +418,16 @@ func (m *moduleLoader) requireFrom(vm *moejs.Runtime, key resolveKey) (moejs.Val
 		return exports, nil
 	}
 	return m.loadResolved(vm, key, resolved)
+}
+
+// requireResolvedCJS evaluates (or returns the cached exports of) a CJS module
+// resolved by the ESM loader, sharing the exact same per-VM cache so loading a
+// CJS module via both require() and import() initializes it strictly once.
+func (m *moduleLoader) requireResolvedCJS(vm *moejs.Runtime, resolved *modules.ResolvedModule) (moejs.Value, error) {
+	if cached := m.cache[resolved.ID]; cached != nil {
+		return m.cachedExports(vm.Realm(), cached)
+	}
+	return m.loadResolved(vm, resolveKey{spec: resolved.ID}, resolved)
 }
 
 func (m *moduleLoader) cachedExports(rlm *moejs.Realm, entry *cjsModule) (moejs.Value, error) {
@@ -431,6 +517,10 @@ func (m *moduleLoader) wrapResolveError(vm *moejs.Runtime, spec string, err erro
 		message = fmt.Sprintf("%s: CommonJS only (hint: %s)", modules.ErrUnsupportedFormat, discoverHint)
 	case errors.Is(err, modules.ErrSubpathNotExported):
 		message = fmt.Sprintf("%s (hint: %s)", modules.ErrSubpathNotExported, discoverHint)
+	case errors.Is(err, modules.ErrPackageImportNotDefined):
+		message = fmt.Sprintf("%s: %s (hint: %s)", modules.CodePackageImportNotDefined, modules.ErrPackageImportNotDefined, discoverHint)
+	case errors.Is(err, modules.ErrInvalidPackageConfig):
+		message = fmt.Sprintf("%s: %s (hint: %s)", modules.CodeInvalidPackageConfig, modules.ErrInvalidPackageConfig, discoverHint)
 	}
 	return m.rt.newGoError(vm, &moduleResolutionError{message: message, cause: err})
 }
@@ -543,6 +633,11 @@ func (m *moduleLoader) loadJS(vm *moejs.Runtime, resolved *modules.ResolvedModul
 
 	// Execute via rlm.RunScript (not vm.RunScript) so loading a module inside a
 	// Promise callback never drains unrelated microtasks mid-initialization.
+	if compiled.ScriptOrModule && m.rt != nil && m.rt.esmLoader != nil {
+		if ref := m.rt.esmLoader.cjsReferrer(resolved.ID, resolved.PackageRoot); ref != nil {
+			_ = rlm.SetHostDefined(compiled, ref)
+		}
+	}
 	fnVal, err := rlm.RunScript(compiled)
 	if err != nil {
 		if _, isInt := err.(*moejs.InterruptedError); isInt {
@@ -685,24 +780,6 @@ func compileCJSModule(filename, source string) (*bytecode.Function, error) {
 			Filename: filename,
 			Line:     1,
 			Column:   1,
-		}
-	}
-
-	if ic := findImportCall(fnLit.Body); ic != nil {
-		line, col := byteOffsetLineCol(wrapped, ic.Pos)
-		if line == 1 && col > 0 {
-			col -= len(cjsWrapperHeader)
-			if col < 1 {
-				col = 1
-			}
-		}
-		return nil, &EvalError{
-			Kind:     ErrKindSyntax,
-			Message:  `dynamic import() is not supported (hint: ESM import/export syntax is not supported. Use CommonJS require("...") and module.exports. To find modules, ` + discoverHint + ")",
-			Filename: filename,
-			Line:     line,
-			Column:   col,
-			Cause:    modules.ErrUnsupportedFormat,
 		}
 	}
 

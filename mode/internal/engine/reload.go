@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"errors"
 	"maps"
+	"path"
 	"runtime"
 	"slices"
 	"strings"
@@ -142,12 +144,18 @@ func (m *moduleLoader) reloadFrom(vm *moejs.Runtime, key resolveKey) (moejs.Valu
 			return moejs.Undefined(), err
 		}
 	}
-	resolved, err := modules.Resolve(m.reg, key.fromID, key.fromPkgRoot, key.spec)
+	resolved, err := m.resolveForRequire(key)
 	if err != nil {
+		if strings.EqualFold(path.Ext(key.spec), ".mjs") && errors.Is(err, modules.ErrModuleNotFound) {
+			err = modules.ErrUnsupportedFormat
+		}
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, err))}
 	}
-	if resolved.Kind == modules.KindNative {
+	if resolved.Kind == modules.KindNative || resolved.Format == modules.FormatBuiltin {
 		return moejs.Undefined(), throwTypeError(rlm, "require.reload() does not support native modules")
+	}
+	if resolved.Format == modules.FormatESM {
+		return moejs.Undefined(), throwTypeError(rlm, "require.reload() does not support ES modules")
 	}
 	if old == nil {
 		old = m.cache[resolved.ID]

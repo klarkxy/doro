@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -28,8 +29,40 @@ func rewriteEvalSource(src string) string {
 		return src
 	}
 	rw := &evalRewriter{
-		src:        src,
-		guardIdent: freshIdent(src, "__doro_eg"),
+		src:               src,
+		guardIdent:        freshIdent(src, "__doro_eg"),
+		skipTopLevelAwait: true,
+	}
+	var edits []textEdit
+	for _, stmt := range parsed.Body {
+		rw.collectStmtEdits(stmt, &edits)
+	}
+	if len(edits) == 0 {
+		return src
+	}
+	return applyEdits(src, 0, len(src), edits)
+}
+
+// rewriteESMModuleSource rewrites `await`, `for await`, async `return` / async
+// arrow expression bodies, and direct `eval(...)` inside a native ES module so
+// async functions and top-level await preserve the calling turn's execution scope,
+// HostFunc attribution, and cooperative cancellation across microtask resumptions.
+func rewriteESMModuleSource(filename, src string, ctx context.Context) string {
+	if !strings.Contains(src, "await") && !strings.Contains(src, "async") && !strings.Contains(src, "eval") {
+		return src
+	}
+	var stop func() error
+	if ctx != nil {
+		stop = ctx.Err
+	}
+	parsed, err := syntax.ParseModule(filename, src, syntax.Options{Stop: stop})
+	if err != nil {
+		return src
+	}
+	rw := &evalRewriter{
+		src:               src,
+		guardIdent:        freshIdent(src, "__doro_eg"),
+		skipTopLevelAwait: true,
 	}
 	var edits []textEdit
 	for _, stmt := range parsed.Body {
@@ -42,12 +75,13 @@ func rewriteEvalSource(src string) string {
 }
 
 type evalRewriter struct {
-	src        string
-	guardIdent string
-	inAsync    bool
-	inWith     bool
-	withGuard  bool
-	editSeq    int
+	src               string
+	guardIdent        string
+	inAsync           bool
+	inWith            bool
+	withGuard         bool
+	skipTopLevelAwait bool
+	editSeq           int
 }
 
 func (rw *evalRewriter) nextSeq() int {
@@ -240,6 +274,10 @@ func (rw *evalRewriter) collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]t
 	if isAlreadyGuardedAwait(expr) {
 		return
 	}
+	if rw.skipTopLevelAwait && !rw.inAsync {
+		rw.collectExprEdits(expr.X, edits)
+		return
+	}
 	*edits = append(*edits, textEdit{
 		pos:  expr.Pos,
 		end:  expr.End,
@@ -333,7 +371,7 @@ func (rw *evalRewriter) collectStmtEdits(stmt syntax.Stmt, edits *[]textEdit) {
 			rw.collectPatternEdits(left, edits)
 		}
 		if s.Right != nil {
-			if s.Of && s.Await {
+			if s.Of && s.Await && (!rw.skipTopLevelAwait || rw.inAsync) {
 				rightPos, rightEnd := s.Right.Range()
 				rightSrc := rw.renderExpr(s.Right)
 				if _, isSeq := s.Right.(*syntax.SeqExpr); isSeq {
@@ -397,5 +435,16 @@ func (rw *evalRewriter) collectStmtEdits(stmt syntax.Stmt, edits *[]textEdit) {
 		rw.inWith, rw.withGuard = prevInWith, prevWithGuard
 	case *syntax.LabeledStmt:
 		rw.collectStmtEdits(s.Body, edits)
+	case *syntax.ExportDecl:
+		if s.Decl != nil {
+			rw.collectStmtEdits(s.Decl, edits)
+		}
+	case *syntax.ExportDefault:
+		switch d := s.Decl.(type) {
+		case syntax.Stmt:
+			rw.collectStmtEdits(d, edits)
+		case syntax.Expr:
+			rw.collectExprEdits(d, edits)
+		}
 	}
 }

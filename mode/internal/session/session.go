@@ -173,6 +173,25 @@ type ConsoleEvent struct {
 	Buffered bool `json:"buffered,omitempty"`
 }
 
+// Pluggable native ESM resolver boundary types (zero JS engine type exposure).
+type (
+	ESMFormat         = engine.ESMFormat
+	ESMResolveRequest = engine.ESMResolveRequest
+	ESMResolvedModule = engine.ESMResolvedModule
+	ESMResolver       = engine.ESMResolver
+	ESMResolverFunc   = engine.ESMResolverFunc
+)
+
+const (
+	ESMFormatUnknown = engine.ESMFormatUnknown
+	ESMFormatESM     = engine.ESMFormatESM
+	ESMFormatTS      = engine.ESMFormatTS
+	ESMFormatCJS     = engine.ESMFormatCJS
+	ESMFormatJSON    = engine.ESMFormatJSON
+	ESMFormatNative  = engine.ESMFormatNative
+	ESMFormatBuiltin = engine.ESMFormatBuiltin
+)
+
 // Options configures a new Session.
 // Deadlines are no longer enforced by Session by default; callers supply deadlines
 // via Submit's ctx or Request.Timeout.
@@ -184,6 +203,14 @@ type Options struct {
 
 	// Modules provides an optional controlled module registry exposed to require().
 	Modules modules.Registry
+
+	// PackageContext optionally supplies a multi-version virtual dependency graph
+	// for unified require()/import resolution (#430).
+	PackageContext *modules.PackageContext
+
+	// ESMResolver optionally overrides native ESM static/dynamic import resolution.
+	// When nil, a default resolver backed by Modules and node:buffer is used.
+	ESMResolver ESMResolver
 
 	// WithHostContext optionally attaches session-scoped values to HostFunc
 	// contexts, including calls from background timers. It must return a
@@ -435,6 +462,8 @@ func New(opts Options) (*Session, error) {
 
 	rt, err := engine.NewRuntime(engine.RuntimeOptions{
 		Modules:                 opts.Modules,
+		PackageContext:          opts.PackageContext,
+		ESMResolver:             opts.ESMResolver,
 		WithHostContext:         opts.WithHostContext,
 		InputLimits:             opts.InputLimits,
 		ModuleLimits:            opts.ModuleLimits,

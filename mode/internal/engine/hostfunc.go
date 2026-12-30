@@ -549,6 +549,9 @@ func (r *Runtime) checkHostAuthorization(origin asyncScope, boundScope *evalScop
 // may fall back to its boundScope when an unrewritten await resumes inside
 // that same live turn.
 func (r *Runtime) resolveHostOrigin(origin asyncScope, boundScope *evalScope) asyncScope {
+	if origin.id == 0 && origin.hosts == nil && r.loop != nil && r.loop.inDrain && r.loop.esmEvalScope.id != 0 {
+		return r.loop.esmEvalScope
+	}
 	if origin.id != 0 || origin.hosts != nil {
 		return origin
 	}

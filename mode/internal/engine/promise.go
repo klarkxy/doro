@@ -1382,6 +1382,9 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		return pendingVal, nil
 	}
 	origin := r.loop.execScope
+	if origin.id == 0 && origin.hosts == nil && r.loop.inDrain && r.loop.esmEvalScope.id != 0 {
+		origin = r.loop.esmEvalScope
+	}
 	if origin.id == 0 && origin.hosts == nil {
 		r.loop.exitSliceFrame(frame)
 		return arg, nil

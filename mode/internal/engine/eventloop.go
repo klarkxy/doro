@@ -54,6 +54,9 @@ type EventLoopConfig struct {
 	// budget in bytes (0 = unlimited).
 	MemoryLimit int64
 
+	// Importer optionally wires a per-VM moejs.Importer for native ESM import() and import.meta.
+	Importer *moejs.Importer
+
 	// OnTimerError is called on the event loop goroutine when a timer or immediate
 	// callback throws an uncaught JS error (excluding loop termination interrupts).
 	OnTimerError func(err *EvalError)
@@ -147,11 +150,14 @@ type EventLoop struct {
 	// pendingSubs, settledPin, selfInterruptedScope, and Promise bootstrap handles are
 	// accessed exclusively on the single loop goroutine.
 	activeScope          atomic.Int64
+	nodeHolds            atomic.Int64
 	goroutineID          atomic.Uint64
 	jobActive            atomic.Bool
 	inTimer              bool
 	depthBiasApplied     bool
 	execScope            asyncScope
+	esmEvalScope         asyncScope
+	esmEvalGen           uint64
 	asyncStack           []asyncScopeFrame
 	sharedBatch          bool
 	lastBatchScope       int64
@@ -195,6 +201,7 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 	vm := moejs.NewRuntime(moejs.Options{
 		MutableIntrinsics: true,
 		MemoryLimit:       cfg.MemoryLimit,
+		Importer:          cfg.Importer,
 	})
 	realm := vm.Realm()
 	maxStack := cfg.MaxCallStackSize
@@ -514,6 +521,7 @@ func (l *EventLoop) releaseJobsIsolated(ownerHint int64, callErr error) error {
 	stackBase := len(l.asyncStack)
 	l.clearExecScopeForDrainOwner(ownerHint)
 	err := l.realm.ReleaseJobs(callErr)
+	l.esmEvalScope = asyncScope{}
 	if len(l.asyncStack) > stackBase || l.execScope != (asyncScope{}) {
 		l.restoreScopeOnExit(stackBase, asyncScope{}, 0, 0)
 	}
@@ -1341,6 +1349,7 @@ func (l *EventLoop) runJobSafe(job func(*moejs.Runtime)) {
 		}
 		l.internalThenDepth = 0
 		l.nativeThenDepth = 0
+		l.esmEvalScope = asyncScope{}
 		// If a Go panic unwound out of a held call (even if caught inside job,
 		// such as runtime.go's Eval panic guard), restore MoeJS's interpreter
 		// call depth and drop stranded jobs so future turns never wedge.

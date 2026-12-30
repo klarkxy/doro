@@ -12,6 +12,7 @@ import (
 
 	"github.com/MoeForge/moejs"
 	moejsengine "github.com/MoeForge/moejs/engine"
+	moejsnode "github.com/MoeForge/moejs/node"
 	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
@@ -171,6 +172,15 @@ type RuntimeOptions struct {
 	// When nil, require(name) rejects all module requests without touching the OS filesystem.
 	Modules modules.Registry
 
+	// PackageContext optionally supplies a multi-version virtual dependency graph
+	// for unified require()/import resolution (#430).
+	PackageContext *modules.PackageContext
+
+	// ESMResolver optionally overrides module resolution for native ESM static
+	// imports and dynamic import(). When nil, a default resolver backed by
+	// Modules + node:buffer is used.
+	ESMResolver ESMResolver
+
 	// WithHostContext decorates both foreground and background host calls.
 	WithHostContext func(context.Context) context.Context
 
@@ -271,6 +281,10 @@ type Runtime struct {
 	observeAwait     *moejs.Object
 	forwardRecordFn  *moejs.Object
 	modLoader        *moduleLoader
+	esmLoader        *esmLoader
+	pkgCtx           *modules.PackageContext
+	nodeAPI          *moejsnode.API
+	nodeBufferObj    *moejs.Object
 
 	arrayProto         *moejs.Object
 	arrayReserved      map[string]bool
@@ -338,7 +352,7 @@ func compiledSlotBootstrap() (*moejs.Script, error) {
 	return slotBootstrapScript, slotBootstrapErr
 }
 
-const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolvePromiseVal, isPromise, wrapMicrotask, trackSettlement, subscribe) {
+const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolvePromiseVal, isPromise, wrapMicrotask, trackSettlement, subscribe, formatMissingExport) {
   const slots = Object.create(null);
   const windowGlobal = globalThis;
   const defineProp = Object.defineProperty;
@@ -349,6 +363,8 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
   const hasOwn = uncurryThis(Object.prototype.hasOwnProperty);
   const lookupGetter = uncurryThis(Object.prototype.__lookupGetter__);
   const createObj = Object.create;
+  const IntrinsicTypeError = TypeError;
+  const IntrinsicSyntaxError = SyntaxError;
 
 ` + promiseReactionJS + `
   let underscoreVal = undefined;
@@ -438,44 +454,106 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     defineProp(globalThis, name, makeAccessorDesc(getter, setter));
     slot.getter = getter;
   }
+  function installLive(name, slot) {
+    const getter = function() {
+      return slot.liveNamespace ? slot.liveTarget : slot.liveTarget[slot.liveExport];
+    };
+    const setter = function() {
+      throw new IntrinsicTypeError("Assignment to constant variable.");
+    };
+    defineProp(globalThis, name, makeAccessorDesc(getter, setter));
+    slot.getter = getter;
+  }
   function def(name, value, isConst) {
     if (name === "_") {
       underscoreUserOwned = true;
     }
     let slot = slots[name];
     if (!slot) {
-      const next = { value: value, isConst: !!isConst, getter: null };
+      const next = { value: value, isConst: !!isConst, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
       install(name, next);
       slots[name] = next;
     } else {
+      const wasLive = !!slot.live;
+      slot.live = false;
+      slot.liveTarget = undefined;
+      slot.liveExport = "";
+      slot.liveNamespace = false;
       const desc = getOwnDesc(globalThis, name);
-      if (!desc || !hasOwn(desc, "get") || desc.get !== slot.getter) {
+      if (wasLive || !desc || !hasOwn(desc, "get") || desc.get !== slot.getter) {
         install(name, slot);
       }
       slot.value = value;
       slot.isConst = !!isConst;
     }
   }
+  function defLive(name, ns, exportName, isNamespace) {
+    if (name === "_") {
+      underscoreUserOwned = true;
+    }
+    let slot = slots[name];
+    if (!slot) {
+      const next = {
+        value: undefined,
+        isConst: true,
+        live: true,
+        liveTarget: ns,
+        liveExport: exportName,
+        liveNamespace: !!isNamespace,
+        getter: null
+      };
+      installLive(name, next);
+      slots[name] = next;
+    } else {
+      slot.value = undefined;
+      slot.isConst = true;
+      slot.live = true;
+      slot.liveTarget = ns;
+      slot.liveExport = exportName;
+      slot.liveNamespace = !!isNamespace;
+      installLive(name, slot);
+    }
+  }
+  function checkExport(ns, spec, exportName) {
+    if (ns === null || ns === undefined || !hasOwn(ns, exportName)) {
+      let msg = "The requested module '" + spec + "' does not provide an export named '" + exportName + "'";
+      if (typeof formatMissingExport === "function") {
+        const custom = formatMissingExport(spec, exportName);
+        if (typeof custom === "string" && custom.length > 0) {
+          msg = custom;
+        }
+      }
+      throw new IntrinsicSyntaxError(msg);
+    }
+  }
+  defineProp(def, "live", makeDataDesc(defLive, false, false, false));
+  defineProp(def, "checkExport", makeDataDesc(checkExport, false, false, false));
   function ensureVar(name) {
     if (name === "_") {
       return;
     }
     if (slots[name]) {
-      slots[name].isConst = false;
+      const slot = slots[name];
+      const wasLive = !!slot.live;
+      slot.live = false;
+      slot.liveTarget = undefined;
+      slot.liveExport = "";
+      slot.liveNamespace = false;
+      slot.isConst = false;
       const desc = getOwnDesc(globalThis, name);
-      if (!desc || !hasOwn(desc, "get") || desc.get !== slots[name].getter) {
-        install(name, slots[name]);
+      if (wasLive || !desc || !hasOwn(desc, "get") || desc.get !== slot.getter) {
+        install(name, slot);
       }
       return;
     }
     if (hasOwn(globalThis, name)) {
       const existing = globalThis[name];
-      const slot = { value: existing, isConst: false, getter: null };
+      const slot = { value: existing, isConst: false, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
       install(name, slot);
       slots[name] = slot;
       return;
     }
-    const slot = { value: undefined, isConst: false, getter: null };
+    const slot = { value: undefined, isConst: false, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
     install(name, slot);
     slots[name] = slot;
   }
@@ -483,15 +561,25 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     const out = createObj(null);
     let n = 0;
     for (const k in slots) {
+      const slot = slots[k];
       if (liveLimit) {
         if (n >= liveLimit) break;
         const desc = getOwnDesc(windowGlobal, k);
-        if (!desc || !hasOwn(desc, "get") || desc.get !== slots[k].getter) continue;
+        if (!desc || !hasOwn(desc, "get") || desc.get !== slot.getter) continue;
       }
       const item = createObj(null);
       item.name = k;
-      item.isConst = slots[k].isConst;
-      item.value = slots[k].value;
+      item.isConst = slot.isConst;
+      item.isLive = !!slot.live;
+      if (slot.live) {
+        try {
+          item.value = slot.liveNamespace ? slot.liveTarget : slot.liveTarget[slot.liveExport];
+        } catch (_) {
+          item.value = undefined;
+        }
+      } else {
+        item.value = slot.value;
+      }
       out[n] = item;
       n++;
     }
@@ -685,11 +773,15 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		unavailableCaps:      unavailMap,
 		unavailableCapsList:  unavailList,
 		misuseHints:          hints,
+		pkgCtx:               opts.PackageContext,
 	}
+
+	r.esmLoader = newESMLoader(r, opts.ESMResolver)
 
 	r.loop = NewEventLoop(EventLoopConfig{
 		MaxCallStackSize: opts.MaxCallStackSize,
 		MemoryLimit:      opts.MemoryLimit,
+		Importer:         r.esmLoader.importer,
 		OnTimerError: func(err *EvalError) {
 			if r.onTimerError != nil {
 				r.onTimerError(err)
@@ -822,6 +914,16 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		wrapMicrotaskFn := makeHostFunc(realm, "wrapMicrotask", 1, r.loop.wrapMicrotask)
 		trackSettlementFn := makeHostFunc(realm, "trackSettlement", 1, r.trackSettlement)
 		subscribeFn := makeHostFunc(realm, "subscribe", 4, r.subscribe)
+		formatMissingExportFn := makeHostFunc(realm, "formatMissingExport", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			specArg := moejs.Arg(args, 0)
+			nameArg := moejs.Arg(args, 1)
+			if !specArg.IsString() || !nameArg.IsString() {
+				return strVal(""), nil
+			}
+			spec := specArg.AsString().GoString()
+			exportName := nameArg.AsString().GoString()
+			return strVal(r.esmLoader.formatMissingExportMessage("", "", spec, exportName)), nil
+		})
 
 		val, err := vm.CallFunction(bootFactoryVal, moejs.Undefined(),
 			objVal(takePendingErr),
@@ -831,6 +933,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 			objVal(wrapMicrotaskFn),
 			objVal(trackSettlementFn),
 			objVal(subscribeFn),
+			objVal(formatMissingExportFn),
 		)
 		if err != nil {
 			initErr <- err
@@ -908,6 +1011,34 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 		r.modLoader = newModuleLoader(r, opts.Modules, opts.ModuleLimits, precomputedAvailable)
 		_ = defineGlobalProp(realm, "require", r.modLoader.makeRequireFunc(vm, nil))
+
+		// Expose Node.js global alias (global === globalThis, non-enumerable)
+		// while leaving browser-only window and self strictly undefined.
+		_ = defineDataProp(realm, realm.Global, "global", objVal(realm.Global), true, false, true)
+
+		// Install moejs/node strictly for node:buffer + global Buffer (FS: nil!).
+		// Wrap ImportHooks for dynamic import() scope attribution first so
+		// moejs/node.Install preserves our Load/Link wrappers while chaining Meta.
+		r.esmLoader.installScopeWrapper(vm)
+		nodeAPI, nodeErr := moejsnode.Install(newNodeLoopAdapter(r.loop), moejsnode.Options{
+			FS:     nil,
+			Buffer: true,
+		})
+		if nodeErr != nil {
+			initErr <- fmt.Errorf("install node:buffer: %w", nodeErr)
+			return
+		}
+		r.nodeAPI = nodeAPI
+		if bufMod, bufErr := r.esmLoader.nodeBufferModule(); bufErr == nil && bufMod != nil {
+			if loadErr := vm.Load(bufMod); loadErr != nil {
+				initErr <- fmt.Errorf("load node:buffer: %w", loadErr)
+				return
+			}
+			if defExp, ok := vm.Export("default"); ok && defExp.IsObject() {
+				r.nodeBufferObj = defExp.AsObject()
+			}
+		}
+
 		r.installBuiltins(vm)
 		r.captureInspectionGlobals(vm)
 
@@ -940,6 +1071,7 @@ func (r *Runtime) collectLiveRoots(add func(moejs.Value)) {
 		r.autoUnderscoreFn, r.recordErrorFn, r.listHistoryFn, r.safeOwnMemberFn,
 		r.wrapRequire, r.goErrorCtor, r.goErrorProto, r.promiseCtor,
 		r.promiseResolve, r.promiseThen, r.origEvalFn, r.observeAwait, r.forwardRecordFn,
+		r.nodeBufferObj,
 	} {
 		if o != nil {
 			add(objVal(o))
@@ -1434,6 +1566,12 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		turnScope := r.loop.execScope
 
 		realm.HoldJobs()
+
+		if compiled.Code.ScriptOrModule && r.esmLoader != nil {
+			if ref := r.esmLoader.turnReferrer(filename); ref != nil {
+				_ = realm.SetHostDefined(compiled.Code, ref)
+			}
+		}
 
 		factoryVal, err := realm.RunScript(compiled.Code)
 		if err != nil {
@@ -2154,8 +2292,15 @@ func (r *Runtime) CloseTimeout(wait time.Duration) bool {
 	if r.baseCancel != nil {
 		r.baseCancel()
 	}
-	if r.loop != nil {
-		return r.loop.TerminateTimeout(wait)
+	if r.nodeAPI != nil {
+		_ = r.nodeAPI.Close()
 	}
-	return true
+	var exited = true
+	if r.loop != nil {
+		exited = r.loop.TerminateTimeout(wait)
+	}
+	if exited && r.esmLoader != nil {
+		r.esmLoader.reset()
+	}
+	return exited
 }

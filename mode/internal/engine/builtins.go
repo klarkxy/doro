@@ -565,6 +565,7 @@ func (r *Runtime) safeArrayLength(vm *moejs.Runtime, obj *moejs.Object) (int64, 
 type slotEntry struct {
 	name    string
 	isConst bool
+	isLive  bool
 	value   moejs.Value
 }
 
@@ -596,6 +597,7 @@ func (r *Runtime) readSlots(vm *moejs.Runtime, liveLimit int64) ([]slotEntry, er
 	out := make([]slotEntry, 0, min(n, 256))
 	nameKey := realm.KeyFromGoString("name")
 	constKey := realm.KeyFromGoString("isConst")
+	liveKey := realm.KeyFromGoString("isLive")
 	valueKey := realm.KeyFromGoString("value")
 	for i := range n {
 		item, ok := arrObj.GetOwnDataValue(moejsengine.IndexKey(uint32(i)))
@@ -611,10 +613,15 @@ func (r *Runtime) readSlots(vm *moejs.Runtime, liveLimit int64) ([]slotEntry, er
 		if cVal, ok := itemObj.GetOwnDataValue(constKey); ok {
 			isConst = toBoolean(cVal)
 		}
+		isLive := false
+		if lVal, ok := itemObj.GetOwnDataValue(liveKey); ok {
+			isLive = toBoolean(lVal)
+		}
 		slotVal, _ := itemObj.GetOwnDataValue(valueKey)
 		out = append(out, slotEntry{
 			name:    nameVal.AsString().GoString(),
 			isConst: isConst,
+			isLive:  isLive,
 			value:   slotVal,
 		})
 	}

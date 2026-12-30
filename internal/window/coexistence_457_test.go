@@ -292,7 +292,9 @@ func TestWindowCoexistenceParticipantsSubagentCrossTaskApprovalConflictAndTakeov
 	takeoverCtx, cancelTakeover := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelTakeover()
 	res := w.Takeover(takeoverCtx)
-	<-slowDone
+	if err := <-slowDone; err != nil {
+		t.Logf("slow turn finished after takeover: %v", err)
+	}
 
 	if !res.WasBusy || !res.Released || !res.PreservedVM {
 		t.Fatalf("expected clean takeover preserving VM: %+v", res)

@@ -387,8 +387,9 @@ func TestSharedVMTwoAgentsAndHumanSerialRelay(t *testing.T) {
 func TestCycleRejectionSerialFloorAndNoMisrouting(t *testing.T) {
 	var doroCalls, geminiCalls atomic.Int32
 	var cycleErrSeen atomic.Value
+	var holdSiblingAsk atomic.Bool
 
-	doroClient := dynamicMockClient{fn: func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+	doroClient := dynamicMockClient{fn: func(ctx context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 		n := doroCalls.Add(1)
 		if n == 1 {
 			// doro asks gemini via shared VM global `gemini.ask(...)`!
@@ -400,11 +401,20 @@ func TestCycleRejectionSerialFloorAndNoMisrouting(t *testing.T) {
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
 			return llm.Response{ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
 		}
+		if holdSiblingAsk.Load() {
+			timer := time.NewTimer(60 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return llm.Response{}, ctx.Err()
+			}
+		}
 		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "doro done"})
 		return llm.Response{Content: "doro done", StopReason: llm.StopReasonEndTurn}, nil
 	}}
 
-	geminiClient := dynamicMockClient{fn: func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+	geminiClient := dynamicMockClient{fn: func(ctx context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 		n := geminiCalls.Add(1)
 		if n == 1 {
 			// Inside doro -> gemini, gemini tries to ask doro back (CYCLE!) and then asks user (ALLOWED!).
@@ -415,6 +425,15 @@ func TestCycleRejectionSerialFloorAndNoMisrouting(t *testing.T) {
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &call})
 			return llm.Response{ToolCalls: []llm.ToolCall{call}, StopReason: llm.StopReasonToolUse}, nil
+		}
+		if holdSiblingAsk.Load() {
+			timer := time.NewTimer(60 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return llm.Response{}, ctx.Err()
+			}
 		}
 		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "gemini caught cycle and asked user"})
 		return llm.Response{Content: "gemini caught cycle and asked user", StopReason: llm.StopReasonEndTurn}, nil
@@ -465,10 +484,12 @@ func TestCycleRejectionSerialFloorAndNoMisrouting(t *testing.T) {
 	}
 
 	// 2. Concurrent sibling asks via Promise.all MUST enforce serial floor (one gets ErrBusy)!
+	holdSiblingAsk.Store(true)
 	busyRes, err := w.Session().Submit(t.Context(), mode.Request{
 		Actor: "user",
 		Code:  `const settled = await Promise.allSettled([doro.ask("a"), gemini.ask("b")]); settled.map(s => s.status === "rejected" ? String(s.reason) : "ok")`,
 	})
+	holdSiblingAsk.Store(false)
 	if err != nil {
 		t.Fatalf("Promise.allSettled failed: %v", err)
 	}

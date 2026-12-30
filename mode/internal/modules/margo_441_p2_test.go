@@ -449,3 +449,26 @@ func TestMargo441P2_14_UnlockedNestedImportsChecksNearestNodeModules(t *testing.
 		t.Fatalf("nested imports #dep = (%+v, %v), want nested v1", m, err)
 	}
 }
+
+// Regression test: bare package lookup (e.g. require("entry")) must not probe
+// the extensionless package directory path "/node_modules/entry" before trying
+// "/node_modules/entry/index.js", because protected-dir loaders deny reads on
+// the directory path itself when only entry/index.js is explicitly allowed.
+func TestMargo441P2_15_BarePackageDoesNotProbeExtensionlessPackageDir(t *testing.T) {
+	reg := NewStaticRegistry(SourceLoaderFunc(func(vp string) ([]byte, error) {
+		switch vp {
+		case "/node_modules/entry":
+			return nil, ErrInvalidSpecifier
+		case "/node_modules/entry/index.js":
+			return []byte(`module.exports = "entry";`), nil
+		default:
+			return nil, ErrModuleNotFound
+		}
+	}))
+	for _, mode := range []ResolveMode{ModeRequire, ModeImport} {
+		m, err := ResolveUnified(reg, ResolveRequest{Specifier: "entry", Mode: mode})
+		if err != nil || m.VirtualPath != "/node_modules/entry/index.js" {
+			t.Fatalf("ResolveUnified(%s, entry) = (%+v, %v), want /node_modules/entry/index.js", mode, m, err)
+		}
+	}
+}

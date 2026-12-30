@@ -1452,8 +1452,12 @@ func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, 
 		return nil, newResolveError(CodeUnsupportedFormat, ErrUnsupportedFormat, origSpec, refPath, fmt.Sprintf("native addon %q (.node) is not supported", targetPath))
 	}
 	var candidates []string
+	// Bare package roots (e.g. /node_modules/entry) are only direct single files
+	// when the specifier itself carries a supported extension or after appending
+	// extensions below; probing the bare extensionless package directory path can
+	// trip directory-level access rules when only entry/index.js is allowed.
 	switch strings.ToLower(path.Ext(targetPath)) {
-	case "", ".js", ".cjs", ".json", ".mjs":
+	case ".js", ".cjs", ".json", ".mjs":
 		candidates = append(candidates, targetPath)
 	}
 	exts := cjsProbeExts

@@ -50,6 +50,16 @@ func cancelOnMarker(ctx context.Context, c *client, path string) func(*Call) err
 				return errors.New("did not observe the pre-cancel write")
 			case <-tick.C:
 				if b, err := os.ReadFile(path); err == nil && string(b) == "ready" {
+					// fs.write persists the file before completing diff/receipt bookkeeping
+					// and debuglog.Measure accounting. Wait briefly (well within sleep(10000))
+					// so cancellation interrupts the sleep rather than an in-flight fs.write.
+					settle := time.NewTimer(100 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						settle.Stop()
+						return errors.New("canceled while waiting for pre-cancel write to settle")
+					case <-settle.C:
+					}
 					m.MarkerWaitUS = now().Sub(start).Microseconds()
 					return c.send(m, "", "notifications/cancelled", mcp.CancelledParams{RequestID: m.ID})
 				}

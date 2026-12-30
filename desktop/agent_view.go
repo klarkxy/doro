@@ -150,7 +150,10 @@ func (a *workspace) busy(p *sheet) {
 			}
 			ui.Row().Unselectable().Style(s.Width(s.Fill), s.Padding(8, 12), s.Background(side), s.Radius(8), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(banner).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), muted)
-				ui.Button("清除暂存").OnClick(func() { p.pendingFollowups.Set(nil) }).KeepFocus().Style(s.FontSize(12), s.Padding(3, 8))
+				ui.Button("清除暂存").OnClick(func() {
+					p.pendingFollowups.Set(nil)
+					p.clearPendingCitations()
+				}).KeepFocus().Style(s.FontSize(12), s.Padding(3, 8))
 			})
 		})
 	})
@@ -162,8 +165,7 @@ func (a *workspace) formRow(p *sheet, r *row) {
 	}
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 		a.speakerHeader(r)
-		ui.Row().Style(s.Width(s.Fill), s.Padding(8, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-			ui.Text(r.caption).Unselectable().Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(quiet), s.TextAlign(s.End))
+		ui.Row().Style(s.Width(s.Fill), s.Padding(6, 0), s.Align(s.Start)).Children(func() {
 			ui.Column().Style(flex).Children(func() {
 				a.drawFormCard(p, r.form, nil, true)
 			})

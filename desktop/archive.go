@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ELY-Open-Source/CrychicUI/icon"
@@ -15,8 +17,297 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/klarkxy/doro/desktop/internal/deepview"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/mode"
 )
+
+const maxArchivedReplayRows = 40
+
+type archivedReplaySnapshot struct {
+	totalRows int
+	vmGen     int
+	rows      []*row
+}
+
+var (
+	archivedReplayMu    sync.Mutex
+	archivedReplayStore = map[string]*archivedReplaySnapshot{}
+)
+
+func cloneRowReadOnlyForArchive(r *row, fallbackGen int, redact func(string) string) *row {
+	if r == nil {
+		return nil
+	}
+	gen := r.vmGeneration
+	if gen <= 0 {
+		gen = r.generation
+	}
+	if gen <= 0 {
+		gen = fallbackGen
+	}
+	safeText := func(txt string) string {
+		if redact != nil {
+			return redact(txt)
+		}
+		return txt
+	}
+
+	cp := &row{
+		kind:         r.kind,
+		caption:      r.caption,
+		text:         safeText(r.text),
+		actor:        r.actor,
+		actorKind:    r.actorKind,
+		floorDepth:   r.floorDepth,
+		sessionID:    r.sessionID,
+		vmGeneration: gen,
+		generation:   gen,
+		turn:         r.turn,
+		archived:     safeText(r.archived),
+		turnLabel:    r.turnLabel,
+		status:       r.status,
+		duration:     r.duration,
+		detached:     r.detached || r.kind == "tool",
+		canceled:     r.canceled,
+		filter:       redact,
+	}
+
+	switch {
+	case r.kind == "form" && r.form != nil && r.form.card != nil:
+		status := r.form.status.Peek()
+		if status == "" {
+			status = "readonly"
+		}
+		summary := r.form.summary.Peek()
+		if summary == "" {
+			summary = "归档历史表单（只读，不可再提交）。"
+		}
+		cp.form = newReadOnlyFormState(r.form.requestID, r.form.card.Clone(), status, safeText(summary), redact)
+		cp.text = cp.form.safe(cp.form.card.AccessibleText())
+
+	case r.kind == "approval_history" || (r.kind == "note" && r.caption == "授权"):
+		cp.kind = "approval_history"
+		cp.caption = "历史审批"
+		if strings.TrimSpace(cp.text) == "" {
+			cp.text = "历史宿主审批记录（只读，不可重新审批）"
+		}
+
+	case r.kind == "markdown":
+		mdText := r.text
+		if r.live != nil {
+			if cur := r.live.Peek(); cur != "" {
+				mdText = cur
+			}
+		}
+		mdText = safeText(mdText)
+		cp.text = mdText
+		cp.live = ui.NewSignal(mdText)
+		cp.done = ui.NewSignal(true)
+		if len(r.cards) > 0 {
+			cp.cards = make(map[int]*cardView, len(r.cards))
+			for slot, cv := range r.cards {
+				if cloned := cv.cloneSnapshot(gen); cloned != nil {
+					cp.cards[slot] = cloned
+				}
+			}
+		}
+
+	case r.card != nil:
+		cp.card = r.card.cloneSnapshot(gen)
+	}
+	return cp
+}
+
+func captureArchivedReplayRows(p *sheet) {
+	if p == nil {
+		return
+	}
+	raw := p.rows.Peek()
+	prevGen := 1
+	if p.generation != nil {
+		prevGen = max(1, p.generation.Peek())
+	}
+	var filtered []*row
+	for _, r := range raw {
+		if r == nil || r.kind == "prompt" || r.kind == "busy" {
+			continue
+		}
+		if r.card != nil && r.card.snapshotGen == 0 {
+			r.card.snapshotGen = prevGen
+		}
+		filtered = append(filtered, r)
+	}
+	if len(filtered) == 0 {
+		return
+	}
+	total := len(filtered)
+	start := 0
+	if len(filtered) > maxArchivedReplayRows {
+		start = len(filtered) - maxArchivedReplayRows
+	}
+	cloned := make([]*row, 0, len(filtered)-start)
+	for _, r := range filtered[start:] {
+		if c := cloneRowReadOnlyForArchive(r, prevGen, p.redact); c != nil {
+			cloned = append(cloned, c)
+		}
+	}
+	archivedReplayMu.Lock()
+	archivedReplayStore[p.id] = &archivedReplaySnapshot{
+		totalRows: total,
+		vmGen:     prevGen,
+		rows:      cloned,
+	}
+	archivedReplayMu.Unlock()
+}
+
+func peekArchivedReplayRows(windowID string) *archivedReplaySnapshot {
+	archivedReplayMu.Lock()
+	defer archivedReplayMu.Unlock()
+	return archivedReplayStore[windowID]
+}
+
+func takeArchivedReplayRows(windowID string) *archivedReplaySnapshot {
+	archivedReplayMu.Lock()
+	defer archivedReplayMu.Unlock()
+	snap := archivedReplayStore[windowID]
+	delete(archivedReplayStore, windowID)
+	return snap
+}
+
+func clearArchivedReplayRows(windowID string) {
+	archivedReplayMu.Lock()
+	delete(archivedReplayStore, windowID)
+	archivedReplayMu.Unlock()
+}
+
+func buildReadOnlyRowsFromHistory(history []host.TurnRecord, redact func(string) string) ([]*row, int) {
+	if len(history) == 0 {
+		return nil, 0
+	}
+	safeText := func(txt string) string {
+		if redact != nil {
+			return redact(txt)
+		}
+		return txt
+	}
+	start := 0
+	omitted := 0
+	if len(history) > maxArchivedReplayRows {
+		start = len(history) - maxArchivedReplayRows
+		omitted = start
+	}
+	var out []*row
+	for _, h := range history[start:] {
+		gen := max(1, h.VMGeneration)
+		actor := strings.TrimSpace(h.Participant)
+		if actor == "" {
+			actor = "user"
+		}
+		actorKind := console.ActorHuman
+		rowKind := "input"
+		if actor != "user" {
+			actorKind = console.ActorAgent
+			rowKind = "tool"
+		}
+		code := strings.TrimSpace(h.Code)
+		if code != "" {
+			out = append(out, &row{
+				kind:         rowKind,
+				caption:      actor,
+				text:         safeText(code),
+				actor:        actor,
+				actorKind:    actorKind,
+				vmGeneration: gen,
+				generation:   gen,
+				detached:     rowKind == "tool",
+				filter:       redact,
+			})
+		}
+
+		// Reconstruct read-only Deep View form record without re-executing or allowing re-submission.
+		resSummaryTrim := strings.TrimSpace(h.ResultSummary)
+		isFormTurn := strings.Contains(code, "ask_view(") ||
+			(strings.Contains(resSummaryTrim, "action:") &&
+				strings.Contains(resSummaryTrim, "values:") &&
+				(strings.Contains(resSummaryTrim, "id: 'ask-") || strings.Contains(resSummaryTrim, `id: "ask-`)))
+		if isFormTurn {
+			status := "readonly"
+			summary := "历史交互表单（归档只读，不可再提交）。"
+			switch h.Status {
+			case mode.StatusCompleted:
+				status = "submitted"
+				if resSummaryTrim != "" {
+					summary = "历史已提交：" + safeText(resSummaryTrim)
+				}
+			case mode.StatusCanceled, mode.StatusInterrupted:
+				status = "cancelled"
+				summary = "历史已取消（归档只读）。"
+			case mode.StatusTimeout:
+				status = "timed_out"
+				summary = "历史已超时（归档只读）。"
+			}
+			roCard, err := deepview.ParseValue(fmt.Sprintf("历史表单 #%d", h.Turn), map[string]any{
+				"type": "text",
+				"text": summary,
+			})
+			if err == nil {
+				roState := newReadOnlyFormState(fmt.Sprintf("archive-turn-%d", h.Turn), roCard, status, summary, redact)
+				out = append(out, &row{
+					kind:         "form",
+					caption:      "表单",
+					text:         roState.safe(roCard.AccessibleText()),
+					form:         roState,
+					vmGeneration: gen,
+					generation:   gen,
+					detached:     true,
+					filter:       redact,
+				})
+			}
+		}
+
+		if h.HasResult && resSummaryTrim != "" && !isFormTurn {
+			resSummary := resSummaryTrim
+			var card *cardView
+			// Strictly static JSON decode only (never executes JS or accesses live VM).
+			if strings.HasPrefix(resSummary, "{") {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(resSummary), &parsed); err == nil {
+					if dvCard, err := deepview.FromResult(parsed); err == nil && !dvCard.Interactive && len(dvCard.InputNodes()) == 0 && dvCard.Visible(redact) {
+						card = newCard(dvCard, "")
+						card.redact = redact
+						card.snapshotGen = gen
+						card.snapshotOnly = true
+					}
+				}
+			}
+			out = append(out, &row{
+				kind:         "result",
+				caption:      fmt.Sprintf("历史 #%d", h.Turn),
+				text:         safeText(resSummary),
+				card:         card,
+				vmGeneration: gen,
+				generation:   gen,
+				detached:     true,
+				filter:       redact,
+			})
+		}
+		if strings.TrimSpace(h.ErrorMessage) != "" {
+			out = append(out, &row{
+				kind:         "error",
+				caption:      "错误",
+				text:         safeText(h.ErrorMessage),
+				vmGeneration: gen,
+				generation:   gen,
+				detached:     true,
+				canceled:     h.Status == mode.StatusCanceled || h.Status == mode.StatusInterrupted,
+				filter:       redact,
+			})
+		}
+	}
+	return out, omitted
+}
 
 type windowState string
 
@@ -295,6 +586,8 @@ func (a *workspace) archiveSheet(windowID string) error {
 	if p.run.Peek() != nil {
 		return errors.New("窗口仍在运行，请先停止或等待结束后再归档")
 	}
+	captureArchivedReplayRows(p)
+	p.clearDraftCitations()
 	archived, err := p.archiveAndDetach(host.ArchiveReasonManual)
 	if !archived {
 		return err
@@ -399,6 +692,8 @@ func (a *workspace) closeSheet(windowID string) error {
 	p.filteredEnvKeys = nil
 	p.archiveSaveFailed = false
 	p.recovery.Set(nil)
+	clearArchivedReplayRows(p.id)
+	p.releaseDraftCitations()
 	a.ownedWindows[p.id] = true
 	a.persistState()
 	return closeErr
@@ -475,6 +770,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.clearFileDiffs()
 	clear(p.forms)
 	p.pendingFollowups.Set(nil)
+	p.clearDraftCitations()
 	p.stream = nil
 	p.streamUnread = false
 	p.historical.Set(nil)
@@ -511,10 +807,36 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		if p.wokeReconcile != nil && p.wokeReconcile.Notice() != "" {
 			p.append("note", "对账", p.wokeReconcile.Notice())
 		}
-		if len(rec.history) > 0 {
-			p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(rec.history)))
+		// Hydrate bounded read-only historical replay records strictly without
+		// executing JS, making network requests, or re-submitting forms/approvals.
+		if snap := takeArchivedReplayRows(p.id); snap != nil && len(snap.rows) > 0 {
+			if snap.totalRows > len(snap.rows) {
+				p.append("note", "历史", fmt.Sprintf("已按上限展示最近 %d 条历史记录（共 %d 条，全部只读、不执行代码/网络请求，表单与审批不可再提交）。", len(snap.rows), snap.totalRows))
+			} else {
+				p.append("note", "历史", fmt.Sprintf("已载入 %d 条只读历史快照（VM 代次 %d，独立于当前活 VM，表单与审批不可再提交）。", len(snap.rows), snap.vmGen))
+			}
+			for _, hr := range snap.rows {
+				p.number++
+				hr.id = p.number
+				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+			}
+			a.bumpSearchRevIfActive()
+		} else if len(rec.history) > 0 {
+			histRows, omitted := buildReadOnlyRowsFromHistory(rec.history, p.redact)
+			if omitted > 0 {
+				p.append("note", "历史", fmt.Sprintf("已按上限展示最近 %d 条历史轮次（省略更早 %d 条；全部只读，不执行代码或网络请求，可通过 session.history() 查看）。", len(rec.history)-omitted, omitted))
+			} else {
+				p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(rec.history)))
+			}
+			for _, hr := range histRows {
+				p.number++
+				hr.id = p.number
+				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+			}
+			a.bumpSearchRevIfActive()
 		}
 	} else {
+		clearArchivedReplayRows(p.id)
 		p.append("note", "新建", fmt.Sprintf("原磁盘归档已过期或不存在，已创建全新空白会话（VM 代次 %d）。", p.generation.Peek()))
 	}
 	p.append("prompt", "", "")
@@ -782,7 +1104,7 @@ func (a *workspace) archivedView(p *sheet) {
 
 				if len(rec.history) > 0 {
 					ui.Column().Style(s.Padding(14), s.Gap(6), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
-						ui.Text(fmt.Sprintf("历史记录摘要（共 %d 条，只读，不重放；重新打开后可通过 session.history() 查看）", len(rec.history))).Style(s.FontWeight(s.Semibold))
+						ui.Text(fmt.Sprintf("历史记录摘要（共 %d 条，只读，不重放；重新打开后展示有界只读记录，表单与审批保持只读）", len(rec.history))).Style(s.FontWeight(s.Semibold))
 						start := max(0, len(rec.history)-5)
 						for _, h := range rec.history[start:] {
 							actor := h.Participant
@@ -796,6 +1118,26 @@ func (a *workspace) archivedView(p *sheet) {
 							ui.Text(line).Style(muted, s.Font(mono), s.FontSize(12))
 						}
 					})
+				}
+				if snap := peekArchivedReplayRows(p.id); snap != nil && len(snap.rows) > 0 {
+					var formCount, approvalCount, cardCount int
+					for _, hr := range snap.rows {
+						if hr.kind == "form" {
+							formCount++
+						}
+						if hr.kind == "approval_history" {
+							approvalCount++
+						}
+						if hr.card != nil {
+							cardCount++
+						}
+					}
+					if formCount > 0 || approvalCount > 0 || cardCount > 0 {
+						ui.Column().Style(s.Padding(12, 14), s.Gap(4), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
+							ui.Text(fmt.Sprintf("归档只读快照包含：%d 个数据视图 · %d 个只读表单 · %d 条只读历史审批", cardCount, formCount, approvalCount)).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+							ui.Text("重新打开时仅以静态快照呈现在正文中，不会执行 JS、发起网络请求、重新提交表单或重新触发审批。").Style(muted, s.FontSize(12))
+						})
+					}
 				}
 
 				ui.Show(func() bool { return rec.statusMessage.Get() != "" }, func() {

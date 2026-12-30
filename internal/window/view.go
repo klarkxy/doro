@@ -2,9 +2,12 @@ package window
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,6 +25,9 @@ var (
 	ErrViewCancelled = errors.New("window: ask_view cancelled by user")
 	// ErrViewTimeout indicates a blocking ask_view card exceeded its deadline.
 	ErrViewTimeout = errors.New("window: ask_view timed out")
+	// ErrViewInteractiveUnsupported indicates ask_view was invoked in a terminal
+	// or non-interactive fallback that cannot collect interactive form answers.
+	ErrViewInteractiveUnsupported = errors.New("window: interactive ask_view form is unavailable in this terminal")
 )
 
 const maxViewTimeout = 24 * time.Hour
@@ -480,4 +486,410 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 		}
 		return val, nil
 	})
+}
+
+// TerminalViewHostConfig configures the terminal/TUI Deep View fallback host.
+// ShowView renders readable data summaries (charts, tables, metrics, progress)
+// or explicit unsupported-visual notices; AskView presents equivalent numbered
+// text choices / field prompts via PromptLine (when interactive) and NEVER
+// authorizes high-risk host actions or bypasses dedicated Approval handlers.
+type TerminalViewHostConfig struct {
+	// Renderer optionally formats Deep View fallback output with the active
+	// console theme/NO_COLOR setting. When nil, a plain no-color Renderer writing
+	// to Out is used.
+	Renderer *console.Renderer
+	// Out receives fallback output when Renderer is nil.
+	Out io.Writer
+	// PromptLine reads a single trimmed user input line for interactive ask_view
+	// text choices/fields in TUI. When nil, ask_view renders the readable summary
+	// with an explicit unsupported notice and returns ErrViewInteractiveUnsupported.
+	PromptLine func(ctx context.Context, prompt string) (string, error)
+}
+
+type terminalViewHost struct {
+	renderer   *console.Renderer
+	promptLine func(ctx context.Context, prompt string) (string, error)
+}
+
+// NewTerminalViewHost constructs a terminal/TUI ViewHost that renders Deep View
+// payloads as readable summaries and equivalent text choices, explicitly
+// informing the user when a rich visual type cannot be rendered faithfully.
+//
+// Security boundary: ordinary Deep View forms handled here ONLY return plain
+// validated JS data ({id, action, values, selected?}). They never grant host
+// permissions or bypass Window's dedicated Approval/PermissionHandler channels.
+func NewTerminalViewHost(cfg TerminalViewHostConfig) ViewHost {
+	r := cfg.Renderer
+	if r == nil {
+		out := cfg.Out
+		if out == nil {
+			out = io.Discard
+		}
+		r = console.NewRenderer(out, console.RenderConfig{Color: false})
+	}
+	return &terminalViewHost{
+		renderer:   r,
+		promptLine: cfg.PromptLine,
+	}
+}
+
+func (h *terminalViewHost) ShowView(ctx context.Context, req ViewRequest) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res := h.renderer.RenderDeepView(req.Title, req.View, req.FloorDepth)
+	if res.Text != "" {
+		_ = h.renderer.WriteLine(res.Text)
+	}
+	out := map[string]any{
+		"id":       req.RequestID,
+		"title":    req.Title,
+		"shown":    true,
+		"fallback": "terminal",
+	}
+	if len(res.UnsupportedTypes) > 0 {
+		u := make([]any, len(res.UnsupportedTypes))
+		for i, s := range res.UnsupportedTypes {
+			u[i] = s
+		}
+		out["unsupported"] = u
+	}
+	return out, nil
+}
+
+func (h *terminalViewHost) AskView(ctx context.Context, req ViewRequest) (any, error) {
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, mapViewCtxErr(err)
+	}
+
+	res := h.renderer.RenderDeepView(req.Title, req.View, req.FloorDepth)
+	if res.Text != "" {
+		_ = h.renderer.WriteLine(res.Text)
+	}
+	_ = h.renderer.WriteLine(h.renderer.RenderSystemNotice(req.FloorDepth, "普通交互表单仅用于收集数据，不会授予系统或高风险操作权限。"))
+
+	if h.promptLine == nil {
+		_ = h.renderer.WriteLine(h.renderer.RenderSystemNotice(req.FloorDepth, "当前终端为非交互模式，无法提交交互表单，请在交互式终端或桌面端中完成选择。"))
+		return nil, ErrViewInteractiveUnsupported
+	}
+
+	root, ok := decodeTerminalViewRoot(req.View)
+	if !ok {
+		_ = h.renderer.WriteLine(h.renderer.RenderSystemNotice(req.FloorDepth, "终端无法解析该表单结构，请在桌面端查看。"))
+		return nil, ErrViewInteractiveUnsupported
+	}
+
+	inputs, answers := collectTerminalFormNodes(root)
+	if len(answers) == 0 {
+		_ = h.renderer.WriteLine(h.renderer.RenderSystemNotice(req.FloorDepth, "该视图不包含可提交的选项或提交控件。"))
+		return nil, ErrViewInteractiveUnsupported
+	}
+
+	values := make(map[string]any, len(inputs))
+	for _, in := range inputs {
+		val, err := h.promptTerminalInput(ctx, in)
+		if err != nil {
+			return nil, mapViewCtxErr(err)
+		}
+		id, _ := in["id"].(string)
+		values[id] = val
+	}
+
+	target := answers[0]
+	for _, a := range answers {
+		if t, _ := a["type"].(string); t == "options" {
+			target = a
+			break
+		}
+	}
+	actionID, _ := target["id"].(string)
+	out := map[string]any{
+		"id":     req.RequestID,
+		"action": actionID,
+		"values": values,
+	}
+
+	if t, _ := target["type"].(string); t == "options" {
+		selected, err := h.promptTerminalOptions(ctx, target)
+		if err != nil {
+			return nil, mapViewCtxErr(err)
+		}
+		selAny := make([]any, len(selected))
+		for i, s := range selected {
+			selAny[i] = s
+		}
+		out["selected"] = selAny
+		if len(selected) == 1 {
+			out["value"] = selected[0]
+		}
+	} else {
+		label, _ := target["label"].(string)
+		if strings.TrimSpace(label) == "" {
+			label = "提交"
+		}
+		line, err := h.promptLine(ctx, fmt.Sprintf("输入 Enter 确认「%s」，或输入 q 取消: ", label))
+		if err != nil {
+			return nil, mapViewCtxErr(err)
+		}
+		if isTerminalCancel(line) {
+			return nil, ErrViewCancelled
+		}
+	}
+	return out, nil
+}
+
+func decodeTerminalViewRoot(raw any) (map[string]any, bool) {
+	switch v := raw.(type) {
+	case map[string]any:
+		if inner, ok := v["view"].(map[string]any); ok {
+			return inner, true
+		}
+		if _, hasType := v["type"].(string); hasType {
+			return v, true
+		}
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(trimmed, "{") {
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil {
+				if inner, ok := decoded["view"].(map[string]any); ok {
+					return inner, true
+				}
+				if _, hasType := decoded["type"].(string); hasType {
+					return decoded, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func collectTerminalFormNodes(root map[string]any) (inputs []map[string]any, answers []map[string]any) {
+	var walk func(n map[string]any, depth int)
+	walk = func(n map[string]any, depth int) {
+		if n == nil || depth > 8 {
+			return
+		}
+		t, _ := n["type"].(string)
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "choice", "input", "number", "slider", "toggle":
+			if id, _ := n["id"].(string); id != "" {
+				inputs = append(inputs, n)
+			}
+		case "options", "submit":
+			if id, _ := n["id"].(string); id != "" {
+				answers = append(answers, n)
+			}
+		case "stack", "row", "tabs":
+			if children, ok := n["children"].([]any); ok {
+				for _, ch := range children {
+					if m, ok := ch.(map[string]any); ok {
+						walk(m, depth+1)
+					}
+				}
+			} else if children, ok := n["children"].([]map[string]any); ok {
+				for _, m := range children {
+					walk(m, depth+1)
+				}
+			}
+		}
+	}
+	walk(root, 0)
+	return inputs, answers
+}
+
+func isTerminalCancel(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	return low == "q" || low == "cancel" || low == "取消"
+}
+
+func (h *terminalViewHost) promptTerminalInput(ctx context.Context, n map[string]any) (any, error) {
+	t := strings.ToLower(strings.TrimSpace(stringField(n, "type")))
+	label := stringField(n, "label")
+	if label == "" {
+		label = stringField(n, "id")
+	}
+	required, _ := n["required"].(bool)
+	switch t {
+	case "toggle":
+		defVal, _ := n["value"].(bool)
+		defHint := "y/N"
+		if defVal {
+			defHint = "Y/n"
+		}
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s [%s] (q 取消): ", label, defHint))
+		if err != nil {
+			return nil, err
+		}
+		if isTerminalCancel(line) {
+			return nil, ErrViewCancelled
+		}
+		trim := strings.ToLower(strings.TrimSpace(line))
+		if trim == "" {
+			return defVal, nil
+		}
+		return trim == "y" || trim == "yes" || trim == "true" || trim == "1" || trim == "是", nil
+
+	case "number", "slider":
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s (数字, q 取消): ", label))
+		if err != nil {
+			return nil, err
+		}
+		if isTerminalCancel(line) {
+			return nil, ErrViewCancelled
+		}
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			if defF, ok := toFiniteFloat(n["value"]); ok {
+				return defF, nil
+			}
+			if !required && t == "number" {
+				return nil, nil
+			}
+			return float64(0), nil
+		}
+		f, err := strconv.ParseFloat(trim, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("%w: invalid number for %s", mode.ErrInvalidArgument, label)
+		}
+		return f, nil
+
+	case "choice":
+		opts := extractTerminalOptions(n["options"])
+		allowCustom, _ := n["allowCustom"].(bool)
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s (输入编号 1-%d 或标签, q 取消): ", label, len(opts)))
+		if err != nil {
+			return nil, err
+		}
+		if isTerminalCancel(line) {
+			return nil, ErrViewCancelled
+		}
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			if def, ok := n["value"]; ok && def != nil {
+				return def, nil
+			}
+			if len(opts) > 0 {
+				return opts[0].value, nil
+			}
+			return "", nil
+		}
+		if idx, err := strconv.Atoi(trim); err == nil && idx >= 1 && idx <= len(opts) {
+			return opts[idx-1].value, nil
+		}
+		for _, opt := range opts {
+			if strings.EqualFold(trim, opt.label) || strings.EqualFold(trim, fmt.Sprint(opt.value)) {
+				return opt.value, nil
+			}
+		}
+		if allowCustom {
+			return trim, nil
+		}
+		return nil, fmt.Errorf("%w: invalid choice %q for %s", mode.ErrInvalidArgument, trim, label)
+
+	default: // "input"
+		line, err := h.promptLine(ctx, fmt.Sprintf("%s (q 取消): ", label))
+		if err != nil {
+			return nil, err
+		}
+		if isTerminalCancel(line) {
+			return nil, ErrViewCancelled
+		}
+		if strings.TrimSpace(line) == "" {
+			if def, ok := n["value"].(string); ok {
+				return def, nil
+			}
+		}
+		return line, nil
+	}
+}
+
+type terminalOpt struct {
+	label string
+	value any
+}
+
+func extractTerminalOptions(raw any) []terminalOpt {
+	var items []map[string]any
+	switch v := raw.(type) {
+	case []map[string]any:
+		items = v
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				items = append(items, m)
+			}
+		}
+	}
+	out := make([]terminalOpt, 0, len(items))
+	for _, m := range items {
+		lbl := stringField(m, "label")
+		val := m["value"]
+		if val == nil {
+			val = lbl
+		}
+		out = append(out, terminalOpt{label: lbl, value: val})
+	}
+	return out
+}
+
+func (h *terminalViewHost) promptTerminalOptions(ctx context.Context, n map[string]any) ([]string, error) {
+	opts := extractTerminalOptions(n["options"])
+	multi, _ := n["multi"].(bool)
+	allowCustom, _ := n["allowCustom"].(bool)
+	prompt := fmt.Sprintf("请选择编号 1-%d (q 取消): ", len(opts))
+	if multi {
+		prompt = fmt.Sprintf("请选择编号 1-%d，多个用逗号分隔 (q 取消): ", len(opts))
+	}
+	line, err := h.promptLine(ctx, prompt)
+	if err != nil {
+		return nil, err
+	}
+	if isTerminalCancel(line) {
+		return nil, ErrViewCancelled
+	}
+	parts := []string{strings.TrimSpace(line)}
+	if multi {
+		parts = strings.Split(line, ",")
+	}
+	var selected []string
+	for _, rawPart := range parts {
+		tok := strings.TrimSpace(rawPart)
+		if tok == "" {
+			continue
+		}
+		if idx, err := strconv.Atoi(tok); err == nil && idx >= 1 && idx <= len(opts) {
+			selected = append(selected, opts[idx-1].label)
+			continue
+		}
+		matched := false
+		for _, opt := range opts {
+			if strings.EqualFold(tok, opt.label) {
+				selected = append(selected, opt.label)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if allowCustom {
+				selected = append(selected, tok)
+			} else {
+				return nil, fmt.Errorf("%w: invalid option %q", mode.ErrInvalidArgument, tok)
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("%w: no option selected", mode.ErrInvalidArgument)
+	}
+	return selected, nil
+}
+
+func stringField(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
 }

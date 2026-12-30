@@ -19,10 +19,12 @@ type MCPDiscoveryOptions struct {
 // first-turn capability card for MCP clients directly from reg's live public
 // metadata without loading or initializing any package.
 func BuildMCPCapabilityCard(reg mode.ModuleRegistry, opts MCPDiscoveryOptions) string {
+	hasSession := true
 	snap := catalog.BuildDiscoverySnapshot(reg, catalog.DiscoveryOptions{
-		InstalledPackages: opts.InstalledPackages,
-		Redact:            opts.Redact,
-		SummaryBytes:      opts.SummaryBytes,
+		InstalledPackages:  opts.InstalledPackages,
+		Redact:             opts.Redact,
+		SummaryBytes:       opts.SummaryBytes,
+		HasSessionControls: &hasSession,
 	})
 	return snap.RenderCapabilityCard()
 }
@@ -30,10 +32,12 @@ func BuildMCPCapabilityCard(reg mode.ModuleRegistry, opts MCPDiscoveryOptions) s
 // BuildMCPCompletionCandidates returns deterministic completion items strictly
 // matching the capabilities mounted in reg.
 func BuildMCPCompletionCandidates(reg mode.ModuleRegistry, opts MCPDiscoveryOptions) []catalog.CompletionCandidate {
+	hasSession := true
 	snap := catalog.BuildDiscoverySnapshot(reg, catalog.DiscoveryOptions{
-		InstalledPackages: opts.InstalledPackages,
-		Redact:            opts.Redact,
-		SummaryBytes:      opts.SummaryBytes,
+		InstalledPackages:  opts.InstalledPackages,
+		Redact:             opts.Redact,
+		SummaryBytes:       opts.SummaryBytes,
+		HasSessionControls: &hasSession,
 	})
 	return snap.CompletionCandidates()
 }

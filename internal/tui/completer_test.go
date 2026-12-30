@@ -46,11 +46,13 @@ func TestCapabilityCompleter_FullLocalAndInstalledNPM(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	hasSession := true
 	snap := catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{
 		InstalledPackages: []catalog.InstalledPackage{
 			{Name: "globby", Version: "14.1.0", Format: "esm"},
 			{Name: "zod", Version: "3.25.76", Format: "dual"},
 		},
+		HasSessionControls: &hasSession,
 	})
 	comp := CapabilityCompleter(snap)
 
@@ -99,7 +101,10 @@ func TestCapabilityCompleter_ReadOnlyAndNoneHideUnauthorized(t *testing.T) {
 	}
 	defer ro.Close()
 
-	roComp := CapabilityCompleter(catalog.BuildDiscoverySnapshot(ro.Registry, catalog.DiscoveryOptions{}))
+	hasSession := true
+	roComp := CapabilityCompleter(catalog.BuildDiscoverySnapshot(ro.Registry, catalog.DiscoveryOptions{
+		HasSessionControls: &hasSession,
+	}))
 	roAll := labelsOf(roComp.Candidates())
 	if !slices.Contains(roAll, "doro/grep") || !slices.Contains(roAll, "session.diff") || !slices.Contains(roAll, "node:fs/promises") {
 		t.Fatalf("ReadOnly candidates missing expected read entries: %v", roAll)
@@ -183,8 +188,11 @@ func TestReadlineEditorTabCompletion_ProductionWiringAndDynamicRefresh(t *testin
 	}
 	defer res.Close()
 
+	hasSession := true
 	provider := func() *Completer {
-		return CapabilityCompleter(catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{}))
+		return CapabilityCompleter(catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{
+			HasSessionControls: &hasSession,
+		}))
 	}
 
 	readWithKeys := func(ed *ReadlineEditor, mode inputMode, seq ...string) string {
@@ -249,7 +257,9 @@ func TestReadlineEditorTabCompletion_ProductionWiringAndDynamicRefresh(t *testin
 
 	// 7. tui.New automatically wires Backend.DiscoverySnapshot() into ReadlineEditor when no explicit provider is set.
 	backend := &mockDiscoveryBackend{}
-	backend.snap.Store(catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{}))
+	backend.snap.Store(catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{
+		HasSessionControls: &hasSession,
+	}))
 	wiredEd := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: &auto.Pilot{}})
 	defer wiredEd.Close()
 	_ = New(Config{Backend: backend, Editor: wiredEd})

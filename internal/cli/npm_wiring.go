@@ -922,6 +922,22 @@ func LivePackageContextProvider(bridge *npmpkg.Bridge, fallback *mode.PackageCon
 // mode.Options.PrepareDynamicImport for cancelable, policy-gated async import().
 // Undeclared phantom imports originating inside locked /pkg/... packages are
 // never auto-installed into window root.
+func wrapPrepareDynamicImportErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, npmpkg.ErrNotFound):
+		return errors.Join(mode.ErrModuleNotFound, err)
+	case errors.Is(err, npmpkg.ErrApprovalDenied), errors.Is(err, npmpkg.ErrRevoked), errors.Is(err, npmpkg.ErrPrivateBlocked):
+		return errors.Join(mode.ErrModuleAccessDenied, err)
+	case errors.Is(err, npmpkg.ErrInvalidSpec):
+		return errors.Join(mode.ErrInvalidSpecifier, err)
+	default:
+		return err
+	}
+}
+
 func PrepareDynamicImportHook(bridge *npmpkg.Bridge) func(ctx context.Context, specifier, referrer string) error {
 	if bridge == nil {
 		return nil
@@ -932,10 +948,10 @@ func PrepareDynamicImportHook(bridge *npmpkg.Bridge) func(ctx context.Context, s
 			if !ok {
 				pkgName = specifier
 			}
-			return bridge.FormatMissingPackageError(pkgName, specifier, referrer)
+			return wrapPrepareDynamicImportErr(bridge.FormatMissingPackageError(pkgName, specifier, referrer))
 		}
 		_, err := bridge.PrepareForImport(withAutoFetchPrepare(ctx), specifier, referrer)
-		return err
+		return wrapPrepareDynamicImportErr(err)
 	}
 }
 

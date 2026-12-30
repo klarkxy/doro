@@ -66,8 +66,10 @@ func (w *Window) DiscoverySnapshot() *catalog.DiscoverySnapshot {
 	if w.cfg.InstalledPackagesProvider != nil {
 		installed = w.cfg.InstalledPackagesProvider()
 	}
+	hasSession := true
 	return catalog.BuildDiscoverySnapshot(cat.registry, catalog.DiscoveryOptions{
-		Redact:            cat.redact,
-		InstalledPackages: installed,
+		Redact:             cat.redact,
+		InstalledPackages:  installed,
+		HasSessionControls: &hasSession,
 	})
 }

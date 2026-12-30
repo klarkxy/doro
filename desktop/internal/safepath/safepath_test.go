@@ -104,7 +104,9 @@ func TestIsAbsoluteOrDrivePath(t *testing.T) {
 		{path: `./sub/file.txt`, want: false},
 		{path: `sub/file.txt`, want: false},
 		{path: `../outside`, want: false},
-		{path: `1:not-a-drive`, want: false},
+		// On Windows, filepath.VolumeName treats any "<char>:" prefix (not only A-Z)
+		// as a volume name; on non-Windows hosts only ASCII drive letters [A-Za-z]: are flagged.
+		{path: `1:not-a-drive`, want: runtime.GOOS == "windows"},
 		{path: `ab:not-a-drive`, want: false},
 	}
 	for _, tc := range cases {

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/host"
@@ -68,6 +69,14 @@ type Config struct {
 	// StartupNotices optionally emits lifecycle notices (such as archive
 	// reconciliation banners) immediately when Run starts.
 	StartupNotices []string
+	// Completer optionally supplies a static capability-scoped Completer for
+	// interactive Tab completion in JS mode.
+	Completer *Completer
+	// CompleterProvider optionally returns a fresh Completer dynamically on Tab
+	// (reflecting mount changes, resets, and cold wakes). When nil and Backend
+	// implements DiscoverySnapshot() *catalog.DiscoverySnapshot, TUI derives a
+	// dynamic provider automatically.
+	CompleterProvider func() *Completer
 }
 
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
@@ -153,14 +162,27 @@ func New(cfg Config) *TUI {
 		consumer = NewTUIConsumer(renderer)
 	}
 
+	completerProvider := cfg.CompleterProvider
+	if completerProvider == nil && cfg.Completer == nil && cfg.Backend != nil {
+		if dp, ok := cfg.Backend.(interface {
+			DiscoverySnapshot() *catalog.DiscoverySnapshot
+		}); ok {
+			completerProvider = func() *Completer {
+				return CapabilityCompleter(dp.DiscoverySnapshot())
+			}
+		}
+	}
+
 	ed := cfg.Editor
 	ownedEd := false
 	if ed == nil {
 		ownedEd = true
 		if !plain && interactive {
 			ed = NewReadlineEditor(ReadlineConfig{
-				Writer: stdout,
-				Color:  color,
+				Writer:            stdout,
+				Color:             color,
+				Completer:         cfg.Completer,
+				CompleterProvider: completerProvider,
 			})
 		} else {
 			showPrompt := interactive
@@ -168,6 +190,12 @@ func New(cfg Config) *TUI {
 				showPrompt = *cfg.ShowPrompt
 			}
 			ed = NewReaderEditor(stdin, stderr, showPrompt, cfg.InterruptCh)
+		}
+	} else if re, ok := ed.(*ReadlineEditor); ok && !re.hasCompleter() {
+		if completerProvider != nil {
+			re.SetCompleterProvider(completerProvider)
+		} else if cfg.Completer != nil {
+			re.SetCompleter(cfg.Completer)
 		}
 	}
 

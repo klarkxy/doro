@@ -13,6 +13,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -91,6 +92,10 @@ type Config struct {
 	// newly created or reset *mode.Session (such as HostCaps shortcut globals `$`, `cd`,
 	// `pwd`, `glob`, `process`) immediately after `session`/`user`/`doro` are mounted.
 	OnSessionReady func(ctx context.Context, sess *mode.Session) error
+
+	// InstalledPackagesProvider optionally returns currently installed npm packages
+	// for live capability-scoped discovery snapshots and editor completions.
+	InstalledPackagesProvider func() []catalog.InstalledPackage
 }
 
 var nextWindowID atomic.Uint64

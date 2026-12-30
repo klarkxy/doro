@@ -1,12 +1,18 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/nyaosorg/go-readline-ny/keys"
+	"github.com/nyaosorg/go-ttyadapter/auto"
+
 	"github.com/klarkxy/doro/internal/catalog"
+	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
 )
@@ -152,5 +158,102 @@ func TestCapabilityCompleter_UTF8RuneBoundarySafety(t *testing.T) {
 	start3, _ := comp.CompleteInput("为node", 2)
 	if !utf8.ValidString("为node"[start3:2]) && start3 != 0 {
 		t.Fatalf("mid-rune cursor produced invalid start=%d", start3)
+	}
+}
+
+type mockDiscoveryBackend struct {
+	snap atomic.Pointer[catalog.DiscoverySnapshot]
+}
+
+func (m *mockDiscoveryBackend) Submit(_ context.Context, _ console.SubmitRequest, _ func(console.WindowEvent) error) (console.SubmitOutcome, error) {
+	return console.SubmitOutcome{}, nil
+}
+func (m *mockDiscoveryBackend) HardInterrupt() error                          { return nil }
+func (m *mockDiscoveryBackend) DiscoverySnapshot() *catalog.DiscoverySnapshot { return m.snap.Load() }
+
+func TestReadlineEditorTabCompletion_ProductionWiringAndDynamicRefresh(t *testing.T) {
+	ws := t.TempDir()
+	res, err := hostcap.Build(context.Background(), hostcap.FullLocal(), hostcap.ApplyOptions{
+		WorkDir:        ws,
+		ConfineWorkDir: true,
+		TrustMode:      true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer res.Close()
+
+	provider := func() *Completer {
+		return CapabilityCompleter(catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{}))
+	}
+
+	readWithKeys := func(ed *ReadlineEditor, mode inputMode, seq ...string) string {
+		t.Helper()
+		p := &auto.Pilot{Text: seq}
+		ed.editor.Tty = wrapPeekableTty(p)
+		got, err := ed.readLine(context.Background(), "", mode, true)
+		if err != nil {
+			t.Fatalf("readLine(%v): %v", seq, err)
+		}
+		return got
+	}
+
+	var out bytes.Buffer
+	ed := NewReadlineEditor(ReadlineConfig{
+		Writer:            &out,
+		Tty:               &auto.Pilot{},
+		CompleterProvider: provider,
+	})
+	defer ed.Close()
+
+	// 1. Quoted ESM import completion on Tab: `import fs from "node:fs` -> `import fs from "node:fs/promises`.
+	if got := readWithKeys(ed, jsInput, `import fs from "node:fs`, keys.CtrlI, keys.Enter); got != `import fs from "node:fs/promises` {
+		t.Fatalf("ESM Tab completion = %q, want %q", got, `import fs from "node:fs/promises`)
+	}
+
+	// 2. Session method completion: `session.di` -> `session.diff`, `session.un` -> `session.undo`.
+	if got := readWithKeys(ed, jsInput, `session.di`, keys.CtrlI, keys.Enter); got != `session.diff` {
+		t.Fatalf("session.di Tab completion = %q, want %q", got, `session.diff`)
+	}
+	if got := readWithKeys(ed, jsInput, `session.un`, keys.CtrlI, keys.Enter); got != `session.undo` {
+		t.Fatalf("session.un Tab completion = %q, want %q", got, `session.undo`)
+	}
+
+	// 3. Multi-byte UTF-8 CJK prefix before token maps byte offset <-> cell index cleanly.
+	if got := readWithKeys(ed, jsInput, `const 变量 = "node:fs/p`, keys.CtrlI, keys.Enter); got != `const 变量 = "node:fs/promises` {
+		t.Fatalf("CJK prefix Tab completion = %q, want %q", got, `const 变量 = "node:fs/promises`)
+	}
+
+	// 4. Consecutive Tab cycles ambiguous matches (`doro/` -> `doro/edit` -> `doro/grep`).
+	if got := readWithKeys(ed, jsInput, `doro/`, keys.CtrlI, keys.CtrlI, keys.Enter); got != `doro/grep` {
+		t.Fatalf("doro/ double-Tab cycle = %q, want %q", got, `doro/grep`)
+	}
+
+	// 5. Dynamic mount update is reflected on the next Tab without recreating the editor.
+	if err := res.Static.RegisterModule(mode.NativeModule{
+		Name: "mcp/stripe",
+		Discover: func() []mode.Operation {
+			return []mode.Operation{{Source: "mcp", Name: "list_charges", Summary: "List charges"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readWithKeys(ed, jsInput, `mcp/str`, keys.CtrlI, keys.Enter); got != `mcp/stripe` {
+		t.Fatalf("dynamic mount Tab completion = %q, want %q", got, `mcp/stripe`)
+	}
+
+	// 6. AI mode disables JS capability Tab completion so JS identifiers are never inserted.
+	if got := readWithKeys(ed, aiInput, `session.di`, keys.CtrlI, keys.Enter); got == `session.diff` {
+		t.Fatalf("AI mode Tab unexpectedly completed JS token: %q", got)
+	}
+
+	// 7. tui.New automatically wires Backend.DiscoverySnapshot() into ReadlineEditor when no explicit provider is set.
+	backend := &mockDiscoveryBackend{}
+	backend.snap.Store(catalog.BuildDiscoverySnapshot(res.Registry, catalog.DiscoveryOptions{}))
+	wiredEd := NewReadlineEditor(ReadlineConfig{Writer: &out, Tty: &auto.Pilot{}})
+	defer wiredEd.Close()
+	_ = New(Config{Backend: backend, Editor: wiredEd})
+	if got := readWithKeys(wiredEd, jsInput, `session.di`, keys.CtrlI, keys.Enter); got != `session.diff` {
+		t.Fatalf("tui.New auto-wired Backend DiscoverySnapshot completion = %q, want %q", got, `session.diff`)
 	}
 }

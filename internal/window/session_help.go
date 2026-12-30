@@ -52,6 +52,10 @@ Example: session.reset()`
 Example: session.close()`
 	case "archive", "restore":
 		return host.SessionHelp(member)
+	case "diff":
+		return "await session.diff(path?) -> FileDiff | FileDiff[] | null",
+			`Inspect current-task file diffs with bounded unified output, pre-task Git status, and external-drift detection.
+Example: await session.diff("src/app.ts")`
 	case "undo":
 		return "await session.undo(path?) -> UndoResult | {undone, conflicts}",
 			`Revert current-task file modifications for one path or all tracked files. Refuses to overwrite files modified externally after doro's edit.

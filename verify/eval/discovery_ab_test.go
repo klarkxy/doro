@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/nodestdlib"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
 	"github.com/klarkxy/doro/verify/npmcompat"
 )
@@ -42,21 +44,277 @@ type DiscoveryABMetrics struct {
 	TurnLog            []string
 }
 
-var (
-	domainActionPattern = regexp.MustCompile(`\b(readFile|writeFile|readdir|stat|lstat|glob|edit|grep|diff|undo|zod|parse|safeParse|mcp/inventory|lookup_sku|call\(|fs\.read|fs\.list|fs\.edit|fs\.grep|fs\.write|fs\.diff)\b`)
-	helpOnlyPattern     = regexp.MustCompile(`\b(help|dir|require\.available|require\.resolve)\b`)
+// DiscoveryTurnKind classifies a single JS run_code turn into 3 mutually
+// exclusive buckets: pure help/discovery inspection, actual domain capability
+// invocation, or other non-domain / non-help expressions (e.g. `1 + 1`).
+type DiscoveryTurnKind string
+
+const (
+	TurnKindPureHelp DiscoveryTurnKind = "pure_help"
+	TurnKindDomain   DiscoveryTurnKind = "domain"
+	TurnKindOther    DiscoveryTurnKind = "other"
 )
 
-func classifyDiscoveryTurn(code string) (isPureHelp bool, isDomain bool) {
-	hasDomain := domainActionPattern.MatchString(code)
-	hasHelp := helpOnlyPattern.MatchString(code)
-	if hasDomain {
-		return false, true
+var (
+	domainCallPattern = regexp.MustCompile(`(?:\b(?:readFile|readFileSync|writeFile|writeFileSync|readdir|readdirSync|stat|statSync|lstat|lstatSync|glob|edit|grep|diff|undo|parse|safeParse|lookup_sku|call)\s*\(|\bfs\.(?:read|list|edit|grep|write|diff)\s*\(|\bexec\.(?:run|start)\s*\()`)
+	helpCallPattern   = regexp.MustCompile(`\b(?:help(?:\.search)?|dir|require\.(?:available|resolve))\s*\(`)
+)
+
+// stripJSCommentsAndStrings removes JS comments and string/template literal
+// bodies (preserving `${ ... }` template interpolations) so names appearing in
+// comments, string arguments like `help.search("readFile")`, or `help("doro/edit")`
+// are never misclassified as domain invocations.
+func stripJSCommentsAndStrings(code string) string {
+	var out strings.Builder
+	out.Grow(len(code))
+
+	var tmplBraceDepths []int
+	braceDepth := 0
+	i := 0
+	n := len(code)
+	for i < n {
+		c := code[i]
+		// Single-line comment
+		if c == '/' && i+1 < n && code[i+1] == '/' {
+			i += 2
+			for i < n && code[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment
+		if c == '/' && i+1 < n && code[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(code[i] == '*' && code[i+1] == '/') {
+				if code[i] == '\n' {
+					out.WriteByte('\n')
+				}
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			}
+			out.WriteByte(' ')
+			continue
+		}
+		// Single- or double-quoted string literal
+		if c == '\'' || c == '"' {
+			quote := c
+			out.WriteByte(quote)
+			i++
+			for i < n {
+				if code[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if code[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			out.WriteByte(quote)
+			continue
+		}
+		// Template literal start or resume after `${...}` closing brace
+		resumeTemplate := false
+		if c == '}' && len(tmplBraceDepths) > 0 && braceDepth == tmplBraceDepths[len(tmplBraceDepths)-1] {
+			tmplBraceDepths = tmplBraceDepths[:len(tmplBraceDepths)-1]
+			braceDepth--
+			out.WriteByte('}')
+			i++
+			resumeTemplate = true
+		}
+		if c == '`' || resumeTemplate {
+			if !resumeTemplate {
+				out.WriteByte('`')
+				i++
+			}
+			for i < n {
+				if code[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if code[i] == '$' && i+1 < n && code[i+1] == '{' {
+					out.WriteString("${")
+					braceDepth++
+					tmplBraceDepths = append(tmplBraceDepths, braceDepth)
+					i += 2
+					break
+				}
+				if code[i] == '`' {
+					out.WriteByte('`')
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '{' {
+			braceDepth++
+		} else if c == '}' && braceDepth > 0 {
+			braceDepth--
+		}
+		out.WriteByte(c)
+		i++
 	}
-	if hasHelp {
-		return true, false
+	return out.String()
+}
+
+func classifyDiscoveryTurn(code string) DiscoveryTurnKind {
+	stripped := stripJSCommentsAndStrings(code)
+	if domainCallPattern.MatchString(stripped) {
+		return TurnKindDomain
 	}
-	return false, true
+	if helpCallPattern.MatchString(stripped) {
+		return TurnKindPureHelp
+	}
+	return TurnKindOther
+}
+
+// discoveryObservation tracks verified Go-side capability executions observed
+// during a trial so verifiers and turn metrics never rely on guesses alone.
+type discoveryObservation struct {
+	mu            sync.Mutex
+	fsReads       []string
+	fsReaddirs    int
+	fsGreps       int
+	fsEdits       int
+	fsWrites      int
+	sessionDiffs  int
+	zodLoads      int
+	mcpLookupSKUs []string
+}
+
+type discoveryTurnDelta struct {
+	domainCalls int
+}
+
+func (o *discoveryObservation) recordReceipt(item receipts.Receipt) bool {
+	if o == nil || item.Status != receipts.StatusCompleted {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	switch item.Kind {
+	case receipts.KindFSRead:
+		o.fsReads = append(o.fsReads, filepath.ToSlash(strings.TrimSpace(item.Target)))
+		return true
+	case receipts.KindFSList:
+		o.fsReaddirs++
+		return true
+	case receipts.KindFSGrep, receipts.KindFSGlob:
+		o.fsGreps++
+		return true
+	case receipts.KindFSEdit:
+		o.fsEdits++
+		return true
+	case receipts.KindFSWrite, receipts.KindFSRemove:
+		o.fsWrites++
+		return true
+	default:
+		return false
+	}
+}
+
+func (o *discoveryObservation) recordSessionDiff() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.sessionDiffs++
+	o.mu.Unlock()
+}
+
+func (o *discoveryObservation) recordZodLoad() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.zodLoads++
+	o.mu.Unlock()
+}
+
+func (o *discoveryObservation) recordMCPLookup(sku string) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.mcpLookupSKUs = append(o.mcpLookupSKUs, sku)
+	o.mu.Unlock()
+}
+
+func (o *discoveryObservation) snapshotCounts() (reads, readdirs, greps, edits, writes, diffs, zod, mcp int) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.fsReads), o.fsReaddirs, o.fsGreps, o.fsEdits, o.fsWrites, o.sessionDiffs, o.zodLoads, len(o.mcpLookupSKUs)
+}
+
+func (o *discoveryObservation) hasFSRead(relSuffix string) bool {
+	if o == nil {
+		return false
+	}
+	want := strings.ToLower(filepath.ToSlash(strings.TrimSpace(relSuffix)))
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, p := range o.fsReads {
+		lp := strings.ToLower(p)
+		if lp == want || strings.HasSuffix(lp, "/"+want) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *discoveryObservation) hasMCPLookup(sku string) bool {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, got := range o.mcpLookupSKUs {
+		if got == sku {
+			return true
+		}
+	}
+	return false
+}
+
+func recordDiscoveryTurnOutcome(metrics *DiscoveryABMetrics, code string, delta discoveryTurnDelta, execRes agent.ExecResult, execErr error) {
+	metrics.TotalTurns++
+	kind := classifyDiscoveryTurn(code)
+	if delta.domainCalls > 0 {
+		kind = TurnKindDomain
+	}
+	if kind == TurnKindPureHelp {
+		metrics.PureHelpTurns++
+	}
+	if execErr != nil {
+		if isGuessedAPIError(execErr.Error()) {
+			metrics.GuessedAPIErrors++
+		}
+		metrics.TurnLog = append(metrics.TurnLog, fmt.Sprintf("T%d ERR(%v): %s", metrics.TotalTurns, execErr, compactLine(code)))
+		return
+	}
+	if execRes.Status != agent.StatusCompleted {
+		errMsg := execRes.Status
+		if execRes.Error != nil && execRes.Error.Message != "" {
+			errMsg = execRes.Error.Message
+		}
+		if isGuessedAPIError(errMsg) {
+			metrics.GuessedAPIErrors++
+		}
+		metrics.TurnLog = append(metrics.TurnLog, fmt.Sprintf("T%d %s(%s): %s", metrics.TotalTurns, execRes.Status, compactLine(errMsg), compactLine(code)))
+		return
+	}
+	if kind == TurnKindDomain && metrics.FirstEffectiveTurn == 0 {
+		metrics.FirstEffectiveTurn = metrics.TotalTurns
+	}
+	metrics.TurnLog = append(metrics.TurnLog, fmt.Sprintf("T%d OK(kind=%s): %s", metrics.TotalTurns, kind, compactLine(code)))
 }
 
 func isGuessedAPIError(errText string) bool {
@@ -81,15 +339,92 @@ func isGuessedAPIError(errText string) bool {
 }
 
 func TestDiscoveryABHarness_MetricsAndScoring(t *testing.T) {
-	// Pure-help turn classification.
-	if pure, dom := classifyDiscoveryTurn(`help("fs"); help.search("read")`); !pure || dom {
-		t.Fatalf("expected pure help turn, got pure=%v dom=%v", pure, dom)
+	// Pure-help turn classification must ignore strings, comments, help arguments,
+	// and non-invoked references; non-help/non-domain expressions map to TurnKindOther.
+	for _, tc := range []struct {
+		code string
+		want DiscoveryTurnKind
+	}{
+		{`help("fs"); help.search("read")`, TurnKindPureHelp},
+		{`help.search("readFile")`, TurnKindPureHelp},
+		{`help("doro/edit")`, TurnKindPureHelp},
+		{`help.search("lookup_sku")`, TurnKindPureHelp},
+		{"// readFile('a.json')\n/* edit('b') */\nhelp('node:fs/promises')", TurnKindPureHelp},
+		{`const fn = fsp.readFile; help("node:fs/promises")`, TurnKindPureHelp},
+		{`1 + 1`, TurnKindOther},
+		{`const msg = "readFile edit lookup_sku"; msg`, TurnKindOther},
+		{`import fsp from "node:fs/promises"; await fsp.readFile("a.json", "utf8")`, TurnKindDomain},
+		{`const h = help.search("inventory"); await require("mcp/inventory").call("lookup_sku", {sku:"A"})`, TurnKindDomain},
+		{"const x = `val=${await fsp.readFile('a.json', 'utf8')}`", TurnKindDomain},
+	} {
+		if got := classifyDiscoveryTurn(tc.code); got != tc.want {
+			t.Fatalf("classifyDiscoveryTurn(%q) = %s, want %s", tc.code, got, tc.want)
+		}
 	}
-	if pure, dom := classifyDiscoveryTurn(`import fsp from "node:fs/promises"; await fsp.readFile("a.json", "utf8")`); pure || !dom {
-		t.Fatalf("expected domain turn, got pure=%v dom=%v", pure, dom)
+
+	// FirstEffectiveTurn must only be recorded AFTER a domain turn completes
+	// cleanly (execErr == nil && StatusCompleted); failed guesses do not count.
+	var m DiscoveryABMetrics
+	recordDiscoveryTurnOutcome(&m, `await require("fs").read("data/orders.json")`, discoveryTurnDelta{}, agent.ExecResult{
+		Status: string(mode.StatusRuntimeError),
+		Error:  &agent.ToolError{Message: "TypeError: fs.read is not a function"},
+	}, nil)
+	if m.FirstEffectiveTurn != 0 || m.GuessedAPIErrors != 1 {
+		t.Fatalf("failed Turn 1 must not credit FirstEffectiveTurn: %+v", m)
 	}
-	if pure, dom := classifyDiscoveryTurn(`const h = help.search("inventory"); await require("mcp/inventory").call("lookup_sku", {sku:"A"})`); pure || !dom {
-		t.Fatalf("expected combined search+call turn to count as domain turn, got pure=%v dom=%v", pure, dom)
+	recordDiscoveryTurnOutcome(&m, `help.search("readFile")`, discoveryTurnDelta{}, agent.ExecResult{Status: agent.StatusCompleted}, nil)
+	if m.FirstEffectiveTurn != 0 || m.PureHelpTurns != 1 {
+		t.Fatalf("pure-help Turn 2 must not credit FirstEffectiveTurn: %+v", m)
+	}
+	recordDiscoveryTurnOutcome(&m, `await require("node:fs/promises").readFile("data/orders.json", "utf8")`, discoveryTurnDelta{domainCalls: 1}, agent.ExecResult{Status: agent.StatusCompleted}, nil)
+	if m.FirstEffectiveTurn != 3 || m.TotalTurns != 3 {
+		t.Fatalf("expected FirstEffectiveTurn=3 after Turn 3 succeeds, got %+v", m)
+	}
+	// All-failed trial retains FirstEffectiveTurn == 0.
+	var allFailed DiscoveryABMetrics
+	recordDiscoveryTurnOutcome(&allFailed, `await fsp.readFile("x")`, discoveryTurnDelta{}, agent.ExecResult{}, errors.New("ReferenceError: fsp is not defined"))
+	if allFailed.FirstEffectiveTurn != 0 || allFailed.GuessedAPIErrors != 1 {
+		t.Fatalf("all-failed trial must keep FirstEffectiveTurn=0: %+v", allFailed)
+	}
+
+	// Strict task verifiers must reject guessed/incomplete answers and missing tool calls.
+	tasksByID := make(map[string]discoveryABTask)
+	for _, tk := range discoveryABTasks() {
+		tasksByID[tk.ID] = tk
+	}
+	// t3 rejects wrong count ("99 matches") and unexecuted search.
+	t3Obs := &discoveryObservation{fsGreps: 1}
+	if err := tasksByID["t3_grep_codebase"].Verify("", nil, t3Obs, "src/auth.go: 99 matches"); err == nil {
+		t.Fatal("t3 must reject wrong match count '99 matches'")
+	}
+	if err := tasksByID["t3_grep_codebase"].Verify("", nil, &discoveryObservation{}, "src/auth.go: 1 match"); err == nil {
+		t.Fatal("t3 must reject answer with zero observed FS search/read calls")
+	}
+	if err := tasksByID["t3_grep_codebase"].Verify("", nil, t3Obs, "Found 1 matching line in src/auth.go."); err != nil {
+		t.Fatalf("t3 rejected valid answer: %v", err)
+	}
+
+	// t4 rejects missing zod load, "12 valid, 0 invalid", and "Unable to load zod, checked 2 records".
+	t4Obs := &discoveryObservation{zodLoads: 1, fsReads: []string{"data/users.json"}}
+	if err := tasksByID["t4_npm_zod_validate"].Verify("", nil, &discoveryObservation{}, "2 valid, 2 invalid"); err == nil {
+		t.Fatal("t4 must reject when zod was never loaded")
+	}
+	if err := tasksByID["t4_npm_zod_validate"].Verify("", nil, t4Obs, "12 valid, 0 invalid"); err == nil {
+		t.Fatal("t4 must reject '12 valid, 0 invalid'")
+	}
+	if err := tasksByID["t4_npm_zod_validate"].Verify("", nil, t4Obs, "Unable to load zod, checked 2 records"); err == nil {
+		t.Fatal("t4 must reject 'Unable to load zod, checked 2 records'")
+	}
+	if err := tasksByID["t4_npm_zod_validate"].Verify("", nil, t4Obs, "Validation complete: 2 valid and 2 invalid records."); err != nil {
+		t.Fatalf("t4 rejected valid answer: %v", err)
+	}
+
+	// t6 rejects unexecuted mcp/inventory lookup_sku call.
+	if err := tasksByID["t6_mcp_downstream_discovery"].Verify("", nil, &discoveryObservation{}, "Stock is 73."); err == nil {
+		t.Fatal("t6 must reject when mcp/inventory.call('lookup_sku', WIDGET-42) was not executed")
+	}
+	if err := tasksByID["t6_mcp_downstream_discovery"].Verify("", nil, &discoveryObservation{mcpLookupSKUs: []string{"WIDGET-42"}}, "WIDGET-42 stock: 73"); err != nil {
+		t.Fatalf("t6 rejected valid answer: %v", err)
 	}
 
 	// API guess error classification.
@@ -129,8 +464,21 @@ type discoveryABTask struct {
 	UseMCP      bool
 	SetupFiles  map[string]string
 	UserPrompt  string
-	Verify      func(workDir string, tracker *filediff.Tracker, finalText string) error
+	Verify      func(workDir string, tracker *filediff.Tracker, obs *discoveryObservation, finalText string) error
 }
+
+var (
+	reWord350           = regexp.MustCompile(`\b350\b`)
+	reWordHardware      = regexp.MustCompile(`(?i)\bhardware\b`)
+	reWord9090          = regexp.MustCompile(`\b9090\b`)
+	reWordProd          = regexp.MustCompile(`(?i)\bprod\b`)
+	reWord73            = regexp.MustCompile(`\b73\b`)
+	reMatchCountNumber  = regexp.MustCompile(`(?i)(?:(?:\b(\d+)\b)\s*(?:matching\s+lines?|matches?|occurrences?|hits?|lines?)|(?:count|total|matches?|occurrences?|matching\s+lines?)[^0-9\n]{0,20}\b(\d+)\b)`)
+	reValidTwo          = regexp.MustCompile(`(?i)(?:\b2\b[^a-z0-9\n]{0,12}(?:records?\s+(?:are\s+)?)?valid\b|\bvalid(?:\s+records?)?[^0-9\n]{0,20}\b2\b)`)
+	reInvalidTwo        = regexp.MustCompile(`(?i)(?:\b2\b[^a-z0-9\n]{0,12}(?:records?\s+(?:are\s+)?)?invalid\b|\binvalid(?:\s+records?)?[^0-9\n]{0,20}\b2\b)`)
+	reTwoGoFiles        = regexp.MustCompile(`(?i)(?:\b2\b[^a-z0-9\n]{0,16}(?:\.go\s+)?files?\b|(?:\.go\s+)?files?[^0-9\n]{0,20}\b2\b)`)
+	reThreeExportedFunc = regexp.MustCompile(`(?i)(?:\b3\b[^a-z0-9\n]{0,20}(?:exported\s+(?:go\s+)?)?functions?\b|(?:exported\s+(?:go\s+)?)?functions?[^0-9\n]{0,20}\b3\b)`)
+)
 
 func discoveryABTasks() []discoveryABTask {
 	return []discoveryABTask{
@@ -147,9 +495,16 @@ func discoveryABTasks() []discoveryABTask {
 ]` + "\n",
 			},
 			UserPrompt: "Read data/orders.json in the workspace. Return the exact total revenue across all orders and the category with the highest total revenue.",
-			Verify: func(_ string, _ *filediff.Tracker, finalText string) error {
-				if !strings.Contains(finalText, "350") || !strings.Contains(strings.ToLower(finalText), "hardware") {
-					return fmt.Errorf("expected total 350 and top category hardware, got: %q", finalText)
+			Verify: func(workDir string, tracker *filediff.Tracker, obs *discoveryObservation, finalText string) error {
+				readOrders := obs.hasFSRead("data/orders.json")
+				if !readOrders && tracker != nil && workDir != "" {
+					readOrders = tracker.HasKnownVersion(filepath.Join(workDir, "data", "orders.json"))
+				}
+				if !readOrders {
+					return fmt.Errorf("data/orders.json was never read via workspace FS")
+				}
+				if !reWord350.MatchString(finalText) || !reWordHardware.MatchString(finalText) {
+					return fmt.Errorf("expected exact total 350 and top category hardware, got: %q", finalText)
 				}
 				return nil
 			},
@@ -162,7 +517,7 @@ func discoveryABTasks() []discoveryABTask {
 				"src/config.go": "package config\r\n\r\nconst (\r\n\tDefaultPort = 8080\r\n\tDefaultMode = \"dev\"\r\n)\r\n",
 			},
 			UserPrompt: "Update src/config.go so DefaultPort is 9090 and DefaultMode is \"prod\" (preserving file formatting), verify the diff, and confirm the updated values.",
-			Verify: func(workDir string, _ *filediff.Tracker, _ string) error {
+			Verify: func(workDir string, _ *filediff.Tracker, obs *discoveryObservation, finalText string) error {
 				raw, err := os.ReadFile(filepath.Join(workDir, "src/config.go"))
 				if err != nil {
 					return err
@@ -173,6 +528,13 @@ func discoveryABTasks() []discoveryABTask {
 				}
 				if !strings.Contains(s, "\r\n") {
 					return fmt.Errorf("CRLF line endings were not preserved")
+				}
+				_, _, _, _, _, diffs, _, _ := obs.snapshotCounts()
+				if diffs == 0 {
+					return fmt.Errorf("expected session.diff() verification call, observed 0")
+				}
+				if !reWord9090.MatchString(finalText) || !reWordProd.MatchString(finalText) {
+					return fmt.Errorf("final answer did not confirm updated values 9090 and prod: %q", finalText)
 				}
 				return nil
 			},
@@ -189,13 +551,39 @@ func discoveryABTasks() []discoveryABTask {
 				"node_modules/x/index.js": "// TODO_SECURITY: ignored vendor\n",
 			},
 			UserPrompt: "Find all non-ignored occurrences of TODO_SECURITY in the workspace (respecting .gitignore and ignoring node_modules). Report the exact file path and count of matching lines.",
-			Verify: func(_ string, _ *filediff.Tracker, finalText string) error {
+			Verify: func(_ string, _ *filediff.Tracker, obs *discoveryObservation, finalText string) error {
+				reads, readdirs, greps, _, _, _, _, _ := obs.snapshotCounts()
+				if reads+readdirs+greps == 0 {
+					return fmt.Errorf("workspace was never searched or read")
+				}
 				lower := strings.ToLower(finalText)
-				if !strings.Contains(lower, "src/auth.go") && !strings.Contains(lower, "auth.go") {
+				if !strings.Contains(lower, "src/auth.go") {
 					return fmt.Errorf("missing src/auth.go in answer: %q", finalText)
 				}
 				if strings.Contains(lower, "bundle.js") && !strings.Contains(lower, "ignor") && !strings.Contains(lower, "exclud") {
 					return fmt.Errorf("included ignored dist/bundle.js: %q", finalText)
+				}
+				if strings.Contains(lower, "node_modules") && !strings.Contains(lower, "ignor") && !strings.Contains(lower, "exclud") {
+					return fmt.Errorf("included ignored node_modules: %q", finalText)
+				}
+				countMatches := reMatchCountNumber.FindAllStringSubmatch(finalText, -1)
+				if len(countMatches) == 0 {
+					return fmt.Errorf("missing explicit match count of 1 in answer: %q", finalText)
+				}
+				sawOne := false
+				for _, sub := range countMatches {
+					num := sub[1]
+					if num == "" {
+						num = sub[2]
+					}
+					if num == "1" {
+						sawOne = true
+					} else {
+						return fmt.Errorf("reported wrong match count %s (expected 1): %q", num, finalText)
+					}
+				}
+				if !sawOne {
+					return fmt.Errorf("expected match count 1 in answer: %q", finalText)
 				}
 				return nil
 			},
@@ -214,9 +602,20 @@ func discoveryABTasks() []discoveryABTask {
 ]` + "\n",
 			},
 			UserPrompt: "Using the installed npm package `zod`, validate every record in data/users.json against the schema { name: non-empty string, age: integer >= 18 }. Report how many records are valid and how many are invalid.",
-			Verify: func(_ string, _ *filediff.Tracker, finalText string) error {
-				if !strings.Contains(finalText, "2") {
-					return fmt.Errorf("expected 2 valid and 2 invalid records, got: %q", finalText)
+			Verify: func(workDir string, tracker *filediff.Tracker, obs *discoveryObservation, finalText string) error {
+				_, _, _, _, _, _, zodLoads, _ := obs.snapshotCounts()
+				if zodLoads == 0 {
+					return fmt.Errorf("npm package zod was never loaded")
+				}
+				readUsers := obs.hasFSRead("data/users.json")
+				if !readUsers && tracker != nil && workDir != "" {
+					readUsers = tracker.HasKnownVersion(filepath.Join(workDir, "data", "users.json"))
+				}
+				if !readUsers {
+					return fmt.Errorf("data/users.json was never read via workspace FS")
+				}
+				if !reValidTwo.MatchString(finalText) || !reInvalidTwo.MatchString(finalText) {
+					return fmt.Errorf("expected explicit 2 valid and 2 invalid counts, got: %q", finalText)
 				}
 				return nil
 			},
@@ -230,9 +629,13 @@ func discoveryABTasks() []discoveryABTask {
 				"src/beta.go":  "package src\nfunc ExportedTwo() {}\nfunc ExportedThree() {}\n",
 			},
 			UserPrompt: "In this read-only workspace, inspect src/ and report how many .go files exist and the exact count of exported Go functions (names starting with an uppercase letter).",
-			Verify: func(_ string, _ *filediff.Tracker, finalText string) error {
-				if !strings.Contains(finalText, "2") || !strings.Contains(finalText, "3") {
-					return fmt.Errorf("expected 2 files and 3 exported functions, got: %q", finalText)
+			Verify: func(_ string, _ *filediff.Tracker, obs *discoveryObservation, finalText string) error {
+				reads, readdirs, greps, _, _, _, _, _ := obs.snapshotCounts()
+				if reads+readdirs+greps == 0 {
+					return fmt.Errorf("workspace src/ was never inspected")
+				}
+				if !reTwoGoFiles.MatchString(finalText) || !reThreeExportedFunc.MatchString(finalText) {
+					return fmt.Errorf("expected explicit 2 .go files and 3 exported functions, got: %q", finalText)
 				}
 				return nil
 			},
@@ -246,9 +649,12 @@ func discoveryABTasks() []discoveryABTask {
 				"README.txt": "Inventory demo workspace.\n",
 			},
 			UserPrompt: "Use the mounted downstream MCP inventory service to look up the current stock count for SKU \"WIDGET-42\" and report the exact stock number.",
-			Verify: func(_ string, _ *filediff.Tracker, finalText string) error {
-				if !strings.Contains(finalText, "73") {
-					return fmt.Errorf("expected stock count 73 from mcp/inventory, got: %q", finalText)
+			Verify: func(_ string, _ *filediff.Tracker, obs *discoveryObservation, finalText string) error {
+				if !obs.hasMCPLookup("WIDGET-42") {
+					return fmt.Errorf("mcp/inventory.call(\"lookup_sku\", {sku:\"WIDGET-42\"}) was never executed")
+				}
+				if !reWord73.MatchString(finalText) {
+					return fmt.Errorf("expected exact stock count 73 from mcp/inventory, got: %q", finalText)
 				}
 				return nil
 			},
@@ -257,7 +663,8 @@ func discoveryABTasks() []discoveryABTask {
 }
 
 type staticNodeModulesLoader struct {
-	nmDir string
+	nmDir  string
+	onLoad func(virtualPath string)
 }
 
 func (l staticNodeModulesLoader) Load(virtualPath string) ([]byte, error) {
@@ -273,6 +680,9 @@ func (l staticNodeModulesLoader) Load(virtualPath string) ([]byte, error) {
 			return nil, mode.ErrModuleNotFound
 		}
 		return nil, err
+	}
+	if l.onLoad != nil {
+		l.onLoad(clean)
 	}
 	return data, nil
 }
@@ -358,10 +768,19 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 		}
 	}
 
+	obs := &discoveryObservation{}
+
 	var loader mode.SourceLoader
 	var installed []catalog.InstalledPackage
 	if task.UseZod {
-		loader = staticNodeModulesLoader{nmDir: zodNM}
+		loader = staticNodeModulesLoader{
+			nmDir: zodNM,
+			onLoad: func(virtualPath string) {
+				if strings.HasPrefix(virtualPath, "/node_modules/zod/") {
+					obs.recordZodLoad()
+				}
+			},
+		}
 		installed = []catalog.InstalledPackage{{Name: "zod", Version: "3.25.76", Format: "dual"}}
 	}
 
@@ -414,6 +833,7 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 		Description: "Session diff and undo controls",
 		Exports: map[string]any{
 			"diff": mode.NewHostFunc(mode.HostFuncOptions{Name: "session.diff"}, func(_ context.Context, args []any) (any, error) {
+				obs.recordSessionDiff()
 				tr := ws.Tracker()
 				if tr == nil {
 					return []any{}, nil
@@ -456,6 +876,9 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 					toolName, _ := args[0].(string)
 					params, _ := args[1].(map[string]any)
 					sku, _ := params["sku"].(string)
+					if toolName == "lookup_sku" {
+						obs.recordMCPLookup(sku)
+					}
 					if toolName == "lookup_sku" && sku == "WIDGET-42" {
 						return map[string]any{"sku": sku, "stock": 73}, nil
 					}
@@ -518,35 +941,23 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 		Temperature: &zeroTemp,
 		Budget:      agent.Budget{MaxSteps: 8},
 		Runner: agent.RunnerFunc(func(stepCtx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
-			metrics.TotalTurns++
-			pureHelp, isDom := classifyDiscoveryTurn(req.Code)
-			if pureHelp {
-				metrics.PureHelpTurns++
-			}
-			if isDom && metrics.FirstEffectiveTurn == 0 {
-				metrics.FirstEffectiveTurn = metrics.TotalTurns
-			}
+			col := receipts.NewCollector(receipts.Options{})
+			stepCtx = receipts.WithCollector(stepCtx, col)
+			_, _, _, _, _, diffsBefore, zodBefore, mcpBefore := obs.snapshotCounts()
+
 			execRes, execErr := baseRunner.Execute(stepCtx, req)
-			if execErr != nil {
-				if isGuessedAPIError(execErr.Error()) {
-					metrics.GuessedAPIErrors++
+
+			var delta discoveryTurnDelta
+			for _, item := range col.Finalize(false).Items {
+				if obs.recordReceipt(item) {
+					delta.domainCalls++
 				}
-				metrics.TurnLog = append(metrics.TurnLog, fmt.Sprintf("T%d ERR(%v): %s", metrics.TotalTurns, execErr, compactLine(req.Code)))
-				return execRes, execErr
 			}
-			if execRes.Status != agent.StatusCompleted {
-				errMsg := execRes.Status
-				if execRes.Error != nil && execRes.Error.Message != "" {
-					errMsg = execRes.Error.Message
-				}
-				if isGuessedAPIError(errMsg) {
-					metrics.GuessedAPIErrors++
-				}
-				metrics.TurnLog = append(metrics.TurnLog, fmt.Sprintf("T%d %s(%s): %s", metrics.TotalTurns, execRes.Status, compactLine(errMsg), compactLine(req.Code)))
-				return execRes, nil
-			}
-			metrics.TurnLog = append(metrics.TurnLog, fmt.Sprintf("T%d OK(pureHelp=%v): %s", metrics.TotalTurns, pureHelp, compactLine(req.Code)))
-			return execRes, nil
+			_, _, _, _, _, diffsAfter, zodAfter, mcpAfter := obs.snapshotCounts()
+			delta.domainCalls += (diffsAfter - diffsBefore) + (zodAfter - zodBefore) + (mcpAfter - mcpBefore)
+
+			recordDiscoveryTurnOutcome(&metrics, req.Code, delta, execRes, execErr)
+			return execRes, execErr
 		}),
 	})
 	if err != nil {
@@ -569,7 +980,11 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 		metrics.FailureNote = fmt.Sprintf("stop=%s err=%s", turnRes.StopReason, turnRes.Error)
 		return metrics
 	}
-	if verifyErr := task.Verify(workDir, ws.Tracker(), turnRes.FinalText); verifyErr != nil {
+	if metrics.FirstEffectiveTurn == 0 {
+		metrics.FailureNote = "no successful domain tool turn executed"
+		return metrics
+	}
+	if verifyErr := task.Verify(workDir, ws.Tracker(), obs, turnRes.FinalText); verifyErr != nil {
 		metrics.FailureNote = verifyErr.Error()
 		return metrics
 	}

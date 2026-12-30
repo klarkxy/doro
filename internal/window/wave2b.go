@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -814,28 +813,7 @@ func (w *Window) sessionDiffJS(ctx context.Context, args []any) (any, error) {
 	redact := func(s string) string { return w.redactTarget(ctx, s) }
 
 	if len(args) == 0 || args[0] == nil {
-		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, "session.diff")
-		if eng := w.activeApproval(ctx); eng != nil {
-			if err := eng.Check(ctx, approval.Action{
-				Kind:     approval.ActionFSRead,
-				Mutating: false,
-				Target:   "session.diff",
-				Detail:   "list current-task file diffs",
-			}, rh); err != nil {
-				return nil, err
-			}
-		}
-		if tracker == nil {
-			rh.MarkCompleted(nil, nil)
-			return []any{}, nil
-		}
-		changes := tracker.ListChanges()
-		out := make([]any, len(changes))
-		for i, ch := range changes {
-			out[i] = hostcap.FileDiffToJSMap(ch, redact)
-		}
-		rh.MarkCompleted(nil, nil)
-		return out, nil
+		return host.AuthorizedBatchDiffs(ctx, tracker, w.activePathGuard(), w.activeApproval(ctx), w.liveActiveDir(ctx), w.snapshotVisitedCWDs(), redact)
 	}
 
 	rawPath, ok := args[0].(string)
@@ -843,28 +821,7 @@ func (w *Window) sessionDiffJS(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: session.diff(path?) expects a string path", mode.ErrInvalidArgument)
 	}
 	if strings.TrimSpace(rawPath) == "" {
-		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, "session.diff")
-		if eng := w.activeApproval(ctx); eng != nil {
-			if err := eng.Check(ctx, approval.Action{
-				Kind:     approval.ActionFSRead,
-				Mutating: false,
-				Target:   "session.diff",
-				Detail:   "list current-task file diffs",
-			}, rh); err != nil {
-				return nil, err
-			}
-		}
-		if tracker == nil {
-			rh.MarkCompleted(nil, nil)
-			return []any{}, nil
-		}
-		changes := tracker.ListChanges()
-		out := make([]any, len(changes))
-		for i, ch := range changes {
-			out[i] = hostcap.FileDiffToJSMap(ch, redact)
-		}
-		rh.MarkCompleted(nil, nil)
-		return out, nil
+		return host.AuthorizedBatchDiffs(ctx, tracker, w.activePathGuard(), w.activeApproval(ctx), w.liveActiveDir(ctx), w.snapshotVisitedCWDs(), redact)
 	}
 
 	if pathguard.CWDFromContext(ctx) == "" {
@@ -984,23 +941,9 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 
 		// Reject symlink swaps at the requested path BEFORE ResolvePathWithHopsCtx
 		// follows the link onto another tracked file (e.g. a.txt -> b.txt).
+		redactTarget := func(s string) string { return w.redactTarget(ctx, s) }
 		checkRawSymlink := func() error {
-			cand := rawPath
-			if !filepath.IsAbs(cand) {
-				if cwd := pathguard.CWDFromContext(ctx); cwd != "" {
-					cand = filepath.Join(cwd, cand)
-				}
-			}
-			if !filepath.IsAbs(cand) {
-				return nil
-			}
-			if fi, lerr := os.Lstat(cand); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-				_, directTracked := tracker.GetDiff(cand)
-				if expectedID != "" || directTracked {
-					return fmt.Errorf("%w: %s was replaced by a symbolic link", filediff.ErrUndoConflict, w.redactTarget(ctx, rawPath))
-				}
-			}
-			return nil
+			return host.CheckRawUndoSymlink(ctx, tracker, guard, rawPath, expectedID, redactTarget)
 		}
 		if err := checkRawSymlink(); err != nil {
 			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, w.redactTarget(ctx, rawPath)); rh != nil {
@@ -1079,18 +1022,20 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			return nil, err
 		}
 
+		undoExpectedID := expectedID
+		if undoExpectedID == "" && hasTracked {
+			undoExpectedID = trackedDiff.ID
+		}
+
 		rh.MarkStarted(nil)
-		res, err := tracker.UndoExpected(ctx, absPath, expectedID)
+		res, err := tracker.UndoExpected(ctx, absPath, undoExpectedID)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				rh.MarkFailed("undo_error", err.Error(), nil)
 			}
 			return nil, err
 		}
-		rh.MarkCompleted(&receipts.DiffStat{
-			ChangeType: res.Action,
-			Version:    res.NewVersion,
-		}, nil)
+		rh.MarkCompleted(host.UndoReceiptDiffStat(trackedDiff.ID, res), nil)
 		return map[string]any{
 			"path":        res.Path,
 			"action":      res.Action,
@@ -1203,7 +1148,7 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		}
 
 		rh.MarkStarted(nil)
-		res, err := tracker.Undo(ctx, targetAbs)
+		res, err := tracker.UndoExpected(ctx, targetAbs, ch.ID)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
@@ -1215,10 +1160,7 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			})
 			continue
 		}
-		rh.MarkCompleted(&receipts.DiffStat{
-			ChangeType: res.Action,
-			Version:    res.NewVersion,
-		}, nil)
+		rh.MarkCompleted(host.UndoReceiptDiffStat(ch.ID, res), nil)
 		undone = append(undone, map[string]any{
 			"path":        res.Path,
 			"action":      res.Action,

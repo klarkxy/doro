@@ -112,3 +112,31 @@ func isCompletionTokenRune(r rune) bool {
 	}
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
+
+func longestCommonCompletionPrefix(cands []catalog.CompletionCandidate) string {
+	if len(cands) == 0 {
+		return ""
+	}
+	prefix := cands[0].Label
+	for _, cand := range cands[1:] {
+		prefix = commonPrefixFold(prefix, cand.Label)
+		if prefix == "" {
+			return ""
+		}
+	}
+	return prefix
+}
+
+func commonPrefixFold(a, b string) string {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		ra, sa := utf8.DecodeRuneInString(a[ia:])
+		rb, sb := utf8.DecodeRuneInString(b[ib:])
+		if unicode.ToLower(ra) != unicode.ToLower(rb) {
+			break
+		}
+		ia += sa
+		ib += sb
+	}
+	return a[:ia]
+}

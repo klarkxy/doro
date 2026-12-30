@@ -258,15 +258,40 @@ func (w *Window) describe(i *Inspection, c windowCatalog, live mode.LiveSnapshot
 	}
 	if sessionMethods, attached := globals["session"]; attached {
 		add("", "session", "当前窗口")
-		for _, key := range []string{"status", "history", "show", "set", "reset", "close", "archive", "restore", "save"} {
+		sessionHasDiff := slices.Contains(sessionMethods, "diff") || (len(sessionMethods) > 0 && w.hasFSCapability())
+		sessionHasUndo := slices.Contains(sessionMethods, "undo") || (len(sessionMethods) > 0 && w.canUndo())
+		if b := w.cfg.HostBridge; b != nil {
+			b.mu.RLock()
+			bootstrapped := b.bootstrappedSess != nil
+			mountedUndo := b.mountedHasUndo
+			b.mu.RUnlock()
+			if !bootstrapped {
+				sessionHasDiff = slices.Contains(sessionMethods, "diff")
+				sessionHasUndo = slices.Contains(sessionMethods, "undo")
+			} else {
+				sessionHasUndo = slices.Contains(sessionMethods, "undo") || (len(sessionMethods) > 0 && mountedUndo)
+			}
+		}
+		for _, key := range []string{"status", "history", "show", "set", "reset", "close", "archive", "restore", "save", "diff", "undo"} {
 			if key == "save" && w.cfg.SaveFileFunc == nil {
 				continue
 			}
 			if (key == "archive" || key == "restore") && w.cfg.HostSessionControl == nil {
 				continue
 			}
-			if !slices.Contains(sessionMethods, key) {
-				continue
+			switch key {
+			case "diff":
+				if !sessionHasDiff {
+					continue
+				}
+			case "undo":
+				if !sessionHasUndo {
+					continue
+				}
+			default:
+				if !slices.Contains(sessionMethods, key) {
+					continue
+				}
 			}
 			desc, _ := windowSessionHelp(key)
 			if key == "save" {

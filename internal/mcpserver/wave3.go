@@ -115,6 +115,7 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 	}
 
 	idxByKey := make(map[string]int)
+	revertedByPath := make(map[string]int)
 	seenMutatedPaths := make(map[string]struct{})
 	seenNoOpMutationPaths := make(map[string]struct{})
 	files := make([]DiffFileSummary, 0, len(summary.MutatedPaths))
@@ -135,7 +136,14 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 		}
 		changeType := "modified"
 		if item.Diff != nil && item.Diff.ChangeType != "" {
-			changeType = item.Diff.ChangeType
+			switch item.Diff.ChangeType {
+			case "removed_created_file":
+				changeType = "deleted"
+			case "restored":
+				changeType = "modified"
+			default:
+				changeType = item.Diff.ChangeType
+			}
 		} else if item.Kind == receipts.KindFSRemove {
 			changeType = "deleted"
 		}
@@ -160,6 +168,8 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 			key = "id:" + entry.DiffID
 		}
 		seenMutatedPaths[path] = struct{}{}
+		isRevertedEntry := entry.Additions == 0 && entry.Deletions == 0 && !entry.Binary &&
+			(entry.ChangeType == "deleted" || entry.ChangeType == "modified")
 
 		if existingIdx, ok := idxByKey[key]; ok {
 			cur := files[existingIdx]
@@ -176,10 +186,30 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 				cur.ChangeType = entry.ChangeType
 			}
 			files[existingIdx] = cur
+			if isRevertedEntry {
+				revertedByPath[path] = existingIdx
+			} else {
+				delete(revertedByPath, path)
+			}
 			continue
 		}
-		idxByKey[key] = len(files)
+		// When a file was undone/reverted earlier in the turn and then re-written
+		// with a fresh DiffID, replace the reverted slot in place so the same file
+		// is never double-counted or left with stale stats.
+		if revIdx, ok := revertedByPath[path]; ok {
+			files[revIdx] = entry
+			idxByKey[key] = revIdx
+			if !isRevertedEntry {
+				delete(revertedByPath, path)
+			}
+			continue
+		}
+		idx := len(files)
+		idxByKey[key] = idx
 		files = append(files, entry)
+		if isRevertedEntry {
+			revertedByPath[path] = idx
+		}
 	}
 
 	// Include any overflow paths captured in MutatedPaths ONLY when item retention

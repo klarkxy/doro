@@ -228,6 +228,10 @@ func (r *Runtime) snapshotSlotOnLoop(ctx context.Context, vm *moejs.Runtime, s s
 		base.UnarchivedReason = "reserved_identifier"
 		return base
 	}
+	if s.isLive {
+		base.UnarchivedReason = "live_import_binding"
+		return base
+	}
 
 	remaining := opts.MaxTotalBytes - *totalUsed
 	varBudget := opts.MaxVarBytes

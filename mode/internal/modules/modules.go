@@ -3,10 +3,13 @@ package modules
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -104,6 +107,130 @@ func LoadSourceWithOrigin(reg Registry, virtualPath string) ([]byte, string, err
 	}
 	src, err := reg.LoadSource(virtualPath)
 	return src, "", err
+}
+
+// BuiltinSourceLookup is an optional Registry extension that serves trusted
+// host-registered JavaScript source modules for canonical Node.js built-ins
+// (e.g. "fs", "fs/promises", "path", "stream/promises", "child_process").
+// Built-in sources live in a dedicated namespace isolated from /node_modules/
+// so untrusted npm packages can never hijack "node:<name>" imports.
+type BuiltinSourceLookup interface {
+	LookupBuiltinSource(bareName string) (source []byte, ok bool)
+}
+
+const maxRegistryUnwrapDepth = 4096
+
+// walkRegistryOverlays walks reg and any delegated overlays safely without
+// panicking on non-comparable value types (e.g. structs containing slices) and
+// bounding multi-node or NaN-containing cycles. visit returns true to stop.
+func walkRegistryOverlays(reg Registry, includeHelpOverlay bool, visit func(Registry) bool) {
+	var seen map[any]struct{}
+	for cur, steps := reg, 0; cur != nil && steps < maxRegistryUnwrapDepth; steps++ {
+		if visit(cur) {
+			return
+		}
+		if reflect.ValueOf(cur).Comparable() && cur == cur {
+			if seen == nil {
+				seen = make(map[any]struct{})
+			}
+			if _, dup := seen[cur]; dup {
+				return
+			}
+			seen[cur] = struct{}{}
+		}
+		var next Registry
+		if overlay, ok := cur.(interface{ UnwrapModuleSources() Registry }); ok {
+			next = overlay.UnwrapModuleSources()
+		} else if includeHelpOverlay {
+			if helpOverlay, ok := cur.(interface{ UnwrapInMemoryHelp() Registry }); ok {
+				next = helpOverlay.UnwrapInMemoryHelp()
+			} else {
+				return
+			}
+		} else {
+			return
+		}
+		cur = next
+	}
+}
+
+// LookupBuiltinSource searches reg (and any unwrapped source registries) for a
+// host-registered JavaScript built-in source matching bareName (without "node:").
+func LookupBuiltinSource(reg Registry, bareName string) ([]byte, bool) {
+	bareName = strings.TrimPrefix(strings.TrimSpace(bareName), "node:")
+	if reg == nil || bareName == "" {
+		return nil, false
+	}
+	var out []byte
+	var found bool
+	walkRegistryOverlays(reg, false, func(cur Registry) bool {
+		if l, ok := cur.(BuiltinSourceLookup); ok {
+			if src, ok := l.LookupBuiltinSource(bareName); ok {
+				out, found = src, true
+				return true
+			}
+		}
+		return false
+	})
+	return out, found
+}
+
+// LookupInMemorySourceHelp resolves spec strictly against in-memory registered
+// package sources and built-in sources on reg (unwrapping overlays, never
+// touching external disk SourceLoaders or private native modules). It returns
+// any verified PackageHelp attached via RegisterSourceWithHelp alongside the
+// resolved entry ID.
+func LookupInMemorySourceHelp(reg Registry, spec string) (*PackageHelp, string, bool) {
+	bare := strings.TrimPrefix(strings.TrimSpace(spec), "node:")
+	if reg == nil || bare == "" || !isValidRegisteredName(bare) {
+		return nil, "", false
+	}
+	var sr *StaticRegistry
+	walkRegistryOverlays(reg, true, func(cur Registry) bool {
+		if s, ok := cur.(*StaticRegistry); ok {
+			sr = s
+			return true
+		}
+		return false
+	})
+	if sr == nil {
+		return nil, "", false
+	}
+
+	sr.mu.RLock()
+	sourcesCopy := make(map[string]*registeredSource, len(sr.sources))
+	for k, v := range sr.sources {
+		sourcesCopy[k] = v
+	}
+	builtinsCopy := make(map[string][]byte, len(sr.builtinSources))
+	for k, v := range sr.builtinSources {
+		builtinsCopy[k] = v
+	}
+	sr.mu.RUnlock()
+
+	// Resolve against an in-memory-only StaticRegistry (no external loader, no
+	// native modules, and no builtinSources short-circuit first so package.json
+	// exports pointing at RegisterSourceWithHelp entries are discovered).
+	memPkgView := &StaticRegistry{sources: sourcesCopy}
+	if entry, err := Resolve(memPkgView, "", "", bare); err == nil && entry != nil {
+		var h *PackageHelp
+		if entry.registration != nil && entry.registration.help != nil {
+			h = entry.registration.help.clone()
+		}
+		return h, entry.ID, true
+	}
+
+	// Check host-registered built-in source (e.g. node:fs/promises under
+	// --compat-legacy-fs where /node_modules/fs/package.json is absent).
+	if _, isBuiltin := builtinsCopy[bare]; isBuiltin {
+		directVP := "/node_modules/" + bare + ".js"
+		if src := sourcesCopy[directVP]; src != nil && src.help != nil {
+			return src.help.clone(), directVP, true
+		}
+		return nil, "node:" + bare, true
+	}
+
+	return nil, "", false
 }
 
 // SourceLoaderFunc adapts a function to the SourceLoader interface.
@@ -295,6 +422,8 @@ type StaticRegistry struct {
 	initHostContext func(context.Context)
 	native          map[string]NativeModule
 	sources         map[string]*registeredSource
+	builtinSources  map[string][]byte
+	versionedDeps   map[string]string
 	loader          SourceLoader
 	// Non-nil only on the private, synchronous discovery view.
 	probeManifests map[*registeredSource]scannedManifest
@@ -303,9 +432,10 @@ type StaticRegistry struct {
 // NewStaticRegistry creates an empty StaticRegistry with an optional virtual SourceLoader.
 func NewStaticRegistry(loader SourceLoader) *StaticRegistry {
 	return &StaticRegistry{
-		native:  make(map[string]NativeModule),
-		sources: make(map[string]*registeredSource),
-		loader:  loader,
+		native:         make(map[string]NativeModule),
+		sources:        make(map[string]*registeredSource),
+		builtinSources: make(map[string][]byte),
+		loader:         loader,
 	}
 }
 
@@ -359,6 +489,43 @@ func (r *StaticRegistry) RegisterModule(m NativeModule) error {
 	return nil
 }
 
+// RegisterBuiltinSource registers a trusted host-provided JavaScript source
+// module for a canonical Node.js built-in (e.g. "fs", "fs/promises", "path",
+// "stream/promises", "child_process"). Both "node:<name>" and bare "<name>"
+// resolve to this single canonical instance without allowing untrusted
+// /node_modules/<name> packages to hijack "node:<name>".
+func (r *StaticRegistry) RegisterBuiltinSource(name string, source []byte) error {
+	if r == nil {
+		return fmt.Errorf("%w: nil StaticRegistry", ErrInvalidModuleName)
+	}
+	bare := strings.TrimPrefix(strings.TrimSpace(name), "node:")
+	if !isValidRegisteredName(bare) {
+		return fmt.Errorf("%w: %q", ErrInvalidModuleName, name)
+	}
+	r.mu.Lock()
+	if r.builtinSources == nil {
+		r.builtinSources = make(map[string][]byte)
+	}
+	r.builtinSources[bare] = bytes.Clone(source)
+	r.mu.Unlock()
+	return nil
+}
+
+// LookupBuiltinSource returns a copy of the registered JS source for bareName.
+func (r *StaticRegistry) LookupBuiltinSource(bareName string) ([]byte, bool) {
+	if r == nil {
+		return nil, false
+	}
+	bare := strings.TrimPrefix(strings.TrimSpace(bareName), "node:")
+	r.mu.RLock()
+	src, ok := r.builtinSources[bare]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(src), true
+}
+
 // RegisterSource registers an in-memory virtual source file at virtualPath (e.g. "/node_modules/mod-a/index.js").
 func (r *StaticRegistry) RegisterSource(virtualPath string, source []byte) error {
 	return r.RegisterSourceWithHelp(virtualPath, source, nil)
@@ -407,6 +574,81 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 	}
 	r.mu.Unlock()
 	return nil
+}
+
+func canonicalDepContextKey(deps map[string]string) string {
+	if len(deps) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(deps))
+	for name := range deps {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var b strings.Builder
+	for _, name := range names {
+		target := StripCanonicalVirtualURL(deps[name])
+		fmt.Fprintf(&b, "%d:%s=%d:%s;", len(name), name, len(target), target)
+	}
+	return b.String()
+}
+
+func depContextDigest(depKey string) string {
+	sum := sha256.Sum256([]byte(depKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+// RegisterVersionedPackage registers a locked multi-version package under its
+// canonical virtual root (either inst.Root if provided, or
+// /pkg/<registry-id>/<name>@<version>-<sri-prefix>[-ctx-<dep-digest>]) and
+// returns that root. Instances with identical (RegistryID, Name, Version,
+// Integrity) but distinct inst.Dependencies receive distinct default roots;
+// explicitly reusing the same Root for a different dependency context is rejected.
+func (r *StaticRegistry) RegisterVersionedPackage(inst PackageInstance, files map[string]string) (string, error) {
+	depKey := canonicalDepContextKey(inst.Dependencies)
+	pkgRoot := strings.TrimSpace(inst.Root)
+	var err error
+	if pkgRoot == "" {
+		pkgRoot, err = FormatMultiVersionPackageRoot(inst.RegistryID, inst.Name, inst.Version, inst.Integrity)
+		if err != nil {
+			return "", err
+		}
+		if depKey != "" {
+			pkgRoot += "-ctx-" + depContextDigest(depKey)
+		}
+	} else {
+		pkgRoot, err = cleanRegisteredVirtualPath(pkgRoot)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	prepared := make(map[string][]byte, len(files))
+	for rel, content := range files {
+		if strings.ContainsRune(rel, '\x00') || strings.Contains(rel, `\`) || hasDrivePrefix(rel) || strings.HasPrefix(rel, "/") {
+			return "", fmt.Errorf("%w: invalid package file path %q", ErrInvalidSpecifier, rel)
+		}
+		joined, err := joinWithinRoot(pkgRoot, pkgRoot, rel)
+		if err != nil || joined == pkgRoot {
+			return "", fmt.Errorf("%w: package file %q escapes package root %q", ErrInvalidSpecifier, rel, pkgRoot)
+		}
+		prepared[joined] = []byte(content)
+	}
+
+	r.mu.Lock()
+	if r.versionedDeps == nil {
+		r.versionedDeps = make(map[string]string)
+	}
+	if prevKey, exists := r.versionedDeps[pkgRoot]; exists && prevKey != depKey {
+		r.mu.Unlock()
+		return "", fmt.Errorf("%w: package root %q is already registered with a different dependency context; supply a distinct Root", ErrInvalidSpecifier, pkgRoot)
+	}
+	r.versionedDeps[pkgRoot] = depKey
+	for p, b := range prepared {
+		r.sources[p] = &registeredSource{data: b}
+	}
+	r.mu.Unlock()
+	return pkgRoot, nil
 }
 
 // MatchRegisteredSources reports whether every virtual path in want is currently

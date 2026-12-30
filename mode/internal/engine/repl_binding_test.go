@@ -237,8 +237,8 @@ func TestREPL_MultiLineLineColAndHoistedFuncStack(t *testing.T) {
 		t.Fatalf("class cross-turn stack: got %+v, want frame0 line 3 and frame1 line 2", ev)
 	}
 
-	// ESM syntax error receives helpful CommonJS hint and maps to line 1.
-	_, err = r.Eval(ctx, `import fs from "fs"`, nil)
+	// Unsupported ESM export syntax receives helpful CommonJS hint and maps to line 1.
+	_, err = r.Eval(ctx, `export default 123`, nil)
 	if !errors.As(err, &ev) || ev.Kind != ErrKindSyntax || ev.Line != 1 || !strings.Contains(ev.Message, "CommonJS") {
 		t.Fatalf("ESM syntax error: got %+v, want SyntaxError line 1 with CommonJS hint", ev)
 	}

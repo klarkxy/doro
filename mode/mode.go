@@ -34,22 +34,26 @@ const (
 
 // Sentinel errors returned (wrapped in *Error) by Session.Submit and module registry helpers.
 var (
-	ErrSyntax              = session.ErrSyntax
-	ErrRuntime             = session.ErrRuntime
-	ErrInterrupted         = session.ErrInterrupted
-	ErrTimeout             = session.ErrTimeout
-	ErrCanceled            = session.ErrCanceled
-	ErrClosed              = session.ErrClosed
-	ErrBusy                = session.ErrBusy
-	ErrAskCycle            = session.ErrAskCycle
-	ErrMaxFloorDepth       = session.ErrMaxFloorDepth
-	ErrModuleNotFound      = modules.ErrModuleNotFound
-	ErrInvalidModuleName   = modules.ErrInvalidModuleName
-	ErrInvalidSpecifier    = modules.ErrInvalidSpecifier
-	ErrModuleAccessDenied  = modules.ErrModuleAccessDenied
-	ErrModuleLimitExceeded = modules.ErrModuleLimitExceeded
-	ErrUnsupportedFormat   = modules.ErrUnsupportedFormat
-	ErrSubpathNotExported  = modules.ErrSubpathNotExported
+	ErrSyntax                  = session.ErrSyntax
+	ErrRuntime                 = session.ErrRuntime
+	ErrInterrupted             = session.ErrInterrupted
+	ErrTimeout                 = session.ErrTimeout
+	ErrCanceled                = session.ErrCanceled
+	ErrClosed                  = session.ErrClosed
+	ErrBusy                    = session.ErrBusy
+	ErrAskCycle                = session.ErrAskCycle
+	ErrMaxFloorDepth           = session.ErrMaxFloorDepth
+	ErrModuleNotFound          = modules.ErrModuleNotFound
+	ErrInvalidModuleName       = modules.ErrInvalidModuleName
+	ErrInvalidSpecifier        = modules.ErrInvalidSpecifier
+	ErrModuleAccessDenied      = modules.ErrModuleAccessDenied
+	ErrModuleLimitExceeded     = modules.ErrModuleLimitExceeded
+	ErrUnsupportedFormat       = modules.ErrUnsupportedFormat
+	ErrSubpathNotExported      = modules.ErrSubpathNotExported
+	ErrPackageImportNotDefined = modules.ErrPackageImportNotDefined
+	ErrUnsupportedDirImport    = modules.ErrUnsupportedDirImport
+	ErrInvalidPackageConfig    = modules.ErrInvalidPackageConfig
+	ErrInvalidPackageTarget    = modules.ErrInvalidPackageTarget
 )
 
 // Default session physical safety valves, snapshot bounds, and output limits.
@@ -102,19 +106,51 @@ const (
 
 // Controlled module registry boundary types.
 type (
-	SourceLoader     = modules.SourceLoader
-	OriginLoader     = modules.OriginLoader
-	SourceLoaderFunc = modules.SourceLoaderFunc
-	PackageLister    = modules.PackageLister
-	PackageHelp      = modules.PackageHelp
-	NativeModule     = modules.NativeModule
-	Operation        = modules.Operation
-	Capability       = modules.Capability
-	ModuleInfo       = modules.ModuleInfo
-	ModuleRegistry   = modules.Registry
-	AvailableLister  = modules.AvailableLister
-	StaticRegistry   = modules.StaticRegistry
-	ModuleLimits     = modules.Limits
+	SourceLoader      = modules.SourceLoader
+	OriginLoader      = modules.OriginLoader
+	SourceLoaderFunc  = modules.SourceLoaderFunc
+	PackageLister     = modules.PackageLister
+	PackageHelp       = modules.PackageHelp
+	NativeModule      = modules.NativeModule
+	Operation         = modules.Operation
+	Capability        = modules.Capability
+	ModuleInfo        = modules.ModuleInfo
+	ModuleRegistry    = modules.Registry
+	AvailableLister   = modules.AvailableLister
+	StaticRegistry    = modules.StaticRegistry
+	ModuleLimits      = modules.Limits
+	PackageContext    = modules.PackageContext
+	PackageInstance   = modules.PackageInstance
+	ResolveMode       = modules.ResolveMode
+	ModuleFormat      = modules.ModuleFormat
+	ResolveError      = modules.ResolveError
+	ESMFormat         = session.ESMFormat
+	ESMResolveRequest = session.ESMResolveRequest
+	ESMResolvedModule = session.ESMResolvedModule
+	ESMResolver       = session.ESMResolver
+	ESMResolverFunc   = session.ESMResolverFunc
+)
+
+// FormatMultiVersionPackageRoot builds and validates a canonical virtual root
+// of the form /pkg/<registry-id>/<name>@<version>-<sri-prefix>.
+func FormatMultiVersionPackageRoot(registryID, pkgName, version, sriPrefix string) (string, error) {
+	return modules.FormatMultiVersionPackageRoot(registryID, pkgName, version, sriPrefix)
+}
+
+// ResolveErrorCode extracts the Node-style resolution error code from err, or "" if none.
+func ResolveErrorCode(err error) string {
+	return modules.ResolveErrorCode(err)
+}
+
+// Native ESM module format constants.
+const (
+	ESMFormatUnknown = session.ESMFormatUnknown
+	ESMFormatESM     = session.ESMFormatESM
+	ESMFormatTS      = session.ESMFormatTS
+	ESMFormatCJS     = session.ESMFormatCJS
+	ESMFormatJSON    = session.ESMFormatJSON
+	ESMFormatNative  = session.ESMFormatNative
+	ESMFormatBuiltin = session.ESMFormatBuiltin
 )
 
 // New creates a new persistent JS Session.

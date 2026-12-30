@@ -296,14 +296,28 @@ func (r *Runtime) installBuiltins(vm *moejs.Runtime) {
 	_ = defineGlobalProp(realm, "exit", objVal(exitFn))
 }
 
+func (r *Runtime) triggerExitOnLoopForScope(scope *evalScope, code int) (moejs.Value, error) {
+	if scope == nil || scope.outcomeSent.Load() {
+		return moejs.Undefined(), nil
+	}
+	scope.triggerExit(r.loop, code)
+	intr := exitInterrupt{scopeID: scope.scopeID, code: code}
+	r.loop.SelfInterrupt(scope.scopeID, intr)
+	return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
+}
+
 func (r *Runtime) triggerExitOnLoop(code int) (moejs.Value, error) {
 	if !r.loop.IsBackgroundExecution() {
 		seq := r.loop.CurrentExecScope()
 		if scope := r.getScope(seq); scope != nil {
-			scope.triggerExit(r.loop, code)
-			intr := exitInterrupt{scopeID: seq, code: code}
-			r.loop.SelfInterrupt(seq, intr)
-			return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
+			return r.triggerExitOnLoopForScope(scope, code)
+		}
+	}
+	if r.esmLoader != nil && r.loop != nil && r.loop.realm != nil {
+		if modOrigin, _, ok := r.esmLoader.activeModuleEvalOrigin(r.loop.realm); ok {
+			if scope := r.getScope(modOrigin.id); scope != nil && !scope.outcomeSent.Load() {
+				return r.triggerExitOnLoopForScope(scope, code)
+			}
 		}
 	}
 	return moejs.Undefined(), nil
@@ -565,6 +579,7 @@ func (r *Runtime) safeArrayLength(vm *moejs.Runtime, obj *moejs.Object) (int64, 
 type slotEntry struct {
 	name    string
 	isConst bool
+	isLive  bool
 	value   moejs.Value
 }
 
@@ -596,6 +611,7 @@ func (r *Runtime) readSlots(vm *moejs.Runtime, liveLimit int64) ([]slotEntry, er
 	out := make([]slotEntry, 0, min(n, 256))
 	nameKey := realm.KeyFromGoString("name")
 	constKey := realm.KeyFromGoString("isConst")
+	liveKey := realm.KeyFromGoString("isLive")
 	valueKey := realm.KeyFromGoString("value")
 	for i := range n {
 		item, ok := arrObj.GetOwnDataValue(moejsengine.IndexKey(uint32(i)))
@@ -611,10 +627,15 @@ func (r *Runtime) readSlots(vm *moejs.Runtime, liveLimit int64) ([]slotEntry, er
 		if cVal, ok := itemObj.GetOwnDataValue(constKey); ok {
 			isConst = toBoolean(cVal)
 		}
+		isLive := false
+		if lVal, ok := itemObj.GetOwnDataValue(liveKey); ok {
+			isLive = toBoolean(lVal)
+		}
 		slotVal, _ := itemObj.GetOwnDataValue(valueKey)
 		out = append(out, slotEntry{
 			name:    nameVal.AsString().GoString(),
 			isConst: isConst,
+			isLive:  isLive,
 			value:   slotVal,
 		})
 	}

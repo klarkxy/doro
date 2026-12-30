@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/MoeForge/moejs"
@@ -1770,5 +1771,983 @@ func TestMargo441_R2_09_SharedTLAHostCallAndPostTLARequestExit(t *testing.T) {
 	}
 	if !resExit.ExitRequested || resExit.ExitCode != 7 {
 		t.Fatalf("post-TLA RequestExit did not trigger foreground exit: %+v", resExit)
+	}
+}
+
+// TestMargo441_P2_ESM_01_TransitiveCJSLinkErrorAndLocation covers 54b9e94a7332:
+// link errors in transitive dependencies must classify the failing importer's target
+// (emitting the CJS default-import hint only when the target is CJS) and preserve
+// the file:line:col prefix.
+func TestMargo441_P2_ESM_01_TransitiveCJSLinkErrorAndLocation(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("chain-cjs", map[string]string{
+		"package.json": `{"name":"chain-cjs","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    "import { nope } from \"./leaf.cjs\";\nexport default nope;\n",
+		"leaf.cjs":     `exports.ok = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("chain-esm", map[string]string{
+		"package.json": `{"name":"chain-esm","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    "import { nope } from \"./leaf.mjs\";\nexport default nope;\n",
+		"leaf.mjs":     `export const ok = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	_, err = rt.Eval(context.Background(), `await import("chain-cjs")`, nil)
+	if err == nil {
+		t.Fatal("expected link error for missing CJS named export")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "import pkg from") {
+		t.Fatalf("transitive CJS link error missing CJS default-import hint: %q", msg)
+	}
+	if !strings.Contains(msg, "/node_modules/chain-cjs/index.mjs:1:") {
+		t.Fatalf("transitive CJS link error lost file:line:col location: %q", msg)
+	}
+
+	_, err = rt.Eval(context.Background(), `await import("chain-esm")`, nil)
+	if err == nil {
+		t.Fatal("expected link error for missing ESM named export")
+	}
+	if strings.Contains(err.Error(), "CommonJS module") {
+		t.Fatalf("pure ESM missing export should not claim target is CommonJS: %q", err.Error())
+	}
+}
+
+// TestMargo441_P2_ESM_02_CachedInterruptedRequireESMAndTLA covers 288a276a2305 & d952381d8749:
+//  1. Re-requiring a previously hard-interrupted ESM module throws a catchable JS error
+//     rather than interrupting the new turn.
+//  2. Sync require() on a TLA ESM module rejects with ERR_REQUIRE_ASYNC_MODULE without
+//     executing node:* builtin initialization side effects.
+func TestMargo441_P2_ESM_02_CachedInterruptedRequireESMAndTLA(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("spin-esm", map[string]string{
+		"package.json": `{"name":"spin-esm","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `while (true) {}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterBuiltinSource("path", []byte(`globalThis.__builtinInitCount = (globalThis.__builtinInitCount || 0) + 1; exports.ok = true;`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("tla-with-builtin", map[string]string{
+		"package.json": `{"name":"tla-with-builtin","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `import p from "node:path"; await 0; export const ok = p.ok;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Part 1: interrupt spin-esm on Turn 1, then catch require("spin-esm") on Turn 2.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel1()
+	if _, err := rt.Eval(ctx1, `await import("spin-esm")`, nil); err == nil {
+		t.Fatal("expected spin-esm to be interrupted")
+	}
+
+	res, err := rt.Eval(context.Background(), `
+		let caught = "";
+		try {
+			require("spin-esm");
+		} catch (e) {
+			caught = e.message;
+		}
+		caught
+	`, nil)
+	if err != nil {
+		t.Fatalf("catching require of previously interrupted ESM aborted turn 2: %v", err)
+	}
+	if res.Value == "" {
+		t.Fatal("expected non-empty catchable error from require('spin-esm')")
+	}
+
+	// Part 2: sync require of TLA module must not pre-initialize node:path.
+	res2, err := rt.Eval(context.Background(), `
+		let reqErr = "";
+		try {
+			require("tla-with-builtin");
+		} catch (e) {
+			reqErr = e.message;
+		}
+		({ reqErr, initCount: globalThis.__builtinInitCount || 0 })
+	`, nil)
+	if err != nil {
+		t.Fatalf("sync require TLA test failed: %v", err)
+	}
+	out2 := res2.Value.(map[string]any)
+	if !strings.Contains(fmt.Sprint(out2["reqErr"]), "ERR_REQUIRE_ASYNC_MODULE") || out2["initCount"] != int64(0) {
+		t.Fatalf("sync require(TLA) ran builtin init side effects or missed error: %#v", out2)
+	}
+}
+
+// TestMargo441_P2_ESM_03_CustomResolverRawSpecNilAndCacheBounds covers e0e19003cb6c,
+// 5d6965ec0fbe, and 857dc1b5ee2d:
+//  1. Custom ESMResolver receives raw untrimmed specifiers for import() and import.meta.resolve().
+//  2. Custom ESMResolver returning (nil, nil) becomes ErrModuleNotFound on both paths.
+//  3. Empty CanonicalID is rejected and resolvedCache stays bounded across alias floods.
+func TestMargo441_P2_ESM_03_CustomResolverRawSpecNilAndCacheBounds(t *testing.T) {
+	var seenSpecs []string
+	resolver := ESMResolverFunc(func(req ESMResolveRequest) (*ESMResolvedModule, error) {
+		seenSpecs = append(seenSpecs, req.Specifier)
+		switch {
+		case req.Specifier == " padded ":
+			return &ESMResolvedModule{
+				CanonicalID: "/padded.mjs",
+				URL:         "doro:virtual/padded.mjs",
+				Format:      ESMFormatESM,
+				Source:      []byte(`export const val = "padded";`),
+			}, nil
+		case req.Specifier == "caller":
+			return &ESMResolvedModule{
+				CanonicalID: "/caller.mjs",
+				Format:      ESMFormatESM,
+				Source: []byte(`export function check() {
+					const u = import.meta.resolve(" padded ");
+					let nilErr = "";
+					try { import.meta.resolve("nil-mod"); } catch (e) { nilErr = e.message; }
+					return { u, nilErr };
+				}`),
+			}, nil
+		case req.Specifier == "nil-mod":
+			return nil, nil
+		case req.Specifier == "empty-id":
+			return &ESMResolvedModule{
+				CanonicalID: "",
+				Format:      ESMFormatESM,
+				Source:      []byte(`export const x = 1;`),
+			}, nil
+		case strings.HasPrefix(req.Specifier, "alias-"):
+			return &ESMResolvedModule{
+				CanonicalID: "/shared-target.mjs",
+				Format:      ESMFormatESM,
+				Source:      []byte(`export const n = 7;`),
+			}, nil
+		default:
+			return nil, fmt.Errorf("%w: %s", modules.ErrModuleNotFound, req.Specifier)
+		}
+	})
+
+	rt, err := NewRuntime(RuntimeOptions{ESMResolver: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const p = await import(" padded ");
+		const c = await import("caller");
+		const metaRes = c.check();
+		const nilDyn = await import("nil-mod").catch(e => e.message);
+		const emptyErr = await import("empty-id").catch(e => e.message);
+		for (let i = 0; i < 2300; i++) {
+			await import("alias-" + i);
+		}
+		({ val: p.val, u: metaRes.u, nilMeta: metaRes.nilErr, nilDyn, emptyErr })
+	`, nil)
+	if err != nil {
+		t.Fatalf("custom resolver test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["val"] != "padded" || out["u"] != "doro:virtual/padded.mjs" {
+		t.Fatalf("raw untrimmed specifier not preserved: %#v (seen=%v)", out, seenSpecs[:4])
+	}
+	if !strings.Contains(fmt.Sprint(out["nilMeta"]), "module not found") || !strings.Contains(fmt.Sprint(out["nilDyn"]), "module not found") {
+		t.Fatalf("(nil, nil) custom resolver result not converted to ErrModuleNotFound: %#v", out)
+	}
+	if out["emptyErr"] == "" {
+		t.Fatalf("empty CanonicalID was not rejected: %#v", out)
+	}
+	if got := len(rt.esmLoader.resolvedCache); got > maxESMResolvedCacheEntries {
+		t.Fatalf("resolvedCache grew unboundedly: %d > %d", got, maxESMResolvedCacheEntries)
+	}
+}
+
+// TestMargo441_P2_ESM_04_JSONIdentityAndImportFirstCJSHelpReload covers e1bb08fe864d,
+// 9a73714d4cf5, and 2304b27b8bcd:
+//  1. JSON modules share exact object identity across import() and require().
+//  2. CJS packages loaded via import() first preserve verified PackageHelp member docs.
+//  3. Local CJS modules backed by OriginLoader loaded via import() first preserve Origin
+//     and support require.reload().
+func TestMargo441_P2_ESM_04_JSONIdentityAndImportFirstCJSHelpReload(t *testing.T) {
+	files := reloadFiles{
+		"local-cjs/index.cjs": `exports.v = 1;`,
+		"cfg.json":            `{"k":"v"}`,
+	}
+	reg := modules.NewStaticRegistry(files)
+	if err := reg.RegisterSourceWithHelp(
+		"/node_modules/documented.js",
+		[]byte(`exports.read = function() { return 1; };`),
+		&modules.PackageHelp{
+			Summary: "doc summary",
+			Detail:  "doc detail",
+			Members: map[string]string{"read": "verified read member notes"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const j1 = (await import("cfg.json")).default;
+		const j2 = require("cfg.json");
+		const d = await import("documented");
+		const h1 = help(d.default.read);
+		const h2 = help(require("documented").read);
+		const loc1 = (await import("local-cjs")).default;
+		({
+			sameJSON: j1 === j2,
+			h1Has: h1.includes("verified read member notes"),
+			h2Has: h2.includes("verified read member notes"),
+			v1: loc1.v,
+		})
+	`, nil)
+	if err != nil {
+		t.Fatalf("JSON/help/reload setup failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["sameJSON"] != true || out["h1Has"] != true || out["h2Has"] != true || out["v1"] != int64(1) {
+		t.Fatalf("import-first JSON identity or CJS help failed: %#v", out)
+	}
+
+	files["local-cjs/index.cjs"] = `exports.v = 2;`
+	res2, err := rt.Eval(context.Background(), `require.reload("local-cjs").v`, nil)
+	if err != nil {
+		t.Fatalf("require.reload on import-first local CJS failed: %v", err)
+	}
+	if res2.Value != int64(2) {
+		t.Fatalf("reloaded local CJS returned %#v, want 2", res2.Value)
+	}
+}
+
+// TestMargo441_P2_ESM_05_HostBufferEmptyBuiltinAndNodeResolveCode covers f8a524db75e8,
+// 06ee63c6a7e5 (ESM half), and ec0353880dda:
+//  1. Host-registered RegisterBuiltinSource("buffer", ...) and native "node:buffer" take precedence in import().
+//  2. Zero-byte RegisterBuiltinSource("path", []byte{}) takes precedence over an npm "path" package.
+//  3. Importing unknown/unmounted node:* modules preserves ResolveErrorCode == ERR_MODULE_NOT_FOUND.
+func TestMargo441_P2_ESM_05_HostBufferEmptyBuiltinAndNodeResolveCode(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterBuiltinSource("buffer", []byte(`exports.customTag = "host-buffer";`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterBuiltinSource("path", []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("path", map[string]string{
+		"package.json": `{"name":"path","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = { tag: "npm" };`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		const b3 = (await import("buffer")).default;
+		const b4 = (await import("node:buffer")).default;
+		const p1 = (await import("node:path")).default;
+		const p2 = (await import("path")).default;
+		({
+			sameHostBuf: b3 === b4 && b3.customTag === "host-buffer",
+			emptyPathNode: p1 && p1.tag === undefined,
+			emptyPathBare: p2 && p2.tag === undefined && p1 === p2,
+		})
+	`, nil)
+	if err != nil {
+		t.Fatalf("buffer/empty-builtin test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["sameHostBuf"] != true || out["emptyPathNode"] != true || out["emptyPathBare"] != true {
+		t.Fatalf("host builtin precedence/identity failed: %#v", out)
+	}
+
+	// Native "buffer" override must return identical object across require() and import().
+	regNative := modules.NewStaticRegistry(nil)
+	if err := regNative.RegisterNative("buffer", map[string]any{"tag": "native-buf"}); err != nil {
+		t.Fatal(err)
+	}
+	rtNative, err := NewRuntime(RuntimeOptions{Modules: regNative})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtNative.Close()
+	resN, err := rtNative.Eval(context.Background(), `
+		const r1 = require("buffer");
+		const i1 = (await import("buffer")).default;
+		r1 === i1 && i1.tag === "native-buf"
+	`, nil)
+	if err != nil || resN.Value != true {
+		t.Fatalf("native buffer identity mismatch between require and import: res=%#v err=%v", resN, err)
+	}
+
+	for _, spec := range []string{"node:does_not_exist", "node:fs"} {
+		_, err := rt.Eval(context.Background(), fmt.Sprintf(`await import(%q)`, spec), nil)
+		if err == nil {
+			t.Fatalf("expected error importing %s", spec)
+		}
+		if code := modules.ResolveErrorCode(err); code != modules.CodeModuleNotFound {
+			t.Fatalf("import(%q) ResolveErrorCode = %q, want %q (err=%v)", spec, code, modules.CodeModuleNotFound, err)
+		}
+	}
+}
+
+// TestMargo441_P2_ESM_06_SyntheticWrapperSpecialNamesAndCJSReexport covers 9b7bea34a8a3 & a8864828e1f3:
+//  1. CJS and native exports named __m, __obj, undefined, __doro_m, __doro_o, __doro_e0 import cleanly.
+//  2. Direct CJS re-exports (`module.exports = require("./impl.cjs")`) expose static named exports on first ESM load,
+//     and cyclic re-export chains terminate cleanly.
+func TestMargo441_P2_ESM_06_SyntheticWrapperSpecialNamesAndCJSReexport(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("special-cjs", map[string]string{
+		"package.json": `{"name":"special-cjs","main":"./index.cjs"}`,
+		"index.cjs": `
+			exports.__m = 1;
+			exports.__obj = 2;
+			exports.undefined = 3;
+			exports.__doro_m = 4;
+			exports.__doro_o = 5;
+			exports.__doro_e0 = 6;
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterNative("special-native", map[string]any{
+		"__m":       10,
+		"__obj":     20,
+		"undefined": 30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("reexp-pkg", map[string]string{
+		"package.json": `{"name":"reexp-pkg","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = require("./mid.cjs");`,
+		"mid.cjs":      `module.exports = require("./impl.cjs");`,
+		"impl.cjs":     `exports.answer = 42;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterPackage("cycle-cjs", map[string]string{
+		"package.json": `{"name":"cycle-cjs","main":"./a.cjs"}`,
+		"a.cjs":        `module.exports = require("./b.cjs");`,
+		"b.cjs":        `module.exports = require("./a.cjs"); exports.seen = true;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, err := NewRuntime(RuntimeOptions{Modules: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	res, err := rt.Eval(context.Background(), `
+		import { answer } from "reexp-pkg";
+		const sc = await import("special-cjs");
+		const sn = await import("special-native");
+		const cyc = await import("cycle-cjs");
+		({
+			answer,
+			scSum: sc.__m + sc.__obj + sc["undefined"] + sc.__doro_m + sc.__doro_o + sc.__doro_e0,
+			snSum: sn.__m + sn.__obj + sn["undefined"],
+			cycOk: typeof cyc.default === "object",
+		})
+	`, nil)
+	if err != nil {
+		t.Fatalf("special export names / CJS re-export test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["answer"] != int64(42) || out["scSum"] != int64(21) || out["snSum"] != int64(60) || out["cycOk"] != true {
+		t.Fatalf("unexpected synthetic wrapper / re-export result: %#v", out)
+	}
+}
+
+// TestMargo441_P2_ESM_07_QuotasRollbackAndNamespaceCleanup covers 3d6c7c0cab21,
+// 06feec86e3a0, 6a1699d3905d, and 212906463296.
+func TestMargo441_P2_ESM_07_QuotasRollbackAndNamespaceCleanup(t *testing.T) {
+	// Part A (06feec86e3a0): import("a"); require("a"); await p; import("b") under MaxModules=2.
+	regA := modules.NewStaticRegistry(nil)
+	if err := regA.RegisterPackage("a", map[string]string{"package.json": `{"main":"./index.cjs"}`, "index.cjs": `exports.v = 1;`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := regA.RegisterPackage("b", map[string]string{"package.json": `{"main":"./index.cjs"}`, "index.cjs": `exports.v = 2;`}); err != nil {
+		t.Fatal(err)
+	}
+	rtA, err := NewRuntime(RuntimeOptions{
+		Modules:      regA,
+		ModuleLimits: modules.Limits{MaxModules: 2, MaxDepth: 8, MaxTotalBytes: 16 * 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtA.Close()
+
+	resA, err := rtA.Eval(context.Background(), `
+		const p = import("a");
+		const ra = require("a");
+		const ma = await p;
+		const mb = await import("b");
+		ra.v + ma.v + mb.v
+	`, nil)
+	if err != nil || resA.Value != int64(4) {
+		t.Fatalf("import+require same CJS double-counted quota: res=%#v err=%v", resA, err)
+	}
+
+	// Part B (3d6c7c0cab21): dropped unlinked dynamic import releases pendingModules quota.
+	regB := modules.NewStaticRegistry(nil)
+	if err := regB.RegisterPackage("c1", map[string]string{"package.json": `{"main":"./index.cjs"}`, "index.cjs": `exports.v = 1;`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := regB.RegisterPackage("c2", map[string]string{"package.json": `{"main":"./index.cjs"}`, "index.cjs": `exports.v = 2;`}); err != nil {
+		t.Fatal(err)
+	}
+	rtB, err := NewRuntime(RuntimeOptions{
+		Modules:      regB,
+		ModuleLimits: modules.Limits{MaxModules: 1, MaxDepth: 8, MaxTotalBytes: 16 * 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtB.Close()
+
+	ctxSpin, cancelSpin := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelSpin()
+	_, _ = rtB.Eval(ctxSpin, `import("c1"); while (true) {}`, nil)
+	resB, err := rtB.Eval(context.Background(), `(await import("c2")).v`, nil)
+	if err != nil || resB.Value != int64(2) {
+		t.Fatalf("dropped pending CJS import leaked quota: res=%#v err=%v pending=%d", resB, err, rtB.esmLoader.pendingModules)
+	}
+
+	// Part C (6a1699d3905d): failed reload rolls back verifiedNamespaces.
+	files := reloadFiles{
+		"rel/index.cjs":    `exports.v = 1;`,
+		"dep/package.json": `{"name":"dep","type":"module","exports":"./index.mjs"}`,
+		"dep/index.mjs":    `export const x = 1;`,
+	}
+	rtC, err := NewRuntime(RuntimeOptions{Modules: modules.NewStaticRegistry(files)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtC.Close()
+	if _, err := rtC.Eval(context.Background(), `require("rel")`, nil); err != nil {
+		t.Fatal(err)
+	}
+	files["rel/index.cjs"] = `require("dep"); throw new Error("reload-fail");`
+	beforeNS := len(rtC.esmLoader.verifiedNamespaces)
+	for range 5 {
+		_, _ = rtC.Eval(context.Background(), `require.reload("rel")`, nil)
+	}
+	afterNS := len(rtC.esmLoader.verifiedNamespaces)
+	if afterNS != beforeNS {
+		t.Fatalf("failed reload leaked verifiedNamespaces: before=%d after=%d", beforeNS, afterNS)
+	}
+
+	// Part D (212906463296): reused *HostFunc pointer in custom ESMResolver does not alias earlier modules.
+	sharedHF := NewSyncFunc("fn", func(context.Context, []any) (any, error) { return "unset", nil })
+	sharedExports := map[string]any{"fn": sharedHF}
+	sharedMod := modules.NativeModule{Name: "unset", Exports: sharedExports}
+	resolverD := ESMResolverFunc(func(req ESMResolveRequest) (*ESMResolvedModule, error) {
+		switch req.Specifier {
+		case "modA":
+			*sharedHF = *NewSyncFunc("fn", func(context.Context, []any) (any, error) { return "A", nil })
+			sharedMod.Name = "modA"
+			return &ESMResolvedModule{CanonicalID: "native:modA", Format: ESMFormatNative, Native: &sharedMod}, nil
+		case "modB":
+			*sharedHF = *NewSyncFunc("fn", func(context.Context, []any) (any, error) { return "B", nil })
+			sharedMod.Name = "modB"
+			return &ESMResolvedModule{CanonicalID: "native:modB", Format: ESMFormatNative, Native: &sharedMod}, nil
+		case "entry":
+			return &ESMResolvedModule{
+				CanonicalID: "/entry.mjs",
+				Format:      ESMFormatESM,
+				Source:      []byte(`import { fn as fnA } from "modA"; import { fn as fnB } from "modB"; export const res = fnA() + ":" + fnB();`),
+			}, nil
+		default:
+			return nil, fmt.Errorf("%w: %s", modules.ErrModuleNotFound, req.Specifier)
+		}
+	})
+	rtD, err := NewRuntime(RuntimeOptions{ESMResolver: resolverD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtD.Close()
+	resD, err := rtD.Eval(context.Background(), `(await import("entry")).res`, nil)
+	if err != nil || resD.Value != "A:B" {
+		t.Fatalf("reused *HostFunc pointer aliased native exports: res=%#v err=%v", resD, err)
+	}
+}
+
+// TestMargo441_P2_ESM_08_OuterLinkFailBuiltinAndFailedDepSibling covers 45522959eb9b & d0fdcd8a86cf.
+func TestMargo441_P2_ESM_08_OuterLinkFailBuiltinAndFailedDepSibling(t *testing.T) {
+	// Part A (45522959eb9b): outer link failure must not evict independent ESM deps
+	// already loaded by a published node:* builtin.
+	regA := modules.NewStaticRegistry(nil)
+	if err := regA.RegisterPackage("shared-esm", map[string]string{
+		"package.json": `{"name":"shared-esm","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const token = {};`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := regA.RegisterBuiltinSource("util", []byte(`exports.shared = require("shared-esm");`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := regA.RegisterPackage("other-esm", map[string]string{
+		"package.json": `{"name":"other-esm","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const present = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := regA.RegisterPackage("broken-outer", map[string]string{
+		"package.json": `{"name":"broken-outer","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `import u from "node:util"; import { missing } from "other-esm"; export default [u, missing];`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtA, err := NewRuntime(RuntimeOptions{Modules: regA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtA.Close()
+
+	resA, err := rtA.Eval(context.Background(), `
+		try { await import("broken-outer"); } catch (_) {}
+		const u = (await import("node:util")).default;
+		const s = await import("shared-esm");
+		u.shared.token === s.token
+	`, nil)
+	if err != nil || resA.Value != true {
+		t.Fatalf("outer link failure evicted builtin's ESM dependency: res=%#v err=%v", resA, err)
+	}
+
+	// Part B (d0fdcd8a86cf): sibling ESM importing a parent whose CJS dep threw sees
+	// the original error rather than a MoeJS link mismatch.
+	regB := modules.NewStaticRegistry(nil)
+	if err := regB.RegisterPackage("graph", map[string]string{
+		"package.json": `{"name":"graph","type":"module","exports":{"./a":"./a.mjs","./b":"./b.mjs"}}`,
+		"bad.cjs":      `throw new Error("cjs-init-boom");`,
+		"a.mjs":        `import x from "./bad.cjs"; export const v = x;`,
+		"b.mjs":        `import { v } from "./a.mjs"; export const w = v;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtB, err := NewRuntime(RuntimeOptions{Modules: regB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtB.Close()
+
+	resB, err := rtB.Eval(context.Background(), `
+		const e1 = await import("graph/a").catch(e => e.message);
+		const e2 = await import("graph/b").catch(e => e.message);
+		({ e1, e2 })
+	`, nil)
+	if err != nil {
+		t.Fatalf("sibling failed CJS dep test failed: %v", err)
+	}
+	outB := resB.Value.(map[string]any)
+	if !strings.Contains(fmt.Sprint(outB["e1"]), "cjs-init-boom") || !strings.Contains(fmt.Sprint(outB["e2"]), "cjs-init-boom") {
+		t.Fatalf("sibling ESM did not receive cached original CJS error: %#v", outB)
+	}
+}
+
+// TestMargo441_P2_ESM_09_TLADedupStackTraceLimitAndPkgCtxCache covers 4e6f70e42998,
+// 8b22fecc27e7, and 34b6e8f796c5.
+func TestMargo441_P2_ESM_09_TLADedupStackTraceLimitAndPkgCtxCache(t *testing.T) {
+	// Part A (4e6f70e42998): repeated canceled waits on a hanging TLA module do not accumulate subscribers/cleanups.
+	regA := modules.NewStaticRegistry(nil)
+	if err := regA.RegisterPackage("hang-tla", map[string]string{
+		"package.json": `{"name":"hang-tla","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `await new Promise(() => {}); export const x = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtA, err := NewRuntime(RuntimeOptions{Modules: regA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtA.Close()
+
+	for range 10 {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		_, _ = rtA.Eval(ctx, `await import("hang-tla")`, nil)
+		cancel()
+	}
+	rtA.esmLoader.tlaMu.RLock()
+	subCount := len(rtA.esmLoader.inFlightTLA["/node_modules/hang-tla/index.mjs"])
+	cleanupCount := len(rtA.esmLoader.tlaCleanupAttached)
+	rtA.esmLoader.tlaMu.RUnlock()
+	if subCount > 1 || cleanupCount > 1 {
+		t.Fatalf("hanging TLA accumulated stale subscribers/cleanups: subs=%d cleanups=%d", subCount, cleanupCount)
+	}
+
+	// Part B (8b22fecc27e7): Error.stackTraceLimit = 0 must not break post-TLA HostFunc calls
+	// or dynamic import caller identity for PrepareDynamicImport.
+	regB := modules.NewStaticRegistry(nil)
+	var prepared atomic.Bool
+	if err := regB.RegisterNative("probe", map[string]any{
+		"ping": NewSyncFunc("ping", func(context.Context, []any) (any, error) { return "pong", nil }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := regB.RegisterPackage("tla-zero-stack", map[string]string{
+		"package.json": `{"name":"tla-zero-stack","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			import { ping } from "probe";
+			Error.stackTraceLimit = 0;
+			await 0;
+			export const got = ping();
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtB, err := NewRuntime(RuntimeOptions{
+		Modules: regB,
+		PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+			if spec == "lazy-zero" {
+				prepared.Store(true)
+				return regB.RegisterPackage("lazy-zero", map[string]string{
+					"package.json": `{"name":"lazy-zero","type":"module","exports":"./index.mjs"}`,
+					"index.mjs":    `export const ok = true;`,
+				})
+			}
+			return modules.ErrModuleNotFound
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtB.Close()
+
+	resB, err := rtB.Eval(context.Background(), `
+		const t = await import("tla-zero-stack");
+		const l = await import("lazy-zero");
+		({ got: t.got, ok: l.ok, limit: Error.stackTraceLimit })
+	`, nil)
+	if err != nil {
+		t.Fatalf("Error.stackTraceLimit=0 broke TLA/PrepareDynamicImport: %v", err)
+	}
+	outB := resB.Value.(map[string]any)
+	if outB["got"] != "pong" || outB["ok"] != true || outB["limit"] != int64(0) || !prepared.Load() {
+		t.Fatalf("unexpected Error.stackTraceLimit=0 result: %#v (prepared=%v)", outB, prepared.Load())
+	}
+
+	// Part C (34b6e8f796c5): updating PackageContextProvider invalidates stale resolvedCache entries.
+	regC := modules.NewStaticRegistry(nil)
+	rootV1, err := modules.FormatMultiVersionPackageRoot("npm", "dep", "1.0.0", "11111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootV2, err := modules.FormatMultiVersionPackageRoot("npm", "dep", "2.0.0", "22222222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regC.RegisterVersionedPackage(modules.PackageInstance{Root: rootV1, Name: "dep", Version: "1.0.0"}, map[string]string{
+		"package.json": `{"name":"dep","version":"1.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const ver = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regC.RegisterVersionedPackage(modules.PackageInstance{Root: rootV2, Name: "dep", Version: "2.0.0"}, map[string]string{
+		"package.json": `{"name":"dep","version":"2.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const ver = 2;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := regC.RegisterPackage("loader", map[string]string{
+		"package.json": `{"name":"loader","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export async function loadDep() { return { ver: (await import("dep")).ver, url: import.meta.resolve("dep") }; }`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ctxPtr atomic.Pointer[modules.PackageContext]
+	ctxPtr.Store(&modules.PackageContext{
+		RootDependencies: map[string]string{"dep": rootV1},
+		Packages:         map[string]*modules.PackageInstance{rootV1: {Root: rootV1, Name: "dep", Version: "1.0.0"}},
+	})
+	rtC, err := NewRuntime(RuntimeOptions{
+		Modules:                regC,
+		PackageContextProvider: func() *modules.PackageContext { return ctxPtr.Load() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtC.Close()
+
+	r1, err := rtC.Eval(context.Background(), `const l = await import("loader"); await l.loadDep()`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxPtr.Store(&modules.PackageContext{
+		RootDependencies: map[string]string{"dep": rootV2},
+		Packages:         map[string]*modules.PackageInstance{rootV2: {Root: rootV2, Name: "dep", Version: "2.0.0"}},
+	})
+	r2, err := rtC.Eval(context.Background(), `await l.loadDep()`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1 := r1.Value.(map[string]any)
+	m2 := r2.Value.(map[string]any)
+	if m1["ver"] != int64(1) || m2["ver"] != int64(2) || m1["url"] == m2["url"] {
+		t.Fatalf("PackageContextProvider update served stale cached resolution: r1=%#v r2=%#v", m1, m2)
+	}
+}
+
+// TestMargo441_P2_ESM_10_PrepareValidationCancelAndSingleThenRead covers 11d29c50503c,
+// 7aba8f8c54a3, 191bb488fda0, and cd14b19e2d46.
+func TestMargo441_P2_ESM_10_PrepareValidationCancelAndSingleThenRead(t *testing.T) {
+	// Part A (11d29c50503c): non-package specifiers with custom ESMResolver must not trigger PrepareDynamicImport.
+	var customPrepCalls atomic.Int32
+	rtA, err := NewRuntime(RuntimeOptions{
+		ESMResolver: ESMResolverFunc(func(req ESMResolveRequest) (*ESMResolvedModule, error) {
+			return nil, fmt.Errorf("%w: %s", modules.ErrModuleNotFound, req.Specifier)
+		}),
+		PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+			customPrepCalls.Add(1)
+			return modules.ErrModuleNotFound
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtA.Close()
+
+	for _, bad := range []string{"virtual:missing", "pkg/../other", `C:\foo\bar`, "pkg//sub", "@scope", "bad pkg"} {
+		_, _ = rtA.Eval(context.Background(), fmt.Sprintf(`await import(%q)`, bad), nil)
+	}
+	if n := customPrepCalls.Load(); n != 0 {
+		t.Fatalf("non-package specifiers triggered PrepareDynamicImport %d times", n)
+	}
+
+	// Part B (7aba8f8c54a3): missing subpath / exports target in an ALREADY installed package
+	// must not trigger PrepareDynamicImport.
+	var installedPrepCalls atomic.Int32
+	regB := modules.NewStaticRegistry(nil)
+	if err := regB.RegisterPackage("demo", map[string]string{
+		"package.json": `{"name":"demo","type":"module","exports":{".":"./index.mjs","./extra":"./missing.mjs"}}`,
+		"index.mjs":    `export const ok = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtB, err := NewRuntime(RuntimeOptions{
+		Modules: regB,
+		PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+			installedPrepCalls.Add(1)
+			return errors.New("should-not-run")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtB.Close()
+
+	_, err = rtB.Eval(context.Background(), `await import("demo/extra")`, nil)
+	if err == nil || !errors.Is(err, modules.ErrModuleNotFound) {
+		t.Fatalf("expected ErrModuleNotFound for missing installed subpath, got: %v", err)
+	}
+	if n := installedPrepCalls.Load(); n != 0 {
+		t.Fatalf("installed package missing subpath triggered PrepareDynamicImport %d times", n)
+	}
+
+	// Part C (191bb488fda0): pre-dispatch cancellation prevents prepareFn from running.
+	synctest.Test(t, func(t *testing.T) {
+		var prepEntered atomic.Bool
+		rtC, err := NewRuntime(RuntimeOptions{
+			Modules: modules.NewStaticRegistry(nil),
+			PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+				prepEntered.Store(true)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rtC.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := &evalScope{
+			scopeID: 1,
+			ctx:     ctx,
+			hostCtx: ctx,
+		}
+		s.hosts = &hostLifetime{
+			frameCtx: checkedContext{ctx, func() {
+				if !rtC.loop.OnLoopGoroutine() {
+					s.aborted.Store(true)
+					s.cancelHostCalls()
+				}
+			}},
+		}
+		rtC.registerScope(s)
+		rtC.loop.EnterScope(s.scopeID, s.hosts)
+		rtC.loop.RunWithScope(s.scopeID, func(vm *moejs.Runtime) {
+			rm := vm.Realm()
+			noop := makeHostFunc(rm, "noop", 1, func(*moejs.Realm, moejs.Value, []moejs.Value) (moejs.Value, error) {
+				return moejs.Undefined(), nil
+			})
+			if _, err := rtC.handleDynamicImportCall(vm, rm, strVal("lazy-canceled"), strVal(""), objVal(noop), true); err != nil {
+				t.Errorf("handleDynamicImportCall error: %v", err)
+			}
+		})
+		synctest.Wait()
+		if prepEntered.Load() {
+			t.Fatal("PrepareDynamicImport entered after pre-dispatch cancellation")
+		}
+		if act := rtC.Loop().BackgroundActivity(); act.PendingCalls != 0 {
+			t.Fatalf("aborted PrepareDynamicImport leaked PendingCalls: %+v", act)
+		}
+	})
+
+	// Part D (cd14b19e2d46): prepared module exporting `then` that resolves an object with
+	// a stateful `then` getter must only read that getter once (not twice on forwarding).
+	regD := modules.NewStaticRegistry(nil)
+	rtD, err := NewRuntime(RuntimeOptions{
+		Modules: regD,
+		PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+			if spec != "thenable-once" {
+				return modules.ErrModuleNotFound
+			}
+			return regD.RegisterPackage("thenable-once", map[string]string{
+				"package.json": `{"name":"thenable-once","type":"module","exports":"./index.mjs"}`,
+				"index.mjs": `
+					export function then(resolve) {
+						let reads = 0;
+						const obj = {
+							get reads() { return reads; },
+							get then() {
+								if (++reads > 1) throw new Error("read twice");
+								return undefined;
+							},
+						};
+						resolve(obj);
+					}
+				`,
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtD.Close()
+
+	resD, err := rtD.Eval(context.Background(), `const x = await import("thenable-once"); x.reads`, nil)
+	if err != nil || resD.Value != int64(1) {
+		t.Fatalf("PrepareDynamicImport read stateful then getter twice or failed: res=%#v err=%v", resD, err)
+	}
+}
+
+// TestMargo441_P2_ESM_11_LockedESMRetainsSealedDepsAfterSnapshotEviction covers d0cf119bd924 (ESM half):
+// when PackageContextProvider replaces the active snapshot and drops an older locked package
+// instance, surviving closures from that old ESM module must still enforce its original sealed
+// dependency table (blocking undeclared window root deps via both import() and import.meta.resolve()
+// and never triggering PrepareDynamicImport).
+func TestMargo441_P2_ESM_11_LockedESMRetainsSealedDepsAfterSnapshotEviction(t *testing.T) {
+	reg := modules.NewStaticRegistry(nil)
+	rootV1, err := modules.FormatMultiVersionPackageRoot("npm", "app", "1.0.0", "aaaa1111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootV2, err := modules.FormatMultiVersionPackageRoot("npm", "app", "2.0.0", "bbbb2222")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootSecret, err := modules.FormatMultiVersionPackageRoot("npm", "root-only", "1.0.0", "cccc3333")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.RegisterVersionedPackage(modules.PackageInstance{Root: rootV1, Name: "app", Version: "1.0.0"}, map[string]string{
+		"package.json": `{"name":"app","version":"1.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs": `
+			export async function tryImport() { return await import("root-only"); }
+			export function tryResolve() { return import.meta.resolve("root-only"); }
+		`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.RegisterVersionedPackage(modules.PackageInstance{Root: rootV2, Name: "app", Version: "2.0.0"}, map[string]string{
+		"package.json": `{"name":"app","version":"2.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const v = 2;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.RegisterVersionedPackage(modules.PackageInstance{Root: rootSecret, Name: "root-only", Version: "1.0.0"}, map[string]string{
+		"package.json": `{"name":"root-only","version":"1.0.0","type":"module","exports":"./index.mjs"}`,
+		"index.mjs":    `export const secret = "top-secret";`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var ctxPtr atomic.Pointer[modules.PackageContext]
+	ctxPtr.Store(&modules.PackageContext{
+		RootDependencies: map[string]string{"app": rootV1, "root-only": rootSecret},
+		Packages: map[string]*modules.PackageInstance{
+			rootV1:     {Root: rootV1, Name: "app", Version: "1.0.0"},
+			rootSecret: {Root: rootSecret, Name: "root-only", Version: "1.0.0"},
+		},
+	})
+
+	var prepCalls atomic.Int32
+	rt, err := NewRuntime(RuntimeOptions{
+		Modules:                reg,
+		PackageContextProvider: func() *modules.PackageContext { return ctxPtr.Load() },
+		PrepareDynamicImport: func(ctx context.Context, spec, ref string) error {
+			prepCalls.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Eval(context.Background(), `const oldApp = await import("app"); true`, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch snapshot, dropping rootV1 from Packages while keeping root-only in RootDependencies.
+	ctxPtr.Store(&modules.PackageContext{
+		RootDependencies: map[string]string{"app": rootV2, "root-only": rootSecret},
+		Packages: map[string]*modules.PackageInstance{
+			rootV2:     {Root: rootV2, Name: "app", Version: "2.0.0"},
+			rootSecret: {Root: rootSecret, Name: "root-only", Version: "1.0.0"},
+		},
+	})
+
+	res, err := rt.Eval(context.Background(), `
+		let impErr = "";
+		try { await oldApp.tryImport(); } catch (e) { impErr = e.message; }
+		let resErr = "";
+		try { oldApp.tryResolve(); } catch (e) { resErr = e.message; }
+		const rootAllowed = (await import("root-only")).secret;
+		({ impErr, resErr, rootAllowed })
+	`, nil)
+	if err != nil {
+		t.Fatalf("evicted locked ESM test failed: %v", err)
+	}
+	out := res.Value.(map[string]any)
+	if out["impErr"] == "" || out["resErr"] == "" || out["rootAllowed"] != "top-secret" {
+		t.Fatalf("evicted locked ESM escaped sealed deps: %#v", out)
+	}
+	if n := prepCalls.Load(); n != 0 {
+		t.Fatalf("evicted locked ESM triggered PrepareDynamicImport %d times", n)
 	}
 }

@@ -59,6 +59,10 @@ type ESMResolvedModule struct {
 	Source      []byte
 	BuiltinName string
 	Native      *modules.NativeModule
+
+	// origResolved preserves default-resolved registry metadata (Origin,
+	// PackageHelp) without exposing it to custom ESMResolver callers.
+	origResolved *modules.ResolvedModule
 }
 
 // ESMResolver resolves module specifiers for native ESM static imports and dynamic import().
@@ -86,32 +90,61 @@ type esmReferrerInfo struct {
 	pkgRoot string
 }
 
+const (
+	maxESMResolvedCacheEntries  = 2048
+	maxESMResolvedCacheKeyBytes = 256 * 1024
+	maxESMResolvedCacheSpecLen  = 256
+)
+
 type esmResolveCacheKey struct {
 	fromID      string
 	fromPkgRoot string
 	spec        string
 	dynamic     bool
+	pkgCtx      *modules.PackageContext
 }
 
 type esmRecord struct {
-	canonicalID string
-	url         string
-	pkgRoot     string
-	format      ESMFormat
-	mod         *moejs.Module
-	sourceBytes int
-	depth       int
-	native      *modules.NativeModule
-	cjsSource   []byte
-	jsonSource  []byte
-	linked      bool
-	billedESM   bool
-	pendingMod  bool
+	canonicalID  string
+	url          string
+	pkgRoot      string
+	format       ESMFormat
+	mod          *moejs.Module
+	sourceBytes  int
+	depth        int
+	native       *modules.NativeModule
+	origResolved *modules.ResolvedModule
+	lockedPkgCtx *modules.PackageContext
+	cjsSource    []byte
+	jsonSource   []byte
+	linked       bool
+	billedESM    bool
+	pendingMod   bool
+}
+
+func (rec *esmRecord) cjsResolvedModule(src []byte) *modules.ResolvedModule {
+	if rec.origResolved != nil {
+		cp := *rec.origResolved
+		cp.Kind = modules.KindJS
+		cp.ID = rec.canonicalID
+		cp.PackageRoot = rec.pkgRoot
+		cp.Source = src
+		return &cp
+	}
+	return &modules.ResolvedModule{
+		Kind:        modules.KindJS,
+		ID:          rec.canonicalID,
+		PackageRoot: rec.pkgRoot,
+		Source:      src,
+	}
 }
 
 type esmCompileTx struct {
-	prevResolved map[esmResolveCacheKey]*moejs.Module
-	added        []*esmRecord
+	isReload        bool
+	prevResolved    map[esmResolveCacheKey]*moejs.Module
+	prevCacheBytes  int
+	added           []*esmRecord
+	addedNamespaces []*moejs.Object
 }
 
 type esmTLASub struct {
@@ -127,24 +160,29 @@ type esmLoader struct {
 	resolver ESMResolver
 	importer *moejs.Importer
 
-	compiled           map[string]*esmRecord
-	byModule           map[*moejs.Module]*esmRecord
-	resolvedCache      map[esmResolveCacheKey]*moejs.Module
-	scriptRefs         map[*moejs.Script]esmReferrerInfo
-	cjsRefCache        map[esmReferrerInfo]*moejs.Script
-	pendingOrigins     map[any][]asyncScope
-	verifiedNamespaces map[*moejs.Object]struct{}
-	tlaMu              sync.RWMutex
-	inFlightTLA        map[string][]*esmTLASub
-	activeTx           []*esmCompileTx
-	pendingModules     int
-	pendingBytes       int
-	failedRealmModules int
-	turnRefScript      *moejs.Script
-	bufferMod          *moejs.Module
-	rawLink            func(r *moejsengine.Realm, module any) (*moejsengine.ModuleGraph, error)
-	loadStatic         bool
-	inDynamicLoad      bool
+	compiled             map[string]*esmRecord
+	byModule             map[*moejs.Module]*esmRecord
+	resolvedCache        map[esmResolveCacheKey]*moejs.Module
+	resolvedCacheBytes   int
+	scriptRefs           map[*moejs.Script]esmReferrerInfo
+	cjsRefCache          map[esmReferrerInfo]*moejs.Script
+	pendingOrigins       map[any][]asyncScope
+	verifiedNamespaces   map[*moejs.Object]struct{}
+	lockedPkgContexts    map[string]*modules.PackageContext
+	tlaMu                sync.RWMutex
+	inFlightTLA          map[string][]*esmTLASub
+	tlaCleanupAttached   map[*moejs.Object]struct{}
+	activeTx             []*esmCompileTx
+	suspendLinkTx        int
+	deferNodeBuiltinInit bool
+	pendingModules       int
+	pendingBytes         int
+	failedRealmModules   int
+	turnRefScript        *moejs.Script
+	bufferMod            *moejs.Module
+	rawLink              func(r *moejsengine.Realm, module any) (*moejsengine.ModuleGraph, error)
+	loadStatic           bool
+	inDynamicLoad        bool
 }
 
 func newESMLoader(rt *Runtime, custom ESMResolver) *esmLoader {
@@ -158,7 +196,9 @@ func newESMLoader(rt *Runtime, custom ESMResolver) *esmLoader {
 		cjsRefCache:        make(map[esmReferrerInfo]*moejs.Script),
 		pendingOrigins:     make(map[any][]asyncScope),
 		verifiedNamespaces: make(map[*moejs.Object]struct{}),
+		lockedPkgContexts:  make(map[string]*modules.PackageContext),
 		inFlightTLA:        make(map[string][]*esmTLASub),
+		tlaCleanupAttached: make(map[*moejs.Object]struct{}),
 	}
 	el.importer = &moejs.Importer{
 		Resolve: el.resolve,
@@ -174,14 +214,19 @@ func (e *esmLoader) reset() {
 	clear(e.compiled)
 	clear(e.byModule)
 	clear(e.resolvedCache)
+	e.resolvedCacheBytes = 0
 	clear(e.scriptRefs)
 	clear(e.cjsRefCache)
 	clear(e.pendingOrigins)
 	clear(e.verifiedNamespaces)
+	clear(e.lockedPkgContexts)
 	e.tlaMu.Lock()
 	clear(e.inFlightTLA)
+	clear(e.tlaCleanupAttached)
 	e.tlaMu.Unlock()
 	e.activeTx = nil
+	e.suspendLinkTx = 0
+	e.deferNodeBuiltinInit = false
 	e.pendingModules = 0
 	e.pendingBytes = 0
 	e.failedRealmModules = 0
@@ -194,6 +239,16 @@ func (e *esmLoader) clearPendingOrigins() {
 	if e == nil || len(e.pendingOrigins) == 0 {
 		return
 	}
+	// When MoeJS's job queue is completely empty, any unlinked module left in
+	// pendingOrigins had its linkAndEvaluate microtask dropped by an interrupt.
+	// Release its reserved quota and cached record so dropped imports never leak budget.
+	for mod := range e.pendingOrigins {
+		if m, ok := mod.(*moejs.Module); ok {
+			if rec := e.byModule[m]; rec != nil && !rec.linked {
+				e.evictRecord(rec, true)
+			}
+		}
+	}
 	clear(e.pendingOrigins)
 }
 
@@ -205,9 +260,44 @@ func (e *esmLoader) isVerifiedNamespace(obj *moejs.Object) bool {
 	return ok
 }
 
+func (e *esmLoader) recordVerifiedNamespace(ns *moejs.Object) {
+	if e == nil || ns == nil {
+		return
+	}
+	if _, existed := e.verifiedNamespaces[ns]; existed {
+		return
+	}
+	e.verifiedNamespaces[ns] = struct{}{}
+	for _, tx := range e.activeTx {
+		if tx.isReload || e.suspendLinkTx == 0 {
+			tx.addedNamespaces = append(tx.addedNamespaces, ns)
+		}
+	}
+}
+
+func (e *esmLoader) cacheResolved(key esmResolveCacheKey, mod *moejs.Module) {
+	if e == nil || mod == nil || len(key.spec) > maxESMResolvedCacheSpecLen {
+		return
+	}
+	if _, exists := e.resolvedCache[key]; exists {
+		e.resolvedCache[key] = mod
+		return
+	}
+	keyBytes := len(key.fromID) + len(key.fromPkgRoot) + len(key.spec)
+	if len(e.resolvedCache) >= maxESMResolvedCacheEntries || e.resolvedCacheBytes+keyBytes > maxESMResolvedCacheKeyBytes {
+		clear(e.resolvedCache)
+		e.resolvedCacheBytes = 0
+	}
+	e.resolvedCache[key] = mod
+	e.resolvedCacheBytes += keyBytes
+}
+
 func (e *esmLoader) beginCompileTx() *esmCompileTx {
+	isReload := e.rt != nil && e.rt.modLoader != nil && e.rt.modLoader.reload != nil
 	tx := &esmCompileTx{
-		prevResolved: maps.Clone(e.resolvedCache),
+		isReload:       isReload,
+		prevResolved:   maps.Clone(e.resolvedCache),
+		prevCacheBytes: e.resolvedCacheBytes,
 	}
 	e.activeTx = append(e.activeTx, tx)
 	return tx
@@ -237,8 +327,12 @@ func (e *esmLoader) rollbackCompileTx(tx *esmCompileTx, releaseModLoaderBudget b
 	for _, rec := range tx.added {
 		e.evictRecord(rec, releaseModLoaderBudget)
 	}
+	for _, ns := range tx.addedNamespaces {
+		delete(e.verifiedNamespaces, ns)
+	}
 	if tx.prevResolved != nil {
 		e.resolvedCache = tx.prevResolved
+		e.resolvedCacheBytes = tx.prevCacheBytes
 	}
 }
 
@@ -246,8 +340,82 @@ func (e *esmLoader) recordCompiled(rec *esmRecord) {
 	e.compiled[rec.canonicalID] = rec
 	e.byModule[rec.mod] = rec
 	for _, tx := range e.activeTx {
-		tx.added = append(tx.added, rec)
+		if tx.isReload || e.suspendLinkTx == 0 {
+			tx.added = append(tx.added, rec)
+		}
 	}
+}
+
+// reconcilePendingBudget releases pending CJS/JSON/Native reservations for any
+// record that was already promoted into modLoader.cache (e.g. when sync require()
+// loaded the same module while its dynamic import() microtask was still queued).
+func (e *esmLoader) reconcilePendingBudget() {
+	if e == nil || e.pendingModules == 0 || e.rt == nil || e.rt.modLoader == nil {
+		return
+	}
+	for _, rec := range e.compiled {
+		if rec != nil && rec.pendingMod && e.rt.modLoader.cache[rec.canonicalID] != nil {
+			rec.pendingMod = false
+			e.pendingModules--
+			e.pendingBytes -= rec.sourceBytes
+		}
+	}
+}
+
+// captureLiveStackFrames captures the live JS call stack independent of user
+// mutations to Error.stackTraceLimit (e.g. Error.stackTraceLimit = 0 or non-Number)
+// without executing any user JS getters or mutating observable state.
+func captureLiveStackFrames(rlm *moejsengine.Realm) []moejsengine.StackFrame {
+	if rlm == nil {
+		return nil
+	}
+	var restore func()
+	if ctor := rlm.ErrorConstructorFor(moejsengine.KindError); ctor != nil {
+		key := rlm.KeyFromGoString("stackTraceLimit")
+		desc, existed := ctor.GetOwnProperty(key)
+		needsOverride := !existed || !desc.IsDataDescriptor() || !desc.Value.IsNumber() || desc.Value.AsNumber() < float64(moejsengine.MaxCallDepth)
+		if needsOverride {
+			if !existed {
+				if defineDataPropKey(rlm, ctor, key, moejs.Int(moejsengine.MaxCallDepth), true, false, true) == nil {
+					restore = func() { _ = ctor.Delete(rlm, key) }
+				}
+			} else if desc.IsDataDescriptor() && desc.Writable() {
+				origVal := desc.Value
+				enum := desc.Enumerable()
+				conf := desc.Configurable()
+				if defineDataPropKey(rlm, ctor, key, moejs.Int(moejsengine.MaxCallDepth), true, enum, conf) == nil {
+					restore = func() { _ = defineDataPropKey(rlm, ctor, key, origVal, true, enum, conf) }
+				}
+			} else if desc.Configurable() {
+				enum := desc.Enumerable()
+				if defineDataPropKey(rlm, ctor, key, moejs.Int(moejsengine.MaxCallDepth), true, enum, true) == nil {
+					if desc.IsAccessorDescriptor() {
+						var getObj, setObj *moejs.Object
+						if desc.Get.IsObject() {
+							getObj = desc.Get.AsObject()
+						}
+						if desc.Set.IsObject() {
+							setObj = desc.Set.AsObject()
+						}
+						restore = func() { _ = defineAccessorProp(rlm, ctor, "stackTraceLimit", getObj, setObj, enum, true) }
+					} else {
+						origVal := desc.Value
+						w := desc.Writable()
+						restore = func() { _ = defineDataPropKey(rlm, ctor, key, origVal, w, enum, true) }
+					}
+				}
+			}
+		}
+	}
+	if restore != nil {
+		defer restore()
+	}
+	errObj := rlm.NewError(moejsengine.KindError, "")
+	ed := errObj.ErrorData()
+	if ed == nil {
+		return nil
+	}
+	return ed.Frames()
 }
 
 func (e *esmLoader) evictRecord(rec *esmRecord, releaseModLoaderBudget bool) {
@@ -335,12 +503,39 @@ func (e *esmLoader) registerInFlightTLA(rlm *moejsengine.Realm, g *moejsengine.M
 	}
 	e.tlaMu.Lock()
 	for _, name := range names {
-		e.inFlightTLA[name] = append(e.inFlightTLA[name], sub)
+		existing := e.inFlightTLA[name]
+		kept := existing[:0]
+		dup := false
+		for _, prev := range existing {
+			if prev == nil {
+				continue
+			}
+			if prev.promise != nil {
+				if st, _, ok := prev.promise.PromiseResult(); ok && st != moejs.PromisePending {
+					continue
+				}
+			}
+			if prev.origin.id != 0 && e.rt != nil && e.rt.loop != nil && e.rt.loop.IsScopeCanceled(prev.origin.id) {
+				continue
+			}
+			if prev.promise == evalPromise && prev.origin.id == origin.id {
+				dup = true
+			}
+			kept = append(kept, prev)
+		}
+		if !dup {
+			kept = append(kept, sub)
+		}
+		e.inFlightTLA[name] = kept
+	}
+	_, cleanupAttached := e.tlaCleanupAttached[evalPromise]
+	if !cleanupAttached {
+		e.tlaCleanupAttached[evalPromise] = struct{}{}
 	}
 	e.tlaMu.Unlock()
-	if e.rt != nil && e.rt.promiseThen != nil {
+	if !cleanupAttached && e.rt != nil && e.rt.promiseThen != nil {
 		cleanup := makeHostFunc(rlm, "clearInFlightTLA", 1, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
-			e.removeInFlightTLA(names, sub)
+			e.removeInFlightTLAForPromise(evalPromise)
 			return moejs.Undefined(), nil
 		})
 		l := e.rt.loop
@@ -350,20 +545,17 @@ func (e *esmLoader) registerInFlightTLA(rlm *moejsengine.Realm, g *moejsengine.M
 	}
 }
 
-func (e *esmLoader) removeInFlightTLA(names []string, target *esmTLASub) {
-	if e == nil || target == nil {
+func (e *esmLoader) removeInFlightTLAForPromise(promise *moejs.Object) {
+	if e == nil || promise == nil {
 		return
 	}
 	e.tlaMu.Lock()
 	defer e.tlaMu.Unlock()
-	for _, name := range names {
-		subs := e.inFlightTLA[name]
-		if len(subs) == 0 {
-			continue
-		}
+	delete(e.tlaCleanupAttached, promise)
+	for name, subs := range e.inFlightTLA {
 		n := 0
 		for _, sub := range subs {
-			if sub != target {
+			if sub != nil && sub.promise != promise {
 				subs[n] = sub
 				n++
 			}
@@ -447,12 +639,8 @@ func (e *esmLoader) activeModuleEvalOrigin(rlm *moejsengine.Realm) (asyncScope, 
 	if empty {
 		return asyncScope{}, "", false
 	}
-	errObj := rlm.NewError(moejsengine.KindError, "")
-	ed := errObj.ErrorData()
-	if ed == nil {
-		return asyncScope{}, "", false
-	}
-	for _, f := range ed.Frames() {
+	frames := captureLiveStackFrames(rlm)
+	for _, f := range frames {
 		code := f.Code()
 		if code == nil {
 			continue
@@ -597,12 +785,7 @@ func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 					interrupted bool
 				)
 				runInit := func() {
-					_, initErr = e.rt.modLoader.requireResolvedCJS(l.vm, &modules.ResolvedModule{
-						Kind:        modules.KindJS,
-						ID:          rec.canonicalID,
-						PackageRoot: rec.pkgRoot,
-						Source:      cjsSrc,
-					})
+					_, initErr = e.rt.modLoader.requireResolvedCJS(l.vm, rec.cjsResolvedModule(cjsSrc))
 					interrupted = r.Interrupted()
 				}
 				if origin.id != 0 || origin.hosts != nil {
@@ -634,13 +817,14 @@ func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 		g, err := prevLink(r, module)
 		e.inDynamicLoad = prevDyn
 		if err != nil {
+			enriched := e.enrichLinkError(r, module, err)
 			e.rollbackCompileTx(linkTx, true)
 			if m, ok := module.(*moejs.Module); ok {
 				if rec := e.byModule[m]; rec != nil && !rec.linked {
 					e.evictRecord(rec, true)
 				}
 			}
-			return nil, e.enrichLinkError(r, module, err)
+			return nil, enriched
 		}
 		e.commitCompileTx(linkTx)
 		if m, ok := module.(*moejs.Module); ok {
@@ -686,7 +870,7 @@ func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 		}
 		if evalErr == nil {
 			if ns, ok := r.GraphBinding(g, moejsengine.ModuleBinding{Module: 0, Slot: -1}); ok && ns.IsObject() {
-				e.verifiedNamespaces[ns.AsObject()] = struct{}{}
+				e.recordVerifiedNamespace(ns.AsObject())
 			}
 		}
 		if evalPromise != nil && (origin.id != 0 || origin.hosts != nil) {
@@ -698,9 +882,16 @@ func (e *esmLoader) installScopeWrapper(vm *moejs.Runtime) {
 }
 
 // enrichLinkError augments MoeJS's missing-named-export SyntaxError with Node.js's
-// default-import guidance whenever the target module is a CommonJS module.
+// default-import guidance whenever the target module is a CommonJS module,
+// resolving from the actual failing module in the error location and preserving
+// the original file:line:col prefix.
 func (e *esmLoader) enrichLinkError(r *moejsengine.Realm, module any, err error) error {
 	if err == nil || e == nil {
+		return err
+	}
+	errText := err.Error()
+	spec, exportName, ok := parseMissingExportMessage(errText)
+	if !ok {
 		return err
 	}
 	fromID, fromPkgRoot := "", ""
@@ -709,15 +900,49 @@ func (e *esmLoader) enrichLinkError(r *moejsengine.Realm, module any, err error)
 			fromID, fromPkgRoot = rec.canonicalID, rec.pkgRoot
 		}
 	}
-	spec, exportName, ok := parseMissingExportMessage(err.Error())
-	if !ok {
-		return err
+	locPrefix, failingFile := extractLinkErrorPrefix(errText)
+	if failingFile != "" {
+		if rec := e.compiled[failingFile]; rec != nil {
+			fromID, fromPkgRoot = rec.canonicalID, rec.pkgRoot
+		}
 	}
 	msg := e.formatMissingExportMessage(fromID, fromPkgRoot, spec, exportName)
 	if !strings.Contains(msg, "CommonJS module") {
 		return err
 	}
+	if locPrefix != "" {
+		return r.SyntaxError("%s: %s", locPrefix, msg)
+	}
 	return r.SyntaxError("%s", msg)
+}
+
+// extractLinkErrorPrefix extracts a leading "<file>:<line>:<col>" location
+// prefix from MoeJS link error messages (e.g. "/pkg/sub/a.mjs:1:10: SyntaxError: ...").
+func extractLinkErrorPrefix(s string) (prefix, file string) {
+	const marker = "The requested module '"
+	idx := strings.Index(s, marker)
+	if idx <= 0 {
+		return "", ""
+	}
+	head := strings.TrimSpace(s[:idx])
+	head = strings.TrimPrefix(head, "SyntaxError:")
+	head = strings.TrimSpace(head)
+	head = strings.TrimSuffix(head, ":")
+	head = strings.TrimSuffix(head, "SyntaxError")
+	head = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(head), ":"))
+	if head == "" {
+		return "", ""
+	}
+	// Strip trailing :line:col if present to recover the failing module filename.
+	parts := strings.Split(head, ":")
+	if len(parts) >= 3 {
+		if _, err1 := strconv.Atoi(parts[len(parts)-1]); err1 == nil {
+			if _, err2 := strconv.Atoi(parts[len(parts)-2]); err2 == nil {
+				return head, strings.Join(parts[:len(parts)-2], ":")
+			}
+		}
+	}
+	return "", ""
 }
 
 func parseMissingExportMessage(s string) (spec, exportName string, ok bool) {
@@ -793,6 +1018,7 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 		esmRes.URL = modules.CanonicalVirtualURL(esmRes.CanonicalID)
 	}
 
+	e.reconcilePendingBudget()
 	rec, ok := e.compiled[esmRes.CanonicalID]
 	newlyCompiled := !ok || rec == nil
 	if !newlyCompiled && !rec.linked && e.rt.modLoader != nil && e.rt.modLoader.reload != nil {
@@ -844,12 +1070,16 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("%w: ESM linker unavailable", modules.ErrUnsupportedFormat)))}
 	}
 	prevDyn := e.inDynamicLoad
+	prevDeferBuiltin := e.deferNodeBuiltinInit
 	e.inDynamicLoad = false
+	e.deferNodeBuiltinInit = true
 	g, err := e.rawLink(rlm, rec.mod)
 	e.inDynamicLoad = prevDyn
+	e.deferNodeBuiltinInit = prevDeferBuiltin
 	if err != nil {
+		enriched := e.enrichLinkError(rlm, rec.mod, err)
 		e.rollbackCompileTx(linkTx, true)
-		return moejs.Undefined(), e.enrichLinkError(rlm, rec.mod, err)
+		return moejs.Undefined(), enriched
 	}
 
 	// Refuse top-level await anywhere in the transitive static ESM graph without
@@ -899,10 +1129,18 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 		if strings.Contains(evalErr.Error(), "a module graph is evaluated while one of its modules evaluates") {
 			if ns, ok := rlm.GraphBinding(g, moejsengine.ModuleBinding{Module: 0, Slot: -1}); ok {
 				if ns.IsObject() {
-					e.verifiedNamespaces[ns.AsObject()] = struct{}{}
+					e.recordVerifiedNamespace(ns.AsObject())
 				}
 				return ns, nil
 			}
+		}
+		// Convert a cached historical InterruptedError (from an earlier interrupted
+		// turn) into a catchable JS error instead of interrupting the current turn.
+		if _, isInt := evalErr.(*moejs.InterruptedError); isInt && !rlm.Interrupted() {
+			return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf(
+				"cannot require module %q: its earlier evaluation was interrupted (recreate the window to retry)",
+				rec.canonicalID,
+			)))}
 		}
 		return moejs.Undefined(), evalErr
 	}
@@ -918,7 +1156,7 @@ func (e *esmLoader) requireESM(vm *moejs.Runtime, resolved *modules.ResolvedModu
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("failed to create module namespace for %q", rec.canonicalID)))}
 	}
 	if ns.IsObject() {
-		e.verifiedNamespaces[ns.AsObject()] = struct{}{}
+		e.recordVerifiedNamespace(ns.AsObject())
 	}
 	return ns, nil
 }
@@ -1015,13 +1253,21 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 	vm := e.rt.loop.vm
 	fromID, fromPkgRoot, parentDepth := e.referrerInfo(referrer)
 	isDynamic := e.inDynamicLoad
-	spec := strings.TrimSpace(specifier)
+	// Preserve the raw specifier for custom ESMResolvers; only trim whitespace
+	// on the default resolver path.
+	spec := specifier
+	var cachePkgCtx *modules.PackageContext
+	if e.resolver == nil {
+		spec = strings.TrimSpace(specifier)
+		cachePkgCtx = e.packageContextForReferrer(fromID, fromPkgRoot)
+	}
 
 	cacheKey := esmResolveCacheKey{
 		fromID:      fromID,
 		fromPkgRoot: fromPkgRoot,
 		spec:        spec,
 		dynamic:     isDynamic,
+		pkgCtx:      cachePkgCtx,
 	}
 	if cachedMod, ok := e.resolvedCache[cacheKey]; ok && cachedMod != nil {
 		return cachedMod, nil
@@ -1047,7 +1293,7 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 	if resolved.Format == ESMFormatBuiltin && resolved.BuiltinName == "node:buffer" {
 		mod, err := e.nodeBufferModule()
 		if err == nil && mod != nil {
-			e.resolvedCache[cacheKey] = mod
+			e.cacheResolved(cacheKey, mod)
 		}
 		return mod, err
 	}
@@ -1060,13 +1306,20 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 			resolved.CanonicalID = "native:" + resolved.Native.Name
 		}
 	}
+	if resolved.CanonicalID == "" {
+		return nil, e.wrapESMResolveError(vm, req.Specifier, fmt.Errorf("%w: empty canonical module ID for %q", modules.ErrInvalidSpecifier, req.Specifier))
+	}
 
 	// Return already-compiled module for this canonical identity (preserves
 	// single instantiation, circular dependencies, and turn-2 reuse with init==1).
 	if rec, ok := e.compiled[resolved.CanonicalID]; ok && rec != nil {
-		e.resolvedCache[cacheKey] = rec.mod
+		e.cacheResolved(cacheKey, rec.mod)
 		return rec.mod, nil
 	}
+
+	// Reconcile any pending CJS/JSON/Native reservations that were already
+	// promoted into modLoader.cache (e.g. via sync require() before drain).
+	e.reconcilePendingBudget()
 
 	// Enforce graph depth, module count, and total source byte budgets.
 	limits := e.rt.modLoader.limits
@@ -1077,7 +1330,7 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 			modules.ErrModuleLimitExceeded, limits.MaxDepth, req.Specifier, resolved.CanonicalID,
 		)))}
 	}
-	alreadyInModCache := (resolved.Format == ESMFormatCJS || resolved.Format == ESMFormatNative) &&
+	alreadyInModCache := (resolved.Format == ESMFormatCJS || resolved.Format == ESMFormatNative || resolved.Format == ESMFormatJSON) &&
 		e.rt.modLoader.cache[resolved.CanonicalID] != nil
 	srcBytes := len(resolved.Source)
 	if !alreadyInModCache {
@@ -1102,16 +1355,16 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 		return nil, err
 	}
 
-	// Charge module count & bytes for newly compiled ESM/TS/JSON modules.
-	// CJS and Native modules charge their permanent budgets inside modLoader
-	// when evaluated in populateMeta; reserve pending quota here until then so
-	// un-evaluated or failed synthetic wrappers cannot bypass limits.
+	// Charge module count & bytes for newly compiled ESM/TS modules.
+	// CJS, JSON, and Native modules charge their permanent budgets inside
+	// modLoader when evaluated in populateMeta; reserve pending quota here
+	// until then so un-evaluated or failed synthetic wrappers cannot bypass limits.
 	switch resolved.Format {
-	case ESMFormatESM, ESMFormatTS, ESMFormatJSON:
+	case ESMFormatESM, ESMFormatTS:
 		e.rt.modLoader.loadedCount++
 		e.rt.modLoader.totalBytes += srcBytes
 		rec.billedESM = true
-	case ESMFormatCJS, ESMFormatNative:
+	case ESMFormatCJS, ESMFormatNative, ESMFormatJSON:
 		if e.rt.modLoader.cache[rec.canonicalID] == nil {
 			e.pendingModules++
 			e.pendingBytes += srcBytes
@@ -1120,19 +1373,79 @@ func (e *esmLoader) resolve(referrer moejs.Referrer, specifier string) (*moejs.M
 	}
 
 	e.recordCompiled(rec)
-	e.resolvedCache[cacheKey] = rec.mod
+	e.cacheResolved(cacheKey, rec.mod)
 	return rec.mod, nil
+}
+
+func cloneNativeExportValue(v any) any {
+	switch x := v.(type) {
+	case *HostFunc:
+		if x == nil {
+			return nil
+		}
+		cp := *x
+		return &cp
+	case HostFunc:
+		cp := x
+		return &cp
+	case map[string]any:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]any, len(x))
+		for k, mv := range x {
+			out[k] = cloneNativeExportValue(mv)
+		}
+		return out
+	case []any:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = cloneNativeExportValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func (e *esmLoader) compileResolved(vm *moejs.Runtime, res *ESMResolvedModule, depth int) (*esmRecord, error) {
 	ctx := e.activeCompileContext()
 	rec := &esmRecord{
-		canonicalID: res.CanonicalID,
-		url:         res.URL,
-		pkgRoot:     res.PackageRoot,
-		format:      res.Format,
-		sourceBytes: len(res.Source),
-		depth:       depth,
+		canonicalID:  res.CanonicalID,
+		url:          res.URL,
+		pkgRoot:      res.PackageRoot,
+		format:       res.Format,
+		sourceBytes:  len(res.Source),
+		depth:        depth,
+		origResolved: res.origResolved,
+	}
+	if e.resolver == nil && e.rt != nil {
+		if pkgCtx := e.rt.activePackageContext(); pkgCtx != nil && len(pkgCtx.Packages) > 0 {
+			lockedRoot := ""
+			if rec.pkgRoot != "" {
+				if _, ok := pkgCtx.Packages[rec.pkgRoot]; ok {
+					lockedRoot = rec.pkgRoot
+				}
+			}
+			if lockedRoot == "" && rec.canonicalID != "" {
+				for root := range pkgCtx.Packages {
+					if root == rec.canonicalID || (root != "/" && strings.HasPrefix(rec.canonicalID, root+"/")) {
+						if len(root) > len(lockedRoot) {
+							lockedRoot = root
+						}
+					}
+				}
+			}
+			if lockedRoot != "" {
+				rec.lockedPkgCtx = pkgCtx
+				if e.lockedPkgContexts != nil {
+					e.lockedPkgContexts[lockedRoot] = pkgCtx
+				}
+			}
+		}
 	}
 	if rec.url == "" {
 		rec.url = virtualPathToURL(rec.canonicalID)
@@ -1160,16 +1473,22 @@ func (e *esmLoader) compileResolved(vm *moejs.Runtime, res *ESMResolvedModule, d
 			return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: invalid JSON", rec.canonicalID)))}
 		}
 		rec.jsonSource = bytes.Clone(res.Source)
-		mod, err = moejs.Compile(rec.canonicalID, "const __json = import.meta.binding;\nexport default __json;\n")
+		mod, err = moejs.Compile(rec.canonicalID, "const __doro_json = import.meta.binding;\nexport default __doro_json;\n")
 	case ESMFormatNative:
 		if res.Native == nil {
 			return nil, &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("%w: missing native module %q", modules.ErrModuleNotFound, rec.canonicalID)))}
 		}
-		// Snapshot both the NativeModule struct and its Exports map immediately
-		// so a custom registry reusing scratch structs/maps across lookups in
-		// the same module graph cannot alias earlier modules' exports.
+		// Deep-snapshot the NativeModule struct, its Exports map, nested maps/slices,
+		// and *HostFunc values immediately so a custom registry reusing scratch
+		// structs/maps/HostFunc pointers across lookups in the same module graph
+		// cannot alias earlier modules' exports.
 		owned := *res.Native
-		owned.Exports = maps.Clone(res.Native.Exports)
+		if res.Native.Exports != nil {
+			owned.Exports = make(map[string]any, len(res.Native.Exports))
+			for k, v := range res.Native.Exports {
+				owned.Exports[k] = cloneNativeExportValue(v)
+			}
+		}
 		rec.native = &owned
 		if rec.canonicalID == "" {
 			rec.canonicalID = "native:" + owned.Name
@@ -1183,17 +1502,19 @@ func (e *esmLoader) compileResolved(vm *moejs.Runtime, res *ESMResolvedModule, d
 		// builders). Pre-initialize once into the shared CJS cache so ESM named
 		// imports (`import { readFile } from "node:fs/promises"`) see 100% of live
 		// own enumerable exports while still guaranteeing single initialization.
-		if strings.HasPrefix(rec.canonicalID, "node:") && e.rt != nil && e.rt.modLoader != nil {
-			if _, initErr := e.rt.modLoader.requireResolvedCJS(vm, &modules.ResolvedModule{
-				Kind:        modules.KindJS,
-				ID:          rec.canonicalID,
-				PackageRoot: rec.pkgRoot,
-				Source:      rec.cjsSource,
-			}); initErr != nil {
+		// Skip pre-initialization during sync require(ESM) linking so rejecting a
+		// TLA module with ERR_REQUIRE_ASYNC_MODULE never triggers builtin side effects,
+		// and suspend non-reload linkTx recording so an outer link failure never
+		// evicts independent ESM deps already captured by a published node:* builtin.
+		if !e.deferNodeBuiltinInit && strings.HasPrefix(rec.canonicalID, "node:") && e.rt != nil && e.rt.modLoader != nil {
+			e.suspendLinkTx++
+			_, initErr := e.rt.modLoader.requireResolvedCJS(vm, rec.cjsResolvedModule(rec.cjsSource))
+			e.suspendLinkTx--
+			if initErr != nil {
 				return nil, initErr
 			}
 		}
-		names := e.detectCJSExportNames(vm, rec.canonicalID, res.Source)
+		names := e.detectCJSExportNames(vm, rec.canonicalID, rec.pkgRoot, res.Source)
 		mod, err = moejs.Compile(rec.canonicalID, buildSyntheticWrapperSource(names))
 	default:
 		return nil, e.wrapESMResolveError(vm, res.CanonicalID, fmt.Errorf("%w: unsupported format for %q", modules.ErrUnsupportedFormat, res.CanonicalID))
@@ -1225,7 +1546,10 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 			if !arg.IsString() {
 				return moejs.Undefined(), throwTypeError(rm, "import.meta.resolve(specifier) expects a string specifier")
 			}
-			spec := strings.TrimSpace(arg.AsString().GoString())
+			spec := arg.AsString().GoString()
+			if e.resolver == nil {
+				spec = strings.TrimSpace(spec)
+			}
 			res, err := e.resolveWithFallback(ESMResolveRequest{
 				ReferrerID:      rec.canonicalID,
 				ReferrerPkgRoot: rec.pkgRoot,
@@ -1245,17 +1569,55 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 		return nil
 
 	case ESMFormatJSON:
-		if e.rt.jsonParseFn == nil {
-			e.failedRealmModules++
-			e.evictRecord(rec, true)
-			return &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", rec.canonicalID)))}
+		if rec.pendingMod {
+			rec.pendingMod = false
+			e.pendingModules--
+			e.pendingBytes -= rec.sourceBytes
 		}
 		jsonSrc := rec.jsonSource
 		rec.jsonSource = nil
-		val, err := callObj(rlm, e.rt.jsonParseFn, moejs.Undefined(), strVal(string(jsonSrc)))
+		var (
+			val moejs.Value
+			err error
+		)
+		if cached := e.rt.modLoader.cache[rec.canonicalID]; cached != nil {
+			val, err = e.rt.modLoader.cachedExports(rlm, cached)
+		} else {
+			if e.rt.jsonParseFn == nil {
+				e.failedRealmModules++
+				return &moejs.Exception{Value: objVal(e.rt.newGoError(vm, fmt.Errorf("failed to parse JSON module %q: JSON.parse unavailable", rec.canonicalID)))}
+			}
+			val, err = callObj(rlm, e.rt.jsonParseFn, moejs.Undefined(), strVal(string(jsonSrc)))
+			if err == nil {
+				// Share the parsed JSON object in modLoader.cache by canonicalID
+				// (without polluting m.resolvedIDs) so require() and import()
+				// return the exact same object identity.
+				var resMod *modules.ResolvedModule
+				if rec.origResolved != nil {
+					cp := *rec.origResolved
+					cp.Kind = modules.KindJSON
+					cp.ID = rec.canonicalID
+					cp.PackageRoot = rec.pkgRoot
+					cp.Source = jsonSrc
+					resMod = &cp
+				} else {
+					resMod = &modules.ResolvedModule{
+						Kind:        modules.KindJSON,
+						ID:          rec.canonicalID,
+						PackageRoot: rec.pkgRoot,
+						Source:      jsonSrc,
+					}
+				}
+				e.rt.modLoader.loadedCount++
+				e.rt.modLoader.totalBytes += rec.sourceBytes
+				e.rt.modLoader.cache[rec.canonicalID] = newCJSModule(vm, resMod, val, true)
+			}
+		}
 		if err != nil {
+			// Retain rec in e.compiled/e.byModule (with jsonSource cleared) so
+			// other modules importing a failed parent observe the original cached
+			// error instead of a MoeJS link-graph mismatch, while charging MaxModules.
 			e.failedRealmModules++
-			e.evictRecord(rec, true)
 			return err
 		}
 		_ = defineDataProp(rlm, meta, "url", strVal(rec.url), true, true, true)
@@ -1271,7 +1633,6 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 		val, err := e.rt.modLoader.requireResolvedNative(vm, rec.canonicalID, rec.native)
 		if err != nil {
 			e.failedRealmModules++
-			e.evictRecord(rec, true)
 			return err
 		}
 		_ = defineDataProp(rlm, meta, "url", strVal(rec.url), true, true, true)
@@ -1286,18 +1647,12 @@ func (e *esmLoader) populateMeta(rlm *moejs.Realm, mod *moejs.Module, meta *moej
 		}
 		cjsSrc := rec.cjsSource
 		rec.cjsSource = nil
-		val, err := e.rt.modLoader.requireResolvedCJS(vm, &modules.ResolvedModule{
-			Kind:        modules.KindJS,
-			ID:          rec.canonicalID,
-			PackageRoot: rec.pkgRoot,
-			Source:      cjsSrc,
-		})
+		val, err := e.rt.modLoader.requireResolvedCJS(vm, rec.cjsResolvedModule(cjsSrc))
 		if err != nil {
-			// Because populateMeta runs after Realm.instantiateGraph recorded
-			// this synthetic wrapper in Realm.instances, count it against
-			// MaxModules while evicting our loader index & source bytes.
+			// Retain rec in e.compiled/e.byModule (with cjsSource cleared) so
+			// sibling ESM modules referencing a failed parent receive the cached
+			// original error instead of a MoeJS link mismatch, while charging MaxModules.
 			e.failedRealmModules++
-			e.evictRecord(rec, true)
 			return err
 		}
 		_ = defineDataProp(rlm, meta, "url", strVal(rec.url), true, true, true)
@@ -1312,37 +1667,65 @@ func (e *esmLoader) resolveWithFallback(req ESMResolveRequest) (*ESMResolvedModu
 	if spec == "" {
 		return nil, fmt.Errorf("%w: empty module specifier", modules.ErrInvalidSpecifier)
 	}
-	// Built-in node:buffer is always available in this runtime.
-	if spec == "node:buffer" {
-		return &ESMResolvedModule{
-			CanonicalID: "node:buffer",
-			URL:         "node:buffer",
-			Format:      ESMFormatBuiltin,
-			BuiltinName: "node:buffer",
-		}, nil
-	}
-	if spec == "buffer" {
-		if e.rt.modLoader == nil || e.rt.modLoader.reg == nil {
-			return &ESMResolvedModule{
-				CanonicalID: "node:buffer",
-				URL:         "node:buffer",
-				Format:      ESMFormatBuiltin,
-				BuiltinName: "node:buffer",
-			}, nil
-		}
-		if _, hasNative := e.rt.modLoader.reg.LookupNative("buffer"); !hasNative {
-			return &ESMResolvedModule{
-				CanonicalID: "node:buffer",
-				URL:         "node:buffer",
-				Format:      ESMFormatBuiltin,
-				BuiltinName: "node:buffer",
-			}, nil
-		}
-	}
 	if e.resolver != nil {
-		return e.resolver.ResolveESM(req)
+		// Built-in node:buffer is always available alongside custom resolvers.
+		if spec == "node:buffer" {
+			return &ESMResolvedModule{
+				CanonicalID: "node:buffer",
+				URL:         "node:buffer",
+				Format:      ESMFormatBuiltin,
+				BuiltinName: "node:buffer",
+			}, nil
+		}
+		if spec == "buffer" {
+			if e.rt.modLoader == nil || e.rt.modLoader.reg == nil {
+				return &ESMResolvedModule{
+					CanonicalID: "node:buffer",
+					URL:         "node:buffer",
+					Format:      ESMFormatBuiltin,
+					BuiltinName: "node:buffer",
+				}, nil
+			}
+			if _, hasNative := e.rt.modLoader.reg.LookupNative("buffer"); !hasNative {
+				return &ESMResolvedModule{
+					CanonicalID: "node:buffer",
+					URL:         "node:buffer",
+					Format:      ESMFormatBuiltin,
+					BuiltinName: "node:buffer",
+				}, nil
+			}
+		}
+		res, err := e.resolver.ResolveESM(req)
+		if err != nil {
+			return nil, err
+		}
+		if res == nil {
+			return nil, fmt.Errorf("%w: %q", modules.ErrModuleNotFound, spec)
+		}
+		return res, nil
 	}
-	return e.defaultResolve(req)
+	// Default path: delegate node:buffer / buffer through defaultResolve so
+	// host-registered RegisterBuiltinSource("node:buffer", ...) and native
+	// overrides take precedence identically to require(), falling back to
+	// runtime-provided node:buffer when unregistered.
+	if e.rt.modLoader == nil || e.rt.modLoader.reg == nil {
+		if spec == "node:buffer" || spec == "buffer" {
+			return &ESMResolvedModule{
+				CanonicalID: "node:buffer",
+				URL:         "node:buffer",
+				Format:      ESMFormatBuiltin,
+				BuiltinName: "node:buffer",
+			}, nil
+		}
+	}
+	res, err := e.defaultResolve(req)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("%w: %q", modules.ErrModuleNotFound, spec)
+	}
+	return res, nil
 }
 
 func (e *esmLoader) wrapESMResolveError(vm *moejs.Runtime, spec string, err error) error {
@@ -1400,29 +1783,163 @@ func (r *Runtime) activePackageContext() *modules.PackageContext {
 	return r.pkgCtx
 }
 
+func barePackageName(spec string) string {
+	parts := strings.Split(spec, "/")
+	if len(parts) == 0 {
+		return ""
+	}
+	if strings.HasPrefix(parts[0], "@") {
+		if len(parts) < 2 {
+			return ""
+		}
+		return parts[0] + "/" + parts[1]
+	}
+	return parts[0]
+}
+
 func isAutoFetchCandidateSpecifier(spec string) bool {
-	if spec == "" || spec == "buffer" {
+	if spec == "" || spec == "buffer" || strings.HasPrefix(spec, "#") || strings.ContainsAny(spec, "?#") {
 		return false
 	}
-	if strings.HasPrefix(spec, ".") ||
-		strings.HasPrefix(spec, "/") ||
-		strings.HasPrefix(spec, "#") ||
-		strings.HasPrefix(spec, "node:") ||
-		strings.HasPrefix(spec, "file:") ||
-		strings.HasPrefix(spec, "http:") ||
-		strings.HasPrefix(spec, "https:") ||
-		strings.HasPrefix(spec, "data:") ||
-		strings.HasPrefix(spec, "doro:") {
+	if !modules.ValidCatalogName(spec) {
+		return false
+	}
+	pkgName := barePackageName(spec)
+	if pkgName == "" || strings.IndexFunc(pkgName, unicode.IsSpace) >= 0 {
 		return false
 	}
 	return true
+}
+
+func (e *esmLoader) isPackageAlreadyInstalled(referrerPkgRoot, spec string) bool {
+	if e.rt == nil || e.rt.modLoader == nil || e.rt.modLoader.reg == nil {
+		return false
+	}
+	pkgName := barePackageName(spec)
+	if pkgName == "" {
+		return false
+	}
+	reg := e.rt.modLoader.reg
+	if _, ok := reg.LookupNative(pkgName); ok {
+		return true
+	}
+	if _, ok := modules.LookupBuiltinSource(reg, pkgName); ok {
+		return true
+	}
+	if pkgCtx := e.rt.activePackageContext(); pkgCtx != nil {
+		if root, ok := pkgCtx.RootDependencies[pkgName]; ok && root != "" {
+			return true
+		}
+	}
+	cur := referrerPkgRoot
+	if cur == "" {
+		cur = "/"
+	} else {
+		cur = path.Clean("/" + strings.TrimPrefix(cur, "/"))
+	}
+	seen := make(map[string]struct{}, 4)
+	for {
+		var nmBase string
+		if cur == "/" {
+			nmBase = "/node_modules/" + pkgName
+		} else {
+			nmBase = cur + "/node_modules/" + pkgName
+		}
+		if _, dup := seen[nmBase]; !dup {
+			seen[nmBase] = struct{}{}
+			candidates := []string{
+				nmBase + "/package.json",
+				nmBase + ".js",
+				nmBase + ".mjs",
+				nmBase + ".cjs",
+				nmBase + ".ts",
+				nmBase + ".mts",
+				nmBase + ".cts",
+				nmBase + ".json",
+				nmBase + "/index.js",
+				nmBase + "/index.mjs",
+				nmBase + "/index.cjs",
+				nmBase + "/index.ts",
+				nmBase + "/index.mts",
+				nmBase + "/index.cts",
+				nmBase + "/index.json",
+			}
+			for _, p := range candidates {
+				_, err := reg.LoadSource(p)
+				if err == nil {
+					return true
+				}
+				if !errors.Is(err, modules.ErrModuleNotFound) {
+					return true
+				}
+			}
+		}
+		if cur == "/" {
+			break
+		}
+		cur = path.Dir(cur)
+	}
+	return false
+}
+
+// packageContextForReferrer returns the PackageContext governing resolution for
+// a given referrer. If a surviving locked module's package root was removed from
+// a newer PackageContextProvider snapshot, it stays pinned to the immutable
+// PackageContext captured when it was loaded (never degrading to window root).
+func (e *esmLoader) packageContextForReferrer(referrerID, referrerPkgRoot string) *modules.PackageContext {
+	cur := e.rt.activePackageContext()
+	var saved *modules.PackageContext
+	lockedRoot := referrerPkgRoot
+	if referrerID != "" {
+		if rec := e.compiled[referrerID]; rec != nil {
+			if rec.lockedPkgCtx != nil {
+				saved = rec.lockedPkgCtx
+			}
+			if lockedRoot == "" {
+				lockedRoot = rec.pkgRoot
+			}
+		}
+	}
+	if saved == nil && lockedRoot != "" && e.lockedPkgContexts != nil {
+		saved = e.lockedPkgContexts[lockedRoot]
+	}
+	if saved != nil {
+		if cur != nil && lockedRoot != "" {
+			if _, ok := cur.Packages[lockedRoot]; ok {
+				return cur
+			}
+		}
+		return saved
+	}
+	if strings.HasPrefix(referrerID, "/pkg/") || strings.HasPrefix(lockedRoot, "/pkg/") {
+		if cur != nil && lockedRoot != "" {
+			if _, ok := cur.Packages[lockedRoot]; ok {
+				return cur
+			}
+		}
+		root := lockedRoot
+		if root == "" {
+			root = path.Dir(referrerID)
+		}
+		return &modules.PackageContext{
+			Packages: map[string]*modules.PackageInstance{
+				root: {Root: root},
+			},
+		}
+	}
+	return cur
 }
 
 func (e *esmLoader) isLockedPackageCaller(referrerID, referrerPkgRoot string) bool {
 	if strings.HasPrefix(referrerID, "/pkg/") || strings.HasPrefix(referrerPkgRoot, "/pkg/") {
 		return true
 	}
-	pkgCtx := e.rt.activePackageContext()
+	if referrerID != "" {
+		if rec := e.compiled[referrerID]; rec != nil && rec.lockedPkgCtx != nil {
+			return true
+		}
+	}
+	pkgCtx := e.packageContextForReferrer(referrerID, referrerPkgRoot)
 	if pkgCtx == nil || len(pkgCtx.Packages) == 0 {
 		return false
 	}
@@ -1468,6 +1985,12 @@ func (e *esmLoader) shouldPrepareDynamicImport(referrerID, spec string, isStatic
 	// bare specifier from a locked package is an undeclared/phantom dependency
 	// rejection, never an eligible host auto-fetch request.
 	if e.isLockedPackageCaller(referrerID, referrerPkgRoot) {
+		return false
+	}
+	// If the owning package is already installed in the default registry or
+	// PackageContext, a missing subpath or broken package.json "exports" target
+	// is a package-content error and must not trigger PrepareDynamicImport.
+	if e.resolver == nil && e.isPackageAlreadyInstalled(referrerPkgRoot, spec) {
 		return false
 	}
 	_, err := e.resolveWithFallback(ESMResolveRequest{
@@ -1525,12 +2048,7 @@ func (r *Runtime) resolveDynamicImportCaller(rm *moejs.Realm, claimed string, is
 		// Private impStatic is only reachable from generated top-level turn prologues.
 		return "", true
 	}
-	errObj := rm.NewError(moejsengine.KindError, "")
-	ed := errObj.ErrorData()
-	if ed == nil {
-		return "", false
-	}
-	for _, f := range ed.Frames() {
+	for _, f := range captureLiveStackFrames(rm) {
 		code := f.Code()
 		if code == nil {
 			continue
@@ -1635,6 +2153,20 @@ func (r *Runtime) handleDynamicImportCall(vm *moejs.Runtime, rm *moejs.Realm, sp
 		cleanup()
 		return objVal(p.promise), nil
 	}
+	// Atomic claim between PrepareDynamicImport dispatch and scope/reload
+	// cancellation so once cancellation wins, the goroutine never invokes prepareFn.
+	const (
+		dispatchPending  int32 = 0
+		dispatchEntered  int32 = 1
+		dispatchCanceled int32 = 2
+	)
+	var dispatchState atomic.Int32
+	claimCancel := func() { dispatchState.CompareAndSwap(dispatchPending, dispatchCanceled) }
+	unregOwnerClaim := ownerScope.registerHostCancel(claimCancel)
+	var unregReloadClaim func()
+	if origin.reload != nil {
+		unregReloadClaim = origin.reload.registerHostCancel(claimCancel)
+	}
 	var finished atomic.Bool
 	finishAbortedOnce := func() {
 		if finished.CompareAndSwap(false, true) {
@@ -1644,16 +2176,40 @@ func (r *Runtime) handleDynamicImportCall(vm *moejs.Runtime, rm *moejs.Realm, sp
 
 	prepareFn := r.prepareDynamicImport
 	go func() {
-		defer cleanup()
-		var prepErr error
-		func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					prepErr = errors.New("prepare dynamic import panicked")
-				}
-			}()
-			prepErr = prepareFn(callCtx, trimmedSpec, referrerID)
+		defer func() {
+			if unregOwnerClaim != nil {
+				unregOwnerClaim()
+			}
+			if unregReloadClaim != nil {
+				unregReloadClaim()
+			}
+			cleanup()
 		}()
+		var prepErr error
+		if authErr := r.checkHostAuthorization(origin, nil, callCtx); authErr != nil {
+			prepErr = authErr
+		} else if !dispatchState.CompareAndSwap(dispatchPending, dispatchEntered) {
+			finishAbortedOnce()
+			return
+		} else if reErr := r.checkHostAuthorization(origin, nil, callCtx); reErr != nil {
+			prepErr = reErr
+		} else if (ownerScope != nil && ownerScope.aborted.Load()) ||
+			(origin.reload != nil && origin.reload.aborted.Load()) ||
+			r.closed.Load() || r.loop.IsClosing() {
+			finishAbortedOnce()
+			return
+		} else if callCtx.Err() != nil {
+			prepErr = callCtx.Err()
+		} else {
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						prepErr = errors.New("prepare dynamic import panicked")
+					}
+				}()
+				prepErr = prepareFn(callCtx, trimmedSpec, referrerID)
+			}()
+		}
 		if (ownerScope != nil && ownerScope.aborted.Load()) ||
 			(origin.reload != nil && origin.reload.aborted.Load()) ||
 			r.closed.Load() || r.loop.IsClosing() {
@@ -1736,7 +2292,16 @@ func (r *Runtime) handleDynamicImportCall(vm *moejs.Runtime, rm *moejs.Realm, sp
 						(origin.reload != nil && origin.reload.aborted.Load()) {
 						return
 					}
-					_ = rm.SettlePromise(p.promise, val, rejected)
+					if !rejected {
+						// innerObj has already assimilated any exported `then` once;
+						// suppress `then` while fulfilling p.promise so stateful
+						// getters or mutated thenables are never read a second time.
+						rm.HoldJobs()
+						_ = r.settleResolvedAwaitValue(vm, p.promise, val)
+						_ = rm.ReleaseJobs(nil)
+						return
+					}
+					_ = rm.SettlePromise(p.promise, val, true)
 				}
 				okCb := makeHostFunc(rm, "dynImportOk", 1, func(_ *moejs.Realm, _ moejs.Value, cbArgs []moejs.Value) (moejs.Value, error) {
 					forward(moejs.Arg(cbArgs, 0), false)
@@ -1771,7 +2336,7 @@ func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, e
 	reg := e.rt.modLoader.reg
 	spec := req.Specifier
 	explicitNodeScheme := strings.HasPrefix(spec, "node:")
-	pkgCtx := e.rt.activePackageContext()
+	pkgCtx := e.packageContextForReferrer(req.ReferrerID, req.ReferrerPkgRoot)
 
 	resolved, err := modules.ResolveUnified(reg, modules.ResolveRequest{
 		Referrer:        req.ReferrerID,
@@ -1782,7 +2347,7 @@ func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, e
 	})
 	if err != nil {
 		if explicitNodeScheme && errors.Is(err, modules.ErrModuleNotFound) {
-			return nil, fmt.Errorf("%w: %q", errUnmountedBuiltin, spec)
+			return nil, errors.Join(errUnmountedBuiltin, err)
 		}
 		return nil, err
 	}
@@ -1790,14 +2355,15 @@ func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, e
 	// Normalize Node.js built-in matches against host-registered JS built-in sources,
 	// mounted native modules, runtime-provided node:buffer, and optional npm polyfills.
 	if resolved.Format == modules.FormatBuiltin {
-		if len(resolved.Source) > 0 {
+		if resolved.Kind == modules.KindJS {
 			canonical := "node:" + resolved.BuiltinName
 			return &ESMResolvedModule{
-				CanonicalID: canonical,
-				URL:         canonical,
-				PackageRoot: "/",
-				Format:      ESMFormatCJS,
-				Source:      resolved.Source,
+				CanonicalID:  canonical,
+				URL:          canonical,
+				PackageRoot:  "/",
+				Format:       ESMFormatCJS,
+				Source:       resolved.Source,
+				origResolved: resolved,
 			}, nil
 		}
 		if resolved.BuiltinName == "buffer" {
@@ -1826,7 +2392,13 @@ func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, e
 					Native:      resolved.Native,
 				}, nil
 			}
-			return nil, fmt.Errorf("%w: %q", errUnmountedBuiltin, spec)
+			return nil, errors.Join(errUnmountedBuiltin, &modules.ResolveError{
+				Code:      modules.CodeModuleNotFound,
+				Specifier: spec,
+				Referrer:  req.ReferrerID,
+				Message:   fmt.Sprintf("Node.js built-in module %q is not mounted", spec),
+				Cause:     modules.ErrModuleNotFound,
+			})
 		}
 		// Bare built-in specifier (e.g. "fs", "path", "events"):
 		// use mounted native module if present; otherwise allow virtual npm polyfill packages.
@@ -1880,19 +2452,21 @@ func (e *esmLoader) defaultResolve(req ESMResolveRequest) (*ESMResolvedModule, e
 		}, nil
 	case modules.FormatCJS:
 		return &ESMResolvedModule{
-			CanonicalID: resolved.VirtualPath,
-			URL:         resolved.CanonicalURL,
-			PackageRoot: resolved.PackageRoot,
-			Format:      ESMFormatCJS,
-			Source:      resolved.Source,
+			CanonicalID:  resolved.VirtualPath,
+			URL:          resolved.CanonicalURL,
+			PackageRoot:  resolved.PackageRoot,
+			Format:       ESMFormatCJS,
+			Source:       resolved.Source,
+			origResolved: resolved,
 		}, nil
 	case modules.FormatJSON:
 		return &ESMResolvedModule{
-			CanonicalID: resolved.VirtualPath,
-			URL:         resolved.CanonicalURL,
-			PackageRoot: resolved.PackageRoot,
-			Format:      ESMFormatJSON,
-			Source:      resolved.Source,
+			CanonicalID:  resolved.VirtualPath,
+			URL:          resolved.CanonicalURL,
+			PackageRoot:  resolved.PackageRoot,
+			Format:       ESMFormatJSON,
+			Source:       resolved.Source,
+			origResolved: resolved,
 		}, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported format %q for %q", modules.ErrUnsupportedFormat, resolved.Format, spec)
@@ -1910,15 +2484,20 @@ func virtualPathToURL(vpath string) string {
 
 func buildSyntheticWrapperSource(namedExports []string) string {
 	var b strings.Builder
-	b.WriteString("const __m = import.meta.binding;\n")
-	b.WriteString("const __obj = (__m !== null && (typeof __m === \"object\" || typeof __m === \"function\")) ? __m : undefined;\n")
-	b.WriteString("export default __m;\n")
-	for _, name := range namedExports {
-		b.WriteString("export const ")
-		b.WriteString(name)
-		b.WriteString(" = __obj === undefined ? undefined : __obj[")
+	b.WriteString("const __doro_m = import.meta.binding;\n")
+	b.WriteString("const __doro_o = (__doro_m !== null && (typeof __doro_m === \"object\" || typeof __doro_m === \"function\")) ? __doro_m : void 0;\n")
+	b.WriteString("export default __doro_m;\n")
+	for i, name := range namedExports {
+		localName := "__doro_e" + strconv.Itoa(i)
+		b.WriteString("const ")
+		b.WriteString(localName)
+		b.WriteString(" = __doro_o === void 0 ? void 0 : __doro_o[")
 		b.WriteString(strconv.Quote(name))
-		b.WriteString("];\n")
+		b.WriteString("];\nexport { ")
+		b.WriteString(localName)
+		b.WriteString(" as ")
+		b.WriteString(name)
+		b.WriteString(" };\n")
 	}
 	return b.String()
 }
@@ -1934,11 +2513,53 @@ func sortedExportableNames(m map[string]any) []string {
 	return names
 }
 
+const (
+	maxCJSReexportDepth   = 8
+	maxCJSReexportVisited = 16
+)
+
+func literalRequireSpec(expr syntax.Expr) (string, bool) {
+	call, ok := expr.(*syntax.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return "", false
+	}
+	callee, ok := call.Callee.(*syntax.Ident)
+	if !ok || callee.Name != "require" {
+		return "", false
+	}
+	sl, ok := call.Args[0].(*syntax.StringLit)
+	if !ok || sl.Value == "" {
+		return "", false
+	}
+	return sl.Value, true
+}
+
 // detectCJSExportNames returns sorted valid JS export identifiers detected
-// statically from CJS source and (if already loaded in require cache) from its
-// live own enumerable properties.
-func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID string, source []byte) []string {
+// statically from CJS source (including direct `module.exports = require(...)`
+// re-exports) and, if already loaded in require cache, from live own enumerable
+// properties.
+func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID, pkgRoot string, source []byte) []string {
 	seen := make(map[string]struct{})
+	visited := make(map[string]struct{}, 4)
+	e.collectCJSExportNames(vm, canonicalID, pkgRoot, source, seen, visited, 0)
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (e *esmLoader) collectCJSExportNames(vm *moejs.Runtime, canonicalID, pkgRoot string, source []byte, seen, visited map[string]struct{}, depth int) {
+	if depth > maxCJSReexportDepth || len(visited) >= maxCJSReexportVisited {
+		return
+	}
+	if canonicalID != "" {
+		if _, dup := visited[canonicalID]; dup {
+			return
+		}
+		visited[canonicalID] = struct{}{}
+	}
 	add := func(name string) {
 		if isValidESMExportIdent(name) {
 			seen[name] = struct{}{}
@@ -1958,12 +2579,15 @@ func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID string, 
 		}
 	}
 
-	// 2. Statically inspect parsed CJS AST for common exports.* / module.exports patterns.
+	// 2. Statically inspect parsed CJS AST for common exports.* / module.exports
+	// patterns and direct literal require(...) re-exports.
+	var reexportSpecs []string
 	if parsed, err := syntax.ParseScript(canonicalID, cjsWrapperHeader+string(source)+cjsWrapperFooter, syntax.Options{}); err == nil {
 		syntax.Inspect(parsed, func(n syntax.Node) bool {
 			switch node := n.(type) {
 			case *syntax.AssignExpr:
 				// exports.foo = ... or module.exports.foo = ... or module.exports = { foo, bar }
+				// or module.exports = require("./impl.cjs")
 				if mem, ok := node.Target.(*syntax.MemberExpr); ok && !mem.Computed {
 					if isExportsIdent(mem.Object) || isModuleExportsExpr(mem.Object) {
 						if name, ok := memberPropName(mem); ok {
@@ -1983,6 +2607,8 @@ func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID string, 
 									add(k.Value)
 								}
 							}
+						} else if spec, ok := literalRequireSpec(node.Value); ok {
+							reexportSpecs = append(reexportSpecs, spec)
 						}
 					}
 				}
@@ -1995,9 +2621,10 @@ func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID string, 
 						}
 					}
 				}
-				// Object.defineProperties(exports, { foo: ... }) or Object.assign(exports, { foo: ... })
+				// Object.defineProperties(exports, { foo: ... }) or Object.assign(exports, { foo: ... } | require(...))
 				if len(node.Args) >= 2 && (isObjectMethod(node.Callee, "defineProperties") || isObjectMethod(node.Callee, "assign")) {
 					if isExportsIdent(node.Args[0]) || isModuleExportsExpr(node.Args[0]) {
+						isAssign := isObjectMethod(node.Callee, "assign")
 						for _, arg := range node.Args[1:] {
 							if obj, ok := arg.(*syntax.ObjectLit); ok {
 								for _, p := range obj.Props {
@@ -2011,6 +2638,10 @@ func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID string, 
 										add(k.Value)
 									}
 								}
+							} else if isAssign {
+								if spec, ok := literalRequireSpec(arg); ok {
+									reexportSpecs = append(reexportSpecs, spec)
+								}
 							}
 						}
 					}
@@ -2020,12 +2651,68 @@ func (e *esmLoader) detectCJSExportNames(vm *moejs.Runtime, canonicalID string, 
 		})
 	}
 
-	out := make([]string, 0, len(seen))
-	for name := range seen {
-		out = append(out, name)
+	// 3. Follow direct literal require(...) re-exports within bounded depth/count.
+	if len(reexportSpecs) == 0 || depth >= maxCJSReexportDepth {
+		return
 	}
-	slices.Sort(out)
-	return out
+	for _, spec := range reexportSpecs {
+		if len(visited) >= maxCJSReexportVisited {
+			return
+		}
+		if e.resolver != nil {
+			res, err := e.resolver.ResolveESM(ESMResolveRequest{
+				ReferrerID:      canonicalID,
+				ReferrerPkgRoot: pkgRoot,
+				Specifier:       spec,
+				Dynamic:         false,
+			})
+			if err != nil || res == nil {
+				continue
+			}
+			switch res.Format {
+			case ESMFormatCJS:
+				e.collectCJSExportNames(vm, res.CanonicalID, res.PackageRoot, res.Source, seen, visited, depth+1)
+			case ESMFormatNative:
+				if res.Native != nil {
+					for _, name := range sortedExportableNames(res.Native.Exports) {
+						add(name)
+					}
+				}
+			}
+			continue
+		}
+		if e.rt == nil || e.rt.modLoader == nil || e.rt.modLoader.reg == nil {
+			continue
+		}
+		resolved, err := modules.ResolveUnified(e.rt.modLoader.reg, modules.ResolveRequest{
+			Referrer:        canonicalID,
+			ReferrerPkgRoot: pkgRoot,
+			Specifier:       spec,
+			Mode:            modules.ModeRequire,
+			PackageContext:  e.packageContextForReferrer(canonicalID, pkgRoot),
+		})
+		if err != nil || resolved == nil {
+			continue
+		}
+		switch resolved.Format {
+		case modules.FormatCJS:
+			e.collectCJSExportNames(vm, resolved.VirtualPath, resolved.PackageRoot, resolved.Source, seen, visited, depth+1)
+		case modules.FormatNative:
+			if resolved.Native != nil {
+				for _, name := range sortedExportableNames(resolved.Native.Exports) {
+					add(name)
+				}
+			}
+		case modules.FormatBuiltin:
+			if resolved.Kind == modules.KindJS {
+				e.collectCJSExportNames(vm, "node:"+resolved.BuiltinName, "/", resolved.Source, seen, visited, depth+1)
+			} else if resolved.Native != nil {
+				for _, name := range sortedExportableNames(resolved.Native.Exports) {
+					add(name)
+				}
+			}
+		}
+	}
 }
 
 func memberPropName(mem *syntax.MemberExpr) (string, bool) {

@@ -357,6 +357,18 @@ func (a *workspace) sidebarWindowRow(sh *sheet, meta func() (sourceLabel, matchF
 			ui.Show(func() bool { return sh.unread.Get() > 0 }, func() {
 				kit.Chip(func() string { return fmt.Sprintf("未读 %d", sh.unread.Get()) }, pink)
 			})
+			ui.Show(func() bool {
+				total, _ := a.subagentTaskCountsReactive(sh)
+				return total > 0
+			}, func() {
+				kit.Chip(func() string {
+					total, running := a.subagentTaskCountsReactive(sh)
+					if running > 0 {
+						return fmt.Sprintf("子任务 %d/%d", running, total)
+					}
+					return fmt.Sprintf("子任务 %d", total)
+				}, quiet)
+			})
 			ui.Show(func() bool { return sh.state.Get() == stateArchived }, func() {
 				kit.Muted("已归档").Style(s.FontSize(11), s.NoWrap(true))
 			})

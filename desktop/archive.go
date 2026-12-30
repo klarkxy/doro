@@ -87,6 +87,14 @@ func cloneRowReadOnlyForArchive(r *row, fallbackGen int, redact func(string) str
 		cp.form = newReadOnlyFormState(r.form.requestID, r.form.card.Clone(), status, safeText(summary), redact)
 		cp.text = cp.form.safe(cp.form.card.AccessibleText())
 
+	case r.kind == "subagent_task":
+		cp.kind = "subagent_task"
+		cp.eventID = r.eventID
+		cp.archived = "readonly"
+		if cp.status == "" || cp.status == "running" || cp.status == "queued" {
+			cp.status = "canceled"
+		}
+
 	case r.kind == "approval_history" || (r.kind == "note" && r.caption == "授权"):
 		cp.kind = "approval_history"
 		cp.caption = "历史审批"
@@ -124,6 +132,7 @@ func captureArchivedReplayRows(p *sheet) {
 	if p == nil {
 		return
 	}
+	snapshotSubagentsForArchive(p)
 	raw := p.rows.Peek()
 	prevGen := 1
 	if p.generation != nil {
@@ -693,6 +702,7 @@ func (a *workspace) closeSheet(windowID string) error {
 	p.archiveSaveFailed = false
 	p.recovery.Set(nil)
 	clearArchivedReplayRows(p.id)
+	cleanupSubagentsOnClose(p.id)
 	p.releaseDraftCitations()
 	a.ownedWindows[p.id] = true
 	a.persistState()
@@ -1138,6 +1148,15 @@ func (a *workspace) archivedView(p *sheet) {
 							ui.Text("重新打开时仅以静态快照呈现在正文中，不会执行 JS、发起网络请求、重新提交表单或重新触发审批。").Style(muted, s.FontSize(12))
 						})
 					}
+				}
+
+				if archTasks := peekArchivedSubagentTasks(p.id); len(archTasks) > 0 {
+					ui.Column().Style(s.Padding(12, 14), s.Gap(4), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
+						ui.Text(fmt.Sprintf("历史子任务（%d · 只读归档，不自动重派）", len(archTasks))).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+						for _, at := range archTasks {
+							ui.Text(fmt.Sprintf("• %s [%s] %s", at.Snapshot.ID, at.Snapshot.Status, at.Snapshot.Title)).Style(muted, s.Font(mono), s.FontSize(12))
+						}
+					})
 				}
 
 				ui.Show(func() bool { return rec.statusMessage.Get() != "" }, func() {

@@ -38,6 +38,8 @@ func (a *workspace) document(p *sheet) {
 							a.markdownRow(p, r)
 						case "form":
 							a.formRow(p, r)
+						case "subagent_task":
+							a.renderSubagentTaskRow(p, r)
 						default:
 							a.speakerHeader(r)
 							a.line(p, r)

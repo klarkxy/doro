@@ -471,6 +471,8 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		OutOfWorkspace: w.isOutOfWorkspace(absPath),
 		Target:         displayPath,
 		Detail:         fmt.Sprintf("bytes=%d dryRun=%t", len(content), dryRun),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSWrite, absPath, fmt.Sprintf("dryRun=%t expected=%s", dryRun, expectedVersion), filediff.VersionOf([]byte(content))),
 	}, rh); err != nil {
 		return nil, err
 	}
@@ -591,6 +593,16 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	}
 
 	rh.MarkStarted(nil)
+	var writeLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		writeLease, wgErr = wg.BeginWrite(owner, approvedAbsPath, displayPath, expectedVersion)
+		if wgErr != nil {
+			rh.MarkFailed("conflict", wgErr.Error(), nil)
+			return nil, wgErr
+		}
+		defer writeLease.Release()
+	}
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		err = fmt.Errorf("create parent directories for %q failed", displayPath)
 		rh.MarkFailed("io_error", err.Error(), nil)
@@ -704,6 +716,9 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 			Unified:    diffRes.Unified,
 			NewVersion: newVer,
 		}
+	}
+	if writeLease != nil {
+		writeLease.Commit(fd.NewVersion, fd.ChangeType)
 	}
 	rh.MarkCompleted(&receipts.DiffStat{
 		ChangeType: fd.ChangeType,
@@ -858,6 +873,8 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		OutOfWorkspace: w.isOutOfWorkspace(absPath),
 		Target:         displayPath,
 		Detail:         fmt.Sprintf("hunks=%d dryRun=%t", len(hunks), dryRun),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSEdit, absPath, fmt.Sprintf("hunks=%d dryRun=%t expected=%s", len(hunks), dryRun, expectedVersion)),
 	}, rh); err != nil {
 		return nil, err
 	}
@@ -978,6 +995,16 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 	}
 
 	rh.MarkStarted(nil)
+	var editLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		editLease, wgErr = wg.BeginWrite(owner, absPath, displayPath, expectedVersion)
+		if wgErr != nil {
+			rh.MarkFailed("conflict", wgErr.Error(), nil)
+			return nil, wgErr
+		}
+		defer editLease.Release()
+	}
 	if tracker != nil {
 		gitState := w.detectGitState(ctx, absPath)
 		tracker.CaptureBaselineOnce(absPath, displayPath, raw, info.Mode().Perm(), true, gitState)
@@ -1010,6 +1037,9 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 			Unified:    diffRes.Unified,
 			NewVersion: newVer,
 		}
+	}
+	if editLease != nil {
+		editLease.Commit(fd.NewVersion, fd.ChangeType)
 	}
 	rh.MarkCompleted(&receipts.DiffStat{
 		ChangeType: fd.ChangeType,
@@ -1342,6 +1372,8 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		OutOfWorkspace: w.isOutOfWorkspace(targetPath),
 		Target:         displayPath,
 		Detail:         "fs.remove",
+		ResolvedPath:   targetPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, targetPath, "fs.remove"),
 	}, rh); err != nil {
 		return nil, err
 	}

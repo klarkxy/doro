@@ -238,8 +238,14 @@ func mapOSError(err error, syscallName, displayPath, displayDest string) *FSErro
 	}
 
 	switch {
+	case errors.Is(err, approval.ErrWriteConflict):
+		return newFSError(CodeConflict, syscallName, displayPath, displayDest, err.Error(), err)
 	case errors.Is(err, filediff.ErrConcurrentModification):
 		return newFSError(CodeConflict, syscallName, displayPath, displayDest, "file changed on disk since last read or write", err)
+	case errors.Is(err, approval.ErrStaleApproval):
+		return newFSError(CodeEACCES, syscallName, displayPath, displayDest, err.Error(), err)
+	case errors.Is(err, approval.ErrApprovalRevoked):
+		return newFSError(CodeEACCES, syscallName, displayPath, displayDest, err.Error(), err)
 	case errors.Is(err, pathguard.ErrPathGuardDenied):
 		detail := "permission denied by path guardrail"
 		if msg := err.Error(); strings.Contains(msg, "(rule: ") {
@@ -306,7 +312,7 @@ func receiptErrorCategory(err error, fallback string) string {
 			return "permission_denied"
 		}
 	}
-	if errors.Is(err, filediff.ErrConcurrentModification) {
+	if errors.Is(err, filediff.ErrConcurrentModification) || errors.Is(err, approval.ErrWriteConflict) {
 		return "conflict"
 	}
 	if errors.Is(err, pathguard.ErrPathGuardDenied) {

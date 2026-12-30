@@ -77,6 +77,10 @@ var (
 	ErrManagerClosed      = errors.New("subagent: manager closed")
 	ErrNoModelConfigured  = errors.New("subagent: no model configured for prompt task")
 	ErrWaitTimeout        = errors.New("subagent: wait timed out")
+	ErrStaleApproval      = errors.New("subagent: stale or mismatched approval rejected")
+	ErrApprovalRevoked    = errors.New("subagent: approval request revoked")
+	ErrNoApprovalChannel  = errors.New("subagent: no host approval channel available")
+	ErrWriteConflict      = errors.New("subagent: concurrent file write conflict detected")
 )
 
 // ErrorCode identifies a machine-readable structured error code exposed to JS.
@@ -100,6 +104,10 @@ const (
 	CodeTaskFailed         ErrorCode = "task_failed"
 	CodeTaskCanceled       ErrorCode = "task_canceled"
 	CodeTaskTimeout        ErrorCode = "task_timeout"
+	CodeStaleApproval      ErrorCode = "stale_approval"
+	CodeApprovalRevoked    ErrorCode = "approval_revoked"
+	CodeNoApprovalChannel  ErrorCode = "no_approval_channel"
+	CodeWriteConflict      ErrorCode = "write_conflict"
 )
 
 // Error is a structured subagent error that preserves Go sentinel unwrapping
@@ -164,10 +172,11 @@ type WritePolicyRequest struct {
 
 // WritePolicyDecision is the host policy verdict returned by WritePolicy.
 type WritePolicyDecision struct {
-	Allowed           bool
-	Reason            string
-	AllowedWritePaths []string
-	ApprovalRequired  bool
+	Allowed              bool
+	Reason               string
+	AllowedWritePaths    []string
+	IsolatedWorkspaceDir string
+	ApprovalRequired     bool
 }
 
 // WritePolicy governs whether a subagent may acquire write capabilities.
@@ -222,14 +231,23 @@ func (ReadOnlyWritePolicy) EvaluateWrite(_ context.Context, req WritePolicyReque
 }
 
 // TaskApprovalRequest binds a dispatch-time child action to its originating
-// subagent task, dispatcher, VM generation, and optional file precondition (#457).
+// subagent task, dispatcher, VM generation, target path, impact scope, args
+// hash, and captured file/scope precondition (#457).
 type TaskApprovalRequest struct {
-	TaskID          string          `json:"task_id"`
-	ParentSessionID string          `json:"parent_session_id,omitempty"`
-	Dispatcher      string          `json:"dispatcher,omitempty"`
-	VMGeneration    int             `json:"vm_generation"`
-	Action          approval.Action `json:"action"`
-	Precondition    string          `json:"precondition,omitempty"`
+	RequestID        string            `json:"request_id,omitempty"`
+	TaskID           string            `json:"task_id"`
+	TaskTitle        string            `json:"task_title,omitempty"`
+	ParentSessionID  string            `json:"parent_session_id,omitempty"`
+	Dispatcher       string            `json:"dispatcher,omitempty"`
+	VMGeneration     int               `json:"vm_generation"`
+	Action           approval.Action   `json:"action"`
+	TargetPath       string            `json:"target_path,omitempty"`
+	ResolvedPath     string            `json:"-"`
+	ImpactScope      string            `json:"impact_scope,omitempty"`
+	ArgsHash         string            `json:"args_hash,omitempty"`
+	Precondition     string            `json:"precondition,omitempty"`
+	AllowedScope     []string          `json:"allowed_scope,omitempty"`
+	FilePrecondition *FilePrecondition `json:"file_precondition,omitempty"`
 }
 
 // ApprovalBridge forwards dispatch-time subagent approvals to the host

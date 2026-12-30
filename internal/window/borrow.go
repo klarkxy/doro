@@ -13,6 +13,7 @@ import (
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -87,6 +88,14 @@ func (w *Window) RequestTakeover() (wasBusy bool, revoked int) {
 	for _, fn := range approvalCancels {
 		fn()
 	}
+	if sb := w.SubagentBridge(); sb != nil && sb.Manager() != nil {
+		if subRevoked := sb.Manager().RevokePendingApprovals("revoked by human takeover"); subRevoked > 0 {
+			revoked += subRevoked
+			w.activeMu.Lock()
+			w.activeRevokedApprovals += subRevoked
+			w.activeMu.Unlock()
+		}
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -120,12 +129,22 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 	w.activeMu.RUnlock()
 
 	wasBusy, revoked := w.RequestTakeover()
+	var runningSubagents []subagent.TaskSnapshot
+	if sb := w.SubagentBridge(); sb != nil && sb.Manager() != nil {
+		runningSubagents = sb.Manager().RunningTasks()
+	}
 	sess := w.currentSession()
 	if !wasBusy && (sess == nil || sess.Closed() || sess.FloorDepth() == 0) {
+		sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq)
 		return TakeoverResult{
-			WasBusy:     false,
-			Released:    true,
-			PreservedVM: sess != nil && !sess.Closed(),
+			WasBusy:          false,
+			Released:         true,
+			PreservedVM:      sess != nil && !sess.Closed(),
+			RevokedApprovals: revoked,
+			SideEffects:      sideEffects,
+			FileDiffs:        diffs,
+			Receipts:         recs,
+			RunningSubagents: runningSubagents,
 		}
 	}
 
@@ -161,6 +180,9 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 		}
 	}
 
+	if sb := w.SubagentBridge(); sb != nil && sb.Manager() != nil {
+		runningSubagents = sb.Manager().RunningTasks()
+	}
 	sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq)
 	return TakeoverResult{
 		WasBusy:          true,
@@ -172,6 +194,7 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 		SideEffects:      sideEffects,
 		FileDiffs:        diffs,
 		Receipts:         recs,
+		RunningSubagents: runningSubagents,
 	}
 }
 
@@ -185,6 +208,18 @@ func (w *Window) collectSideEffectsSince(startSeq int64) ([]string, []filediff.F
 		for _, ch := range tr.ListChanges() {
 			diffs = append(diffs, ch)
 			effects = append(effects, fmt.Sprintf("file %s: %s (+%d/-%d)", ch.ChangeType, ch.Path, ch.Additions, ch.Deletions))
+		}
+	}
+	if wg := w.WriteGuard(); wg != nil {
+		for _, m := range wg.RecentMutations() {
+			disp := m.DisplayPath
+			if disp == "" {
+				disp = m.Path
+			}
+			desc := fmt.Sprintf("[%s] file %s: %s", m.Owner, m.ChangeType, disp)
+			if !slices.Contains(effects, desc) {
+				effects = append(effects, desc)
+			}
 		}
 	}
 	for _, t := range w.record.Since(startSeq) {
@@ -212,6 +247,24 @@ func (w *Window) collectSideEffectsSince(startSeq int64) ([]string, []filediff.F
 func (w *Window) TakeoverStatus(ctx context.Context) (wasBusy, released, stillBusy, preservedVM bool, revoked int, holders, sideEffects []string) {
 	res := w.Takeover(ctx)
 	return res.WasBusy, res.Released, res.StillBusy, res.PreservedVM, res.RevokedApprovals, res.FloorHolders, res.SideEffects
+}
+
+// RunningSubagentSummaries returns formatted summaries of any currently active
+// background subagent tasks (duck-typed by internal/tui without import cycles).
+func (w *Window) RunningSubagentSummaries() []string {
+	sb := w.SubagentBridge()
+	if sb == nil || sb.Manager() == nil {
+		return nil
+	}
+	running := sb.Manager().RunningTasks()
+	if len(running) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(running))
+	for _, tk := range running {
+		out = append(out, fmt.Sprintf("%s (%s · %s)", tk.ID, tk.Title, tk.Status))
+	}
+	return out
 }
 
 func (w *Window) askUser(ctx context.Context, u *UserParticipant, question string, secret bool) (any, error) {

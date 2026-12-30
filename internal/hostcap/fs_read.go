@@ -129,6 +129,9 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 		if tracker := w.activeTracker(ctx); tracker != nil {
 			tracker.RecordRead(absPath, displayPath, version)
 		}
+		if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+			wg.RecordRead(owner, absPath, version)
+		}
 	}
 
 	liveSecrets := w.liveSecrets(ctx)

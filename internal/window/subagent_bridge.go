@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
@@ -34,8 +36,14 @@ type SubagentBridgeConfig struct {
 	Budget          subagent.Budget
 
 	// Extension hooks for #457 (cross-task approval & write-conflict policy).
-	WritePolicy    subagent.WritePolicy
-	ApprovalBridge subagent.ApprovalBridge
+	WritePolicy         subagent.WritePolicy
+	EnableScopedWrites  bool
+	IsolatedRoot        string
+	ApprovalBridge      subagent.ApprovalBridge
+	WriteGuard          *approval.WriteGuard
+	ApprovalCoordinator *subagent.ApprovalCoordinator
+	VMGeneration        func() int
+	OnApprovalEvent     func(subagent.ApprovalEvent)
 
 	// Nesting guard configuration (defaults to os.Getenv; AllowNested=false).
 	AllowNested  bool
@@ -59,7 +67,9 @@ type SubagentBridgeConfig struct {
 // integration helpers for Window, HostBridge, TUI, and Desktop GUI without
 // altering MCP/ACP or the single `run_code` model tool contract.
 type SubagentBridge struct {
-	mgr *subagent.Manager
+	mgr        *subagent.Manager
+	writeGuard *approval.WriteGuard
+	winRef     atomic.Pointer[Window]
 }
 
 // Manager returns the underlying *subagent.Manager.
@@ -68,6 +78,33 @@ func (b *SubagentBridge) Manager() *subagent.Manager {
 		return nil
 	}
 	return b.mgr
+}
+
+// WriteGuard returns the shared host-level file write conflict coordinator.
+func (b *SubagentBridge) WriteGuard() *approval.WriteGuard {
+	if b == nil {
+		return nil
+	}
+	return b.writeGuard
+}
+
+// ApprovalCoordinator returns the atomic cross-task approval coordinator.
+func (b *SubagentBridge) ApprovalCoordinator() *subagent.ApprovalCoordinator {
+	if b == nil || b.mgr == nil {
+		return nil
+	}
+	return b.mgr.ApprovalCoordinator()
+}
+
+// BindWindow links b and w so parent Window turns and child subagents share
+// the exact same WriteGuard, VM generation check, takeover reporting, and Close
+// cleanup lifecycle.
+func (b *SubagentBridge) BindWindow(w *Window) {
+	if b == nil || w == nil {
+		return
+	}
+	b.winRef.Store(w)
+	w.attachSubagentBridgeLocked(b)
 }
 
 // SubagentManager satisfies TUI's SubagentProvider interface.
@@ -122,19 +159,137 @@ func (s *subagentWindowBackend) SubagentManager() *subagent.Manager {
 	return s.mgr
 }
 
+func (s *subagentWindowBackend) DiscoverySnapshot() *catalog.DiscoverySnapshot {
+	if dp, ok := s.WindowBackend.(interface {
+		DiscoverySnapshot() *catalog.DiscoverySnapshot
+	}); ok {
+		return dp.DiscoverySnapshot()
+	}
+	return nil
+}
+
+func (s *subagentWindowBackend) InviteParticipantSummary(name, model, provider, scope string, recentTurns int) (string, error) {
+	if pc, ok := s.WindowBackend.(interface {
+		InviteParticipantSummary(name, model, provider, scope string, recentTurns int) (string, error)
+	}); ok {
+		return pc.InviteParticipantSummary(name, model, provider, scope, recentTurns)
+	}
+	return "", fmt.Errorf("participants not supported")
+}
+
+func (s *subagentWindowBackend) LeaveParticipant(name string) error {
+	if pc, ok := s.WindowBackend.(interface{ LeaveParticipant(string) error }); ok {
+		return pc.LeaveParticipant(name)
+	}
+	return fmt.Errorf("participants not supported")
+}
+
+func (s *subagentWindowBackend) ParticipantsSummary() string {
+	if pc, ok := s.WindowBackend.(interface{ ParticipantsSummary() string }); ok {
+		return pc.ParticipantsSummary()
+	}
+	return ""
+}
+
+func (s *subagentWindowBackend) SetDefaultRecipient(name string) error {
+	if pc, ok := s.WindowBackend.(interface{ SetDefaultRecipient(string) error }); ok {
+		return pc.SetDefaultRecipient(name)
+	}
+	return fmt.Errorf("participants not supported")
+}
+
+func (s *subagentWindowBackend) AvailableRecipients() []string {
+	if pc, ok := s.WindowBackend.(interface{ AvailableRecipients() []string }); ok {
+		return pc.AvailableRecipients()
+	}
+	return nil
+}
+
+func (s *subagentWindowBackend) ValidateRecipient(name string) (bool, string) {
+	if pc, ok := s.WindowBackend.(interface{ ValidateRecipient(string) (bool, string) }); ok {
+		return pc.ValidateRecipient(name)
+	}
+	return false, "participants not supported"
+}
+
+func (s *subagentWindowBackend) TakeoverStatus(ctx context.Context) (wasBusy, released, stillBusy, preservedVM bool, revoked int, holders, sideEffects []string) {
+	if tc, ok := s.WindowBackend.(interface {
+		TakeoverStatus(ctx context.Context) (bool, bool, bool, bool, int, []string, []string)
+	}); ok {
+		return tc.TakeoverStatus(ctx)
+	}
+	return false, true, false, true, 0, nil, nil
+}
+
+func (s *subagentWindowBackend) RunningSubagentSummaries() []string {
+	if rs, ok := s.WindowBackend.(interface{ RunningSubagentSummaries() []string }); ok {
+		return rs.RunningSubagentSummaries()
+	}
+	if s.mgr == nil {
+		return nil
+	}
+	running := s.mgr.RunningTasks()
+	out := make([]string, 0, len(running))
+	for _, tk := range running {
+		out = append(out, fmt.Sprintf("%s (%s · %s)", tk.ID, tk.Title, tk.Status))
+	}
+	return out
+}
+
 // NewSubagentBridge constructs a SubagentBridge from cfg.
 func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
+	wg := cfg.WriteGuard
+	if wg == nil {
+		wg = approval.NewWriteGuard()
+	}
+	cfg.WriteGuard = wg
+
+	writePolicy := cfg.WritePolicy
+	if writePolicy == nil && cfg.EnableScopedWrites {
+		workDirs := slices.Clone(cfg.WorkDirs)
+		if len(workDirs) == 0 && strings.TrimSpace(cfg.WorkDir) != "" {
+			workDirs = []string{strings.TrimSpace(cfg.WorkDir)}
+		}
+		if swp, err := subagent.NewScopedWritePolicy(subagent.ScopedWritePolicyConfig{
+			ParentHostCaps: cfg.ParentHostCaps,
+			WorkDirs:       workDirs,
+			ConfineWorkDir: cfg.ConfineWorkDir,
+			PathGuardCfg:   cfg.PathGuard,
+			IsolatedRoot:   cfg.IsolatedRoot,
+		}); err == nil {
+			writePolicy = swp
+		}
+	}
+
+	b := &SubagentBridge{
+		writeGuard: wg,
+	}
+	vmGenFn := cfg.VMGeneration
+	if vmGenFn == nil {
+		vmGenFn = func() int {
+			if w := b.winRef.Load(); w != nil {
+				return w.currentVMGeneration()
+			}
+			return 1
+		}
+	}
+
 	factory := cfg.ChildSessionFactory
 	if factory == nil {
 		factory = buildDefaultChildSessionFactory(cfg)
 	}
-	mgr := subagent.NewManager(subagent.ManagerConfig{
+	b.mgr = subagent.NewManager(subagent.ManagerConfig{
 		ParentSessionID:     cfg.ParentSessionID,
 		Dispatcher:          cfg.Dispatcher,
 		ParentHostCaps:      cfg.ParentHostCaps,
 		Budget:              cfg.Budget,
-		WritePolicy:         cfg.WritePolicy,
+		WritePolicy:         writePolicy,
 		ApprovalBridge:      cfg.ApprovalBridge,
+		WriteGuard:          wg,
+		ApprovalCoordinator: cfg.ApprovalCoordinator,
+		VMGeneration:        vmGenFn,
+		WorkDir:             cfg.WorkDir,
+		OnApprovalEvent:     cfg.OnApprovalEvent,
 		Scrubber:            cfg.Scrubber,
 		AllowNested:         cfg.AllowNested,
 		NestingDepth:        cfg.NestingDepth,
@@ -146,7 +301,7 @@ func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
 		OnTaskEvent:         cfg.OnTaskEvent,
 		OnOpenTask:          cfg.OnOpenTask,
 	})
-	return &SubagentBridge{mgr: mgr}
+	return b
 }
 
 // AttachSubagent attaches the GUI/TUI-only `require("subagent")` module overlay
@@ -180,6 +335,10 @@ func AttachSubagent(cfg *Config, bridgeCfg SubagentBridgeConfig) (*SubagentBridg
 	}
 
 	bridge := NewSubagentBridge(bridgeCfg)
+	cfg.SubagentBridge = bridge
+	if cfg.WriteGuard == nil {
+		cfg.WriteGuard = bridge.writeGuard
+	}
 	cfg.ModeOptions.Modules = subagent.NewRegistryOverlay(cfg.ModeOptions.Modules, bridge.mgr)
 	if !slices.Contains(cfg.RegisteredModules, subagent.ModuleName) {
 		cfg.RegisteredModules = append(slices.Clone(cfg.RegisteredModules), subagent.ModuleName)
@@ -250,13 +409,22 @@ func buildDefaultChildSessionFactory(cfg SubagentBridgeConfig) subagent.ChildSes
 		reg := cfg.ChildModules
 		var buildRes *hostcap.BuildResult
 
-		// Mount strictly clamped read-only host capabilities when parent had FS access
+		// Mount strictly clamped host capabilities when parent had FS access
 		// and a workspace directory is configured (never escalating beyond parent).
-		if reg == nil && !params.HostCaps.IsEmpty() && (cfg.WorkDir != "" || len(cfg.WorkDirs) > 0) {
+		childWorkDir := cfg.WorkDir
+		childWorkDirs := slices.Clone(cfg.WorkDirs)
+		childConfine := cfg.ConfineWorkDir
+		if !params.ReadOnly && strings.TrimSpace(params.IsolatedWorkspaceDir) != "" {
+			childWorkDir = params.IsolatedWorkspaceDir
+			childWorkDirs = []string{params.IsolatedWorkspaceDir}
+			childConfine = true
+		}
+		if reg == nil && !params.HostCaps.IsEmpty() && (childWorkDir != "" || len(childWorkDirs) > 0) {
 			applyOpts := hostcap.ApplyOptions{
-				WorkDir:        cfg.WorkDir,
-				WorkDirs:       slices.Clone(cfg.WorkDirs),
-				ConfineWorkDir: cfg.ConfineWorkDir,
+				TrustMode:      !params.ReadOnly && params.HostCaps.HasFSWrite(),
+				WorkDir:        childWorkDir,
+				WorkDirs:       childWorkDirs,
+				ConfineWorkDir: childConfine,
 				PathGuard:      cfg.PathGuard,
 				Approval:       params.Approval,
 				InitialEnv:     slices.Clone(params.Env),
@@ -275,6 +443,11 @@ func buildDefaultChildSessionFactory(cfg SubagentBridgeConfig) subagent.ChildSes
 		// Structurally guarantee no child VM can ever require("subagent") recursively.
 		reg = subagent.DenySubagentRegistry(reg)
 
+		writeGuard := params.WriteGuard
+		if writeGuard == nil {
+			writeGuard = cfg.WriteGuard
+		}
+
 		opts := mode.Options{
 			Modules:        reg,
 			MaxResultBytes: params.MaxResultBytes,
@@ -291,6 +464,9 @@ func buildDefaultChildSessionFactory(cfg SubagentBridgeConfig) subagent.ChildSes
 			WithHostContext: func(hCtx context.Context) context.Context {
 				if params.Approval != nil {
 					hCtx = approval.WithEngine(hCtx, params.Approval)
+				}
+				if writeGuard != nil {
+					hCtx = approval.WithWriteGuard(hCtx, writeGuard, params.TaskID)
 				}
 				return hCtx
 			},

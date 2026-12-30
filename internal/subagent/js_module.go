@@ -490,6 +490,12 @@ func parseSpawnOptions(raw any) (SpawnRequest, error) {
 				paths = append(paths, s)
 			}
 			req.WritePaths = paths
+		case "isolatedWorkspace", "isolated_workspace":
+			b, ok := v.(bool)
+			if !ok {
+				return SpawnRequest{}, newError(CodeInvalidArgument, ErrInvalidArgument, "", "opts.isolatedWorkspace must be a boolean")
+			}
+			req.IsolatedWorkspace = b
 		case "timeoutMs", "timeout_ms":
 			ms, err := parseNonNegInt(v, k)
 			if err != nil {

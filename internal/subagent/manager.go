@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -119,35 +120,39 @@ type ArchivedTaskRecord struct {
 
 // SpawnRequest specifies explicit serializable parameters for a subagent task.
 type SpawnRequest struct {
-	Title          string         `json:"title,omitempty"`
-	Code           string         `json:"code,omitempty"`
-	Prompt         string         `json:"prompt,omitempty"`
-	Model          string         `json:"model,omitempty"`
-	Dispatcher     string         `json:"dispatcher,omitempty"`
-	Inputs         map[string]any `json:"inputs,omitempty"`
-	Mode           CapabilityMode `json:"mode,omitempty"`
-	RequestedCaps  []string       `json:"capabilities,omitempty"`
-	WritePaths     []string       `json:"write_paths,omitempty"`
-	Timeout        time.Duration  `json:"timeout,omitempty"`
-	MaxSteps       int            `json:"max_steps,omitempty"`
-	MaxToolCalls   int            `json:"max_tool_calls,omitempty"`
-	MaxResultBytes int            `json:"max_result_bytes,omitempty"`
+	Title             string         `json:"title,omitempty"`
+	Code              string         `json:"code,omitempty"`
+	Prompt            string         `json:"prompt,omitempty"`
+	Model             string         `json:"model,omitempty"`
+	Dispatcher        string         `json:"dispatcher,omitempty"`
+	Inputs            map[string]any `json:"inputs,omitempty"`
+	Mode              CapabilityMode `json:"mode,omitempty"`
+	RequestedCaps     []string       `json:"capabilities,omitempty"`
+	WritePaths        []string       `json:"write_paths,omitempty"`
+	IsolatedWorkspace bool           `json:"isolated_workspace,omitempty"`
+	Timeout           time.Duration  `json:"timeout,omitempty"`
+	MaxSteps          int            `json:"max_steps,omitempty"`
+	MaxToolCalls      int            `json:"max_tool_calls,omitempty"`
+	MaxResultBytes    int            `json:"max_result_bytes,omitempty"`
 }
 
 // ChildSessionParams describes the sanitized, isolated runtime configuration
 // passed to ManagerConfig.ChildSessionFactory.
 type ChildSessionParams struct {
-	TaskID         string
-	Title          string
-	ReadOnly       bool
-	HostCaps       hostcap.HostCaps
-	Approval       *approval.Engine
-	Env            []string
-	MaxResultBytes int
-	MaxLogBytes    int
-	MaxInputBytes  int
-	MaxInputDepth  int
-	OnLog          func(mode.LogEntry)
+	TaskID               string
+	Title                string
+	ReadOnly             bool
+	HostCaps             hostcap.HostCaps
+	Approval             *approval.Engine
+	WriteGuard           *approval.WriteGuard
+	AllowedWritePaths    []string
+	IsolatedWorkspaceDir string
+	Env                  []string
+	MaxResultBytes       int
+	MaxLogBytes          int
+	MaxInputBytes        int
+	MaxInputDepth        int
+	OnLog                func(mode.LogEntry)
 }
 
 // ChildSessionFactory constructs an isolated *mode.Session (and optional
@@ -171,6 +176,20 @@ type ManagerConfig struct {
 	WritePolicy WritePolicy
 	// ApprovalBridge forwards dispatch-time subagent approval prompts to the host (#457).
 	ApprovalBridge ApprovalBridge
+	// WriteGuard coordinates same-file writes between parent and concurrent subagents (#457).
+	// When nil, Manager constructs a dedicated per-manager WriteGuard.
+	WriteGuard *approval.WriteGuard
+	// ApprovalCoordinator tracks pending cross-task approval tickets atomically (#457).
+	// When nil, Manager constructs a dedicated per-manager ApprovalCoordinator.
+	ApprovalCoordinator *ApprovalCoordinator
+	// VMGeneration optionally returns the parent window's live VM generation
+	// for strict cross-task approval binding (defaults to 1).
+	VMGeneration func() int
+	// WorkDir optionally provides the parent workspace root for canonicalizing
+	// relative target paths during cross-task approval verification.
+	WorkDir string
+	// OnApprovalEvent optionally receives cross-task approval lifecycle events.
+	OnApprovalEvent func(ApprovalEvent)
 
 	// Scrubber redacts outputs and rejects secret literals crossing VM boundaries.
 	Scrubber *secrets.SecretScrubber
@@ -301,9 +320,11 @@ func (t *taskEntry) snapshotLocked() TaskSnapshot {
 
 // Manager coordinates independent subagents for a single GUI or TUI host window.
 type Manager struct {
-	cfg    ManagerConfig
-	budget Budget
-	policy WritePolicy
+	cfg        ManagerConfig
+	budget     Budget
+	policy     WritePolicy
+	writeGuard *approval.WriteGuard
+	approvals  *ApprovalCoordinator
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -326,6 +347,14 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if policy == nil {
 		policy = ReadOnlyWritePolicy{}
 	}
+	wg := cfg.WriteGuard
+	if wg == nil {
+		wg = approval.NewWriteGuard()
+	}
+	coord := cfg.ApprovalCoordinator
+	if coord == nil {
+		coord = NewApprovalCoordinator(cfg.OnApprovalEvent)
+	}
 	if strings.TrimSpace(cfg.Dispatcher) == "" {
 		cfg.Dispatcher = "user"
 	}
@@ -334,10 +363,68 @@ func NewManager(cfg ManagerConfig) *Manager {
 		cfg:        cfg,
 		budget:     budget,
 		policy:     policy,
+		writeGuard: wg,
+		approvals:  coord,
 		rootCtx:    rootCtx,
 		rootCancel: rootCancel,
 		tasks:      make(map[string]*taskEntry),
 	}
+}
+
+// WriteGuard returns the host-level file write conflict coordinator used by this Manager.
+func (m *Manager) WriteGuard() *approval.WriteGuard {
+	if m == nil {
+		return nil
+	}
+	return m.writeGuard
+}
+
+// ApprovalCoordinator returns the atomic cross-task approval coordinator.
+func (m *Manager) ApprovalCoordinator() *ApprovalCoordinator {
+	if m == nil {
+		return nil
+	}
+	return m.approvals
+}
+
+// PendingApprovals returns immutable snapshots of currently pending cross-task approvals.
+func (m *Manager) PendingApprovals() []TaskApprovalRequest {
+	if m == nil || m.approvals == nil {
+		return nil
+	}
+	return m.approvals.Pending()
+}
+
+// RevokePendingApprovals atomically revokes all pending cross-task approvals
+// (e.g. during human takeover or shutdown) and returns how many were revoked.
+func (m *Manager) RevokePendingApprovals(reason string) int {
+	if m == nil || m.approvals == nil {
+		return 0
+	}
+	return m.approvals.RevokeAll(reason)
+}
+
+// RunningTasks returns immutable snapshots of currently active (non-terminal) subagents.
+func (m *Manager) RunningTasks() []TaskSnapshot {
+	if m == nil {
+		return nil
+	}
+	var out []TaskSnapshot
+	for _, snap := range m.List() {
+		if !snap.Archived && !snap.Status.IsTerminal() {
+			out = append(out, snap)
+		}
+	}
+	return out
+}
+
+func (m *Manager) currentVMGeneration() int {
+	if m != nil && m.cfg.VMGeneration != nil {
+		if g := m.cfg.VMGeneration(); g > 0 {
+			return g
+		}
+	}
+	return 1
 }
 
 // Budget returns the normalized effective budget for this Manager.
@@ -358,13 +445,16 @@ func (m *Manager) Closed() bool {
 	return m.closed
 }
 
-// Close cancels all active subagents, tears down their independent child VMs,
-// and waits for all worker goroutines to exit cleanly with zero leaks.
+// Close cancels all active subagents, revokes pending cross-task approvals,
+// tears down independent child VMs, and waits for all worker goroutines to exit cleanly.
 func (m *Manager) Close() error {
 	if m == nil {
 		return nil
 	}
 	m.closeOnce.Do(func() {
+		if m.approvals != nil {
+			m.approvals.RevokeAll("subagent manager closed")
+		}
 		m.mu.Lock()
 		m.closed = true
 		cancels := make([]context.CancelFunc, 0, len(m.tasks))
@@ -501,14 +591,19 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 
 	// Evaluate WritePolicy (Phase 1 default rejects any write/mutating request).
 	wpDecision, err := m.policy.EvaluateWrite(ctx, WritePolicyRequest{
-		TaskID:          taskID,
-		ParentSessionID: m.cfg.ParentSessionID,
-		Dispatcher:      dispatcher,
-		RequestedMode:   modeReq,
-		RequestedCaps:   slices.Clone(req.RequestedCaps),
-		WritePaths:      slices.Clone(req.WritePaths),
+		TaskID:            taskID,
+		ParentSessionID:   m.cfg.ParentSessionID,
+		Dispatcher:        dispatcher,
+		RequestedMode:     modeReq,
+		RequestedCaps:     slices.Clone(req.RequestedCaps),
+		WritePaths:        slices.Clone(req.WritePaths),
+		IsolatedWorkspace: req.IsolatedWorkspace,
 	})
 	if err != nil {
+		var se *Error
+		if errors.As(err, &se) {
+			return TaskSnapshot{}, se
+		}
 		return TaskSnapshot{}, newError(CodeReadOnlyViolation, errors.Join(ErrReadOnlyViolation, err), taskID, err.Error())
 	}
 	if !wpDecision.Allowed {
@@ -518,7 +613,10 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 		}
 		return TaskSnapshot{}, newError(CodeReadOnlyViolation, ErrReadOnlyViolation, taskID, reason)
 	}
-	readOnly := modeReq == CapabilityReadOnly
+	readOnly := modeReq == CapabilityReadOnly && len(wpDecision.AllowedWritePaths) == 0 && wpDecision.IsolatedWorkspaceDir == ""
+	if !readOnly {
+		modeReq = CapabilityWrite
+	}
 
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -573,36 +671,43 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 	m.emitEvent(TaskEvent{Kind: "spawned", Snapshot: snap})
 
 	go m.runTask(taskCtx, task, runParams{
-		code:           code,
-		prompt:         prompt,
-		model:          strings.TrimSpace(req.Model),
-		inputs:         sanitizedInputs,
-		readOnly:       readOnly,
-		approvalReq:    wpDecision.ApprovalRequired,
-		timeout:        effTimeout,
-		maxSteps:       effMaxSteps,
-		maxToolCalls:   effMaxToolCalls,
-		maxResultBytes: effMaxResultBytes,
+		code:                 code,
+		prompt:               prompt,
+		model:                strings.TrimSpace(req.Model),
+		inputs:               sanitizedInputs,
+		readOnly:             readOnly,
+		approvalReq:          wpDecision.ApprovalRequired,
+		allowedWritePaths:    slices.Clone(wpDecision.AllowedWritePaths),
+		isolatedWorkspaceDir: wpDecision.IsolatedWorkspaceDir,
+		timeout:              effTimeout,
+		maxSteps:             effMaxSteps,
+		maxToolCalls:         effMaxToolCalls,
+		maxResultBytes:       effMaxResultBytes,
 	})
 
 	return snap, nil
 }
 
 type runParams struct {
-	code           string
-	prompt         string
-	model          string
-	inputs         map[string]any
-	readOnly       bool
-	approvalReq    bool
-	timeout        time.Duration
-	maxSteps       int
-	maxToolCalls   int
-	maxResultBytes int
+	code                 string
+	prompt               string
+	model                string
+	inputs               map[string]any
+	readOnly             bool
+	approvalReq          bool
+	allowedWritePaths    []string
+	isolatedWorkspaceDir string
+	timeout              time.Duration
+	maxSteps             int
+	maxToolCalls         int
+	maxResultBytes       int
 }
 
 func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 	defer func() {
+		if m.approvals != nil {
+			m.approvals.RevokeTask(task.id, "task ended")
+		}
 		task.mu.Lock()
 		if task.cancel != nil {
 			task.cancel()
@@ -619,7 +724,7 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 		m.wg.Done()
 	}()
 
-	childApproval := m.buildChildApprovalEngine(task, p.readOnly, p.approvalReq)
+	childApproval := m.buildChildApprovalEngine(task, p.readOnly, p.approvalReq, p.allowedWritePaths, p.isolatedWorkspaceDir)
 	childCaps := ClampHostCapsForSubagent(m.cfg.ParentHostCaps, !p.readOnly)
 	childEnv := ChildNestingEnv(m.cfg.BaseEnv, max(m.cfg.NestingDepth, DetectNesting(m.cfg.Getenv).Depth))
 
@@ -630,17 +735,20 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 	}
 
 	childParams := ChildSessionParams{
-		TaskID:         task.id,
-		Title:          task.title,
-		ReadOnly:       p.readOnly,
-		HostCaps:       childCaps,
-		Approval:       childApproval,
-		Env:            childEnv,
-		MaxResultBytes: p.maxResultBytes,
-		MaxLogBytes:    m.budget.MaxLogBytes,
-		MaxInputBytes:  m.budget.MaxInputBytes,
-		MaxInputDepth:  m.budget.MaxInputDepth,
-		OnLog:          onLog,
+		TaskID:               task.id,
+		Title:                task.title,
+		ReadOnly:             p.readOnly,
+		HostCaps:             childCaps,
+		Approval:             childApproval,
+		WriteGuard:           m.writeGuard,
+		AllowedWritePaths:    slices.Clone(p.allowedWritePaths),
+		IsolatedWorkspaceDir: p.isolatedWorkspaceDir,
+		Env:                  childEnv,
+		MaxResultBytes:       p.maxResultBytes,
+		MaxLogBytes:          m.budget.MaxLogBytes,
+		MaxInputBytes:        m.budget.MaxInputBytes,
+		MaxInputDepth:        m.budget.MaxInputDepth,
+		OnLog:                onLog,
 	}
 
 	sess, cleanup, err := m.openChildSession(ctx, childParams)
@@ -672,33 +780,251 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 	m.executePromptTask(ctx, task, sess, p)
 }
 
-func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRequired bool) *approval.Engine {
+func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRequired bool, allowedWritePaths []string, isolatedWorkspaceDir string) *approval.Engine {
 	eng := &approval.Engine{
 		Mode:     approval.ModeReadOnly,
 		Redactor: m.cfg.Scrubber,
 	}
-	if !readOnly {
-		eng.Mode = approval.ModeMutating
-		if approvalRequired && m.cfg.ApprovalBridge != nil {
-			bridge := m.cfg.ApprovalBridge
-			taskID := task.id
-			parentSessID := m.cfg.ParentSessionID
-			dispatcher := task.dispatcher
-			eng.Decider = approval.DeciderFunc(func(ctx context.Context, act approval.Action) (approval.Reply, error) {
-				return bridge.DecideTaskAction(ctx, TaskApprovalRequest{
-					TaskID:          taskID,
-					ParentSessionID: parentSessID,
-					Dispatcher:      dispatcher,
-					VMGeneration:    1,
-					Action:          act,
-				})
-			})
-		} else if m.cfg.ApprovalBridge == nil {
-			// Fail closed if write mode was somehow requested without an ApprovalBridge.
-			eng.Mode = approval.ModeReadOnly
-		}
+	if readOnly {
+		return eng
 	}
+	eng.Mode = approval.ModeMutating
+	if m.cfg.ApprovalBridge == nil {
+		// Fail closed explicitly when no host approval channel is connected
+		// (NEVER auto-approve writes!).
+		eng.Decider = approval.DeciderFunc(func(_ context.Context, act approval.Action) (approval.Reply, error) {
+			return approval.Reply{
+				Decision: approval.DenyOnce,
+				Reason:   ErrNoApprovalChannel.Error(),
+			}, newError(CodeNoApprovalChannel, errors.Join(ErrNoApprovalChannel, approval.ErrNoChannel), task.id, fmt.Sprintf("cannot approve %s on %q: no host approval channel connected", act.Kind, act.Target))
+		})
+		return eng
+	}
+	_ = approvalRequired // Defense in depth: subagent writes always pass through host approval & binding verification.
+
+	bridge := m.cfg.ApprovalBridge
+	taskID := task.id
+	taskTitle := task.title
+	parentSessID := m.cfg.ParentSessionID
+	dispatcher := task.dispatcher
+	normAllowed := normalizeAllowedScope(allowedWritePaths)
+	baseWorkDir := strings.TrimSpace(isolatedWorkspaceDir)
+	if baseWorkDir == "" {
+		baseWorkDir = strings.TrimSpace(m.cfg.WorkDir)
+	}
+	impactScope := formatSubagentImpactScope(normAllowed, isolatedWorkspaceDir)
+
+	eng.Decider = approval.DeciderFunc(func(ctx context.Context, act approval.Action) (approval.Reply, error) {
+		// Reject late tool calls after manager close, cancel, or task termination.
+		if m.Closed() || ctx.Err() != nil {
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "task canceled"}, newError(CodeApprovalRevoked, errors.Join(ErrApprovalRevoked, approval.ErrApprovalRevoked), taskID, "late tool call rejected after cancellation")
+		}
+		task.mu.RLock()
+		st := task.status
+		task.mu.RUnlock()
+		if st.IsTerminal() {
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "task already finished"}, newError(CodeApprovalRevoked, errors.Join(ErrApprovalRevoked, approval.ErrApprovalRevoked), taskID, fmt.Sprintf("late tool call rejected: task %s is already %s", taskID, st))
+		}
+
+		// Resolve canonical target path & enforce allowed write scope BEFORE prompting.
+		resolvedPath := strings.TrimSpace(act.ResolvedPath)
+		if resolvedPath == "" && strings.TrimSpace(act.Target) != "" {
+			if filepath.IsAbs(act.Target) {
+				resolvedPath = filepath.Clean(act.Target)
+			} else if baseWorkDir != "" {
+				resolvedPath = filepath.Clean(filepath.Join(baseWorkDir, act.Target))
+			} else {
+				resolvedPath = canonicalScopePath(act.Target)
+			}
+		}
+		if len(normAllowed) > 0 && act.Mutating {
+			if resolvedPath == "" || !IsPathWithinAllowedScope(resolvedPath, normAllowed) {
+				msg := fmt.Sprintf("target %q is outside subagent allowed write scope", act.Target)
+				return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
+			}
+		}
+
+		// Capture immutable FilePrecondition on disk BEFORE prompting.
+		var precond *FilePrecondition
+		precondDigest := ""
+		if resolvedPath != "" {
+			captured, pErr := CaptureFilePrecondition(resolvedPath, normAllowed)
+			if pErr != nil {
+				return approval.Reply{Decision: approval.DenyOnce, Reason: pErr.Error()}, newError(CodeStaleApproval, errors.Join(ErrStaleApproval, pErr), taskID, fmt.Sprintf("failed to capture file precondition: %v", pErr))
+			}
+			precond = &captured
+			precondDigest = captured.Digest()
+		}
+
+		vmGen := m.currentVMGeneration()
+		argsHash := strings.TrimSpace(act.ArgsHash)
+		if argsHash == "" {
+			argsHash = approval.CanonicalArgsHash(act.Kind, act.Target, act.Detail, precondDigest)
+		}
+		reqID := strings.TrimSpace(act.RequestID)
+		if reqID == "" {
+			reqID = m.approvals.NextRequestID(taskID)
+		}
+
+		enrichedAct := act
+		enrichedAct.RequestID = reqID
+		enrichedAct.TaskID = taskID
+		enrichedAct.TaskTitle = taskTitle
+		enrichedAct.Dispatcher = dispatcher
+		enrichedAct.ImpactScope = impactScope
+		enrichedAct.VMGeneration = vmGen
+		enrichedAct.ArgsHash = argsHash
+		enrichedAct.Precondition = precondDigest
+		enrichedAct.ResolvedPath = resolvedPath
+
+		req := TaskApprovalRequest{
+			RequestID:        reqID,
+			TaskID:           taskID,
+			TaskTitle:        taskTitle,
+			ParentSessionID:  parentSessID,
+			Dispatcher:       dispatcher,
+			VMGeneration:     vmGen,
+			Action:           enrichedAct,
+			TargetPath:       act.Target,
+			ResolvedPath:     resolvedPath,
+			ImpactScope:      impactScope,
+			ArgsHash:         argsHash,
+			Precondition:     precondDigest,
+			AllowedScope:     slices.Clone(normAllowed),
+			FilePrecondition: precond,
+		}
+		binding := ApprovalBinding{
+			TaskID:             taskID,
+			TaskTitle:          taskTitle,
+			RequestID:          reqID,
+			ParentSessionID:    parentSessID,
+			Dispatcher:         dispatcher,
+			VMGeneration:       vmGen,
+			ActionKind:         act.Kind,
+			TargetPath:         act.Target,
+			ResolvedPath:       resolvedPath,
+			ImpactScope:        impactScope,
+			ArgsHash:           argsHash,
+			PreconditionDigest: precondDigest,
+			AllowedScope:       slices.Clone(normAllowed),
+		}
+
+		ticket := m.approvals.Open(req, binding)
+		task.mu.Lock()
+		task.appendTranscriptLocked("approval", dispatcher, fmt.Sprintf("request %s: %s -> %s (%s)", reqID, act.Kind, act.Target, impactScope), "pending", 0, m.cfg.Scrubber)
+		task.mu.Unlock()
+
+		// Bridge runs under a child context canceled immediately if ticket is revoked.
+		callCtx, cancelCall := context.WithCancel(ctx)
+		defer cancelCall()
+		go func() {
+			select {
+			case <-ticket.Done():
+				cancelCall()
+			case <-callCtx.Done():
+			}
+		}()
+
+		var bridgeErr error
+		var bridgeErrMu sync.Mutex
+		go func() {
+			rep, err := bridge.DecideTaskAction(callCtx, req)
+			if err != nil {
+				bridgeErrMu.Lock()
+				bridgeErr = err
+				bridgeErrMu.Unlock()
+				ticket.Revoke(err.Error())
+				return
+			}
+			_, _ = ticket.Resolve(rep, &binding)
+		}()
+
+		finalState, reply, waitErr := ticket.Wait(ctx)
+		if waitErr != nil {
+			bridgeErrMu.Lock()
+			bErr := bridgeErr
+			bridgeErrMu.Unlock()
+			if errors.Is(waitErr, ErrApprovalRevoked) || errors.Is(waitErr, ErrStaleApproval) {
+				task.mu.Lock()
+				task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s %s: %s", reqID, finalState, waitErr.Error()), string(finalState), 0, m.cfg.Scrubber)
+				task.mu.Unlock()
+				return approval.Reply{Decision: approval.DenyOnce, Reason: waitErr.Error()}, waitErr
+			}
+			if bErr != nil {
+				return approval.Reply{Decision: approval.DenyOnce, Reason: bErr.Error()}, bErr
+			}
+			return approval.Reply{Decision: approval.DenyOnce, Reason: waitErr.Error()}, waitErr
+		}
+
+		if finalState != ApprovalApproved || reply.Decision != approval.AllowOnce {
+			task.mu.Lock()
+			task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s denied: %s", reqID, reply.Reason), string(finalState), 0, m.cfg.Scrubber)
+			task.mu.Unlock()
+			return reply, nil
+		}
+
+		// Post-approval strict re-verification: reject stale/revoked approvals BEFORE executing!
+		if m.Closed() || ctx.Err() != nil {
+			reason := "approval invalidated by cancellation"
+			ticket.MarkStale(reason)
+			return approval.Reply{Decision: approval.DenyOnce, Reason: reason}, newError(CodeApprovalRevoked, errors.Join(ErrApprovalRevoked, approval.ErrApprovalRevoked), taskID, reason)
+		}
+		task.mu.RLock()
+		curStatus := task.status
+		task.mu.RUnlock()
+		if curStatus.IsTerminal() {
+			reason := fmt.Sprintf("approval invalidated: task %s is already %s", taskID, curStatus)
+			ticket.MarkStale(reason)
+			return approval.Reply{Decision: approval.DenyOnce, Reason: reason}, newError(CodeApprovalRevoked, errors.Join(ErrApprovalRevoked, approval.ErrApprovalRevoked), taskID, reason)
+		}
+		if curGen := m.currentVMGeneration(); curGen != vmGen {
+			reason := fmt.Sprintf("stale approval: parent VM generation changed (%d -> %d)", vmGen, curGen)
+			ticket.MarkStale(reason)
+			return approval.Reply{Decision: approval.DenyOnce, Reason: reason}, newError(CodeStaleApproval, errors.Join(ErrStaleApproval, approval.ErrStaleApproval), taskID, reason)
+		}
+		if precond != nil {
+			if vErr := precond.Verify(resolvedPath, normAllowed); vErr != nil {
+				ticket.MarkStale(vErr.Error())
+				task.mu.Lock()
+				task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s rejected stale: %s", reqID, vErr.Error()), string(ApprovalRejectedStale), 0, m.cfg.Scrubber)
+				task.mu.Unlock()
+				return approval.Reply{Decision: approval.DenyOnce, Reason: vErr.Error()}, vErr
+			}
+			// Also check host-level WriteGuard for concurrent writers or newer committed versions.
+			if m.writeGuard != nil && act.Mutating {
+				if cErr := m.writeGuard.CheckConflict(taskID, precond.CanonicalPath, act.Target, precond.VersionToken); cErr != nil {
+					ticket.MarkStale(cErr.Error())
+					task.mu.Lock()
+					task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s write conflict: %s", reqID, cErr.Error()), "conflict", 0, m.cfg.Scrubber)
+					task.mu.Unlock()
+					return approval.Reply{Decision: approval.DenyOnce, Reason: cErr.Error()}, newError(CodeWriteConflict, errors.Join(ErrWriteConflict, cErr), taskID, cErr.Error())
+				}
+			}
+		}
+
+		task.mu.Lock()
+		task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s approved once", reqID), string(ApprovalApproved), 0, m.cfg.Scrubber)
+		task.mu.Unlock()
+		return reply, nil
+	})
 	return eng
+}
+
+func formatSubagentImpactScope(allowed []string, isolatedDir string) string {
+	if strings.TrimSpace(isolatedDir) != "" {
+		return "isolated workspace (" + filepath.Base(isolatedDir) + ")"
+	}
+	if len(allowed) == 0 {
+		return "workspace write"
+	}
+	names := make([]string, 0, min(len(allowed), 3))
+	for i := 0; i < len(allowed) && i < 3; i++ {
+		names = append(names, filepath.Base(allowed[i]))
+	}
+	if len(allowed) > 3 {
+		return fmt.Sprintf("scoped paths [%s +%d more]", strings.Join(names, ", "), len(allowed)-3)
+	}
+	return fmt.Sprintf("scoped paths [%s]", strings.Join(names, ", "))
 }
 
 func (m *Manager) openChildSession(ctx context.Context, params ChildSessionParams) (*mode.Session, func() error, error) {
@@ -721,6 +1047,9 @@ func (m *Manager) openChildSession(ctx context.Context, params ChildSessionParam
 		WithHostContext: func(hCtx context.Context) context.Context {
 			if params.Approval != nil {
 				hCtx = approval.WithEngine(hCtx, params.Approval)
+			}
+			if params.WriteGuard != nil {
+				hCtx = approval.WithWriteGuard(hCtx, params.WriteGuard, params.TaskID)
 			}
 			return hCtx
 		},
@@ -1259,6 +1588,9 @@ func (m *Manager) Cancel(id, reason string) (previous TaskStatus, current TaskSt
 	snap := t.snapshotLocked()
 	t.mu.Unlock()
 
+	if m.approvals != nil {
+		m.approvals.RevokeTask(id, msg)
+	}
 	if cancelFn != nil {
 		cancelFn()
 	}

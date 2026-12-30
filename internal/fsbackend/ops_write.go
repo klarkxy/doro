@@ -116,6 +116,8 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
 		Detail:         fmt.Sprintf("%s bytes=%d flag=%s", syscallName, len(data), opts.Flag),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSWrite, absPath, syscallName, opts.Flag, filediff.VersionOf(data)),
 	}, rh); err != nil {
 		return err
 	}
@@ -142,6 +144,19 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 	// Serialize read-check-git-commit-record mutations per canonical path (#442 bde726eaa133 / #443 44d3e9e0f93a).
 	unlock := b.lockPaths(approvedAbs)
 	defer unlock()
+
+	// Coordinate cross-task / parent-vs-subagent same-file writes (#457).
+	var writeLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		writeLease, wgErr = wg.BeginWrite(owner, approvedAbs, safeDisplay, "")
+		if wgErr != nil {
+			mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
+			rh.MarkFailed("conflict", mapped.Error(), nil)
+			return mapped
+		}
+		defer writeLease.Release()
+	}
 
 	parentDir := filepath.Dir(approvedAbs)
 	if b.guard.Confined() {
@@ -424,6 +439,9 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 	} else {
 		diffStat = &receipts.DiffStat{ChangeType: changeType, Version: newVer}
 	}
+	if writeLease != nil {
+		writeLease.Commit(newVer, changeType)
+	}
 	rh.MarkCompleted(diffStat, nil)
 	return nil
 }
@@ -503,6 +521,8 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
 		Detail:         syscallName,
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, syscallName),
 	}, rh); err != nil {
 		return err
 	}
@@ -1248,6 +1268,8 @@ func (b *Backend) mkdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
 		Detail:         fmt.Sprintf("%s recursive=%t", syscallName, opts.Recursive),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSWrite, absPath, syscallName, fmt.Sprintf("recursive=%t", opts.Recursive)),
 	}, rh); err != nil {
 		return "", err
 	}
@@ -1387,6 +1409,8 @@ func (b *Backend) rmdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
 		Detail:         syscallName,
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, syscallName),
 	}, rh); err != nil {
 		return err
 	}
@@ -1523,6 +1547,8 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		OutOfWorkspace: outOfWS,
 		Target:         safeNew,
 		Detail:         fmt.Sprintf("%s %s -> %s", syscallName, safeOld, safeNew),
+		ResolvedPath:   newAbs,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSWrite, newAbs, syscallName, oldAbs),
 	}, rh); err != nil {
 		return err
 	}

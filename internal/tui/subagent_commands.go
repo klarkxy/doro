@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/subagent"
 )
@@ -66,9 +67,118 @@ func (t *TUI) tryHandleSubagentCommand(trimmed string) (bool, error) {
 		return true, t.handleSubagentTarget(strings.TrimSpace(trimmed[len(".subagent"):]), 0)
 	case trimmed == ".task", trimmed == ".subagent":
 		return true, t.RecallSubagents(0)
+	case trimmed == ".approvals":
+		return true, t.RecallPendingApprovals(0)
+	case strings.HasPrefix(trimmed, ".approve "), strings.HasPrefix(trimmed, ".approve\t"):
+		return true, t.handleCrossTaskApprovalDecision(strings.TrimSpace(trimmed[len(".approve"):]), true, 0)
+	case strings.HasPrefix(trimmed, ".deny "), strings.HasPrefix(trimmed, ".deny\t"):
+		return true, t.handleCrossTaskApprovalDecision(strings.TrimSpace(trimmed[len(".deny"):]), false, 0)
 	default:
 		return false, nil
 	}
+}
+
+// RecallPendingApprovals appends a read-only overview of currently pending
+// cross-task subagent approvals at the bottom of scrollback.
+func (t *TUI) RecallPendingApprovals(floorDepth int) error {
+	mgr := t.SubagentManager()
+	theme := t.recallTheme()
+	indent := console.FloorIndent(floorDepth)
+	if mgr == nil {
+		return t.writeAppendOnlyBlock(indent + wrapTheme(theme, theme.SystemNotice, "subagent capability is not enabled in this window"))
+	}
+	return t.writeAppendOnlyBlock(FormatPendingTaskApprovals(mgr.PendingApprovals(), floorDepth, theme))
+}
+
+func (t *TUI) handleCrossTaskApprovalDecision(arg string, allow bool, floorDepth int) error {
+	mgr := t.SubagentManager()
+	theme := t.recallTheme()
+	indent := console.FloorIndent(floorDepth)
+	if mgr == nil {
+		return t.writeAppendOnlyBlock(indent + wrapTheme(theme, theme.SystemNotice, "subagent capability is not enabled in this window"))
+	}
+	fields := strings.Fields(arg)
+	if len(fields) == 0 {
+		usage := "usage: .approve <request_id>"
+		if !allow {
+			usage = "usage: .deny <request_id> [reason]"
+		}
+		return t.writeAppendOnlyBlock(indent + wrapTheme(theme, theme.SystemNotice, usage))
+	}
+	reqID := fields[0]
+	reason := "approved once via TUI"
+	decision := approval.AllowOnce
+	if !allow {
+		decision = approval.DenyOnce
+		reason = "denied via TUI"
+		if len(fields) > 1 {
+			reason = strings.Join(fields[1:], " ")
+		}
+	}
+	if err := mgr.ApprovalCoordinator().Resolve(reqID, approval.Reply{
+		Decision: decision,
+		Reason:   reason,
+	}, nil); err != nil {
+		return t.writeAppendOnlyBlock(indent + wrapTheme(theme, theme.SystemNotice, fmt.Sprintf("approval %s failed: %v", reqID, err)))
+	}
+	return t.writeAppendOnlyBlock(indent + wrapTheme(theme, theme.SystemNotice, fmt.Sprintf("approval %s -> %s (%s)", reqID, decision, reason)))
+}
+
+// FormatPendingTaskApprovals renders currently pending cross-task approvals
+// with dispatcher, child task ID/title, target path, impact scope, and request ID.
+func FormatPendingTaskApprovals(reqs []subagent.TaskApprovalRequest, floorDepth int, theme console.Theme) string {
+	indent := console.FloorIndent(floorDepth)
+	if len(reqs) == 0 {
+		return indent + wrapTheme(theme, theme.SystemNotice, "pending subagent approvals (0): none")
+	}
+	var b strings.Builder
+	b.WriteString(indent)
+	b.WriteString(wrapTheme(theme, theme.SystemNotice, fmt.Sprintf("pending subagent approvals (%d):", len(reqs))))
+	for _, req := range reqs {
+		b.WriteByte('\n')
+		disp := req.Dispatcher
+		if disp == "" {
+			disp = "user"
+		}
+		taskLabel := req.TaskID
+		if req.TaskTitle != "" {
+			taskLabel += " (" + req.TaskTitle + ")"
+		}
+		target := req.TargetPath
+		if target == "" {
+			target = req.Action.Target
+		}
+		scope := req.ImpactScope
+		if scope == "" {
+			scope = "scoped write"
+		}
+		fmt.Fprintf(&b, "%s  - %s | dispatcher=%s | task=%s | %s -> %s | scope=%s",
+			indent, req.RequestID, disp, taskLabel, req.Action.Kind, target, scope)
+	}
+	b.WriteByte('\n')
+	b.WriteString(indent)
+	b.WriteString(wrapTheme(theme, theme.SystemNotice, "decide: .approve <request_id> · .deny <request_id> [reason]"))
+	return b.String()
+}
+
+func (t *TUI) runningSubagentSummaries() []string {
+	if t == nil {
+		return nil
+	}
+	if mgr := t.SubagentManager(); mgr != nil {
+		running := mgr.RunningTasks()
+		if len(running) > 0 {
+			out := make([]string, 0, len(running))
+			for _, tk := range running {
+				out = append(out, fmt.Sprintf("%s (%s · %s)", tk.ID, tk.Title, tk.Status))
+			}
+			return out
+		}
+	}
+	if rs, ok := t.cfg.Backend.(interface{ RunningSubagentSummaries() []string }); ok {
+		return rs.RunningSubagentSummaries()
+	}
+	return nil
 }
 
 func (t *TUI) handleSubagentTarget(arg string, floorDepth int) error {

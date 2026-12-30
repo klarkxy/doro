@@ -344,7 +344,7 @@ func receiptErrorCategory(err error, fallback string) string {
 		return "permission_denied"
 	case errors.Is(err, pathguard.ErrPathGuardDenied):
 		return "path_guard"
-	case errors.Is(err, filediff.ErrConcurrentModification), errors.Is(err, filediff.ErrUndoConflict):
+	case errors.Is(err, filediff.ErrConcurrentModification), errors.Is(err, filediff.ErrUndoConflict), errors.Is(err, approval.ErrWriteConflict):
 		return "conflict"
 	case errors.Is(err, filediff.ErrBinaryFile):
 		return "binary_file"

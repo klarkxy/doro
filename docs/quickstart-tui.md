@@ -99,9 +99,42 @@ import ms from "ms";
 ms("2h"); // 7200000
 ```
 
-## 6. Interrupts, Inspection & Rollback
+## 6. Multi-Agent Collaboration, Subagents & Cross-Task Approvals (Phase 2)
 
-- **Ctrl+C (once)**: soft-interrupts the running turn while preserving the VM, variables, `_n` results, and loaded ESM/CJS modules, then restores the active prompt.
+`doro` TUI supports in-session multi-participant collaboration (`#455`) and independent parallel subagents (`#456` + `#457`) in the same window while keeping the model on a single `run_code` tool (`doro mcp` and `doro acp` intentionally do not expose these capabilities).
+
+### In-Session Participants (Shared Live VM, Independent Contexts)
+
+| Command / Syntax | Effect |
+|---|---|
+| `.invite <name> [model=<m>] [provider=<p>] [scope=from_join\|recent\|all] [recent=<n>]` | Invite an Agent sharing the live JS VM with its own empty private model context and `PublicRecord` cursor; prints an explicit **Onboarding Disclosure** (visible history range, granted capabilities, model/provider destination, and shared-VM warning). |
+| `.participants` | List active human and Agent participants, default recipient marker (`*`), models, and cursors. |
+| `.to <name>` | Switch the default AI recipient without submitting or overwriting drafts. |
+| `@<name> <msg>` | Single-turn address in AI mode (or comment `// @<name> <msg>`) without changing the default recipient. Unavailable/left targets fail cleanly with draft preserved (never silently rerouted). |
+| `.leave <name>` | Remove an invited participant (warns without rerouting if it was the active recipient). |
+
+Equivalent JS APIs (`doro.new(...)`, `doro.participants()`, `doro.leave(name)`, `<name>.ask(...)`) share the same host-enforced security boundaries (no privilege/credential escalation, no private-context copying, no VM cloning).
+
+### Independent Subagents, Cross-Task Approvals & Conflict Protection
+
+- **Dispatch from JS / `run_code`**: `const sa = require("subagent")` exposes `spawn`, `list`, `status`, `open`, `transcript`, `wait`, `result`, and `cancel`. Subagents run in isolated Sessions/VMs with pure-JSON input/output transfer (secrets, host handles, functions, recursive dispatch, and `DORO_NESTED` bypasses are rejected). Background completions never overwrite your draft or alter main-window `_` / `_n`.
+- **Append-only TUI task & approval commands**:
+
+| Command | Effect |
+|---|---|
+| `.tasks` / `.subagents` | Append a lightweight summary list of subagent tasks |
+| `.task <id>` / `.task open <id>` | Append the subagent's isolated sub-window transcript |
+| `.task result <id>` | Append a read-only preview of a finished subagent's bounded result |
+| `.task cancel <id> [reason]` | Cancel one subagent's independent scope without affecting siblings or the main VM |
+| `.approvals` | List pending cross-task approvals with request ID, dispatcher, task, target path, and impact scope |
+| `.approve <request_id>` / `.deny <request_id> [reason]` | Settle a pending cross-task approval without mutating your draft |
+
+- **Host-independent cross-task approvals**: Subagents default to read-only. When spawned with `mode: "write"` and explicit `writePaths` or `isolatedWorkspace: true` (bounded by parent `HostCaps`, never escalating), every mutating file operation prompts independently — even while the parent turn is blocked in `await subagent.wait(id)` — explicitly displaying **dispatcher**, **child task ID/title**, **target path**, **impact scope**, and **precondition digest** (plain text safe under `NO_COLOR`). Stale approvals (file content/version/path/scope/VM generation changed, duplicate, or revoked) are rejected cleanly with zero disk writes; missing approval channels always fail closed.
+- **Same-file write conflict protection**: Concurrent writes to the same canonical file (parent + child or two concurrent subagents) are detected by the host-level write coordinator and rejected with a structured conflict error instead of silently clobbering.
+
+## 7. Interrupts, Safe Takeover, Inspection & Rollback
+
+- **Ctrl+C (once) / Safe Takeover**: soft-interrupts the running turn, stops subsequent Agent dispatches, revokes pending approvals, preserves the VM, variables, `_n` results, loaded ESM/CJS modules, and your draft, and explicitly reports **both already-occurred external file changes and any still-running background subagent tasks** before restoring the prompt.
 - **Ctrl+C (twice while stuck)**: hard-destroys the VM cleanly (logical session history remains accessible via `session.history()`).
 - **Inspect**: `help()`, `help.search("edit")`, `dir()`, `session.status()`, `session.show(n)`.
 - **Rollback**: pass `--compat-legacy-fs` if you have legacy `fs.read`/`fs.write` scripts (see [Upgrade and Rollback](upgrade-and-rollback.md)).

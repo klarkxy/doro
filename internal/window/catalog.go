@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/klarkxy/doro/internal/catalog"
+	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -24,7 +25,7 @@ func newWindowCatalog(opts mode.Options) windowCatalog {
 	})
 	catalog := windowCatalog{entries: entries, registry: opts.Modules, redact: opts.Redact}
 	for _, info := range entries {
-		if info.Kind != "native" {
+		if info.Kind != "native" || info.Name == subagent.ModuleName {
 			continue
 		}
 		if _, visible := mode.VisibleModuleID(info, opts.Redact); visible && mode.HasNative(opts.Modules, info.Name) {

@@ -171,20 +171,22 @@ func (a *workspace) leaveParticipant(p *sheet, name string) error {
 }
 
 // takeover initiates safe human takeover on sheet p: immediately revokes any
-// pending GUI/backend approvals, stops subsequent Agent dispatches, preserves
-// active user drafts, and waits up to waitTimeout for safe floor release
-// without ever forcibly unlocking a still-busy VM on timeout.
+// pending GUI/backend/subagent approvals, stops subsequent Agent dispatches,
+// preserves active user drafts, reports already-occurred side effects and any
+// still-running background subagents, and waits up to waitTimeout for safe
+// floor release without ever forcibly unlocking a still-busy VM on timeout.
 func (a *workspace) takeover(p *sheet, waitTimeout time.Duration) window.TakeoverResult {
 	if p == nil {
 		return window.TakeoverResult{Released: true}
 	}
+	subRevoked := a.revokePendingSubagentApprovals(p, "revoked by human takeover")
 	if e := p.run.Peek(); e != nil && !e.stopping.Peek() {
 		e.stopping.Set(true)
 		p.clearAllInteractions()
 		e.cancel()
 	}
 	if p.win == nil {
-		return window.TakeoverResult{Released: p.run.Peek() == nil}
+		return window.TakeoverResult{Released: p.run.Peek() == nil, RevokedApprovals: subRevoked}
 	}
 	ctx := context.Background()
 	var cancel context.CancelFunc
@@ -193,12 +195,32 @@ func (a *workspace) takeover(p *sheet, waitTimeout time.Duration) window.Takeove
 		defer cancel()
 	}
 	res := p.win.Takeover(ctx)
+	if subRevoked > res.RevokedApprovals {
+		res.RevokedApprovals = subRevoked
+	}
+	running := a.runningSubagentSummariesForSheet(p)
 	if res.StillBusy && p.promptNotice != nil {
 		holder := strings.Join(res.FloorHolders, " -> ")
 		if holder == "" {
 			holder = "执行中参与者"
 		}
-		p.promptNotice.Set(fmt.Sprintf("正在安全接管，等待 %s 释放发言权（未强制解锁 VM；如需强制重置请再次点击停止）。", holder))
+		notice := fmt.Sprintf("正在安全接管，等待 %s 释放发言权（未强制解锁 VM；如需强制重置请再次点击停止）。", holder)
+		if len(running) > 0 {
+			notice += " 仍在运行的后台子任务：" + strings.Join(running, "、")
+		}
+		p.promptNotice.Set(notice)
+	} else if p.promptNotice != nil && (len(res.SideEffects) > 0 || len(running) > 0 || res.RevokedApprovals > 0) {
+		var parts []string
+		if res.RevokedApprovals > 0 {
+			parts = append(parts, fmt.Sprintf("已撤销 %d 项待审批", res.RevokedApprovals))
+		}
+		if len(res.SideEffects) > 0 {
+			parts = append(parts, "已发生外部影响："+strings.Join(res.SideEffects, "、"))
+		}
+		if len(running) > 0 {
+			parts = append(parts, "仍在运行的后台子任务："+strings.Join(running, "、"))
+		}
+		p.promptNotice.Set(strings.Join(parts, "；"))
 	}
 	return res
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,15 +12,22 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/subagent"
 )
 
+type pendingTaskApproval struct {
+	req  subagent.TaskApprovalRequest
+	gate *approval.PromptGate
+}
+
 type subagentSheetState struct {
-	mu             sync.RWMutex
-	mgr            *subagent.Manager
-	archived       []subagent.ArchivedTaskRecord
-	selectedTaskID *ui.Signal[string]
-	revision       *ui.Signal[int]
+	mu               sync.RWMutex
+	mgr              *subagent.Manager
+	archived         []subagent.ArchivedTaskRecord
+	pendingApprovals []*pendingTaskApproval
+	selectedTaskID   *ui.Signal[string]
+	revision         *ui.Signal[int]
 }
 
 var (
@@ -104,6 +112,254 @@ func (a *workspace) attachSubagentManager(sh *sheet, mgr *subagent.Manager) {
 	st.mgr = mgr
 	st.mu.Unlock()
 	st.revision.Update(func(n int) int { return n + 1 })
+}
+
+// subagentApprovalBridge returns a host-independent subagent.ApprovalBridge
+// bound to sheet sh (#457). It presents and resolves cross-task approval cards
+// independently of whether the parent VM is blocked in `await subagent.wait(id)`
+// OR idle while the user is typing a draft, NEVER stealing focus or mutating
+// the active draft.
+func (a *workspace) subagentApprovalBridge(sh *sheet) subagent.ApprovalBridge {
+	return subagent.ApprovalBridgeFunc(func(ctx context.Context, req subagent.TaskApprovalRequest) (approval.Reply, error) {
+		if a == nil || sh == nil || a.closed.Load() {
+			return approval.Reply{Decision: approval.DenyOnce, Reason: approval.ErrNoChannel.Error()}, approval.ErrNoChannel
+		}
+		if err := ctx.Err(); err != nil {
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+		}
+		gate := approval.NewPromptGate(req.Action)
+		item := &pendingTaskApproval{
+			req:  req,
+			gate: gate,
+		}
+		st := getSubagentSheetState(sh.id, true)
+		st.mu.Lock()
+		st.pendingApprovals = append(st.pendingApprovals, item)
+		st.mu.Unlock()
+		a.bumpSubagentRevision(sh, st)
+
+		defer func() {
+			st.mu.Lock()
+			st.pendingApprovals = slices.DeleteFunc(st.pendingApprovals, func(cur *pendingTaskApproval) bool {
+				return cur == item
+			})
+			st.mu.Unlock()
+			a.bumpSubagentRevision(sh, st)
+		}()
+
+		return gate.Wait(ctx)
+	})
+}
+
+func (a *workspace) bumpSubagentRevision(sh *sheet, st *subagentSheetState) {
+	if a == nil || st == nil || a.closed.Load() {
+		return
+	}
+	update := func() {
+		if a.closed.Load() {
+			return
+		}
+		st.revision.Update(func(n int) int { return n + 1 })
+		if sh != nil {
+			a.markUnreadIfInactive(sh)
+		}
+	}
+	if a.c != nil {
+		a.c.Post(update)
+		return
+	}
+	update()
+}
+
+// pendingSubagentApprovals returns immutable snapshots of currently pending
+// cross-task approvals on sh.
+func (a *workspace) pendingSubagentApprovals(sh *sheet) []subagent.TaskApprovalRequest {
+	if sh == nil {
+		return nil
+	}
+	st := getSubagentSheetState(sh.id, false)
+	if st == nil {
+		return nil
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	out := make([]subagent.TaskApprovalRequest, 0, len(st.pendingApprovals))
+	for _, item := range st.pendingApprovals {
+		if item != nil {
+			out = append(out, item.req)
+		}
+	}
+	return out
+}
+
+// decideSubagentApproval settles a pending cross-task approval card once
+// without stealing editor focus or mutating user drafts.
+func (a *workspace) decideSubagentApproval(sh *sheet, requestID string, allow bool, reason string) error {
+	if sh == nil {
+		return approval.ErrDuplicateReply
+	}
+	st := getSubagentSheetState(sh.id, false)
+	if st == nil {
+		return approval.ErrDuplicateReply
+	}
+	var target *pendingTaskApproval
+	st.mu.RLock()
+	for _, item := range st.pendingApprovals {
+		if item != nil && (item.req.RequestID == requestID || item.req.Action.RequestID == requestID) {
+			target = item
+			break
+		}
+	}
+	st.mu.RUnlock()
+	if target == nil {
+		return approval.ErrDuplicateReply
+	}
+	rep := approval.Reply{Decision: approval.DenyOnce, Reason: reason}
+	if allow {
+		if strings.TrimSpace(rep.Reason) == "" {
+			rep.Reason = "approved once from desktop"
+		}
+		rep.Decision = approval.AllowOnce
+	} else if strings.TrimSpace(rep.Reason) == "" {
+		rep.Reason = "denied from desktop"
+	}
+	return target.gate.Resolve(rep)
+}
+
+// revokePendingSubagentApprovals atomically cancels all pending cross-task
+// approval cards on sh (used on takeover, archive, or close).
+func (a *workspace) revokePendingSubagentApprovals(sh *sheet, reason string) int {
+	if sh == nil {
+		return 0
+	}
+	st := getSubagentSheetState(sh.id, false)
+	if st == nil {
+		return 0
+	}
+	st.mu.Lock()
+	items := slices.Clone(st.pendingApprovals)
+	st.pendingApprovals = nil
+	mgr := st.mgr
+	st.mu.Unlock()
+
+	revoked := 0
+	for _, item := range items {
+		if item != nil && item.gate != nil {
+			item.gate.Cancel()
+			revoked++
+		}
+	}
+	if mgr != nil {
+		if n := mgr.RevokePendingApprovals(reason); n > revoked {
+			revoked = n
+		}
+	}
+	a.bumpSubagentRevision(sh, st)
+	return revoked
+}
+
+func (a *workspace) runningSubagentSummariesForSheet(sh *sheet) []string {
+	if sh == nil {
+		return nil
+	}
+	st := getSubagentSheetState(sh.id, false)
+	if st != nil {
+		st.mu.RLock()
+		mgr := st.mgr
+		st.mu.RUnlock()
+		if mgr != nil {
+			running := mgr.RunningTasks()
+			if len(running) > 0 {
+				out := make([]string, 0, len(running))
+				for _, tk := range running {
+					out = append(out, fmt.Sprintf("%s (%s · %s)", tk.ID, tk.Title, tk.Status))
+				}
+				return out
+			}
+		}
+	}
+	if sh.win != nil {
+		return sh.win.RunningSubagentSummaries()
+	}
+	return nil
+}
+
+// renderPendingSubagentApprovals renders host-independent cross-task approval
+// cards for sheet p so pending child approvals are always visible and
+// actionable even while the parent VM is blocked in `await subagent.wait(id)`
+// or while the user is typing in the active prompt (zero focus steal).
+func (a *workspace) renderPendingSubagentApprovals(p *sheet) {
+	if p == nil {
+		return
+	}
+	st := getSubagentSheetState(p.id, true)
+	ui.DynamicOn(func() int {
+		return st.revision.Get()
+	}, func(_ int) {
+		st.mu.RLock()
+		items := slices.Clone(st.pendingApprovals)
+		st.mu.RUnlock()
+		if len(items) == 0 {
+			return
+		}
+		ui.Column().Unselectable().Label("待处理跨任务审批").Style(
+			s.Width(s.Fill), s.Padding(8, 18, 4, 18), s.Gap(8),
+		).Children(func() {
+			for _, cur := range items {
+				item := cur
+				req := item.req
+				reqID := req.RequestID
+				if reqID == "" {
+					reqID = req.Action.RequestID
+				}
+				dispatcher := strings.TrimSpace(req.Dispatcher)
+				if dispatcher == "" {
+					dispatcher = "user"
+				}
+				taskLabel := req.TaskID
+				if strings.TrimSpace(req.TaskTitle) != "" {
+					taskLabel += " · " + req.TaskTitle
+				}
+				target := req.TargetPath
+				if target == "" {
+					target = req.Action.Target
+				}
+				scopeText := strings.TrimSpace(req.ImpactScope)
+				if scopeText == "" {
+					scopeText = "受限子任务写入范围"
+				}
+				ui.Column().Label("跨任务审批 "+req.TaskID).Style(
+					s.Width(s.Fill), s.Padding(10, 14), s.Gap(6),
+					s.Background(side), s.Radius(8),
+					s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+				).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+						ui.Icon(icon.Must("shield-alert")).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Warning))
+						ui.Text("跨任务审批").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+						kit.Chip(string(req.Action.Kind), ink)
+						kit.Chip(req.TaskID, pink)
+						if req.Action.OutOfWorkspace {
+							kit.Chip("工作区外", s.Palette.Danger)
+						}
+					})
+					ui.Text("派发者："+dispatcher+" · 子任务："+taskLabel).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+					ui.Text("目标路径："+strings.ReplaceAll(target, "\x1b", "\\x1b")).Style(s.Font(mono), s.FontSize(12), s.Background(surface), s.Padding(4, 8), s.Radius(4)).Selectable()
+					ui.Text("影响范围："+scopeText).Style(s.FontSize(12), muted)
+					if strings.TrimSpace(req.Precondition) != "" {
+						ui.Text("前置校验："+req.Precondition).Style(s.Font(mono), s.FontSize(11), muted)
+					}
+					ui.Row().Style(s.Gap(10)).Children(func() {
+						ui.Button("拒绝本次").KeepFocus().Unselectable().Label("拒绝跨任务审批 " + reqID).OnClick(func() {
+							_ = a.decideSubagentApproval(p, reqID, false, "denied from desktop")
+						})
+						ui.PrimaryButton("允许本次").KeepFocus().Unselectable().Label("允许跨任务审批 " + reqID).OnClick(func() {
+							_ = a.decideSubagentApproval(p, reqID, true, "approved once from desktop")
+						})
+					})
+				})
+			}
+		})
+	})
 }
 
 // handleSubagentTaskEvent delivers an immutable subagent.TaskEvent onto the UI
@@ -476,11 +732,19 @@ func snapshotSubagentsForArchive(p *sheet) {
 	st.mu.Lock()
 	mgr := st.mgr
 	st.mgr = nil
+	pending := slices.Clone(st.pendingApprovals)
+	st.pendingApprovals = nil
 	existingArchived := slices.Clone(st.archived)
 	st.mu.Unlock()
 
+	for _, item := range pending {
+		if item != nil && item.gate != nil {
+			item.gate.Cancel()
+		}
+	}
 	var exported []subagent.ArchivedTaskRecord
 	if mgr != nil {
+		mgr.RevokePendingApprovals("window archived")
 		exported = mgr.ExportArchivedTasks()
 		_ = mgr.Close()
 	}
@@ -522,9 +786,17 @@ func cleanupSubagentsOnClose(windowID string) {
 		st.mu.Lock()
 		mgr := st.mgr
 		st.mgr = nil
+		pending := slices.Clone(st.pendingApprovals)
+		st.pendingApprovals = nil
 		st.archived = nil
 		st.mu.Unlock()
+		for _, item := range pending {
+			if item != nil && item.gate != nil {
+				item.gate.Cancel()
+			}
+		}
 		if mgr != nil {
+			mgr.RevokePendingApprovals("window closed")
 			_ = mgr.Close()
 		}
 	}

@@ -3,6 +3,8 @@ package modules
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -405,6 +407,7 @@ type StaticRegistry struct {
 	native          map[string]NativeModule
 	sources         map[string]*registeredSource
 	builtinSources  map[string][]byte
+	versionedDeps   map[string]string
 	loader          SourceLoader
 	// Non-nil only on the private, synchronous discovery view.
 	probeManifests map[*registeredSource]scannedManifest
@@ -557,16 +560,48 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 	return nil
 }
 
+func canonicalDepContextKey(deps map[string]string) string {
+	if len(deps) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(deps))
+	for name := range deps {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var b strings.Builder
+	for _, name := range names {
+		target := StripCanonicalVirtualURL(deps[name])
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(target)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func depContextDigest(depKey string) string {
+	sum := sha256.Sum256([]byte(depKey))
+	return hex.EncodeToString(sum[:8])
+}
+
 // RegisterVersionedPackage registers a locked multi-version package under its
 // canonical virtual root (either inst.Root if provided, or
-// /pkg/<registry-id>/<name>@<version>-<sri-prefix>) and returns that root.
+// /pkg/<registry-id>/<name>@<version>-<sri-prefix>[-ctx-<dep-digest>]) and
+// returns that root. Instances with identical (RegistryID, Name, Version,
+// Integrity) but distinct inst.Dependencies receive distinct default roots;
+// explicitly reusing the same Root for a different dependency context is rejected.
 func (r *StaticRegistry) RegisterVersionedPackage(inst PackageInstance, files map[string]string) (string, error) {
+	depKey := canonicalDepContextKey(inst.Dependencies)
 	pkgRoot := strings.TrimSpace(inst.Root)
 	var err error
 	if pkgRoot == "" {
 		pkgRoot, err = FormatMultiVersionPackageRoot(inst.RegistryID, inst.Name, inst.Version, inst.Integrity)
 		if err != nil {
 			return "", err
+		}
+		if depKey != "" {
+			pkgRoot += "-ctx-" + depContextDigest(depKey)
 		}
 	} else {
 		pkgRoot, err = cleanRegisteredVirtualPath(pkgRoot)
@@ -588,6 +623,14 @@ func (r *StaticRegistry) RegisterVersionedPackage(inst PackageInstance, files ma
 	}
 
 	r.mu.Lock()
+	if r.versionedDeps == nil {
+		r.versionedDeps = make(map[string]string)
+	}
+	if prevKey, exists := r.versionedDeps[pkgRoot]; exists && prevKey != depKey {
+		r.mu.Unlock()
+		return "", fmt.Errorf("%w: package root %q is already registered with a different dependency context; supply a distinct Root", ErrInvalidSpecifier, pkgRoot)
+	}
+	r.versionedDeps[pkgRoot] = depKey
 	for p, b := range prepared {
 		r.sources[p] = &registeredSource{data: b}
 	}

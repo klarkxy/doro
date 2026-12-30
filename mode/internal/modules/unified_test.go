@@ -850,3 +850,275 @@ process.stdout.write(JSON.stringify(out));
 		}
 	}
 }
+
+func TestRegisterVersionedPackage_DistinctDepContextRootsAndConflictGuard(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+
+	rootHost1, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID: "npm", Name: "host", Version: "1.0.0", Integrity: "h1111",
+	}, map[string]string{
+		"package.json": `{"name":"host","version":"1.0.0","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = "host-v1";`,
+	})
+	if err != nil {
+		t.Fatalf("register host@1: %v", err)
+	}
+	rootHost2, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID: "npm", Name: "host", Version: "2.0.0", Integrity: "h2222",
+	}, map[string]string{
+		"package.json": `{"name":"host","version":"2.0.0","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = "host-v2";`,
+	})
+	if err != nil {
+		t.Fatalf("register host@2: %v", err)
+	}
+
+	pluginFiles := map[string]string{
+		"package.json": `{"name":"plugin","version":"1.0.0","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = require("host");`,
+	}
+
+	// Same (RegistryID, Name, Version, Integrity) with different Dependencies and omitted Root
+	// MUST receive distinct canonical roots so PackageContext and runtime caches never collide.
+	rootPlugin1, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID:   "npm",
+		Name:         "plugin",
+		Version:      "1.0.0",
+		Integrity:    "abc123",
+		Dependencies: map[string]string{"host": rootHost1},
+	}, pluginFiles)
+	if err != nil {
+		t.Fatalf("register plugin instance 1: %v", err)
+	}
+	rootPlugin2, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID:   "npm",
+		Name:         "plugin",
+		Version:      "1.0.0",
+		Integrity:    "abc123",
+		Dependencies: map[string]string{"host": rootHost2},
+	}, pluginFiles)
+	if err != nil {
+		t.Fatalf("register plugin instance 2: %v", err)
+	}
+	if rootPlugin1 == rootPlugin2 {
+		t.Fatalf("expected distinct default roots for different dependency contexts, both got %q", rootPlugin1)
+	}
+
+	// Re-registering with the exact same Dependencies is deterministic and idempotent.
+	rootPlugin1Again, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID:   "npm",
+		Name:         "plugin",
+		Version:      "1.0.0",
+		Integrity:    "abc123",
+		Dependencies: map[string]string{"host": rootHost1},
+	}, pluginFiles)
+	if err != nil {
+		t.Fatalf("re-register identical plugin instance 1: %v", err)
+	}
+	if rootPlugin1Again != rootPlugin1 {
+		t.Fatalf("non-deterministic default root: got %q, want %q", rootPlugin1Again, rootPlugin1)
+	}
+
+	// Explicitly reusing the same Root for a DIFFERENT dependency context must be rejected.
+	if _, err := reg.RegisterVersionedPackage(PackageInstance{
+		Root:         rootPlugin1,
+		RegistryID:   "npm",
+		Name:         "plugin",
+		Version:      "1.0.0",
+		Integrity:    "abc123",
+		Dependencies: map[string]string{"host": rootHost2},
+	}, pluginFiles); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("expected ErrInvalidSpecifier when reusing explicit Root with different Dependencies, got %v", err)
+	}
+
+	pkgCtx := &PackageContext{
+		RootDependencies: map[string]string{
+			"plugin-a": rootPlugin1,
+			"plugin-b": rootPlugin2,
+		},
+		Packages: map[string]*PackageInstance{
+			rootPlugin1: {Root: rootPlugin1, RegistryID: "npm", Name: "plugin", Version: "1.0.0", Dependencies: map[string]string{"host": rootHost1}},
+			rootPlugin2: {Root: rootPlugin2, RegistryID: "npm", Name: "plugin", Version: "1.0.0", Dependencies: map[string]string{"host": rootHost2}},
+			rootHost1:   {Root: rootHost1, RegistryID: "npm", Name: "host", Version: "1.0.0"},
+			rootHost2:   {Root: rootHost2, RegistryID: "npm", Name: "host", Version: "2.0.0"},
+		},
+	}
+
+	mP1, err := ResolveUnified(reg, ResolveRequest{Specifier: "plugin-a", Mode: ModeRequire, PackageContext: pkgCtx})
+	if err != nil {
+		t.Fatalf("resolve plugin-a: %v", err)
+	}
+	mP2, err := ResolveUnified(reg, ResolveRequest{Specifier: "plugin-b", Mode: ModeRequire, PackageContext: pkgCtx})
+	if err != nil {
+		t.Fatalf("resolve plugin-b: %v", err)
+	}
+	if mP1.CanonicalURL == mP2.CanonicalURL {
+		t.Fatalf("plugin instances collided on CanonicalURL: %q", mP1.CanonicalURL)
+	}
+
+	mH1, err := ResolveUnified(reg, ResolveRequest{Referrer: mP1.VirtualPath, ReferrerPkgRoot: mP1.PackageRoot, Specifier: "host", Mode: ModeRequire, PackageContext: pkgCtx})
+	if err != nil || mH1.PackageVersion != "1.0.0" {
+		t.Fatalf("plugin-a -> host = (%+v, %v), want 1.0.0", mH1, err)
+	}
+	mH2, err := ResolveUnified(reg, ResolveRequest{Referrer: mP2.VirtualPath, ReferrerPkgRoot: mP2.PackageRoot, Specifier: "host", Mode: ModeRequire, PackageContext: pkgCtx})
+	if err != nil || mH2.PackageVersion != "2.0.0" {
+		t.Fatalf("plugin-b -> host = (%+v, %v), want 2.0.0", mH2, err)
+	}
+}
+
+func TestResolveUnified_LockedPackageNestedManifestAndRelativeAliasIsolation(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+
+	rootShared1, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID: "npm", Name: "shared", Version: "1.0.0", Integrity: "s1111",
+	}, map[string]string{
+		"package.json": `{"name":"shared","version":"1.0.0","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = "shared-v1";`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootShared2, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID: "npm", Name: "shared", Version: "2.0.0", Integrity: "s2222",
+	}, map[string]string{
+		"package.json": `{"name":"shared","version":"2.0.0","main":"./index.cjs"}`,
+		"index.cjs":    `module.exports = "shared-v2";`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootApp, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID:   "npm",
+		Name:         "app",
+		Version:      "1.0.0",
+		Integrity:    "a1111",
+		Dependencies: map[string]string{"shared": rootShared1},
+	}, map[string]string{
+		"package.json":     `{"name":"app","version":"1.0.0","type":"module","main":"./sub/index.cjs"}`,
+		"sub/package.json": `{"name":"app-sub","type":"commonjs","imports":{"#shared":"shared","#helper":"./helper.cjs","#phantom":"root-only"},"exports":{".":"./entry.cjs"}}`,
+		"sub/index.cjs":    `module.exports = require("#shared");`,
+		"sub/helper.cjs":   `module.exports = require("shared");`,
+		"sub/entry.cjs":    `module.exports = require("shared");`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pkgCtx := &PackageContext{
+		RootDependencies: map[string]string{
+			"app":       rootApp,
+			"shared":    rootShared2,
+			"root-only": rootShared2,
+		},
+		Packages: map[string]*PackageInstance{
+			rootApp:     {Root: rootApp, RegistryID: "npm", Name: "app", Version: "1.0.0", Dependencies: map[string]string{"shared": rootShared1}},
+			rootShared1: {Root: rootShared1, RegistryID: "npm", Name: "shared", Version: "1.0.0"},
+			rootShared2: {Root: rootShared2, RegistryID: "npm", Name: "shared", Version: "2.0.0"},
+		},
+	}
+
+	appEntry := rootApp + "/sub/index.cjs"
+
+	// 1. Nested sub/package.json #imports external dependency must resolve app's shared@1 (NOT root's shared@2).
+	mShared, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        appEntry,
+		ReferrerPkgRoot: rootApp,
+		Specifier:       "#shared",
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	})
+	if err != nil || mShared.PackageVersion != "1.0.0" || mShared.PackageRoot != rootShared1 {
+		t.Fatalf("nested #shared = (%+v, %v), want shared@1.0.0", mShared, err)
+	}
+
+	// 2. Nested sub/package.json #imports undeclared dependency must fail closed (NEVER leak root-only).
+	if mPhantom, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        appEntry,
+		ReferrerPkgRoot: rootApp,
+		Specifier:       "#phantom",
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	}); ResolveErrorCode(err) != CodeModuleNotFound {
+		t.Fatalf("nested #phantom = (%+v, %v), want ERR_MODULE_NOT_FOUND", mPhantom, err)
+	}
+
+	// 3. Nested sub/package.json #imports relative target must retain locked instance root (rootApp, NOT rootApp+"/sub").
+	mHelper, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        appEntry,
+		ReferrerPkgRoot: rootApp,
+		Specifier:       "#helper",
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	})
+	if err != nil || mHelper.PackageRoot != rootApp {
+		t.Fatalf("nested #helper = (%+v, %v), want PackageRoot=%q", mHelper, err, rootApp)
+	}
+	// Follow-up resolution from #helper target stays pinned to shared@1 and blocks root-only.
+	if mDep, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        mHelper.VirtualPath,
+		ReferrerPkgRoot: mHelper.PackageRoot,
+		Specifier:       "shared",
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	}); err != nil || mDep.PackageVersion != "1.0.0" {
+		t.Fatalf("#helper -> shared = (%+v, %v), want 1.0.0", mDep, err)
+	}
+
+	// 4. Nested sub/package.json self-reference must also preserve locked instance root (rootApp).
+	mSelf, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        appEntry,
+		ReferrerPkgRoot: rootApp,
+		Specifier:       "app-sub",
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	})
+	if err != nil || mSelf.PackageRoot != rootApp {
+		t.Fatalf("nested self-ref app-sub = (%+v, %v), want PackageRoot=%q", mSelf, err, rootApp)
+	}
+	if mDep, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        mSelf.VirtualPath,
+		ReferrerPkgRoot: mSelf.PackageRoot,
+		Specifier:       "root-only",
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	}); ResolveErrorCode(err) != CodeModuleNotFound {
+		t.Fatalf("nested self-ref -> root-only = (%+v, %v), want ERR_MODULE_NOT_FOUND", mDep, err)
+	}
+
+	// 5. Window-root relative path alias into locked package must pin PackageRoot to rootApp (NOT "/").
+	relSpec := "." + appEntry
+	mRel, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:        "",
+		ReferrerPkgRoot: "/",
+		Specifier:       relSpec,
+		Mode:            ModeRequire,
+		PackageContext:  pkgCtx,
+	})
+	if err != nil || mRel.PackageRoot != rootApp || mRel.Format != FormatCJS {
+		t.Fatalf("relative alias into locked pkg = (%+v, %v), want PackageRoot=%q Format=commonjs", mRel, err, rootApp)
+	}
+
+	// Even when a caller passes stale ReferrerPkgRoot="/" or nested subdir alongside a locked file path,
+	// locked dependency routing must still enforce app's Dependencies and block root-only.
+	for _, staleRoot := range []string{"/", rootApp + "/sub"} {
+		if mDep, err := ResolveUnified(reg, ResolveRequest{
+			Referrer:        appEntry,
+			ReferrerPkgRoot: staleRoot,
+			Specifier:       "shared",
+			Mode:            ModeRequire,
+			PackageContext:  pkgCtx,
+		}); err != nil || mDep.PackageVersion != "1.0.0" {
+			t.Fatalf("stale ReferrerPkgRoot=%q -> shared = (%+v, %v), want 1.0.0", staleRoot, mDep, err)
+		}
+		if mLeak, err := ResolveUnified(reg, ResolveRequest{
+			Referrer:        appEntry,
+			ReferrerPkgRoot: staleRoot,
+			Specifier:       "root-only",
+			Mode:            ModeRequire,
+			PackageContext:  pkgCtx,
+		}); ResolveErrorCode(err) != CodeModuleNotFound {
+			t.Fatalf("stale ReferrerPkgRoot=%q -> root-only = (%+v, %v), want ERR_MODULE_NOT_FOUND", staleRoot, mLeak, err)
+		}
+	}
+}

@@ -408,6 +408,13 @@ func ResolveUnified(reg Registry, req ResolveRequest) (*ResolvedModule, error) {
 	} else {
 		refPkgRoot = r.inferPackageRoot(refPath)
 	}
+	// If the caller's actual virtual file path resides inside a locked
+	// PackageInstance, always pin refPkgRoot to that locked instance root so
+	// nested package.json subdirectories or relative-load "/" referrers can
+	// never bypass the locked dependency table.
+	if lockedRoot, inst := r.lockedInstanceForPath(refPath); inst != nil {
+		refPkgRoot = lockedRoot
+	}
 
 	return r.resolve(req.Specifier, refPath, refPkgRoot, 0)
 }
@@ -526,22 +533,45 @@ func (r *unifiedResolver) resolveNodeBuiltin(builtinName, origSpec, refPath stri
 	}, nil
 }
 
+func (r *unifiedResolver) lockedInstanceForPath(p string) (string, *PackageInstance) {
+	if len(r.pkgByRoot) == 0 || p == "" || p == "/" {
+		return "", nil
+	}
+	clean := StripCanonicalVirtualURL(p)
+	bestRoot := ""
+	for cleanRoot := range r.pkgByRoot {
+		if clean == cleanRoot || strings.HasPrefix(clean, cleanRoot+"/") {
+			if len(cleanRoot) > len(bestRoot) {
+				bestRoot = cleanRoot
+			}
+		}
+	}
+	if bestRoot == "" {
+		return "", nil
+	}
+	return bestRoot, r.pkgByRoot[bestRoot]
+}
+
+func (r *unifiedResolver) lockedInstanceForCaller(refPath, refPkgRoot string) (string, *PackageInstance) {
+	if root, inst := r.lockedInstanceForPath(refPath); inst != nil {
+		return root, inst
+	}
+	return r.lockedInstanceForPath(refPkgRoot)
+}
+
+func (r *unifiedResolver) effectivePackageRoot(virtualPath, fallbackRoot string) string {
+	if lockedRoot, inst := r.lockedInstanceForPath(virtualPath); inst != nil {
+		return lockedRoot
+	}
+	return fallbackRoot
+}
+
 func (r *unifiedResolver) inferPackageRoot(refPath string) string {
 	if refPath == "" || refPath == "/" {
 		return "/"
 	}
-	if len(r.pkgByRoot) > 0 {
-		bestRoot := ""
-		for cleanRoot := range r.pkgByRoot {
-			if refPath == cleanRoot || strings.HasPrefix(refPath, cleanRoot+"/") {
-				if len(cleanRoot) > len(bestRoot) {
-					bestRoot = cleanRoot
-				}
-			}
-		}
-		if bestRoot != "" {
-			return bestRoot
-		}
+	if bestRoot, inst := r.lockedInstanceForPath(refPath); inst != nil {
+		return bestRoot
 	}
 	// Infer from /node_modules/<pkg> or /node_modules/@scope/<pkg>.
 	if idx := strings.LastIndex(refPath, "/node_modules/"); idx >= 0 {
@@ -716,8 +746,9 @@ func (r *unifiedResolver) resolvePackageImports(spec, refPath, refPkgRoot string
 		if err != nil {
 			return nil, newResolveError(CodeInvalidPackageTarget, ErrInvalidPackageTarget, spec, refPath, fmt.Sprintf("imports target %q escapes package root %q", targetStr, scopeDir))
 		}
-		pkgName, pkgVer := r.packageIdentity(scopeDir)
-		return r.loadExactUnified(targetPath, scopeDir, pkgName, pkgVer, spec, spec, refPath)
+		effectiveRoot := r.effectivePackageRoot(targetPath, scopeDir)
+		pkgName, pkgVer := r.packageIdentity(effectiveRoot)
+		return r.loadExactUnified(targetPath, effectiveRoot, pkgName, pkgVer, spec, spec, refPath)
 	}
 
 	// Non-relative target in "imports" (e.g. bare built-in "path" or external dependency "dep")
@@ -726,7 +757,8 @@ func (r *unifiedResolver) resolvePackageImports(spec, refPath, refPkgRoot string
 	if err := validateExportTargetPath(targetStr, spec, refPath, true); err != nil {
 		return nil, err
 	}
-	return r.resolve(targetStr, path.Join(scopeDir, "package.json"), scopeDir, depth+1)
+	effectiveCallerRoot := r.effectivePackageRoot(scopeDir, refPkgRoot)
+	return r.resolve(targetStr, path.Join(scopeDir, "package.json"), effectiveCallerRoot, depth+1)
 }
 
 func (r *unifiedResolver) findEnclosingPackageJSON(refPath, refPkgRoot string) (string, *parsedPkgJSON, error) {
@@ -790,16 +822,14 @@ func (r *unifiedResolver) resolveBare(spec, refPath, refPkgRoot string) (*Resolv
 
 	// 3. Locked multi-version PackageContext routing (strictly scoped to caller's declared dependencies).
 	if r.pkgCtx != nil {
-		if refPkgRoot != "" && refPkgRoot != "/" {
-			if callerInst, ok := r.pkgByRoot[refPkgRoot]; ok && callerInst != nil {
-				if targetRoot, depOK := callerInst.Dependencies[pkgName]; depOK && targetRoot != "" {
-					cleanTarget := StripCanonicalVirtualURL(targetRoot)
-					return r.resolveInPackageDir(cleanTarget, pkgName, subpath, spec, refPath)
-				}
-				// Caller is a locked package instance in PackageContext: do NOT leak
-				// undeclared phantom dependencies from other packages or root.
-				return nil, newResolveError(CodeModuleNotFound, ErrModuleNotFound, spec, refPath, fmt.Sprintf("cannot find package %q in dependencies of %q", pkgName, callerInst.Name))
+		if _, callerInst := r.lockedInstanceForCaller(refPath, refPkgRoot); callerInst != nil {
+			if targetRoot, depOK := callerInst.Dependencies[pkgName]; depOK && targetRoot != "" {
+				cleanTarget := StripCanonicalVirtualURL(targetRoot)
+				return r.resolveInPackageDir(cleanTarget, pkgName, subpath, spec, refPath)
 			}
+			// Caller is a locked package instance in PackageContext: do NOT leak
+			// undeclared phantom dependencies from other packages or root.
+			return nil, newResolveError(CodeModuleNotFound, ErrModuleNotFound, spec, refPath, fmt.Sprintf("cannot find package %q in dependencies of %q", pkgName, callerInst.Name))
 		}
 		if targetRoot, ok := r.pkgCtx.RootDependencies[pkgName]; ok && targetRoot != "" {
 			cleanTarget := StripCanonicalVirtualURL(targetRoot)
@@ -1236,6 +1266,19 @@ func validateExportTargetPath(target, origSpec, refPath string, isImports bool) 
 func (r *unifiedResolver) loadExactUnified(virtualPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string) (*ResolvedModule, error) {
 	if strings.EqualFold(path.Ext(virtualPath), ".node") {
 		return nil, newResolveError(CodeUnsupportedFormat, ErrUnsupportedFormat, origSpec, refPath, fmt.Sprintf("native addon %q (.node) is not supported", virtualPath))
+	}
+
+	// Always associate resolved files inside a locked PackageInstance with that
+	// locked instance's root (separating nested manifest scope from locked
+	// dependency identity, and preventing relative-path aliases from retaining "/").
+	if lockedRoot, inst := r.lockedInstanceForPath(virtualPath); inst != nil && lockedRoot != pkgRoot {
+		pkgRoot = lockedRoot
+		if inst.Name != "" {
+			pkgName = inst.Name
+		}
+		if inst.Version != "" {
+			pkgVer = inst.Version
+		}
 	}
 
 	sourceReg := moduleSourceRegistry(r.reg)

@@ -845,7 +845,7 @@ func (t *TUI) tryHandleDetailRecall(code string, cls console.InputClassification
 	case trimmed == ".receipts":
 		return true, t.RecallReceipts(0)
 	default:
-		return false, nil
+		return t.tryHandleSubagentCommand(trimmed)
 	}
 }
 

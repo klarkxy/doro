@@ -231,7 +231,8 @@ func devMatrixStartMCP(t *testing.T, cfg mcpserver.Config) (*mcpserver.Server, *
 			_ = cs.Close()
 			cancel()
 			_ = srv.Close()
-			<-srvDone
+			err := <-srvDone
+			_ = err
 		})
 	}
 	t.Cleanup(closeServer)

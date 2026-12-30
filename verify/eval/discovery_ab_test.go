@@ -87,7 +87,7 @@ func stripJSCommentsAndStrings(code string) string {
 		// Block comment
 		if c == '/' && i+1 < n && code[i+1] == '*' {
 			i += 2
-			for i+1 < n && !(code[i] == '*' && code[i+1] == '/') {
+			for i+1 < n && (code[i] != '*' || code[i+1] != '/') {
 				if code[i] == '\n' {
 					out.WriteByte('\n')
 				}
@@ -1269,8 +1269,8 @@ func compactLine(s string) string {
 func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMetrics) string {
 	var sb strings.Builder
 	sb.WriteString("# `#439` Fixed-Model Discovery A/B Evaluation Report\n\n")
-	sb.WriteString(fmt.Sprintf("- **Model**: `%s`\n", modelID))
-	sb.WriteString(fmt.Sprintf("- **Endpoint**: `%s`\n", baseURL))
+	fmt.Fprintf(&sb, "- **Model**: `%s`\n", modelID)
+	fmt.Fprintf(&sb, "- **Endpoint**: `%s`\n", baseURL)
 	sb.WriteString("- **Arms**: `legacy` (help-first discovery guidance, no compact Node/helper/npm card) vs `card_439` (`catalog.BuildDiscoverySnapshot(...).RenderCapabilityCard()`)\n\n")
 
 	type agg struct {
@@ -1341,12 +1341,12 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 		}
 		return fmt.Sprintf("%d", *r.InputTokens)
 	}
-	sb.WriteString(fmt.Sprintf("| Task Success Rate | %d/%d | %d/%d |\n", leg.ok, leg.n, card.ok, card.n))
-	sb.WriteString(fmt.Sprintf("| Avg Turn of First Effective Action | %s | %s |\n", avgFirst(leg), avgFirst(card)))
-	sb.WriteString(fmt.Sprintf("| Total Pure-Help Turns | %d | %d |\n", leg.pureHelp, card.pureHelp))
-	sb.WriteString(fmt.Sprintf("| Total Guessed-API Errors | %d | %d |\n", leg.apiErrs, card.apiErrs))
-	sb.WriteString(fmt.Sprintf("| Total `run_code` Turns | %d | %d |\n", leg.totalTurns, card.totalTurns))
-	sb.WriteString(fmt.Sprintf("| Total Input Tokens | %s | %s |\n\n", fmtAggInputTokens(leg), fmtAggInputTokens(card)))
+	fmt.Fprintf(&sb, "| Task Success Rate | %d/%d | %d/%d |\n", leg.ok, leg.n, card.ok, card.n)
+	fmt.Fprintf(&sb, "| Avg Turn of First Effective Action | %s | %s |\n", avgFirst(leg), avgFirst(card))
+	fmt.Fprintf(&sb, "| Total Pure-Help Turns | %d | %d |\n", leg.pureHelp, card.pureHelp)
+	fmt.Fprintf(&sb, "| Total Guessed-API Errors | %d | %d |\n", leg.apiErrs, card.apiErrs)
+	fmt.Fprintf(&sb, "| Total `run_code` Turns | %d | %d |\n", leg.totalTurns, card.totalTurns)
+	fmt.Fprintf(&sb, "| Total Input Tokens | %s | %s |\n\n", fmtAggInputTokens(leg), fmtAggInputTokens(card))
 
 	sb.WriteString("## Per-Task Breakdown\n\n")
 	sb.WriteString("| Task | Arm | Success | Turns | First Effective Turn | Pure-Help Turns | Guessed-API Errors | Input Tokens | Notes |\n")
@@ -1360,15 +1360,15 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 		if note == "" {
 			note = "—"
 		}
-		sb.WriteString(fmt.Sprintf("| `%s` | `%s` | %s | %d | %d | %d | %d | %s | %s |\n",
-			r.TaskID, r.Arm, okStr, r.TotalTurns, r.FirstEffectiveTurn, r.PureHelpTurns, r.GuessedAPIErrors, fmtRowInputTokens(r), strings.ReplaceAll(note, "|", "/")))
+		fmt.Fprintf(&sb, "| `%s` | `%s` | %s | %d | %d | %d | %d | %s | %s |\n",
+			r.TaskID, r.Arm, okStr, r.TotalTurns, r.FirstEffectiveTurn, r.PureHelpTurns, r.GuessedAPIErrors, fmtRowInputTokens(r), strings.ReplaceAll(note, "|", "/"))
 	}
 
 	sb.WriteString("\n## Turn Logs (Including Any Retained Failures)\n\n")
 	for _, r := range results {
-		sb.WriteString(fmt.Sprintf("### `%s` (`%s` — ok=%v)\n", r.TaskID, r.Arm, r.Succeeded))
+		fmt.Fprintf(&sb, "### `%s` (`%s` — ok=%v)\n", r.TaskID, r.Arm, r.Succeeded)
 		if r.FailureNote != "" {
-			sb.WriteString(fmt.Sprintf("- **Failure**: %s\n", r.FailureNote))
+			fmt.Fprintf(&sb, "- **Failure**: %s\n", r.FailureNote)
 		}
 		for _, line := range r.TurnLog {
 			sb.WriteString("- `" + line + "`\n")

@@ -1440,9 +1440,10 @@ func canonicalURLOrigin(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
 	port := u.Port()
 	if port == "" {
-		if scheme == "https" {
+		switch scheme {
+		case "https":
 			port = "443"
-		} else if scheme == "http" {
+		case "http":
 			port = "80"
 		}
 	}

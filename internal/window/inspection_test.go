@@ -404,3 +404,77 @@ func TestOverlappingNumbersAndBytePrefixes(t *testing.T) {
 		t.Fatal("partially redacted numeric literal")
 	}
 }
+
+func TestInspectGetterSideEffectsExhaustive(t *testing.T) {
+	w, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	_, err = w.Submit(t.Context(), console.SubmitRequest{Code: `
+		let getterHits = 0;
+		const ownGetter = { get danger() { getterHits++; return "owned"; } };
+		const nestedGetter = { ok: 1, child: { get trap() { getterHits++; return "nested"; } } };
+		const protoBase = {};
+		Object.defineProperty(protoBase, "protoTrap", { get() { getterHits++; return "proto"; }, enumerable: true });
+		const withProto = Object.create(protoBase);
+		withProto.safe = 7;
+		const arrGetter = [1];
+		Object.defineProperty(arrGetter, 1, { get() { getterHits++; return 2; }, enumerable: true });
+		const proxyTrap = new Proxy({ a: 1 }, {
+			get() { getterHits++; return 1; },
+			ownKeys() { getterHits++; return ["a"]; },
+			getOwnPropertyDescriptor() { getterHits++; return { value: 1, enumerable: true, configurable: true }; },
+		});
+		Object.defineProperty(globalThis, "globalTrap", {
+			get() { getterHits++; return "global"; },
+			enumerable: true,
+			configurable: true,
+		});
+		const safeSibling = { name: "ok", count: 42 };
+		safeSibling
+	`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turnsBefore := w.Record().Len()
+	snap, err := w.Inspect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Record().Len() != turnsBefore {
+		t.Fatalf("Inspect mutated PublicRecord turn count: %d -> %d", turnsBefore, w.Record().Len())
+	}
+
+	byName := make(map[string]Variable, len(snap.Variables))
+	for _, v := range snap.Variables {
+		byName[v.Name] = v
+	}
+	// Getter-bearing and proxy bindings must never expose evaluated getter values.
+	for _, unsafeName := range []string{"ownGetter", "nestedGetter", "arrGetter", "proxyTrap"} {
+		v, ok := byName[unsafeName]
+		if !ok {
+			t.Fatalf("expected variable %q present in snapshot metadata", unsafeName)
+		}
+		if v.Value != nil {
+			t.Fatalf("unsafe binding %q exposed live restorable value: %#v", unsafeName, v)
+		}
+	}
+	if _, leaked := byName["globalTrap"]; leaked {
+		t.Fatalf("accessor on globalThis should not be evaluated or exposed as plain binding: %#v", byName["globalTrap"])
+	}
+	if sib, ok := byName["safeSibling"]; !ok || sib.Value == nil {
+		t.Fatalf("safe sibling binding should remain inspectable: %#v", sib)
+	}
+
+	// Verify zero getter/proxy traps fired in the live VM!
+	check, err := w.Session().Submit(t.Context(), mode.Request{Code: "getterHits"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check.Value != int64(0) && fmt.Sprint(check.Value) != "0" {
+		t.Fatalf("Inspect triggered JS getter/proxy side effect: getterHits=%v", check.Value)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
@@ -473,6 +475,16 @@ func (t *TUI) Run(ctx context.Context) error {
 			continue
 		}
 
+		// Append-only interactive detail recall (.trace / .failures / .receipts):
+		// appends read-only details at the bottom without rewriting scrollback,
+		// executing JS, or mutating Agent model context (#451).
+		if handled, recallErr := t.tryHandleDetailRecall(code, classification); handled {
+			if recallErr != nil {
+				return recallErr
+			}
+			continue
+		}
+
 		// No prompt is printed while executing; events stream directly into scrollback.
 		var outcome console.SubmitOutcome
 		var submitErr error
@@ -722,6 +734,21 @@ func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
 		theme = console.DefaultTheme(false)
 	}
 	rendered := FormatUnifiedDiffView(diffs, filterPath, floorDepth, theme)
+	return t.writeAppendOnlyBlock(rendered)
+}
+
+// ProjectedTranscript returns an immutable snapshot of the consumed event
+// stream for read-only inspection or append-only recall.
+func (t *TUI) ProjectedTranscript() console.ProjectedTranscript {
+	if prov, ok := t.consumer.(interface {
+		ProjectedTranscript() console.ProjectedTranscript
+	}); ok {
+		return prov.ProjectedTranscript()
+	}
+	return console.ProjectedTranscript{}
+}
+
+func (t *TUI) writeAppendOnlyBlock(rendered string) error {
 	if rendered == "" {
 		return nil
 	}
@@ -730,6 +757,96 @@ func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
 		return err
 	}
 	return t.renderer.WriteLine(rendered)
+}
+
+func (t *TUI) recallTheme() console.Theme {
+	if t.plain {
+		return console.DefaultTheme(false)
+	}
+	return t.renderer.Theme()
+}
+
+// RecallTrace appends either the full execution trace overview (target == "")
+// or a specific step's read-only detail (target == "<1-based step>" / "_<n>" / "<call_id>")
+// at the bottom of scrollback without rewriting prior output or re-running code.
+func (t *TUI) RecallTrace(target string, floorDepth int) error {
+	tr := t.ProjectedTranscript()
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return t.writeAppendOnlyBlock(FormatTraceSummary(tr, floorDepth, t.recallTheme()))
+	}
+	var execEntries []console.ProjectedEntry
+	for _, e := range tr.Entries {
+		if e.Kind == console.EntryExecution && e.Execution != nil {
+			execEntries = append(execEntries, e)
+		}
+	}
+	matchedIdx := -1
+	if n, err := strconv.Atoi(target); err == nil && n >= 1 && n <= len(execEntries) {
+		matchedIdx = n - 1
+	} else {
+		for i, e := range execEntries {
+			if e.Attribution.CallID == target || e.ID == target ||
+				(e.Execution.VMResultIndex > 0 && fmt.Sprintf("_%d", e.Execution.VMResultIndex) == target) {
+				matchedIdx = i
+				break
+			}
+		}
+	}
+	if matchedIdx < 0 {
+		msg := console.FloorIndent(floorDepth) + wrapTheme(t.recallTheme(), t.recallTheme().SystemNotice,
+			fmt.Sprintf("no trace step matching %q (recorded steps: %d)", target, len(execEntries)))
+		return t.writeAppendOnlyBlock(msg)
+	}
+	return t.writeAppendOnlyBlock(FormatTraceStepDetail(execEntries[matchedIdx], matchedIdx+1, t.renderer, floorDepth))
+}
+
+// RecallFailures appends all recorded JS execution errors and command/test
+// failure summaries cleanly at the bottom of scrollback.
+func (t *TUI) RecallFailures(floorDepth int) error {
+	tr := t.ProjectedTranscript()
+	var cmdFailures []CommandFailureSummary
+	if t.consumer != nil {
+		cmdFailures = t.consumer.Summary().CommandFailures
+	}
+	return t.writeAppendOnlyBlock(FormatFailureRecall(tr.Failures, cmdFailures, tr.Entries, floorDepth, t.recallTheme()))
+}
+
+// RecallReceipts appends cumulative action receipts and file changes cleanly
+// at the bottom of scrollback.
+func (t *TUI) RecallReceipts(floorDepth int) error {
+	var sums []receipts.TurnSummary
+	if t.consumer != nil {
+		sums = t.consumer.Summary().Receipts
+	}
+	diffs := t.currentDiffs()
+	return t.writeAppendOnlyBlock(FormatReceiptsOverview(sums, diffs, floorDepth, t.recallTheme()))
+}
+
+func (t *TUI) tryHandleDetailRecall(code string, cls console.InputClassification) (bool, error) {
+	if t.plain {
+		return false, nil
+	}
+	raw := code
+	if cls.Kind == console.InputCommentOnly {
+		raw = cls.CommentText
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return false, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case trimmed == ".trace":
+		return true, t.RecallTrace("", 0)
+	case strings.HasPrefix(trimmed, ".trace "), strings.HasPrefix(trimmed, ".trace\t"):
+		return true, t.RecallTrace(strings.TrimSpace(trimmed[len(".trace"):]), 0)
+	case trimmed == ".failures":
+		return true, t.RecallFailures(0)
+	case trimmed == ".receipts":
+		return true, t.RecallReceipts(0)
+	default:
+		return false, nil
+	}
 }
 
 func (t *TUI) acquireTTYReadLock(ctx context.Context) (func(), error) {

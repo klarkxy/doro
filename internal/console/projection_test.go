@@ -696,3 +696,127 @@ func TestProjectView_GroupingBoundariesAndNonMutationOnFoldReplay(t *testing.T) 
 		t.Fatalf("original JS result value was mutated: %+v", origResultObj)
 	}
 }
+
+func TestProjectView_DisplayBudgetBoundariesAndNonMergingRules(t *testing.T) {
+	// Verify documented display budget constants reuse console fold budgets.
+	if DefaultAgentTraceStepThreshold != 2 ||
+		DefaultAgentSingleStepCodeFoldLines != DefaultAgentCodeFoldLines ||
+		DefaultAgentSingleStepOutputFoldLines != DefaultResultFoldLines {
+		t.Fatalf("unexpected display budget constants: steps=%d code=%d out=%d",
+			DefaultAgentTraceStepThreshold, DefaultAgentSingleStepCodeFoldLines, DefaultAgentSingleStepOutputFoldLines)
+	}
+
+	makeLines := func(n int) string {
+		lines := make([]string, n)
+		for i := range n {
+			lines[i] = "line"
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// 1. Exact boundary check for single-step display budgets:
+	//    15 code lines + 20 log lines + 20 result lines -> MUST stay inline!
+	pInline := NewTranscriptProjector()
+	pInline.Apply(WindowEvent{
+		Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "e-at-budget", CallID: "c-at",
+		Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Code: makeLines(DefaultAgentSingleStepCodeFoldLines),
+	})
+	pInline.Apply(WindowEvent{
+		Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "e-at-budget-r", ParentEventID: "e-at-budget", CallID: "c-at",
+		TurnSeq: 1, TurnIndex: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1,
+		ToolResult: &agent.ToolCallResultEvent{
+			CallID: "c-at", Status: "completed", HasResult: true,
+			Result: makeLines(DefaultAgentSingleStepOutputFoldLines),
+			Logs:   []mode.LogEntry{{Level: "log", Message: makeLines(DefaultAgentSingleStepOutputFoldLines)}},
+		},
+	})
+	docAt := ProjectView(pInline.Snapshot(), ProjectionViewOptions{})
+	if len(docAt.Groups) != 0 || len(docAt.Items) != 1 || docAt.Items[0].Kind != ViewItemEntry {
+		t.Fatalf("single step exactly at budget must stay inline: groups=%d items=%+v", len(docAt.Groups), docAt.Items)
+	}
+
+	// 2. Single step exceeding code budget (16 lines) -> collapses to 1-step trace group!
+	pLongCode := NewTranscriptProjector()
+	pLongCode.Apply(WindowEvent{
+		Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "e-long-code", CallID: "c-lc",
+		Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Code: makeLines(DefaultAgentSingleStepCodeFoldLines + 1),
+	})
+	pLongCode.Apply(WindowEvent{
+		Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "e-long-code-r", ParentEventID: "e-long-code", CallID: "c-lc",
+		TurnSeq: 1, TurnIndex: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1,
+		ToolResult: &agent.ToolCallResultEvent{CallID: "c-lc", Status: "completed", HasResult: true, Result: "ok"},
+	})
+	docLongCode := ProjectView(pLongCode.Snapshot(), ProjectionViewOptions{})
+	if len(docLongCode.Groups) != 1 || len(docLongCode.Items) != 1 || docLongCode.Items[0].Kind != ViewItemTraceSummary {
+		t.Fatalf("single step with %d code lines should collapse: groups=%d items=%+v",
+			DefaultAgentSingleStepCodeFoldLines+1, len(docLongCode.Groups), docLongCode.Items)
+	}
+
+	// 3. Single step exceeding output budget (21 log lines or 21 result lines) -> collapses!
+	pLongOut := NewTranscriptProjector()
+	pLongOut.Apply(WindowEvent{
+		Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "e-long-out", CallID: "c-lo",
+		Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Code: "dump()",
+	})
+	pLongOut.Apply(WindowEvent{
+		Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "e-long-out-r", ParentEventID: "e-long-out", CallID: "c-lo",
+		TurnSeq: 1, TurnIndex: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1,
+		ToolResult: &agent.ToolCallResultEvent{
+			CallID: "c-lo", Status: "completed", HasResult: true,
+			Result: makeLines(DefaultAgentSingleStepOutputFoldLines + 1),
+		},
+	})
+	docLongOut := ProjectView(pLongOut.Snapshot(), ProjectionViewOptions{})
+	if len(docLongOut.Groups) != 1 || docLongOut.Items[0].Kind != ViewItemTraceSummary {
+		t.Fatalf("single step with %d result lines should collapse: groups=%d items=%+v",
+			DefaultAgentSingleStepOutputFoldLines+1, len(docLongOut.Groups), docLongOut.Items)
+	}
+
+	// 4. Single long human JS step (30 code lines + 30 result lines) -> NEVER collapses!
+	pHumanLong := NewTranscriptProjector()
+	pHumanLong.Apply(WindowEvent{
+		Type: EventInput, SessionID: "s1", VMGeneration: 1, EventID: "h-long",
+		TurnSeq: 1, Actor: "user", ActorKind: ActorHuman, IsHuman: true, Code: makeLines(30),
+	})
+	pHumanLong.Apply(WindowEvent{
+		Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "h-long-r", ParentEventID: "h-long",
+		TurnSeq: 1, TurnIndex: 1, Actor: "user", ActorKind: ActorHuman,
+		ToolResult: &agent.ToolCallResultEvent{Status: "completed", HasResult: true, Result: makeLines(30)},
+	})
+	docHuman := ProjectView(pHumanLong.Snapshot(), ProjectionViewOptions{})
+	if len(docHuman.Groups) != 0 || len(docHuman.Items) != 1 || docHuman.Items[0].Kind != ViewItemEntry {
+		t.Fatalf("human JS must never collapse even when long: groups=%d items=%+v", len(docHuman.Groups), docHuman.Items)
+	}
+
+	// 5. Strict non-merging boundaries: different authors, user question, approval,
+	//    Deep View, and canceled step tracking inside a collapsed group.
+	pBound := NewTranscriptProjector()
+	// doro step 1 (short) followed immediately by gemini step 2 (short) -> NEVER merge across authors!
+	pBound.Apply(WindowEvent{Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "b1", CallID: "b1", Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Code: "a()"})
+	pBound.Apply(WindowEvent{Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "b1-r", ParentEventID: "b1", CallID: "b1", TurnSeq: 1, TurnIndex: 1, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, ToolResult: &agent.ToolCallResultEvent{CallID: "b1", Status: "completed", HasResult: true, Result: int64(1)}})
+	pBound.Apply(WindowEvent{Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "b2", CallID: "b2", Actor: "gemini", ActorKind: ActorAgent, FloorDepth: 1, Code: "b()"})
+	pBound.Apply(WindowEvent{Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "b2-r", ParentEventID: "b2", CallID: "b2", TurnSeq: 2, TurnIndex: 2, Actor: "gemini", ActorKind: ActorAgent, FloorDepth: 1, ToolResult: &agent.ToolCallResultEvent{CallID: "b2", Status: "completed", HasResult: true, Result: int64(2)}})
+	// Approval separates gemini b2 from gemini b3 -> NEVER merge across approval!
+	pBound.Apply(WindowEvent{Type: EventActionApprovalRequest, SessionID: "s1", VMGeneration: 1, EventID: "b-apr", Actor: "gemini", ActorKind: ActorAgent, FloorDepth: 1, ActionApprovalRequest: &ActionApprovalRequestEvent{Action: approval.Action{RequestID: "r1", Kind: approval.ActionFSWrite, Target: "a.txt"}}})
+	pBound.Apply(WindowEvent{Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "b3", CallID: "b3", Actor: "gemini", ActorKind: ActorAgent, FloorDepth: 1, Code: "c()"})
+	pBound.Apply(WindowEvent{Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "b3-r", ParentEventID: "b3", CallID: "b3", TurnSeq: 3, TurnIndex: 3, Actor: "gemini", ActorKind: ActorAgent, FloorDepth: 1, ToolResult: &agent.ToolCallResultEvent{CallID: "b3", Status: "completed", HasResult: true, Result: int64(3)}})
+	// User question separates b3 from doro canceled+ok 2-step group!
+	pBound.Apply(WindowEvent{Type: EventInput, SessionID: "s1", VMGeneration: 1, EventID: "b-q", Actor: "user", ActorKind: ActorHuman, IsHuman: true, IsCommentOnly: true, Code: "// 继续"})
+	pBound.Apply(WindowEvent{Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "b4", CallID: "b4", Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Code: "d()"})
+	pBound.Apply(WindowEvent{Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "b4-r", ParentEventID: "b4", CallID: "b4", TurnSeq: 4, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, ToolResult: &agent.ToolCallResultEvent{CallID: "b4", Status: "canceled", IsError: true, Error: &agent.ToolError{Status: "canceled", Message: "stopped"}}})
+	pBound.Apply(WindowEvent{Type: EventToolCallStart, SessionID: "s1", VMGeneration: 1, EventID: "b5", CallID: "b5", Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, Code: "e()"})
+	pBound.Apply(WindowEvent{Type: EventToolCallResult, SessionID: "s1", VMGeneration: 1, EventID: "b5-r", ParentEventID: "b5", CallID: "b5", TurnSeq: 5, TurnIndex: 5, Actor: "doro", ActorKind: ActorAgent, FloorDepth: 1, ToolResult: &agent.ToolCallResultEvent{CallID: "b5", Status: "completed", HasResult: true, Result: int64(5)}})
+
+	docBound := ProjectView(pBound.Snapshot(), ProjectionViewOptions{})
+	// Expect ONLY 1 trace group (b4+b5); b1, b2, approval, b3, question all stay standalone!
+	if len(docBound.Groups) != 1 {
+		t.Fatalf("expected exactly 1 trace group (b4+b5), got %d: %+v", len(docBound.Groups), docBound.Groups)
+	}
+	g := docBound.Groups["group:b4"]
+	if len(g.StepIDs) != 2 || len(g.CanceledStepIDs) != 1 || g.CanceledStepIDs[0] != "b4" || g.Status != ExecStatusCanceled {
+		t.Fatalf("unexpected canceled trace group metadata: %+v", g)
+	}
+	if len(docBound.Failures) != 0 {
+		t.Fatalf("canceled step must not be indexed as a failure: %+v", docBound.Failures)
+	}
+}

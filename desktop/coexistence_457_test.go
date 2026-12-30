@@ -161,9 +161,10 @@ func TestDesktopCoexistenceParticipantsCrossTaskApprovalConflictAndNoFocusSteal(
 	for time.Now().Before(deadline) {
 		tt.Advance(50 * time.Millisecond)
 		pending = a.pendingSubagentApprovals(p)
-		if len(pending) > 0 {
+		if len(pending) > 0 && tt.HasText("跨任务审批") {
 			break
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if len(pending) == 0 {
 		t.Fatalf("deadlock: Desktop never presented pending cross-task approval while parent awaited subagent.wait()")
@@ -210,21 +211,26 @@ func TestDesktopCoexistenceParticipantsCrossTaskApprovalConflictAndNoFocusSteal(
 	if err != nil {
 		t.Fatalf("spawn bg-draft-collision: %v", err)
 	}
+	var bgPending []subagent.TaskApprovalRequest
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Advance(50 * time.Millisecond)
-		if len(a.pendingSubagentApprovals(p)) > 0 {
+		bgPending = a.pendingSubagentApprovals(p)
+		if len(bgPending) > 0 && tt.HasText("跨任务审批") && tt.HasText("bg-draft-collision") {
 			break
 		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(bgPending) == 0 {
+		t.Fatal("expected background approval card")
+	}
+	if !tt.HasText("跨任务审批") || !tt.HasText("bg-draft-collision") {
+		t.Fatalf("background cross-task approval card did not render:\n%.1500s", strings.Join(tt.Texts(), "\n"))
 	}
 	if p.draft.String() != "typing_important_draft" {
 		t.Fatalf("background cross-task approval mutated user draft! got=%q", p.draft.String())
 	}
 	// Deny it while draft stays untouched.
-	bgPending := a.pendingSubagentApprovals(p)
-	if len(bgPending) == 0 {
-		t.Fatal("expected background approval card")
-	}
 	if err := a.decideSubagentApproval(p, bgPending[0].RequestID, false, "user denied"); err != nil {
 		t.Fatalf("deny bg approval: %v", err)
 	}

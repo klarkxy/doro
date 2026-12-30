@@ -483,6 +483,9 @@ func TestDiscoveryABHarness_MetricsAndScoring(t *testing.T) {
 	// Verify evalSessionDiffFunc matches production single-file object ({unified, can_undo, ...})
 	// and batch array contract.
 	diffWS := t.TempDir()
+	if realWS, err := filepath.EvalSymlinks(diffWS); err == nil {
+		diffWS = realWS
+	}
 	cfgFile := filepath.Join(diffWS, "src", "config.go")
 	if err := os.MkdirAll(filepath.Dir(cfgFile), 0o755); err != nil {
 		t.Fatal(err)
@@ -494,11 +497,15 @@ func TestDiscoveryABHarness_MetricsAndScoring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := filediff.NewTracker(g, nil)
-	tr.CaptureBaselineOnce(cfgFile, "src/config.go", []byte("DefaultPort = 8080\n"), 0o644, true, filediff.GitStateNonGit)
-	tr.RecordMutation(cfgFile, "src/config.go", "modified", []byte("DefaultPort = 8080\n"), []byte("DefaultPort = 9090\n"), "")
-	diffObs := &discoveryObservation{}
+	resolvedCfg := cfgFile
+	if realCfg, err := filepath.EvalSymlinks(cfgFile); err == nil {
+		resolvedCfg = realCfg
+	}
 	ctx := pathguard.WithCWD(context.Background(), diffWS)
+	tr := filediff.NewTracker(g, nil)
+	tr.CaptureBaselineOnce(resolvedCfg, "src/config.go", []byte("DefaultPort = 8080\n"), 0o644, true, filediff.GitStateNonGit)
+	tr.RecordMutation(resolvedCfg, "src/config.go", "modified", []byte("DefaultPort = 8080\n"), []byte("DefaultPort = 9090\n"), "")
+	diffObs := &discoveryObservation{}
 	singleRes, err := evalSessionDiff(ctx, tr, g, diffObs, []any{"src/config.go"})
 	if err != nil {
 		t.Fatalf("evalSessionDiff(single): %v", err)

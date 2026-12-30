@@ -578,6 +578,15 @@ func TestMargo442_3dcb9c9aaafd_RedactedSnapshotScrubsDetailAndFormatters(t *test
 	}
 }
 
+type legacyFSBoundaryRegistry struct {
+	*mode.StaticRegistry
+	meta hostcap.BoundaryMetadata
+}
+
+func (r legacyFSBoundaryRegistry) HostCapBoundary() hostcap.BoundaryMetadata {
+	return r.meta
+}
+
 func TestMargo442_692ae8cfad4e_UnmountedNodeFSAndSessionNotAdvertised(t *testing.T) {
 	ws := t.TempDir()
 	res, err := hostcap.Build(context.Background(), hostcap.ReadOnly(), hostcap.ApplyOptions{
@@ -589,13 +598,40 @@ func TestMargo442_692ae8cfad4e_UnmountedNodeFSAndSessionNotAdvertised(t *testing
 	}
 	defer res.Close()
 
-	// 1. Plain hostcap.Build (legacy fs only, no fsbackend/doro/session mounted) must NOT advertise unmounted Node FS, doro/grep, or session.diff.
-	snap := BuildDiscoverySnapshot(res.Registry, DiscoveryOptions{})
+	// 1a. A legacy-FS-only registry (only bare "fs" mounted, no node:fs/promises, doro/grep, or session)
+	// must NOT advertise unmounted Node FS, doro/grep, doro/edit, or session controls.
+	legacyStatic := mode.NewStaticRegistry(nil)
+	if err := legacyStatic.RegisterModule(mode.NativeModule{
+		Name:    "fs",
+		Exports: map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacyReg := legacyFSBoundaryRegistry{
+		StaticRegistry: legacyStatic,
+		meta: hostcap.BoundaryMetadata{
+			Caps:           hostcap.ReadOnly(),
+			WorkDirs:       []string{ws},
+			ConfineWorkDir: true,
+		},
+	}
+	snap := BuildDiscoverySnapshot(legacyReg, DiscoveryOptions{})
 	card := snap.RenderCapabilityCard()
 	cands := completionLabels(snap.CompletionCandidates())
 	for _, forbid := range []string{"node:fs/promises", "doro/grep", "doro/edit", "session.diff", "session.undo"} {
 		if strings.Contains(card, forbid) || containsStr(cands, forbid) {
-			t.Fatalf("plain legacy hostcap.Build falsely advertised unmounted %q:\ncard=%s\ncands=%v", forbid, card, cands)
+			t.Fatalf("legacy-only FS registry falsely advertised unmounted %q:\ncard=%s\ncands=%v", forbid, card, cands)
+		}
+	}
+
+	// 1b. Raw Node-first hostcap.Build without a mounted "session" module or HasSessionControls
+	// must still NOT advertise session.diff or session.undo.
+	nodeSnap := BuildDiscoverySnapshot(res.Registry, DiscoveryOptions{})
+	nodeCard := nodeSnap.RenderCapabilityCard()
+	nodeCands := completionLabels(nodeSnap.CompletionCandidates())
+	for _, forbid := range []string{"session.diff", "session.undo", "doro/edit"} {
+		if strings.Contains(nodeCard, forbid) || containsStr(nodeCands, forbid) {
+			t.Fatalf("raw hostcap.Build(ReadOnly) falsely advertised unmounted %q:\ncard=%s\ncands=%v", forbid, nodeCard, nodeCands)
 		}
 	}
 

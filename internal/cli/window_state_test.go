@@ -61,7 +61,7 @@ func TestWindowCLIPreservesTrailingSpace(t *testing.T) {
 		}
 	}
 	script := strings.Join([]string{
-		`cd('data '); (await glob('*.txt')).join(',')`,
+		`cd('data '); const hits = []; for await (const p of require('node:fs/promises').glob('*.txt')) hits.push(p); hits.join(',')`,
 		`await session.save('record.js')`,
 		`session.reset()`,
 		`pwd().endsWith('/data ') && await require('node:fs/promises').readFile('spaced.txt', 'utf8')`,

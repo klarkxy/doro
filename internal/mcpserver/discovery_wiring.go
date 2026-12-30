@@ -26,6 +26,9 @@ func BuildMCPCapabilityCard(reg mode.ModuleRegistry, opts MCPDiscoveryOptions) s
 		SummaryBytes:       opts.SummaryBytes,
 		HasSessionControls: &hasSession,
 	})
+	// Keep private host filesystem paths out of public MCP tool descriptions
+	// and server instructions while preserving confined-workspace semantics.
+	snap.WorkDirs = nil
 	return snap.RenderCapabilityCard()
 }
 

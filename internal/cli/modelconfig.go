@@ -843,17 +843,19 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	// forbidden non-model keys (allowed_paths, workdirs, confine_workdir) are never
 	// bypassed when --config / DORO_CONFIG is set.
 	if primaryWD != "" {
-		wsFile := filepath.Join(primaryWD, ".doro.json")
-		if _, err := os.Stat(wsFile); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return WorkspaceConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, err)
+		if fi, dirErr := os.Stat(primaryWD); dirErr == nil && fi.IsDir() {
+			wsFile := filepath.Join(primaryWD, ".doro.json")
+			if _, err := os.Stat(wsFile); err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return WorkspaceConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, err)
+				}
+			} else {
+				loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
+				if loadErr != nil {
+					return WorkspaceConfig{}, loadErr
+				}
+				mergeWorkspaceConfig(&wsCfg, loaded.workspace)
 			}
-		} else {
-			loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
-			if loadErr != nil {
-				return WorkspaceConfig{}, loadErr
-			}
-			mergeWorkspaceConfig(&wsCfg, loaded.workspace)
 		}
 	}
 	return wsCfg, nil
@@ -918,14 +920,16 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 			primaryWD = fallbackWD
 		}
 		if primaryWD != "" {
-			wsFile := filepath.Join(primaryWD, ".doro.json")
-			if _, statErr := os.Stat(wsFile); statErr != nil {
-				if !errors.Is(statErr, os.ErrNotExist) {
-					return ModelConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, statErr)
-				}
-			} else {
-				if _, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir); loadErr != nil {
-					return ModelConfig{}, loadErr
+			if fi, dirErr := os.Stat(primaryWD); dirErr == nil && fi.IsDir() {
+				wsFile := filepath.Join(primaryWD, ".doro.json")
+				if _, statErr := os.Stat(wsFile); statErr != nil {
+					if !errors.Is(statErr, os.ErrNotExist) {
+						return ModelConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, statErr)
+					}
+				} else {
+					if _, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir); loadErr != nil {
+						return ModelConfig{}, loadErr
+					}
 				}
 			}
 		}
@@ -956,17 +960,19 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 			primaryWD = fallbackWD
 		}
 		if primaryWD != "" {
-			wsFile := filepath.Join(primaryWD, ".doro.json")
-			if _, err := os.Stat(wsFile); err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					return ModelConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, err)
+			if fi, dirErr := os.Stat(primaryWD); dirErr == nil && fi.IsDir() {
+				wsFile := filepath.Join(primaryWD, ".doro.json")
+				if _, err := os.Stat(wsFile); err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						return ModelConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, err)
+					}
+				} else {
+					loaded, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir)
+					if loadErr != nil {
+						return ModelConfig{}, loadErr
+					}
+					mergeModelConfig(&cfg, loaded.model)
 				}
-			} else {
-				loaded, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir)
-				if loadErr != nil {
-					return ModelConfig{}, loadErr
-				}
-				mergeModelConfig(&cfg, loaded.model)
 			}
 		}
 	}

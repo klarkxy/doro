@@ -243,10 +243,21 @@ jobs:
         run: go vet ./verify/...
 
       - name: Run offline verification suite (L0/L1/L3, catalog & attribution)
+        shell: bash
         env:
           DORO_VERIFY_COMMIT: ${{ github.sha }}
           DORO_VERIFY_EVIDENCE_OUT: ${{ runner.temp }}/doro-verify-evidence.json
-        run: go test -count=1 -timeout 10m ./verify/...
+        run: |
+          set +e
+          go test -count=1 -timeout 10m ./verify/... > /tmp/verify.log 2>&1
+          rc=$?
+          cat /tmp/verify.log
+          if [ "$rc" -ne 0 ]; then
+            grep -E '(--- FAIL:|FAIL[[:space:]]|\.go:[0-9]+:|panic:|fatal error:)' /tmp/verify.log | head -n 8 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit "$rc"
 
       - name: Upload verification evidence report
         if: always()

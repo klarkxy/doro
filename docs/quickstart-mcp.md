@@ -72,4 +72,5 @@ z.object({ ok: z.boolean() }).parse({ ok: true });
 
 - **`PathGuard` is not an OS sandbox**: enabling `--cap exec` (even with `fs:read,exec`) allows launched subprocesses to access files/network under OS user permissions.
 - **Cold archive wake-up**: if a named window was archived while idle, the first `run_code` call returns `status: "session_archived"` without executing code; resend on the next turn (re-run top-level `import` for `live_import_binding` entries).
+- **Subagent boundary**: `doro mcp` continues to expose only the single `run_code` tool and does not expose built-in subagent or multi-Agent orchestration; orchestration belongs to the upstream Harness.
 - **Legacy scripts**: pass `--compat-legacy-fs` (or `"compat_legacy_fs": true`) to restore legacy `fs.read`/`fs.write`/`fs.diff` globals while migrating. See [Upgrade and Rollback](upgrade-and-rollback.md).

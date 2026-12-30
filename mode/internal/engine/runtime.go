@@ -347,9 +347,10 @@ type Runtime struct {
 	scopeMu         sync.RWMutex
 	scopes          map[int64]*evalScope
 
-	logMu  sync.Mutex
-	logs   []ConsoleEntry
-	closed atomic.Bool
+	logMu        sync.Mutex
+	logs         []ConsoleEntry
+	closed       atomic.Bool
+	esmResetOnce sync.Once
 }
 
 var (
@@ -463,11 +464,11 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     const getter = function() { return slot.value; };
     const setter = function(v) {
       if (slot.isConst) {
-        throw new TypeError("Assignment to constant variable '" + name + "'.");
+        throw new IntrinsicTypeError("Assignment to constant variable '" + name + "'.");
       }
       slot.value = v;
     };
-    defineProp(globalThis, name, makeAccessorDesc(getter, setter));
+    defineProp(windowGlobal, name, makeAccessorDesc(getter, setter));
     slot.getter = getter;
   }
   function installLive(name, slot) {
@@ -477,63 +478,44 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     const setter = function() {
       throw new IntrinsicTypeError("Assignment to constant variable.");
     };
-    defineProp(globalThis, name, makeAccessorDesc(getter, setter));
+    defineProp(windowGlobal, name, makeAccessorDesc(getter, setter));
     slot.getter = getter;
   }
   function def(name, value, isConst) {
-    if (name === "_") {
-      underscoreUserOwned = true;
-    }
-    let slot = slots[name];
-    if (!slot) {
+    const slot = slots[name];
+    const desc = getOwnDesc(windowGlobal, name);
+    if (slot && !slot.live && desc && hasOwn(desc, "get") && desc.get === slot.getter) {
+      slot.value = value;
+      slot.isConst = !!isConst;
+    } else {
       const next = { value: value, isConst: !!isConst, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
       install(name, next);
       slots[name] = next;
-    } else {
-      const wasLive = !!slot.live;
-      slot.live = false;
-      slot.liveTarget = undefined;
-      slot.liveExport = "";
-      slot.liveNamespace = false;
-      const desc = getOwnDesc(globalThis, name);
-      if (wasLive || !desc || !hasOwn(desc, "get") || desc.get !== slot.getter) {
-        install(name, slot);
-      }
-      slot.value = value;
-      slot.isConst = !!isConst;
     }
-  }
-  function defLive(name, ns, exportName, isNamespace) {
     if (name === "_") {
       underscoreUserOwned = true;
     }
-    let slot = slots[name];
-    if (!slot) {
-      const next = {
-        value: undefined,
-        isConst: true,
-        live: true,
-        liveTarget: ns,
-        liveExport: exportName,
-        liveNamespace: !!isNamespace,
-        getter: null
-      };
-      installLive(name, next);
-      slots[name] = next;
-    } else {
-      slot.value = undefined;
-      slot.isConst = true;
-      slot.live = true;
-      slot.liveTarget = ns;
-      slot.liveExport = exportName;
-      slot.liveNamespace = !!isNamespace;
-      installLive(name, slot);
+  }
+  function defLive(name, ns, exportName, isNamespace) {
+    const next = {
+      value: undefined,
+      isConst: true,
+      live: true,
+      liveTarget: ns,
+      liveExport: exportName,
+      liveNamespace: !!isNamespace,
+      getter: null
+    };
+    installLive(name, next);
+    slots[name] = next;
+    if (name === "_") {
+      underscoreUserOwned = true;
     }
   }
   function commitLiveImports(entries) {
     const len = entries.length;
     const extensible = isExtensible(windowGlobal);
-    const snapshots = [];
+    const snapshots = createObj(null);
     for (let i = 0; i < len; i++) {
       const entry = entries[i];
       const name = entry[0];
@@ -546,21 +528,13 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
         throw new IntrinsicTypeError("Cannot define property " + name + ", object is not extensible");
       }
       const prevSlot = slots[name];
-      snapshots[i] = {
-        name: name,
-        hadProp: !!desc,
-        desc: desc,
-        hadSlot: !!prevSlot,
-        slot: prevSlot ? {
-          value: prevSlot.value,
-          isConst: prevSlot.isConst,
-          live: prevSlot.live,
-          liveTarget: prevSlot.liveTarget,
-          liveExport: prevSlot.liveExport,
-          liveNamespace: prevSlot.liveNamespace,
-          getter: prevSlot.getter
-        } : null
-      };
+      const snap = createObj(null);
+      snap.name = name;
+      snap.hadProp = !!desc;
+      snap.desc = desc;
+      snap.hadSlot = !!prevSlot;
+      snap.slot = prevSlot || null;
+      snapshots[i] = snap;
     }
     const prevUnderscoreOwned = underscoreUserOwned;
     let applied = 0;
@@ -596,20 +570,25 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     }
     if (slots[name]) {
       const slot = slots[name];
-      const wasLive = !!slot.live;
-      slot.live = false;
-      slot.liveTarget = undefined;
-      slot.liveExport = "";
-      slot.liveNamespace = false;
-      slot.isConst = false;
-      const desc = getOwnDesc(globalThis, name);
-      if (wasLive || !desc || !hasOwn(desc, "get") || desc.get !== slot.getter) {
-        install(name, slot);
+      const desc = getOwnDesc(windowGlobal, name);
+      if (slot.live) {
+        const currentVal = slot.liveNamespace ? slot.liveTarget : slot.liveTarget[slot.liveExport];
+        const next = { value: currentVal, isConst: false, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
+        install(name, next);
+        slots[name] = next;
+        return;
       }
+      if (!desc || !hasOwn(desc, "get") || desc.get !== slot.getter) {
+        const next = { value: slot.value, isConst: false, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
+        install(name, next);
+        slots[name] = next;
+        return;
+      }
+      slot.isConst = false;
       return;
     }
-    if (hasOwn(globalThis, name)) {
-      const existing = globalThis[name];
+    if (hasOwn(windowGlobal, name)) {
+      const existing = windowGlobal[name];
       const slot = { value: existing, isConst: false, live: false, liveTarget: undefined, liveExport: "", liveNamespace: false, getter: null };
       install(name, slot);
       slots[name] = slot;
@@ -649,12 +628,12 @@ const slotBootstrapJS = `(function(takePendingErr, subscribeTracked, resolveProm
     return out;
   }
   function restoreSlot(name, value, isConst) {
-    const existing = getOwnDesc(globalThis, name);
+    const existing = getOwnDesc(windowGlobal, name);
     const curSlot = slots[name];
     const isConfigurable = !existing || (hasOwn(existing, "configurable") && existing.configurable);
-    const sameSlot = !!(existing && curSlot && hasOwn(existing, "get") && existing.get === curSlot.getter);
-    if (existing && !isConfigurable && !sameSlot) {
-      throw new TypeError("Cannot restore non-configurable global '" + name + "'.");
+    const sameMutableSlot = !!(existing && curSlot && !curSlot.live && hasOwn(existing, "get") && existing.get === curSlot.getter);
+    if (existing && !isConfigurable && !sameMutableSlot) {
+      throw new IntrinsicTypeError("Cannot restore non-configurable global '" + name + "'.");
     }
     def(name, value, !!isConst);
   }
@@ -1625,12 +1604,6 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 		realm.HoldJobs()
 
-		if compiled.Code.ScriptOrModule && r.esmLoader != nil {
-			if ref := r.esmLoader.turnReferrer(filename); ref != nil {
-				_ = realm.SetHostDefined(compiled.Code, ref)
-			}
-		}
-
 		factoryVal, err := realm.RunScript(compiled.Code)
 		if err != nil {
 			_ = r.loop.releaseJobsIsolated(0, err)
@@ -2358,7 +2331,9 @@ func (r *Runtime) CloseTimeout(wait time.Duration) bool {
 		exited = r.loop.TerminateTimeout(wait)
 	}
 	if exited && r.esmLoader != nil {
-		r.esmLoader.reset()
+		r.esmResetOnce.Do(func() {
+			r.esmLoader.reset()
+		})
 	}
 	return exited
 }

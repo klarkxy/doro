@@ -27,30 +27,37 @@ const (
 )
 
 type cjsModule struct {
-	id          string
-	packageRoot string
-	moduleObj   *moejs.Object
-	native      *modules.NativeModule // registration bound to this instance
-	loaded      bool
-	origin      string
-	sourceBytes int
-	packageHelp *modules.PackageHelp
-	pins        map[string]string // used only after this instance is discarded
+	id           string
+	packageRoot  string
+	moduleObj    *moejs.Object
+	native       *modules.NativeModule // registration bound to this instance
+	loaded       bool
+	isESM        bool
+	esmValue     moejs.Value
+	origin       string
+	sourceBytes  int
+	packageHelp  *modules.PackageHelp
+	lockedRoot   string
+	lockedPkgCtx *modules.PackageContext
+	pins         map[string]string // used only after this instance is discarded
 }
 
 // moduleLoader implements a per-Runtime (per-Session) controlled CommonJS loader
 // and cache. It is accessed exclusively on the Runtime's single event loop goroutine.
 type moduleLoader struct {
-	rt                 *Runtime
-	reg                modules.Registry
-	limits             modules.Limits
-	cachedAvailable    []modules.ModuleInfo
-	cachedNativeCount  int
-	catalogClipped     bool
-	cachedPackages     []modules.ModuleInfo
-	hasCachedAvailable bool
-	discoveryHints     catalogHints
-	loading            []string
+	rt                         *Runtime
+	reg                        modules.Registry
+	limits                     modules.Limits
+	cachedAvailable            []modules.ModuleInfo
+	cachedNativeCount          int
+	catalogClipped             bool
+	cachedPackages             []modules.ModuleInfo
+	hasCachedAvailable         bool
+	discoveryHints             catalogHints
+	loading                    []string
+	lockedCtxByRoot            map[string]*modules.PackageContext
+	retainedRolledBackESMMods  int
+	retainedRolledBackESMBytes int
 	moduleCache
 	reload *reloadAttempt
 }
@@ -232,7 +239,7 @@ func (m *moduleLoader) listLoaded() []string {
 	cache := m.visibleCache().cache
 	ids := make([]string, 0, len(cache))
 	for id, entry := range cache {
-		if entry == nil || !entry.loaded {
+		if entry == nil || !entry.loaded || entry.isESM {
 			continue
 		}
 		if name, native := strings.CutPrefix(id, "native:"); native {
@@ -253,7 +260,7 @@ func (m *moduleLoader) lookupLoadedPackage(name string) (*cjsModule, bool) {
 	// A subpath and a dependency inside another package can share this
 	// name. Only the exact top-level require identifies the public exports.
 	entry := visible.cache[visible.resolvedIDs[resolveKey{spec: name}]]
-	return entry, entry != nil && entry.loaded && entry.native == nil
+	return entry, entry != nil && entry.loaded && entry.native == nil && !entry.isESM
 }
 
 func (m *moduleLoader) availableStatus(info modules.ModuleInfo) string {
@@ -325,13 +332,86 @@ func (m *moduleLoader) visibleFunction(module, member string) *HostFunc {
 	return hostFunction(mod.Exports[member])
 }
 
-func (m *moduleLoader) resolveForRequire(key resolveKey) (*modules.ResolvedModule, error) {
-	spec := key.spec
-	explicitNodeScheme := strings.HasPrefix(spec, "node:")
+func findLockedPackageRoot(pkgCtx *modules.PackageContext, fileID, pkgRoot string) string {
+	if pkgCtx == nil || len(pkgCtx.Packages) == 0 {
+		return ""
+	}
+	lookup := func(candidate string) (string, bool) {
+		if candidate == "" {
+			return "", false
+		}
+		clean := modules.StripCanonicalVirtualURL(candidate)
+		if clean == "" {
+			return "", false
+		}
+		if inst := pkgCtx.Packages[clean]; inst != nil {
+			if inst.Root != "" {
+				return modules.StripCanonicalVirtualURL(inst.Root), true
+			}
+			return clean, true
+		}
+		for rootKey, inst := range pkgCtx.Packages {
+			if inst == nil {
+				continue
+			}
+			if modules.StripCanonicalVirtualURL(rootKey) == clean || (inst.Root != "" && modules.StripCanonicalVirtualURL(inst.Root) == clean) {
+				if inst.Root != "" {
+					return modules.StripCanonicalVirtualURL(inst.Root), true
+				}
+				return clean, true
+			}
+		}
+		return "", false
+	}
+	if root, ok := lookup(pkgRoot); ok {
+		return root
+	}
+	cleanFile := modules.StripCanonicalVirtualURL(fileID)
+	for cur := path.Dir(cleanFile); cur != "" && cur != "." && cur != "/"; cur = path.Dir(cur) {
+		if root, ok := lookup(cur); ok {
+			return root
+		}
+	}
+	return ""
+}
+
+func (m *moduleLoader) packageContextForKey(key resolveKey) *modules.PackageContext {
 	var pkgCtx *modules.PackageContext
 	if m.rt != nil {
 		pkgCtx = m.rt.activePackageContext()
 	}
+	if key.fromID == "" && key.fromPkgRoot == "" {
+		return pkgCtx
+	}
+	var lockedRoot string
+	var lockedCtx *modules.PackageContext
+	caller := key.discarded
+	if caller == nil && key.fromID != "" {
+		caller = m.cache[key.fromID]
+	}
+	if caller != nil && caller.lockedPkgCtx != nil {
+		lockedRoot = caller.lockedRoot
+		lockedCtx = caller.lockedPkgCtx
+	} else if key.fromPkgRoot != "" && m.lockedCtxByRoot != nil {
+		cleanRoot := modules.StripCanonicalVirtualURL(key.fromPkgRoot)
+		if saved := m.lockedCtxByRoot[cleanRoot]; saved != nil {
+			lockedRoot = cleanRoot
+			lockedCtx = saved
+		}
+	}
+	if lockedCtx != nil && findLockedPackageRoot(pkgCtx, key.fromID, lockedRoot) == "" {
+		// The caller belonged to a locked PackageInstance that was dropped from
+		// the latest PackageContext snapshot. Keep enforcing its original locked
+		// dependency table so it can never fall back to window RootDependencies.
+		return lockedCtx
+	}
+	return pkgCtx
+}
+
+func (m *moduleLoader) resolveForRequire(key resolveKey) (*modules.ResolvedModule, error) {
+	spec := key.spec
+	explicitNodeScheme := strings.HasPrefix(spec, "node:")
+	pkgCtx := m.packageContextForKey(key)
 
 	resolved, err := modules.ResolveUnified(m.reg, modules.ResolveRequest{
 		Referrer:        key.fromID,
@@ -345,8 +425,7 @@ func (m *moduleLoader) resolveForRequire(key resolveKey) (*modules.ResolvedModul
 	}
 
 	if resolved.Format == modules.FormatBuiltin {
-		if len(resolved.Source) > 0 {
-			resolved.Kind = modules.KindJS
+		if resolved.Kind == modules.KindJS {
 			resolved.ID = "node:" + resolved.BuiltinName
 			resolved.PackageRoot = "/"
 			return resolved, nil
@@ -358,7 +437,9 @@ func (m *moduleLoader) resolveForRequire(key resolveKey) (*modules.ResolvedModul
 				resolved.Format = modules.FormatNative
 				return resolved, nil
 			}
-			// Handled by runtime-provided node:buffer object.
+			// Handled by runtime-provided node:buffer object. Clear any non-matching
+			// bare native registration so require("node:buffer") never loads bare "buffer".
+			resolved.Native = nil
 			return resolved, nil
 		}
 		if explicitNodeScheme {
@@ -397,7 +478,7 @@ func (m *moduleLoader) requireFrom(vm *moejs.Runtime, key resolveKey) (moejs.Val
 	if err != nil {
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, err))}
 	}
-	if resolved.Format == modules.FormatBuiltin && resolved.BuiltinName == "buffer" && resolved.Native == nil {
+	if resolved.Format == modules.FormatBuiltin && resolved.Kind != modules.KindJS && resolved.BuiltinName == "buffer" && resolved.Native == nil {
 		if m.rt != nil && m.rt.nodeBufferObj != nil {
 			return objVal(m.rt.nodeBufferObj), nil
 		}
@@ -405,7 +486,24 @@ func (m *moduleLoader) requireFrom(vm *moejs.Runtime, key resolveKey) (moejs.Val
 	}
 	if resolved.Format == modules.FormatESM {
 		if m.rt != nil && m.rt.esmLoader != nil {
-			return m.rt.esmLoader.requireESM(vm, resolved)
+			nsVal, err := m.rt.esmLoader.requireESM(vm, resolved)
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			esmCacheKey := "esm:" + resolved.ID
+			entry := m.cache[esmCacheKey]
+			if entry == nil || !entry.isESM {
+				entry = &cjsModule{
+					id:          esmCacheKey,
+					packageRoot: resolved.PackageRoot,
+					isESM:       true,
+					esmValue:    nsVal,
+					loaded:      true,
+				}
+				m.cache[esmCacheKey] = entry
+			}
+			m.bindRead(key, entry)
+			return nsVal, nil
 		}
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.wrapResolveError(vm, key.spec, fmt.Errorf("%w: ESM loader unavailable", modules.ErrUnsupportedFormat)))}
 	}
@@ -423,11 +521,13 @@ func (m *moduleLoader) requireFrom(vm *moejs.Runtime, key resolveKey) (moejs.Val
 // requireResolvedCJS evaluates (or returns the cached exports of) a CJS module
 // resolved by the ESM loader, sharing the exact same per-VM cache so loading a
 // CJS module via both require() and import() initializes it strictly once.
+// It publishes only the canonical instance cache entry without writing a
+// top-level CommonJS require() specifier binding.
 func (m *moduleLoader) requireResolvedCJS(vm *moejs.Runtime, resolved *modules.ResolvedModule) (moejs.Value, error) {
 	if cached := m.cache[resolved.ID]; cached != nil {
 		return m.cachedExports(vm.Realm(), cached)
 	}
-	return m.loadResolved(vm, resolveKey{spec: resolved.ID}, resolved)
+	return m.loadResolvedWithBinding(vm, resolveKey{spec: resolved.ID}, resolved, false)
 }
 
 // requireResolvedNative binds (or returns the cached exports of) a native
@@ -435,6 +535,8 @@ func (m *moduleLoader) requireResolvedCJS(vm *moejs.Runtime, resolved *modules.R
 // NativeModule snapshot directly, sharing the per-VM cache with require(name)
 // when canonicalID matches "native:"+name while allowing custom ESMResolvers to
 // load unregistered or shadowed native modules independently.
+// It publishes only the canonical instance cache entry without writing a
+// top-level CommonJS require() specifier binding.
 func (m *moduleLoader) requireResolvedNative(vm *moejs.Runtime, canonicalID string, native *modules.NativeModule) (moejs.Value, error) {
 	if native == nil {
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("%w: missing native module %q", modules.ErrModuleNotFound, canonicalID)))}
@@ -451,10 +553,13 @@ func (m *moduleLoader) requireResolvedNative(vm *moejs.Runtime, canonicalID stri
 		Format: modules.FormatNative,
 		Native: native,
 	}
-	return m.loadResolved(vm, resolveKey{spec: canonicalID}, resolved)
+	return m.loadResolvedWithBinding(vm, resolveKey{spec: canonicalID}, resolved, false)
 }
 
 func (m *moduleLoader) cachedExports(rlm *moejs.Realm, entry *cjsModule) (moejs.Value, error) {
+	if entry.isESM {
+		return entry.esmValue, nil
+	}
 	if !entry.loaded && len(m.cycles) < maxRecordedCycles {
 		chain := append(append([]string(nil), m.loading...), entry.id)
 		m.cycles = append(m.cycles, chain)
@@ -463,6 +568,10 @@ func (m *moduleLoader) cachedExports(rlm *moejs.Realm, entry *cjsModule) (moejs.
 }
 
 func (m *moduleLoader) loadResolved(vm *moejs.Runtime, key resolveKey, resolved *modules.ResolvedModule) (moejs.Value, error) {
+	return m.loadResolvedWithBinding(vm, key, resolved, true)
+}
+
+func (m *moduleLoader) loadResolvedWithBinding(vm *moejs.Runtime, key resolveKey, resolved *modules.ResolvedModule, bindRead bool) (moejs.Value, error) {
 	spec := key.spec
 	// Enforce dependency depth, module count, and total loaded bytes limits before loading.
 	if len(m.loading) >= m.limits.MaxDepth {
@@ -520,7 +629,9 @@ func (m *moduleLoader) loadResolved(vm *moejs.Runtime, key resolveKey, resolved 
 	if resolved.Kind != modules.KindNative {
 		m.recordPackageHelp(vm, resolved, exports)
 	}
-	m.bindRead(key, m.cache[resolved.ID])
+	if bindRead {
+		m.bindRead(key, m.cache[resolved.ID])
+	}
 	succeeded = true
 	return exports, nil
 }
@@ -685,6 +796,18 @@ func (m *moduleLoader) loadJS(vm *moejs.Runtime, resolved *modules.ResolvedModul
 
 	exportsObj := rlm.NewObject()
 	entry := newCJSModule(vm, resolved, objVal(exportsObj), false)
+	if m.rt != nil {
+		if activeCtx := m.rt.activePackageContext(); activeCtx != nil {
+			if lockedRoot := findLockedPackageRoot(activeCtx, resolved.ID, resolved.PackageRoot); lockedRoot != "" {
+				entry.lockedRoot = lockedRoot
+				entry.lockedPkgCtx = activeCtx
+				if m.lockedCtxByRoot == nil {
+					m.lockedCtxByRoot = make(map[string]*modules.PackageContext)
+				}
+				m.lockedCtxByRoot[lockedRoot] = activeCtx
+			}
+		}
+	}
 	modObj := entry.moduleObj
 	localRequire := m.makeRequireFunc(vm, entry)
 
@@ -1063,13 +1186,13 @@ func looksLikeESM(source string) bool {
 					if nc == '(' || nc == '.' {
 						return true
 					}
-					if atStmtStart && (nc == '{' || nc == '*' || nc == '"' || nc == '\'' || isIdentChar(nc)) {
+					if atStmtStart && (nc == '{' || nc == '*' || nc == '"' || nc == '\'' || isJSIdentStart(source, next)) {
 						return true
 					}
 				}
 				if word == "export" && atStmtStart && next < n {
 					nc := source[next]
-					if nc == '{' || nc == '*' || isIdentChar(nc) {
+					if nc == '{' || nc == '*' || isJSIdentStart(source, next) {
 						return true
 					}
 				}

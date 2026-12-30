@@ -11,9 +11,11 @@ import (
 )
 
 type extractedImport struct {
-	start int
-	end   int
-	decl  *syntax.ImportDecl
+	start        int
+	end          int
+	blankedStart int
+	blankedEnd   int
+	decl         *syntax.ImportDecl
 }
 
 type importSpan struct {
@@ -35,6 +37,7 @@ func extractTopLevelImports(filename, userCode string) (string, []extractedImpor
 
 	imports := make([]extractedImport, 0, len(spans))
 	var edits []textEdit
+	offsetDelta := 0
 	for i, sp := range spans {
 		slice := userCode[sp.start:sp.end]
 		mod, err := syntax.ParseModule(filename, slice, syntax.Options{})
@@ -70,11 +73,6 @@ func extractTopLevelImports(filename, userCode string) (string, []extractedImpor
 			}
 		}
 
-		imports = append(imports, extractedImport{
-			start: sp.start,
-			end:   sp.end,
-			decl:  decl,
-		})
 		// Replace the declaration with "{}" followed by spaces/newlines so:
 		// 1. Original line & column numbers of all following statements are preserved.
 		// 2. Any ASI-preceded statement (`const a = 1\nimport ...`) terminates cleanly
@@ -82,6 +80,17 @@ func extractTopLevelImports(filename, userCode string) (string, []extractedImpor
 		// 3. Post-parse validation can verify this BlockStmt sits directly inside
 		//    the top-level turn body (rejecting `if (cond) import ...`, labels, etc.).
 		placeholder := "{}" + blankNonNewlines(userCode[sp.start+2:sp.end])
+		blankedStart := sp.start + offsetDelta
+		blankedEnd := blankedStart + len(placeholder)
+		offsetDelta += len(placeholder) - (sp.end - sp.start)
+
+		imports = append(imports, extractedImport{
+			start:        sp.start,
+			end:          sp.end,
+			blankedStart: blankedStart,
+			blankedEnd:   blankedEnd,
+			decl:         decl,
+		})
 		edits = append(edits, textEdit{
 			pos:  sp.start,
 			end:  sp.end,
@@ -114,10 +123,39 @@ func mapImportSliceSyntaxError(filename, userCode string, spanStart int, err err
 	return ev
 }
 
+func isReservedInteractiveImportName(name string) bool {
+	if name == "__proto__" || isReservedHistoryVarName(name) {
+		return true
+	}
+	switch name {
+	case "inputs", "arguments", "__doro_def", "__doro_var", "__doro_no_result", "__doro_await":
+		return true
+	}
+	return false
+}
+
+func blankedOffsetToUserOffset(blankedPos int, imports []extractedImport) int {
+	if blankedPos < 0 {
+		return 0
+	}
+	delta := 0
+	for _, imp := range imports {
+		if blankedPos < imp.blankedStart {
+			break
+		}
+		if blankedPos < imp.blankedEnd {
+			return imp.start + (blankedPos - imp.blankedStart)
+		}
+		delta += (imp.end - imp.start) - (imp.blankedEnd - imp.blankedStart)
+	}
+	return blankedPos + delta
+}
+
 // validateTopLevelImports verifies that:
 //  1. Every extracted import placeholder sits directly inside the top-level turn
 //     body (rejecting `if (cond) import ...`, `lbl: import ...`, etc.).
-//  2. No local identifier is imported more than once in the same turn.
+//  2. No local identifier is imported more than once in the same turn, and no
+//     imported local name collides with interactive wrapper parameters / history names.
 //  3. No imported local identifier collides with any top-level declaration
 //     (`const`, `let`, `var`, `function`, `class`, or hoisted `var`) in the same turn.
 func validateTopLevelImports(filename, userCode string, body []syntax.Stmt, imports []extractedImport) *EvalError {
@@ -132,6 +170,16 @@ func validateTopLevelImports(filename, userCode string, body []syntax.Stmt, impo
 	seenImports := make(map[string]int, len(imports)*2)
 
 	recordImportBinding := func(name string, pos int) *EvalError {
+		if isReservedInteractiveImportName(name) {
+			line, col := byteOffsetLineCol(userCode, pos)
+			return &EvalError{
+				Kind:     ErrKindSyntax,
+				Message:  fmt.Sprintf("Identifier '%s' is reserved in interactive turns and cannot be used as an import binding", name),
+				Filename: filename,
+				Line:     line,
+				Column:   col,
+			}
+		}
 		if _, dup := seenImports[name]; dup {
 			line, col := byteOffsetLineCol(userCode, pos)
 			return &EvalError{
@@ -147,7 +195,7 @@ func validateTopLevelImports(filename, userCode string, body []syntax.Stmt, impo
 	}
 
 	for _, imp := range imports {
-		if _, isTop := topBlockPos[headerOffset+imp.start]; !isTop {
+		if _, isTop := topBlockPos[headerOffset+imp.blankedStart]; !isTop {
 			line, col := byteOffsetLineCol(userCode, imp.start)
 			return &EvalError{
 				Kind:     ErrKindSyntax,
@@ -181,10 +229,7 @@ func validateTopLevelImports(filename, userCode string, body []syntax.Stmt, impo
 		if _, exists := seenImports[name]; !exists {
 			return nil
 		}
-		userOffset := wrappedPos - headerOffset
-		if userOffset < 0 {
-			userOffset = 0
-		}
+		userOffset := blankedOffsetToUserOffset(wrappedPos-headerOffset, imports)
 		line, col := byteOffsetLineCol(userCode, userOffset)
 		return &EvalError{
 			Kind:     ErrKindSyntax,
@@ -268,12 +313,45 @@ func appendHoistedImports(b *strings.Builder, rw *turnRewriter, imports []extrac
 	}
 
 	// 1. Evaluate all imports into lexical temporaries via the private static helper.
-	for i, imp := range imports {
-		fmt.Fprintf(b, "const %s_%d=await %s.impStatic(%s,%s=>import(%s));",
-			rw.impPrefix, i, rw.impGuardIdent, strconv.Quote(imp.decl.Source.Value), rw.impArgIdent, rw.impArgIdent)
+	// When multiple imports appear in one turn, start all independent static
+	// imports before awaiting so a later module can unblock an earlier module's
+	// top-level await (matching native ESM static graph evaluation), while
+	// short-circuiting immediately if an earlier import rejected synchronously
+	// and suppressing premature unhandled-rejection reports while awaiting.
+	if len(imports) == 1 {
+		fmt.Fprintf(b, "const %s_0=await %s.impStatic(%s,%s=>import(%s));",
+			rw.impPrefix, rw.impGuardIdent, strconv.Quote(imports[0].decl.Source.Value), rw.impArgIdent, rw.impArgIdent)
+	} else {
+		b.WriteString("const ")
+		for i, imp := range imports {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if i == 0 {
+				fmt.Fprintf(b, "%s_p_%d=%s.impStatic(%s,%s=>import(%s))",
+					rw.impPrefix, i, rw.impGuardIdent, strconv.Quote(imp.decl.Source.Value), rw.impArgIdent, rw.impArgIdent)
+			} else {
+				fmt.Fprintf(b, "%s_p_%d=%s.isRejected(%s_p_%d)?%s_p_%d:%s.impStatic(%s,%s=>import(%s))",
+					rw.impPrefix, i, rw.impGuardIdent, rw.impPrefix, i-1, rw.impPrefix, i-1, rw.impGuardIdent, strconv.Quote(imp.decl.Source.Value), rw.impArgIdent, rw.impArgIdent)
+			}
+		}
+		b.WriteByte(';')
+		fmt.Fprintf(b, "%s.silence(", rw.impGuardIdent)
+		for i := range imports {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(b, "%s_p_%d", rw.impPrefix, i)
+		}
+		b.WriteString(");")
+		for i := range imports {
+			fmt.Fprintf(b, "const %s_%d=await %s_p_%d;", rw.impPrefix, i, rw.impPrefix, i)
+		}
 	}
 
 	// 2. Verify namespaces/exports and commit all live read-only bindings atomically.
+	// Exclude side-effect-only declarations (no bindings) from namespace validation
+	// so modules exporting a callable `then` do not fail unrelated bindings.
 	hasAnyBinding := false
 	for _, imp := range imports {
 		d := imp.decl
@@ -286,11 +364,16 @@ func appendHoistedImports(b *strings.Builder, rw *turnRewriter, imports []extrac
 		return
 	}
 	fmt.Fprintf(b, "%s.commitLiveImports([", rw.impGuardIdent)
+	batchItem := 0
 	for i, imp := range imports {
-		if i > 0 {
+		d := imp.decl
+		if d.Default == nil && d.Namespace == nil && len(d.Specs) == 0 {
+			continue
+		}
+		if batchItem > 0 {
 			b.WriteByte(',')
 		}
-		d := imp.decl
+		batchItem++
 		fmt.Fprintf(b, "[%s,%s_%d,[", strconv.Quote(d.Source.Value), rw.impPrefix, i)
 		first := true
 		writeBinding := func(localName, exportName string, isNS bool) {
@@ -327,10 +410,12 @@ func scanTopLevelImportSpans(src string) []importSpan {
 	parenDepth := 0
 	bracketDepth := 0
 	var templateBraceDepths []int
+	var parenControlStack []bool
 
 	atStmtStart := true
 	prevWasDot := false
 	regexAllowed := true
+	lastIdentWord := ""
 
 	scanTemplateChunk := func(pos int) (next int, enteredExpr bool) {
 		for pos < n {
@@ -380,11 +465,13 @@ func scanTopLevelImportSpans(src string) []importSpan {
 				atStmtStart = false
 				prevWasDot = false
 				regexAllowed = false
+				lastIdentWord = ""
 				continue
 			}
 			atStmtStart = false
 			prevWasDot = false
 			regexAllowed = true
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -393,6 +480,7 @@ func scanTopLevelImportSpans(src string) []importSpan {
 			atStmtStart = false
 			prevWasDot = false
 			regexAllowed = false
+			lastIdentWord = ""
 			continue
 		}
 		if c == '`' {
@@ -409,12 +497,14 @@ func scanTopLevelImportSpans(src string) []importSpan {
 				prevWasDot = false
 				regexAllowed = false
 			}
+			lastIdentWord = ""
 			continue
 		}
 		if c == ';' {
 			atStmtStart = true
 			prevWasDot = false
 			regexAllowed = true
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -423,6 +513,7 @@ func scanTopLevelImportSpans(src string) []importSpan {
 			atStmtStart = true
 			prevWasDot = false
 			regexAllowed = true
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -445,19 +536,24 @@ func scanTopLevelImportSpans(src string) []importSpan {
 					prevWasDot = false
 					regexAllowed = false
 				}
+				lastIdentWord = ""
 				continue
 			}
 			atStmtStart = true
 			prevWasDot = false
 			regexAllowed = true
+			lastIdentWord = ""
 			i++
 			continue
 		}
 		if c == '(' {
 			parenDepth++
+			isControl := lastIdentWord == "if" || lastIdentWord == "while" || lastIdentWord == "for" || lastIdentWord == "with"
+			parenControlStack = append(parenControlStack, isControl)
 			atStmtStart = false
 			prevWasDot = false
 			regexAllowed = true
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -465,9 +561,15 @@ func scanTopLevelImportSpans(src string) []importSpan {
 			if parenDepth > 0 {
 				parenDepth--
 			}
+			wasControl := false
+			if len(parenControlStack) > 0 {
+				wasControl = parenControlStack[len(parenControlStack)-1]
+				parenControlStack = parenControlStack[:len(parenControlStack)-1]
+			}
 			atStmtStart = false
 			prevWasDot = false
-			regexAllowed = false
+			regexAllowed = wasControl
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -476,6 +578,7 @@ func scanTopLevelImportSpans(src string) []importSpan {
 			atStmtStart = false
 			prevWasDot = false
 			regexAllowed = true
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -486,6 +589,7 @@ func scanTopLevelImportSpans(src string) []importSpan {
 			atStmtStart = false
 			prevWasDot = false
 			regexAllowed = false
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -494,12 +598,14 @@ func scanTopLevelImportSpans(src string) []importSpan {
 				atStmtStart = false
 				prevWasDot = false
 				regexAllowed = true
+				lastIdentWord = ""
 				i += 3
 				continue
 			}
 			atStmtStart = false
 			prevWasDot = true
 			regexAllowed = false
+			lastIdentWord = ""
 			i++
 			continue
 		}
@@ -519,9 +625,15 @@ func scanTopLevelImportSpans(src string) []importSpan {
 						atStmtStart = true
 						prevWasDot = false
 						regexAllowed = true
+						lastIdentWord = ""
 						continue
 					}
 				}
+			}
+			if !prevWasDot {
+				lastIdentWord = word
+			} else {
+				lastIdentWord = ""
 			}
 			atStmtStart = false
 			prevWasDot = false
@@ -535,6 +647,7 @@ func scanTopLevelImportSpans(src string) []importSpan {
 		}
 		atStmtStart = false
 		prevWasDot = false
+		lastIdentWord = ""
 		switch c {
 		case '+', '-':
 			regexAllowed = true
@@ -572,7 +685,31 @@ func scanStaticImportEnd(src string, start, afterImport int) int {
 		if semiPos < n && src[semiPos] == ';' {
 			return semiPos + 1
 		}
-		return p
+		// Only allow ASI termination at EOF, a line terminator, a line/multiline
+		// comment boundary, or `}`. Otherwise another statement begins on the
+		// same line without a separator: extend the span so ParseModule rejects
+		// the invalid import statement before any code runs.
+		if semiPos >= n || src[semiPos] == '}' {
+			return p
+		}
+		if _, nl := lineTerminatorAt(src, semiPos); nl {
+			return p
+		}
+		if semiPos+1 < n && src[semiPos] == '/' && (src[semiPos+1] == '/' || src[semiPos+1] == '*') {
+			return p
+		}
+		scan := semiPos
+		for scan < n {
+			if _, nl := lineTerminatorAt(src, scan); nl {
+				break
+			}
+			if src[scan] == ';' {
+				scan++
+				break
+			}
+			scan++
+		}
+		return scan
 	}
 
 	// Side-effect form: `import "mod";`

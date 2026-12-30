@@ -589,11 +589,25 @@ func TestSpike432_CooperativeCancelSuspendedTLAAndDelayedHostWrite(t *testing.T)
 // MoeJS's asyncModuleStopped, leaves the VM alive for existing vars & other modules,
 // and subsequent import() of that interrupted module surfaces a clear VM-reset diagnostic.
 func TestSpike432_HardInterruptAsyncModuleStoppedRecovery(t *testing.T) {
+	entered := make(chan struct{}, 1)
 	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("probe", map[string]any{
+		"entered": NewSyncFunc("probe.entered", func(_ context.Context, _ []any) (any, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			return true, nil
+		}),
+	}); err != nil {
+		t.Fatalf("RegisterNative probe: %v", err)
+	}
 	if err := reg.RegisterPackage("hard-tla", map[string]string{
 		"package.json": `{"name":"hard-tla","type":"module","exports":{".":"./spin.mjs","./healthy":"./healthy.mjs"}}`,
 		"spin.mjs": `
+			import probe from "probe";
 			await new Promise(r => setTimeout(r, 5));
+			probe.entered();
 			while (true) {}
 			export const unreachable = 1;
 		`,
@@ -610,11 +624,32 @@ func TestSpike432_HardInterruptAsyncModuleStoppedRecovery(t *testing.T) {
 
 	mustEval(t, r, `let survivor = 123;`, nil)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, errSpin := r.Eval(ctx, `await import("hard-tla")`, nil)
-	if errSpin == nil || !errors.Is(errSpin, context.DeadlineExceeded) {
-		t.Fatalf("hard-interrupt TLA spin err = %v, want context.DeadlineExceeded", errSpin)
+	errCh := make(chan error, 1)
+	go func() {
+		_, evalErr := r.Eval(ctx, `await import("hard-tla")`, nil)
+		errCh <- evalErr
+	}()
+
+	select {
+	case <-entered:
+		cancel()
+	case evalErr := <-errCh:
+		t.Fatalf("hard-tla finished before entering spin loop: %v", evalErr)
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for hard-tla to resume after TLA and enter spin loop")
+	}
+
+	var errSpin error
+	select {
+	case errSpin = <-errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hard-interrupted eval to unwind")
+	}
+	if errSpin == nil || !errors.Is(errSpin, context.Canceled) {
+		t.Fatalf("hard-interrupt TLA spin err = %v, want context.Canceled", errSpin)
 	}
 
 	// Existing window state and other ESM modules remain healthy on the same VM.
@@ -629,7 +664,9 @@ func TestSpike432_HardInterruptAsyncModuleStoppedRecovery(t *testing.T) {
 
 	// Re-importing the hard-interrupted module reflects MoeJS's honest asyncModuleStopped
 	// contract with an actionable VM-reset hint (and without leaking host interrupt internals).
-	_, errRetry := r.Eval(t.Context(), `await import("hard-tla")`, nil)
+	retryCtx, retryCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer retryCancel()
+	_, errRetry := r.Eval(retryCtx, `await import("hard-tla")`, nil)
 	if errRetry == nil {
 		t.Fatal("expected error when re-importing hard-interrupted TLA module")
 	}

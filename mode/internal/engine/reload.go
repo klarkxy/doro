@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"path"
 	"runtime"
@@ -174,6 +175,8 @@ func (m *moduleLoader) reloadFrom(vm *moejs.Runtime, key resolveKey) (moejs.Valu
 
 func checkReloadable(rlm *moejs.Realm, entry *cjsModule) error {
 	switch {
+	case entry.isESM:
+		return throwTypeError(rlm, "require.reload() does not support ES modules")
 	case !entry.loaded:
 		return throwTypeError(rlm, "require.reload(): module is still initializing")
 	case strings.HasPrefix(entry.id, "native:"):
@@ -189,6 +192,16 @@ func checkReloadable(rlm *moejs.Realm, entry *cjsModule) error {
 // intact while ordinary require calls use candidate maps for cycles and new
 // dependencies. Shared JS objects and external effects are not transactional.
 func (m *moduleLoader) replaceModule(vm *moejs.Runtime, key resolveKey, resolved *modules.ResolvedModule, old *cjsModule) (moejs.Value, error) {
+	// Bound cumulative MoeJS Realm module instances retained from earlier
+	// failed reloads that evaluated new ESM dependencies before rolling back.
+	maxRetainedMods := max(m.limits.MaxModules*2, 4)
+	maxRetainedBytes := max(m.limits.MaxTotalBytes*2, 64*1024)
+	if m.retainedRolledBackESMMods >= maxRetainedMods || m.retainedRolledBackESMBytes >= maxRetainedBytes {
+		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf(
+			"%w: max retained rolled-back ESM reload budget exceeded while reloading %q (%d modules, %d bytes)",
+			modules.ErrModuleLimitExceeded, key.spec, m.retainedRolledBackESMMods, m.retainedRolledBackESMBytes,
+		)))}
+	}
 	before := m.moduleCache
 	attempt := &reloadAttempt{
 		published: before,
@@ -217,8 +230,10 @@ func (m *moduleLoader) replaceModule(vm *moejs.Runtime, key resolveKey, resolved
 	m.rt.nativeHostDocs = maps.Clone(hostDocs)
 	m.rt.modDocs = maps.Clone(modDocs)
 	var esmTx *esmCompileTx
+	var verifiedBefore map[*moejs.Object]struct{}
 	if m.rt != nil && m.rt.esmLoader != nil {
 		esmTx = m.rt.esmLoader.beginCompileTx()
+		verifiedBefore = maps.Clone(m.rt.esmLoader.verifiedNamespaces)
 	}
 	committed := false
 	defer func() {
@@ -235,10 +250,21 @@ func (m *moduleLoader) replaceModule(vm *moejs.Runtime, key resolveKey, resolved
 			}
 			m.moduleCache = before
 			if esmTx != nil {
+				for _, rec := range esmTx.added {
+					if rec != nil && rec.linked {
+						m.retainedRolledBackESMMods++
+						m.retainedRolledBackESMBytes += rec.sourceBytes
+					}
+				}
 				// m.moduleCache = before already restored loadedCount and totalBytes;
 				// roll back newly compiled ESM records and resolvedCache without
 				// double-decrementing modLoader counters.
 				m.rt.esmLoader.rollbackCompileTx(esmTx, false)
+				for ns := range m.rt.esmLoader.verifiedNamespaces {
+					if _, existed := verifiedBefore[ns]; !existed {
+						delete(m.rt.esmLoader.verifiedNamespaces, ns)
+					}
+				}
 			}
 			m.rt.nativeHostDocs, m.rt.modDocs = hostDocs, modDocs
 		} else if esmTx != nil {

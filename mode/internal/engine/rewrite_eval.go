@@ -21,6 +21,10 @@ const evalGuardGlobalExpr = `globalThis["` + awaitGuardName + `"]`
 // Syntax errors return src unchanged so native eval throws the exact native
 // SyntaxError.
 func rewriteEvalSource(src string) string {
+	return rewriteEvalSourceWithReferrer(src, "")
+}
+
+func rewriteEvalSourceWithReferrer(src, referrerID string) string {
 	if !strings.Contains(src, "await") && !strings.Contains(src, "eval") && !strings.Contains(src, "import") {
 		return src
 	}
@@ -28,11 +32,13 @@ func rewriteEvalSource(src string) string {
 	if err != nil {
 		return src
 	}
+	avoid := collectASTIdentNames(parsed)
 	rw := &evalRewriter{
 		src:               src,
-		guardIdent:        freshIdent(src, "__doro_eg"),
-		importArgIdent:    freshIdent(src, "__doro_is"),
-		skipTopLevelAwait: true,
+		referrerID:        referrerID,
+		guardIdent:        freshIdentAvoiding(src, avoid, "__doro_eg"),
+		importArgIdent:    freshIdentAvoiding(src, avoid, "__doro_is"),
+		skipTopLevelAwait: false,
 	}
 	var edits []textEdit
 	for _, stmt := range parsed.Body {
@@ -42,6 +48,56 @@ func rewriteEvalSource(src string) string {
 		return src
 	}
 	return applyEdits(src, 0, len(src), edits)
+}
+
+func moduleTopLevelBindsName(body []syntax.Stmt, target string) bool {
+	checkDecl := func(stmt syntax.Stmt) bool {
+		switch s := stmt.(type) {
+		case *syntax.VarDecl:
+			for _, d := range s.Decls {
+				for _, id := range syntax.BoundNames(d.Target) {
+					if id.Name == target {
+						return true
+					}
+				}
+			}
+		case *syntax.FuncDecl:
+			if s.Func != nil && s.Func.Name != nil && s.Func.Name.Name == target {
+				return true
+			}
+		case *syntax.ClassDecl:
+			if s.Class != nil && s.Class.Name != nil && s.Class.Name.Name == target {
+				return true
+			}
+		case *syntax.ImportDecl:
+			if s.Default != nil && s.Default.Name == target {
+				return true
+			}
+			if s.Namespace != nil && s.Namespace.Name == target {
+				return true
+			}
+			for _, sp := range s.Specs {
+				if sp != nil && sp.Local != nil && sp.Local.Name == target {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, stmt := range body {
+		if checkDecl(stmt) {
+			return true
+		}
+		if ed, ok := stmt.(*syntax.ExportDecl); ok && ed.Decl != nil && checkDecl(ed.Decl) {
+			return true
+		}
+		if ed, ok := stmt.(*syntax.ExportDefault); ok {
+			if st, ok := ed.Decl.(syntax.Stmt); ok && checkDecl(st) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rewriteESMModuleSource rewrites `await`, `for await`, async `return` / async
@@ -61,11 +117,13 @@ func rewriteESMModuleSource(filename, src string, isTS bool, ctx context.Context
 	if err != nil {
 		return src
 	}
+	avoid := collectASTIdentNames(parsed)
 	rw := &evalRewriter{
 		src:               src,
 		referrerID:        filename,
-		guardIdent:        freshIdent(src, "__doro_eg"),
-		importArgIdent:    freshIdent(src, "__doro_is"),
+		guardIdent:        freshIdentAvoiding(src, avoid, "__doro_eg"),
+		importArgIdent:    freshIdentAvoiding(src, avoid, "__doro_is"),
+		guardFunc:         true,
 		skipTopLevelAwait: true,
 	}
 	var edits []textEdit
@@ -75,7 +133,16 @@ func rewriteESMModuleSource(filename, src string, isTS bool, ctx context.Context
 	if len(edits) == 0 {
 		return src
 	}
-	return applyEdits(src, 0, len(src), edits)
+	out := applyEdits(src, 0, len(src), edits)
+	// Hoisted module-private helper avoids lexical `globalThis` shadowing in
+	// function parameters, inner blocks, or module top-level declarations while
+	// keeping lines 1..N untouched and preventing TDZ in circular ESM graphs.
+	if moduleTopLevelBindsName(parsed.Body, "globalThis") {
+		out += fmt.Sprintf("\n;function %s(){return (()=>{})[\"constructor\"](\"return this\")()[%s]}", rw.guardIdent, strconv.Quote(awaitGuardName))
+	} else {
+		out += fmt.Sprintf("\n;function %s(){return %s}", rw.guardIdent, evalGuardGlobalExpr)
+	}
+	return out
 }
 
 type evalRewriter struct {
@@ -84,8 +151,10 @@ type evalRewriter struct {
 	guardIdent        string
 	importArgIdent    string
 	inAsync           bool
+	funcDepth         int
 	inWith            bool
 	withGuard         bool
+	guardFunc         bool
 	skipTopLevelAwait bool
 	editSeq           int
 }
@@ -98,6 +167,9 @@ func (rw *evalRewriter) nextSeq() int {
 func (rw *evalRewriter) guardRef() string {
 	if rw.withGuard {
 		return rw.guardIdent
+	}
+	if rw.guardFunc {
+		return rw.guardIdent + "()"
 	}
 	return evalGuardGlobalExpr
 }
@@ -233,7 +305,11 @@ func (rw *evalRewriter) collectFuncEdits(fn *syntax.Function, edits *[]textEdit)
 	}
 	prevAsync := rw.inAsync
 	rw.inAsync = fn.IsAsync && !fn.IsGenerator
-	defer func() { rw.inAsync = prevAsync }()
+	rw.funcDepth++
+	defer func() {
+		rw.inAsync = prevAsync
+		rw.funcDepth--
+	}()
 
 	for _, p := range fn.Params {
 		rw.collectPatternEdits(p, edits)
@@ -275,7 +351,9 @@ func (rw *evalRewriter) collectExprEdits(expr syntax.Expr, edits *[]textEdit) {
 func (rw *evalRewriter) collectClassMemberBodyEdits(body syntax.Stmt, edits *[]textEdit) {
 	prevAsync := rw.inAsync
 	rw.inAsync = false
+	rw.funcDepth++
 	rw.collectStmtEdits(body, edits)
+	rw.funcDepth--
 	rw.inAsync = prevAsync
 }
 
@@ -283,7 +361,7 @@ func (rw *evalRewriter) collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]t
 	if isAlreadyGuardedAwait(expr) {
 		return
 	}
-	if rw.skipTopLevelAwait && !rw.inAsync {
+	if rw.skipTopLevelAwait && rw.funcDepth == 0 {
 		rw.collectExprEdits(expr.X, edits)
 		return
 	}
@@ -306,7 +384,7 @@ func (rw *evalRewriter) collectCallExprEdits(call *syntax.CallExpr, edits *[]tex
 		*edits = append(*edits, textEdit{
 			pos:  arg0Pos,
 			end:  arg0End,
-			text: fmt.Sprintf("%s.rewriteEval(eval,(%s))", rw.guardRef(), arg0Src),
+			text: fmt.Sprintf("%s.rewriteEval(eval,(%s),%s)", rw.guardRef(), arg0Src, strconv.Quote(rw.referrerID)),
 			seq:  rw.nextSeq(),
 		})
 		for _, a := range call.Args[1:] {
@@ -320,16 +398,31 @@ func (rw *evalRewriter) collectCallExprEdits(call *syntax.CallExpr, edits *[]tex
 	}
 }
 
+func extractLineBreaks(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if step, ok := lineTerminatorAt(s, i); ok {
+			b.WriteString(s[i : i+step])
+			i += step
+			continue
+		}
+		i++
+	}
+	return b.String()
+}
+
 func (rw *evalRewriter) collectImportCallEdits(imp *syntax.ImportCall, edits *[]textEdit) {
 	if imp == nil || imp.Source == nil {
 		return
 	}
 	srcPos, srcEnd := imp.Source.Range()
 	srcText := rw.renderRangeWithExpr(srcPos, srcEnd, imp.Source)
+	leadingNL := extractLineBreaks(rw.src[imp.Pos:srcPos])
+	trailingNL := extractLineBreaks(rw.src[srcEnd:imp.End])
 	*edits = append(*edits, textEdit{
 		pos:  imp.Pos,
 		end:  imp.End,
-		text: fmt.Sprintf("%s.imp((%s),%s,%s=>import(%s))", rw.guardRef(), srcText, strconv.Quote(rw.referrerID), rw.importArgIdent, rw.importArgIdent),
+		text: fmt.Sprintf("%s.imp((%s%s%s),%s,%s=>import(%s))", rw.guardRef(), leadingNL, srcText, trailingNL, strconv.Quote(rw.referrerID), rw.importArgIdent, rw.importArgIdent),
 		seq:  rw.nextSeq(),
 	})
 }
@@ -394,7 +487,7 @@ func (rw *evalRewriter) collectStmtEdits(stmt syntax.Stmt, edits *[]textEdit) {
 			rw.collectPatternEdits(left, edits)
 		}
 		if s.Right != nil {
-			if s.Of && s.Await && (!rw.skipTopLevelAwait || rw.inAsync) {
+			if s.Of && s.Await && (!rw.skipTopLevelAwait || rw.funcDepth > 0) {
 				rightPos, rightEnd := s.Right.Range()
 				rightSrc := rw.renderExpr(s.Right)
 				if _, isSeq := s.Right.(*syntax.SeqExpr); isSeq {

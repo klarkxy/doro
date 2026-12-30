@@ -187,8 +187,21 @@ func (r *Runtime) formatValueHelp(vm *moejs.Runtime, v moejs.Value) string {
 		if _, direct := r.modLoader.reg.(*modules.StaticRegistry); direct &&
 			!visible && r.publicName(name) && !strings.Contains(name, ":") && modules.ValidCatalogName(name) && r.modLoader.resolvedPackage(name) {
 			info = modules.ModuleInfo{Name: name, Kind: "package"}
-			if pkgHelp, _, ok := modules.LookupInMemorySourceHelp(r.modLoader.reg, name); ok && pkgHelp != nil {
-				info.Help = pkgHelp
+			if pkgHelp, entryID, ok := modules.LookupInMemorySourceHelp(r.modLoader.reg, name); ok && pkgHelp != nil {
+				// LookupInMemorySourceHelp returns a detached PackageHelp clone
+				// without internal entryID metadata; verify directly against the
+				// loaded module's canonical ID and in-memory origin instead of
+				// passing an identity-less clone to availableStatus.
+				status := "startup snapshot only"
+				if loadedMod, loaded := r.modLoader.lookupLoadedPackage(name); loaded && loadedMod != nil &&
+					entryID != "" && loadedMod.id == entryID && loadedMod.origin == "" {
+					status = "loaded"
+				}
+				summary := r.helpText(pkgHelp.Summary)
+				if summary == "" {
+					summary = fmt.Sprintf("load with require(%q)", name)
+				}
+				return joinHelp(fmt.Sprintf("module %q (package, %s): %s", name, status, summary), r.helpText(pkgHelp.Detail))
 			}
 			visible = true
 		}
@@ -279,19 +292,23 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 		return "", false
 	}
 
-	// 1. Top-level "node:<builtin>" (e.g. help("node:fs"), help("node:path")).
-	if hadNodePrefix && !strings.Contains(bare, "/") {
+	// 1. Explicit "node:<builtin>" (both top-level and subpaths such as
+	// "node:fs/promises"): require an actually mounted built-in source first so
+	// unmounted node:* specifiers never fall back to ordinary npm packages.
+	if hadNodePrefix {
 		if _, isBuiltin := modules.LookupBuiltinSource(r.modLoader.reg, bare); !isBuiltin {
 			return "", false
 		}
-		info, nm, visible := r.modLoader.catalogModule(bare)
-		if !visible {
-			return "", false
+		if !strings.Contains(bare, "/") {
+			info, nm, visible := r.modLoader.catalogModule(bare)
+			if !visible {
+				return "", false
+			}
+			return r.formatVisibleCatalogModuleHelp(vm, name, info, nm), true
 		}
-		return r.formatVisibleCatalogModuleHelp(vm, name, info, nm), true
 	}
 
-	// 2. Package subpath or "node:<pkg>/<subpath>" (e.g. help("doro/edit"),
+	// 2. Package subpath or mounted "node:<pkg>/<subpath>" (e.g. help("doro/edit"),
 	// help("doro/grep"), help("node:fs/promises"), help("fs/promises")).
 	if !strings.Contains(bare, "/") {
 		return "", false
@@ -307,15 +324,23 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 		rootPkg, _, _ = strings.Cut(bare, "/")
 	}
 
-	pkgHelp, _, ok := modules.LookupInMemorySourceHelp(r.modLoader.reg, name)
+	pkgHelp, entryID, ok := modules.LookupInMemorySourceHelp(r.modLoader.reg, name)
 	if !ok {
 		return "", false
 	}
-	// Preserve overlay visibility: allow subpaths whose root package is visible
-	// in this window's catalog, or in-memory entries with explicit opt-in
-	// PackageHelp (e.g. doro/edit, doro/grep where root "doro" has no "." export).
+	// Preserve overlay visibility: a wrapper's UnwrapModuleSources() delegates
+	// source loading, NOT public help disclosure. Only allow subpaths when:
+	//  - the root package is visible in this window's catalog, OR
+	//  - the subpath itself is explicitly authorized by an overlay, OR
+	//  - the registry is a direct *modules.StaticRegistry with opt-in PackageHelp
+	//    (e.g. doro/edit, doro/grep where root "doro" has no "." export).
 	_, _, rootVisible := r.modLoader.catalogModule(rootPkg)
-	if !rootVisible && pkgHelp == nil {
+	_, directStatic := r.modLoader.reg.(*modules.StaticRegistry)
+	subpathAuthorized := false
+	if auth, ok := r.modLoader.reg.(interface{ AllowSubpathHelp(string) bool }); ok {
+		subpathAuthorized = auth.AllowSubpathHelp(name) || auth.AllowSubpathHelp(bare)
+	}
+	if !rootVisible && !subpathAuthorized && !(directStatic && pkgHelp != nil) {
 		return "", false
 	}
 
@@ -329,7 +354,11 @@ func (r *Runtime) formatSubpathOrNodeHelp(vm *moejs.Runtime, name string) (strin
 	if pkgHelp != nil {
 		status := "not yet loaded"
 		if loadedMod != nil {
-			status = "loaded"
+			if entryID != "" && loadedMod.id == entryID && loadedMod.origin == "" {
+				status = "loaded"
+			} else {
+				status = "startup snapshot only"
+			}
 		}
 		summary := r.helpText(pkgHelp.Summary)
 		if summary == "" {

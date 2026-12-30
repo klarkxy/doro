@@ -86,7 +86,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	parsed, err := syntax.ParseScript(filename, wrapped, syntax.Options{})
 	if err != nil {
-		if looksLikeESM(userCode) {
+		if looksLikeESM(userCode) || strings.Contains(userCode, "import") {
 			blanked, extracted, impErr := extractTopLevelImports(filename, userCode)
 			if impErr != nil {
 				return nil, impErr
@@ -146,7 +146,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	rewritten, impGuardIdent, impSpan := rewriteTopLevel(wrapped, fnLit, hoistedImports)
+	rewritten, impGuardIdent, impSpan := rewriteTopLevel(wrapped, userCode, fnLit, hoistedImports)
 
 	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
 	if err != nil {
@@ -268,19 +268,80 @@ type turnRewriter struct {
 	hoistDefs      []string
 }
 
-func newTurnRewriter(src string) *turnRewriter {
-	noResIdent := freshIdent(src, "__doro_nr")
+func collectASTIdentNames(node syntax.Node) map[string]struct{} {
+	avoid := make(map[string]struct{})
+	if node == nil {
+		return avoid
+	}
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if id, ok := n.(*syntax.Ident); ok && id != nil && id.Name != "" {
+			avoid[id.Name] = struct{}{}
+		}
+		return true
+	})
+	return avoid
+}
+
+func identConflicts(cand, src string, avoid map[string]struct{}) bool {
+	if strings.Contains(src, cand) {
+		return true
+	}
+	prefix := cand + "_"
+	for name := range avoid {
+		if name == cand || strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func freshIdentAvoiding(src string, avoid map[string]struct{}, base string) string {
+	if !identConflicts(base, src, avoid) {
+		return base
+	}
+	for i := 0; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if !identConflicts(cand, src, avoid) {
+			return cand
+		}
+	}
+}
+
+func newTurnRewriter(wrapped, origUserCode string, fnLit *syntax.Function, hoistedImports []extractedImport) *turnRewriter {
+	avoid := collectASTIdentNames(fnLit)
+	for _, imp := range hoistedImports {
+		d := imp.decl
+		if d == nil {
+			continue
+		}
+		if d.Default != nil && d.Default.Name != "" {
+			avoid[d.Default.Name] = struct{}{}
+		}
+		if d.Namespace != nil && d.Namespace.Name != "" {
+			avoid[d.Namespace.Name] = struct{}{}
+		}
+		for _, sp := range d.Specs {
+			if sp != nil && sp.Local != nil && sp.Local.Name != "" {
+				avoid[sp.Local.Name] = struct{}{}
+			}
+		}
+	}
+	checkSrc := wrapped
+	if origUserCode != "" && origUserCode != wrapped {
+		checkSrc = wrapped + "\n" + origUserCode
+	}
+	noResIdent := freshIdentAvoiding(checkSrc, avoid, "__doro_nr")
 	return &turnRewriter{
-		src:            src,
-		defIdent:       freshIdent(src, "__doro_df"),
-		varIdent:       freshIdent(src, "__doro_vr"),
-		impGuardIdent:  freshIdent(src, "__doro_ig"),
-		impArgIdent:    freshIdent(src, "__doro_ia"),
-		impPrefix:      freshIdent(src, "__doro_im"),
+		src:            wrapped,
+		defIdent:       freshIdentAvoiding(checkSrc, avoid, "__doro_df"),
+		varIdent:       freshIdentAvoiding(checkSrc, avoid, "__doro_vr"),
+		impGuardIdent:  freshIdentAvoiding(checkSrc, avoid, "__doro_ig"),
+		impArgIdent:    freshIdentAvoiding(checkSrc, avoid, "__doro_ia"),
+		impPrefix:      freshIdentAvoiding(checkSrc, avoid, "__doro_im"),
 		noResIdent:     noResIdent,
-		rhsIdent:       freshIdent(src, "__doro_rhs"),
-		hoistPrefix:    freshIdent(src, "__doro_hf"),
-		withRetPrefix:  freshIdent(src, "__doro_wr"),
+		rhsIdent:       freshIdentAvoiding(checkSrc, avoid, "__doro_rhs"),
+		hoistPrefix:    freshIdentAvoiding(checkSrc, avoid, "__doro_hf"),
+		withRetPrefix:  freshIdentAvoiding(checkSrc, avoid, "__doro_wr"),
 		bareReturnStmt: fmt.Sprintf("return %s;", noResIdent),
 		varSeen:        make(map[string]struct{}),
 	}
@@ -322,8 +383,8 @@ func (rw *turnRewriter) addVar(name string) {
 	}
 }
 
-func rewriteTopLevel(wrapped string, fnLit *syntax.Function, hoistedImports []extractedImport) (string, string, syntax.Span) {
-	rw := newTurnRewriter(wrapped)
+func rewriteTopLevel(wrapped, origUserCode string, fnLit *syntax.Function, hoistedImports []extractedImport) (string, string, syntax.Span) {
+	rw := newTurnRewriter(wrapped, origUserCode, fnLit, hoistedImports)
 	body := fnLit.Body.Body
 
 	// Determine the last meaningful (non-empty) statement index in the original body.

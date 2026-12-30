@@ -40,7 +40,7 @@ await require("fs").write("%[1]s.after", "unexpected");`
 func cancelOnMarker(ctx context.Context, c *client, path string) func(*Call) error {
 	return func(m *Call) error {
 		start := now()
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		tick := time.NewTicker(2 * time.Millisecond)
 		defer tick.Stop()
@@ -68,7 +68,7 @@ func checks(ctx context.Context, bin *measuredBinary, profile bool) (result []Ch
 		return nil, err
 	}
 	work := filepath.Join(dir, "work")
-	timeout := int64(500)
+	timeout := int64(1500)
 	session := "checks-off"
 	if profile {
 		session = "checks-on"

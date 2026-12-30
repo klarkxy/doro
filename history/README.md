@@ -131,3 +131,4 @@
 - [2026-12-28　TUI 与桌面端设计，原地输入、插件和图表](2026-12-28-tui-and-gui-design.md)
 - [2026-12-29　首版范围与 MCP、ACP、TUI、GUI 四端使用体验](2026-12-29-v01-product-scope.md)
 - [2026-12-29　从文件编辑到 npm、ESM 与 Node.js 兼容](2026-12-29-npm-esm-and-nodejs.md)（末尾从“挂个新的总issue，然后拆单吧”起为分叉会话，对应 [#428](https://github.com/klarkxy/doro/issues/428)）
+- [2026-12-30　窗口重构、Deep View、APP 与多 Agent 协作](2026-12-30-window-refactor-and-agents.md)

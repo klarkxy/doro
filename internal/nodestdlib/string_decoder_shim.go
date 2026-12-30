@@ -89,7 +89,7 @@ function StringDecoder(encoding) {
   }
   this.encoding = normalizeEncoding(encoding);
   this._pending = new Uint8Array(0);
-  this._utf8Decoder = this.encoding === "utf8" ? new TextDecoder("utf-8", { fatal: false }) : null;
+  this._utf8Decoder = this.encoding === "utf8" ? new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }) : null;
 }
 
 function utf8TrailingIncomplete(bytes) {

@@ -176,8 +176,28 @@ Readable.prototype._destroy = function _destroy(err, cb) {
 
 Readable.prototype.setEncoding = function setEncoding(enc) {
   const st = this._readableState;
-  st.decoder = new StringDecoder(enc);
-  st.encoding = st.decoder.encoding;
+  const decoder = new StringDecoder(enc);
+  st.decoder = decoder;
+  st.encoding = decoder.encoding;
+  if (!st.objectMode && st.buffer.length > 0) {
+    const oldBuf = st.buffer;
+    st.buffer = [];
+    st.length = 0;
+    for (let i = 0; i < oldBuf.length; i++) {
+      const decoded = decoder.write(oldBuf[i]);
+      if (decoded.length > 0) {
+        st.buffer.push(decoded);
+        st.length += decoded.length;
+      }
+    }
+    if (st.ended) {
+      const tail = decoder.end();
+      if (tail.length > 0) {
+        st.buffer.push(tail);
+        st.length += tail.length;
+      }
+    }
+  }
   return this;
 };
 
@@ -570,7 +590,15 @@ Readable.prototype[Symbol.asyncIterator] = function asyncIterator() {
     }
   }
   function onClose() {
-    onEnd();
+    if (st.endEmitted) {
+      onEnd();
+    } else if (st.errored) {
+      onError(st.errored);
+    } else {
+      const err = new Error("Premature close");
+      err.code = "ERR_STREAM_PREMATURE_CLOSE";
+      onError(err);
+    }
   }
   function cleanup() {
     stream.removeListener("data", onData);
@@ -579,8 +607,17 @@ Readable.prototype[Symbol.asyncIterator] = function asyncIterator() {
     stream.removeListener("close", onClose);
   }
 
-  if (st.endEmitted || st.closed) {
+  if (st.endEmitted) {
     done = true;
+  } else if (st.closed || st.destroyed) {
+    done = true;
+    hasError = true;
+    if (st.errored) {
+      error = st.errored;
+    } else {
+      error = new Error("Premature close");
+      error.code = "ERR_STREAM_PREMATURE_CLOSE";
+    }
   } else {
     stream.on("data", onData);
     stream.once("end", onEnd);
@@ -1176,6 +1213,22 @@ function finished(stream, opts, cb) {
     queueMicrotask(() => settle(null));
     return cleanup;
   }
+  const rs = stream._readableState;
+  const ws = stream._writableState;
+  const alreadyClosed = Boolean(
+    stream.closed ||
+    (isReadable && rs && rs.closed) ||
+    (isWritable && ws && ws.closed)
+  );
+  const alreadyErrored = (opts.error !== false) ? (stream.errored || (rs && rs.errored) || (ws && ws.errored)) : null;
+  if (alreadyErrored) {
+    queueMicrotask(() => settle(alreadyErrored));
+    return cleanup;
+  }
+  if (alreadyClosed) {
+    queueMicrotask(onClose);
+    return cleanup;
+  }
 
   if (isReadable) stream.once("end", onEnd);
   if (isWritable) stream.once("finish", onFinish);
@@ -1378,6 +1431,7 @@ class ReadableStream {
         if (self._closed || self._errored) return;
         self._errored = true;
         self._error = e;
+        self._queue.length = 0;
         while (self._waiters.length > 0) {
           self._waiters.shift().reject(e);
         }
@@ -1407,14 +1461,15 @@ class ReadableStream {
     this._locked = true;
     const self = this;
     let released = false;
+    const readerWaiters = [];
     return {
       read() {
         if (released) return Promise.reject(new TypeError("Reader has been released"));
-        if (self._queue.length > 0) {
-          return Promise.resolve({ value: self._queue.shift(), done: false });
-        }
         if (self._errored) {
           return Promise.reject(self._error);
+        }
+        if (self._queue.length > 0) {
+          return Promise.resolve({ value: self._queue.shift(), done: false });
         }
         if (self._closed) {
           return Promise.resolve({ value: undefined, done: true });
@@ -1423,11 +1478,26 @@ class ReadableStream {
           Promise.resolve().then(() => self._source.pull(self._controller)).catch((e) => self._controller.error(e));
         }
         return new Promise(function (resolve, reject) {
-          self._waiters.push({ resolve, reject });
+          const entry = {
+            resolve(val) {
+              const i = readerWaiters.indexOf(entry);
+              if (i >= 0) readerWaiters.splice(i, 1);
+              resolve(val);
+            },
+            reject(err) {
+              const i = readerWaiters.indexOf(entry);
+              if (i >= 0) readerWaiters.splice(i, 1);
+              reject(err);
+            },
+          };
+          readerWaiters.push(entry);
+          self._waiters.push(entry);
         });
       },
       cancel(reason) {
+        if (released) return Promise.reject(new TypeError("Reader has been released"));
         self._closed = true;
+        self._queue.length = 0;
         while (self._waiters.length > 0) {
           self._waiters.shift().resolve({ value: undefined, done: true });
         }
@@ -1437,8 +1507,16 @@ class ReadableStream {
         return Promise.resolve();
       },
       releaseLock() {
+        if (released) return;
         released = true;
         self._locked = false;
+        const relErr = new TypeError("Reader lock was released");
+        while (readerWaiters.length > 0) {
+          const entry = readerWaiters.shift();
+          const idx = self._waiters.indexOf(entry);
+          if (idx >= 0) self._waiters.splice(idx, 1);
+          entry.reject(relErr);
+        }
       },
     };
   }
@@ -1516,9 +1594,9 @@ class WritableStream {
       },
     };
     if (typeof this._sink.start === "function") {
-      this._startPromise = Promise.resolve().then(() => this._sink.start(this._controller));
+      this._chain = Promise.resolve().then(() => this._sink.start(this._controller));
     } else {
-      this._startPromise = Promise.resolve();
+      this._chain = Promise.resolve();
     }
   }
 
@@ -1533,32 +1611,42 @@ class WritableStream {
     this._locked = true;
     const self = this;
     let released = false;
-    let chain = this._startPromise;
     return {
       ready: Promise.resolve(),
       write(chunk) {
         if (released) return Promise.reject(new TypeError("Writer has been released"));
         if (self._errored) return Promise.reject(self._error);
         if (self._closed) return Promise.reject(new TypeError("WritableStream is closed"));
-        chain = chain.then(function () {
+        const p = self._chain.then(function () {
+          if (self._errored) throw self._error;
           if (typeof self._sink.write === "function") {
             return self._sink.write(chunk, self._controller);
           }
         });
-        return chain;
+        self._chain = p.catch(function (err) {
+          self._errored = true;
+          self._error = err;
+        });
+        return p;
       },
       close() {
         if (released) return Promise.reject(new TypeError("Writer has been released"));
         if (self._errored) return Promise.reject(self._error);
         self._closed = true;
-        chain = chain.then(function () {
+        const p = self._chain.then(function () {
+          if (self._errored) throw self._error;
           if (typeof self._sink.close === "function") {
             return self._sink.close();
           }
         });
-        return chain;
+        self._chain = p.catch(function (err) {
+          self._errored = true;
+          self._error = err;
+        });
+        return p;
       },
       abort(reason) {
+        if (released) return Promise.reject(new TypeError("Writer has been released"));
         self._errored = true;
         self._error = reason;
         if (typeof self._sink.abort === "function") {

@@ -288,7 +288,7 @@ func SupportTable(caps capstate.HostCaps) []ModuleSupport {
 				{Name: "hrtime", Status: StatusSupported},
 				{Name: "emitWarning", Status: StatusSupported},
 				{Name: "exit", Status: StatusKnownDeviation, Notes: "enabled in RunMode; otherwise fails closed"},
-				{Name: "exitCode", Status: StatusSupported},
+				{Name: "exitCode", Status: StatusKnownDeviation, Notes: "honored by explicit process.exit(); natural script completion does not propagate exitCode to host"},
 				{Name: "stdout", Status: StatusKnownDeviation, Notes: "non-TTY stream adapter"},
 				{Name: "stderr", Status: StatusKnownDeviation, Notes: "non-TTY stream adapter"},
 				{Name: "stdin", Status: StatusKnownDeviation, Notes: "non-TTY stream adapter"},

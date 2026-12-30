@@ -25,7 +25,13 @@ function assertString(val, name) {
 
 function getCwd() {
   if (typeof globalThis.process === "object" && globalThis.process !== null && typeof globalThis.process.cwd === "function") {
-    return String(globalThis.process.cwd()).replace(/\\/g, "/");
+    const raw = String(globalThis.process.cwd());
+    if (globalThis.process.platform === "win32") {
+      const slashed = raw.replace(/\\/g, "/");
+      const idx = slashed.indexOf("/");
+      return idx >= 0 ? slashed.slice(idx) : "/" + slashed;
+    }
+    return raw;
   }
   return "/";
 }
@@ -375,6 +381,12 @@ const posix = {
 };
 
 posix.posix = posix;
+Object.defineProperty(posix, "win32", {
+  enumerable: true,
+  configurable: true,
+  get() { return require("path/win32"); },
+  set(v) { Object.defineProperty(posix, "win32", { value: v, writable: true, enumerable: true, configurable: true }); },
+});
 module.exports = posix;
 `
 
@@ -601,7 +613,11 @@ const win32 = {
     if (tail.length === 0 && !isAbsolute) tail = ".";
     if (tail.length > 0 && isPathSep(p.charCodeAt(len - 1))) tail += "\\";
     if (device === undefined) {
-      return isAbsolute ? "\\" + tail : tail;
+      if (isAbsolute) return "\\" + tail;
+      if (tail.length >= 2 && isWindowsDeviceRoot(tail.charCodeAt(0)) && tail.charCodeAt(1) === 58) {
+        return ".\\" + tail;
+      }
+      return tail;
     }
     return isAbsolute ? device + "\\" + tail : device + tail;
   },
@@ -979,5 +995,11 @@ const win32 = {
 };
 
 win32.win32 = win32;
+Object.defineProperty(win32, "posix", {
+  enumerable: true,
+  configurable: true,
+  get() { return require("path/posix"); },
+  set(v) { Object.defineProperty(win32, "posix", { value: v, writable: true, enumerable: true, configurable: true }); },
+});
 module.exports = win32;
 `

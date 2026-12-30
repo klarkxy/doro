@@ -113,23 +113,33 @@ function notDeepEqual(actual, expected, message) {
 function matchesExpectedError(err, expected) {
   if (expected === undefined || expected === null) return true;
   if (expected instanceof RegExp) {
-    return expected.test(String(err && err.message !== undefined ? err.message : err));
+    return expected.test(String(err));
   }
   if (typeof expected === "function") {
-    if (err instanceof expected) return true;
-    try {
-      return expected(err) === true;
-    } catch (_) {
-      return false;
+    const hasProto = expected.prototype !== undefined && (typeof expected.prototype === "object" || typeof expected.prototype === "function");
+    const hasOwnHasInstance = typeof Symbol === "function" && Symbol.hasInstance && Object.prototype.hasOwnProperty.call(expected, Symbol.hasInstance);
+    if (hasProto || hasOwnHasInstance) {
+      if (err instanceof expected) return true;
+      if (Error.isPrototypeOf(expected) || expected === Error) return false;
     }
+    return expected(err) === true;
   }
   if (typeof expected === "object") {
-    if (err === null || typeof err !== "object") return false;
-    for (const key of Object.keys(expected)) {
+    if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+    const keys = Object.keys(expected);
+    if (expected instanceof Error) {
+      if (!keys.includes("name")) keys.push("name");
+      if (!keys.includes("message")) keys.push("message");
+    } else if (keys.length === 0) {
+      const e = new TypeError("The argument 'error' may not be an empty object. Received {}");
+      e.code = "ERR_INVALID_ARG_VALUE";
+      throw e;
+    }
+    for (const key of keys) {
       const exp = expected[key];
       const act = err[key];
       if (exp instanceof RegExp) {
-        if (!exp.test(String(act))) return false;
+        if (typeof act !== "string" || !exp.test(act)) return false;
       } else if (!util.isDeepStrictEqual(act, exp)) {
         return false;
       }
@@ -193,15 +203,36 @@ function doesNotThrow(fn, error, message) {
   }
 }
 
+function resolvePromiseInput(asyncFn, fnName) {
+  let p;
+  if (typeof asyncFn === "function") {
+    // Invoke factory synchronously outside the rejection-catching try so
+    // synchronous throws propagate directly instead of counting as rejections.
+    p = asyncFn();
+    if (p === null || (typeof p !== "object" && typeof p !== "function") || typeof p.then !== "function") {
+      const e = new TypeError('Expected instance of Promise to be returned from the "' + fnName + '" function');
+      e.code = "ERR_INVALID_RETURN_VALUE";
+      throw e;
+    }
+    return p;
+  }
+  if (asyncFn === null || (typeof asyncFn !== "object" && typeof asyncFn !== "function") || typeof asyncFn.then !== "function") {
+    const e = new TypeError('The "asyncFn" argument must be of type function or an instance of Promise.');
+    e.code = "ERR_INVALID_ARG_TYPE";
+    throw e;
+  }
+  return asyncFn;
+}
+
 async function rejects(asyncFn, error, message) {
   if (typeof error === "string") {
     message = error;
     error = undefined;
   }
+  const p = resolvePromiseInput(asyncFn, "asyncFn");
   let caught = false;
   let err;
   try {
-    const p = typeof asyncFn === "function" ? asyncFn() : asyncFn;
     await p;
   } catch (e) {
     caught = true;
@@ -228,8 +259,8 @@ async function doesNotReject(asyncFn, error, message) {
     message = error;
     error = undefined;
   }
+  const p = resolvePromiseInput(asyncFn, "asyncFn");
   try {
-    const p = typeof asyncFn === "function" ? asyncFn() : asyncFn;
     await p;
   } catch (err) {
     if (error === undefined || matchesExpectedError(err, error)) {

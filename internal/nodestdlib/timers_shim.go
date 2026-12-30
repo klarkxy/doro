@@ -79,19 +79,76 @@ function setImmediatePromise(value, options) {
   });
 }
 
-async function* setIntervalPromise(delay, value, options) {
+function setIntervalPromise(delay, value, options) {
   const ms = delay === undefined ? 1 : Number(delay);
   if (!Number.isFinite(ms) || ms < 0) {
-    throw new RangeError("The \"delay\" argument must be a non-negative finite number");
+    return {
+      next() {
+        return Promise.reject(new RangeError("The \"delay\" argument must be a non-negative finite number"));
+      },
+      return() {
+        return Promise.resolve({ value: undefined, done: true });
+      },
+      [Symbol.asyncIterator]() { return this; },
+    };
   }
   const signal = options && options.signal;
-  while (true) {
-    if (signal && signal.aborted) {
-      throw abortErr(signal);
-    }
-    await setTimeoutPromise(ms, value, options);
-    yield value;
-  }
+  let done = false;
+  let cancelPending = null;
+  return {
+    next() {
+      if (done) {
+        return Promise.resolve({ value: undefined, done: true });
+      }
+      if (signal && signal.aborted) {
+        done = true;
+        return Promise.reject(abortErr(signal));
+      }
+      return new Promise(function (resolve, reject) {
+        let settled = false;
+        function cleanup() {
+          if (cancelPending === onCancel) cancelPending = null;
+          if (signal && typeof signal.removeEventListener === "function") {
+            signal.removeEventListener("abort", onAbort);
+          }
+        }
+        function onAbort() {
+          if (settled) return;
+          settled = true;
+          done = true;
+          clearTimeout(id);
+          cleanup();
+          reject(abortErr(signal));
+        }
+        function onCancel() {
+          if (settled) return;
+          settled = true;
+          done = true;
+          clearTimeout(id);
+          cleanup();
+          resolve({ value: undefined, done: true });
+        }
+        cancelPending = onCancel;
+        const id = globalThis.setTimeout(function () {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          // Resolve with the raw { value, done: false } object so a Promise
+          // supplied as value is NOT awaited by the interval timer itself.
+          resolve({ value: value, done: false });
+        }, ms);
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    },
+    return() {
+      done = true;
+      if (cancelPending) cancelPending();
+      return Promise.resolve({ value: undefined, done: true });
+    },
+    [Symbol.asyncIterator]() { return this; },
+  };
 }
 
 module.exports = {

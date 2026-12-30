@@ -191,6 +191,54 @@ func (r *childHandleRegistry) release(id int64) {
 	}
 }
 
+type childProcSnapKey struct{}
+
+type childProcInvocationSnapshot struct {
+	cwd    string
+	env    []string
+	hasEnv bool
+}
+
+func captureChildProcessContext(opts Options) func(context.Context) context.Context {
+	return func(ctx context.Context) context.Context {
+		ctx = pathguard.CaptureCWD(ctx)
+		ws := activeWindowState(ctx, opts)
+		var snap childProcInvocationSnapshot
+		if ws != nil {
+			snap.cwd = ws.EffectiveCWD(ctx)
+			snap.env = ws.Environ()
+			snap.hasEnv = true
+		} else if cwd := pathguard.CWDFromContext(ctx); cwd != "" {
+			snap.cwd = cwd
+		} else if opts.Guard != nil {
+			snap.cwd = opts.Guard.EffectiveCWD(ctx)
+		}
+		if snap.cwd != "" {
+			ctx = pathguard.WithCWD(ctx, snap.cwd)
+		}
+		return context.WithValue(ctx, childProcSnapKey{}, snap)
+	}
+}
+
+func redactBytesWithScrubber(raw []byte, scrubber *secrets.SecretScrubber, maxOutput int) []byte {
+	if len(raw) == 0 || scrubber == nil {
+		return raw
+	}
+	var buf bytes.Buffer
+	sr := secrets.NewStreamRedactor(&buf, scrubber, secrets.StreamRedactorOptions{MaxBytes: maxOutput})
+	_, _ = sr.Write(raw)
+	_ = sr.Flush(false)
+	return buf.Bytes()
+}
+
+func canonicalPathCompareKey(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
 func buildChildProcessHostExports(opts Options) map[string]any {
 	execEnabled := opts.HostCaps.Exec
 	handles := newChildHandleRegistry()
@@ -274,7 +322,10 @@ func buildChildProcessHostExports(opts Options) map[string]any {
 			}
 			return true, nil
 		}),
-		"execAsync": mode.NewFunc("child_process.execFile", func(ctx context.Context, args []any) (any, error) {
+		"execAsync": mode.NewHostFunc(mode.HostFuncOptions{
+			Name:           "child_process.execFile",
+			CaptureContext: captureChildProcessContext(opts),
+		}, func(ctx context.Context, args []any) (any, error) {
 			return runHandler(ctx, args, false)
 		}),
 		"execSync": mode.NewSyncFunc("child_process.execFileSync", func(ctx context.Context, args []any) (any, error) {
@@ -577,6 +628,7 @@ func executeChildProcess(
 	}
 
 	ws := activeWindowState(ctx, opts)
+	snap, hasSnap := ctx.Value(childProcSnapKey{}).(childProcInvocationSnapshot)
 
 	// 1. Resolve effective PathGuard (reusing ws.Guard() when present) and enforce
 	// ConfineWorkDir unconditionally — even when options.cwd is omitted.
@@ -587,7 +639,9 @@ func executeChildProcess(
 	confine := opts.ConfineWorkDir || (guard != nil && guard.Confined())
 
 	baseCWD := ""
-	if ws != nil {
+	if hasSnap && snap.cwd != "" {
+		baseCWD = snap.cwd
+	} else if ws != nil {
 		baseCWD = ws.EffectiveCWD(ctx)
 	} else if guard != nil {
 		baseCWD = guard.EffectiveCWD(ctx)
@@ -597,6 +651,7 @@ func executeChildProcess(
 	}
 
 	cwdAbs := baseCWD
+	rawCWDForReverify := baseCWD
 	explicitCWD := ""
 	if reqOpts != nil {
 		if rawCwd, ok := reqOpts["cwd"]; ok && rawCwd != nil {
@@ -609,6 +664,7 @@ func executeChildProcess(
 				return nil, err
 			}
 			explicitCWD = cwdStr
+			rawCWDForReverify = cwdStr
 			cwdAbs = resolved
 		}
 	}
@@ -623,6 +679,18 @@ func executeChildProcess(
 			}
 			cwdAbs = resolved
 		}
+	} else if explicitCWD == "" && strings.TrimSpace(cwdAbs) != "" {
+		// Always snapshot the canonical symlink-resolved CWD before approval so
+		// swapping the default working directory to a symlink during approval is detected.
+		if resolved, rErr := resolveAndVerifyChildCWD(ctx, guard, cwdAbs, false); rErr == nil {
+			cwdAbs = resolved
+		} else if eval, eErr := filepath.EvalSymlinks(cwdAbs); eErr == nil {
+			cwdAbs = eval
+		}
+	}
+	preApprovalCanonicalCWD := cwdAbs
+	if eval, eErr := filepath.EvalSymlinks(preApprovalCanonicalCWD); eErr == nil {
+		preApprovalCanonicalCWD = eval
 	}
 
 	// 2. Parse timeout, maxBuffer, lossless stdin bytes (inputB64/input), and shell mode.
@@ -683,7 +751,9 @@ func executeChildProcess(
 	scrubber := effectiveScrubber(ws, opts.Scrubber)
 	var extraHiddenNames []string
 	var inheritedEnv []string
-	if ws != nil {
+	if hasSnap && snap.hasEnv {
+		inheritedEnv = snap.env
+	} else if ws != nil {
 		inheritedEnv = ws.Environ()
 	} else {
 		ephemeralVault := secrets.NewVault(scrubber)
@@ -817,31 +887,46 @@ func executeChildProcess(
 		return nil, err
 	}
 
-	// 4b. Post-approval TOCTOU re-verification of CWD.
-	if explicitCWD != "" {
-		reverified, err := resolveAndVerifyChildCWD(ctx, guard, explicitCWD, confine)
-		if err != nil {
-			rh.MarkDenied("cwd_invalid", err.Error())
-			return nil, err
+	// 4b. Post-approval TOCTOU re-verification of CWD (both explicit and default CWD)
+	// and live secret scrubber refresh for secrets registered during approval.
+	if strings.TrimSpace(rawCWDForReverify) != "" {
+		var reverified string
+		var rErr error
+		if guard != nil || confine || explicitCWD != "" {
+			reverified, rErr = resolveAndVerifyChildCWD(ctx, guard, rawCWDForReverify, confine)
+		} else {
+			reverified, rErr = filepath.EvalSymlinks(rawCWDForReverify)
 		}
-		if !sameCanonicalPath(cwdAbs, reverified) {
+		if rErr != nil {
+			rh.MarkDenied("cwd_invalid", rErr.Error())
+			return nil, rErr
+		}
+		reverifiedCanon := reverified
+		if eval, eErr := filepath.EvalSymlinks(reverifiedCanon); eErr == nil {
+			reverifiedCanon = eval
+		}
+		if canonicalPathCompareKey(preApprovalCanonicalCWD) != canonicalPathCompareKey(reverifiedCanon) {
 			msg := "ERR_DORO_CONFLICT: child_process cwd changed during approval"
 			rh.MarkDenied("cwd_changed", msg)
 			return nil, errors.New(msg)
 		}
 		cwdAbs = reverified
-	} else if guard != nil && cwdAbs != "" {
-		reverified, err := resolveAndVerifyChildCWD(ctx, guard, cwdAbs, confine)
-		if err != nil {
-			rh.MarkDenied("cwd_invalid", err.Error())
-			return nil, err
+	}
+
+	// Refresh scrubber from live WindowState/Vault after approval so any secret
+	// registered during the approval callback is stripped from child env & output.
+	if ws != nil {
+		livePostApproval := effectiveScrubber(ws, opts.Scrubber)
+		scrubber.CopyFrom(livePostApproval)
+		postFiltered := make([]string, 0, len(cleanEnv))
+		for _, entry := range cleanEnv {
+			k, _, ok := strings.Cut(entry, "=")
+			if !ok || isHiddenEnvName(k, ws, opts) || matchHiddenName(k, extraHiddenNames) {
+				continue
+			}
+			postFiltered = append(postFiltered, entry)
 		}
-		if !sameCanonicalPath(cwdAbs, reverified) {
-			msg := "ERR_DORO_CONFLICT: child_process cwd changed during approval"
-			rh.MarkDenied("cwd_changed", msg)
-			return nil, errors.New(msg)
-		}
-		cwdAbs = reverified
+		cleanEnv = scrubber.ScrubEnv(postFiltered)
 	}
 
 	// Check if already killed before spawning (via child.kill() or pre-aborted AbortSignal).
@@ -1006,6 +1091,14 @@ func executeChildProcess(
 
 	stdoutBytes, stdoutTrunc := stdoutW.Finalize(interrupted)
 	stderrBytes, stderrTrunc := stderrW.Finalize(interrupted)
+	// Re-acquire live scrubber after command completion so secrets registered
+	// concurrently while the command ran are also redacted from output & errors.
+	if ws != nil {
+		livePostRun := effectiveScrubber(ws, opts.Scrubber)
+		scrubber.CopyFrom(livePostRun)
+		stdoutBytes = redactBytesWithScrubber(stdoutBytes, scrubber, maxOutput)
+		stderrBytes = redactBytesWithScrubber(stderrBytes, scrubber, maxOutput)
+	}
 	truncated := didOverflow || stdoutTrunc || stderrTrunc
 
 	exitCode := 0
@@ -1066,16 +1159,13 @@ func executeChildProcess(
 		Truncated: truncated,
 	}
 	if errMsg != "" {
-		cat := "exec_failed"
-		switch errCode {
-		case "ETIMEDOUT":
-			cat = "timeout"
-		case "ERR_CHILD_PROCESS_STDIO_MAXBUFFER":
-			cat = "max_buffer"
-		case "ABORT_ERR":
-			cat = "canceled"
+		// When a started command is interrupted (timeout, cancel, kill, maxBuffer
+		// kill), external side effects may already have occurred on disk; leave
+		// the started mutating receipt un-finalized so the collector records
+		// StatusUnknown / HasUnknownWrite instead of masking it as terminal failure.
+		if !interrupted {
+			rh.MarkFailed("exec_failed", errMsg, meta)
 		}
-		rh.MarkFailed(cat, errMsg, meta)
 	} else {
 		rh.MarkCompleted(nil, meta)
 	}
@@ -1701,13 +1791,65 @@ function spawn(command, args, options) {
   attachKillMethod(child, handleId);
 
   const sigWire = wireSignal(opts && opts.signal, handleId);
+
+  let stdoutDone = false;
+  let stderrDone = false;
+  let processDone = false;
+  let closeEmitted = false;
+  let closeCode = null;
+  let closeSig = null;
+
+  function maybeEmitClose() {
+    if (closeEmitted || !processDone || !stdoutDone || !stderrDone) return;
+    closeEmitted = true;
+    queueMicrotask(function () {
+      child.emit("close", closeCode, closeSig);
+    });
+  }
+
+  function markStdoutDone() {
+    if (stdoutDone) return;
+    stdoutDone = true;
+    maybeEmitClose();
+  }
+
+  function markStderrDone() {
+    if (stderrDone) return;
+    stderrDone = true;
+    maybeEmitClose();
+  }
+
+  child.stdout.once("end", markStdoutDone);
+  child.stdout.once("close", markStdoutDone);
+  child.stderr.once("end", markStderrDone);
+  child.stderr.once("close", markStderrDone);
+
+  function finishStdioAndClose(code, sig) {
+    closeCode = code;
+    closeSig = sig;
+    processDone = true;
+    // If a stream has unconsumed buffered bytes and no active reader/end
+    // listener, it will never naturally drain to "end"; mark it done on a
+    // microtask so child "close" never hangs while still ordering strictly
+    // after "end" whenever listeners/readers exist or streams are empty.
+    const outSt = child.stdout._readableState;
+    const errSt = child.stderr._readableState;
+    if (outSt && outSt.length > 0 && !outSt.flowing && child.stdout.listenerCount("data") === 0 && child.stdout.listenerCount("readable") === 0) {
+      queueMicrotask(markStdoutDone);
+    }
+    if (errSt && errSt.length > 0 && !errSt.flowing && child.stderr.listenerCount("data") === 0 && child.stderr.listenerCount("readable") === 0) {
+      queueMicrotask(markStderrDone);
+    }
+    maybeEmitClose();
+  }
+
   if (sigWire.preAborted) {
     const abortErr = makeAbortError(opts.signal);
     queueMicrotask(function () {
       child.stdout.push(null);
       child.stderr.push(null);
       child.emit("error", abortErr);
-      child.emit("close", null, null);
+      finishStdioAndClose(null, null);
     });
     return child;
   }
@@ -1727,14 +1869,14 @@ function spawn(command, args, options) {
       if (!res.started) {
         if (res.killed && !abortedBySignal) {
           child.signalCode = res.signal || "SIGTERM";
-          child.emit("close", null, child.signalCode);
+          finishStdioAndClose(null, child.signalCode);
           return;
         }
         const spawnErr = abortedBySignal
           ? makeAbortError(opts.signal)
           : makeExecResultError(res, outBytes, errBytes);
         child.emit("error", spawnErr);
-        child.emit("close", null, null);
+        finishStdioAndClose(null, null);
         return;
       }
 
@@ -1750,14 +1892,14 @@ function spawn(command, args, options) {
         }
       }
       child.emit("exit", child.exitCode, child.signalCode);
-      child.emit("close", child.exitCode, child.signalCode);
+      finishStdioAndClose(child.exitCode, child.signalCode);
     },
     function (rawErr) {
       sigWire.cleanup();
       child.stdout.push(null);
       child.stderr.push(null);
       child.emit("error", normalizeHostError(rawErr));
-      child.emit("close", null, null);
+      finishStdioAndClose(null, null);
     }
   );
   return child;

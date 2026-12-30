@@ -61,10 +61,22 @@ function promisify(original) {
     err.code = "ERR_INVALID_ARG_TYPE";
     throw err;
   }
-  if (original[kCustomPromisifiedSymbol]) {
+  if (kCustomPromisifiedSymbol in original && original[kCustomPromisifiedSymbol] !== undefined) {
     const custom = original[kCustomPromisifiedSymbol];
     if (typeof custom !== "function") {
-      throw new TypeError("The [util.promisify.custom] property must be of type Function.");
+      const err = new TypeError("The [util.promisify.custom] property must be of type Function.");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (custom[kCustomPromisifiedSymbol] !== custom) {
+      try {
+        Object.defineProperty(custom, kCustomPromisifiedSymbol, {
+          value: custom,
+          enumerable: false,
+          writable: false,
+          configurable: true,
+        });
+      } catch (_) {}
     }
     return custom;
   }
@@ -101,20 +113,27 @@ function callbackify(original) {
     throw err;
   }
   function callbackified() {
+    const self = this;
     const args = Array.prototype.slice.call(arguments);
     const cb = args.pop();
     if (typeof cb !== "function") {
-      throw new TypeError("The last argument must be of type Function.");
+      const err = new TypeError("The last argument must be of type Function.");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
     }
-    Promise.resolve().then(() => original.apply(this, args)).then(
-      (res) => cb(null, res),
-      (err) => {
+    const ret = original.apply(self, args);
+    Promise.resolve(ret).then(
+      function (res) {
+        cb.call(self, null, res);
+      },
+      function (err) {
         if (!err) {
           const wrapped = new Error("Promise was rejected with a falsy value");
+          wrapped.code = "ERR_FALSY_VALUE_REJECTION";
           wrapped.reason = err;
-          cb(wrapped);
+          cb.call(self, wrapped);
         } else {
-          cb(err);
+          cb.call(self, err);
         }
       }
     );
@@ -213,7 +232,12 @@ function formatWithOptions(inspectOptions, first) {
   const args = Array.prototype.slice.call(arguments, 1);
   if (args.length === 0) return "";
   if (typeof first !== "string") {
-    return args.map(function (a) { return inspect(a, inspectOptions); }).join(" ");
+    return args.map(function (a) {
+      return typeof a === "string" ? a : inspect(a, inspectOptions);
+    }).join(" ");
+  }
+  if (args.length === 1) {
+    return first;
   }
   let idx = 1;
   let out = "";
@@ -249,10 +273,15 @@ function formatWithOptions(inspectOptions, first) {
           continue;
         }
         if (next === "j") {
+          const target = args[idx++];
           try {
-            out += JSON.stringify(args[idx++]);
-          } catch (_) {
-            out += "[Circular]";
+            out += JSON.stringify(target);
+          } catch (err) {
+            if (err && /circular|cyclic/i.test(String(err.message || err))) {
+              out += "[Circular]";
+            } else {
+              throw err;
+            }
           }
           i++;
           continue;
@@ -315,24 +344,104 @@ function inherits(ctor, superCtor) {
   Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
 }
 
-function isDeepEqualInternal(a, b, strict, seen) {
-  if (strict ? Object.is(a, b) : a == b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return false;
+function isPrimitive(v) {
+  return v === null || (typeof v !== "object" && typeof v !== "function");
+}
+
+function isDeepEqualInternal(a, b, strict, seenA, seenB) {
+  if (a === b) {
+    if (a !== 0) return true;
+    return strict ? Object.is(a, b) : true;
+  }
+  if (strict) {
+    if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) {
+      return true;
+    }
+    if (isPrimitive(a) || isPrimitive(b)) return false;
+  } else {
+    if (isPrimitive(a) && isPrimitive(b)) {
+      // eslint-disable-next-line eqeqeq
+      return a == b || (Number.isNaN(a) && Number.isNaN(b));
+    }
+    if (isPrimitive(a) || isPrimitive(b)) return false;
+  }
+  if (typeof a === "function" || typeof b === "function") {
+    return a === b;
   }
   if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) {
     return false;
   }
-  if (seen.has(a)) {
-    return seen.get(a) === b;
-  }
-  seen.set(a, b);
 
+  // Bidirectional active-path cycle detection (cleaned on exit so shared
+  // sibling references are compared independently).
+  const prevA = seenA.get(a);
+  const prevB = seenB.get(b);
+  if (prevA !== undefined || prevB !== undefined) {
+    return prevA === b && prevB === a;
+  }
+  seenA.set(a, b);
+  seenB.set(b, a);
+  try {
+    return compareObjects(a, b, strict, seenA, seenB);
+  } finally {
+    seenA.delete(a);
+    seenB.delete(b);
+  }
+}
+
+function compareExtraKeys(a, b, strict, seenA, seenB, skipArrayIndices) {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (skipArrayIndices) {
+      const idx = Number(k);
+      if (Number.isInteger(idx) && idx >= 0 && idx < a.length && String(idx) === k) continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!isDeepEqualInternal(a[k], b[k], strict, seenA, seenB)) return false;
+  }
+  if (strict) {
+    const symsA = Object.getOwnPropertySymbols(a).filter((s) => Object.prototype.propertyIsEnumerable.call(a, s));
+    const symsB = Object.getOwnPropertySymbols(b).filter((s) => Object.prototype.propertyIsEnumerable.call(b, s));
+    if (symsA.length !== symsB.length) return false;
+    for (let i = 0; i < symsA.length; i++) {
+      const s = symsA[i];
+      if (!Object.prototype.propertyIsEnumerable.call(b, s)) return false;
+      if (!isDeepEqualInternal(a[s], b[s], strict, seenA, seenB)) return false;
+    }
+  }
+  return true;
+}
+
+function compareObjects(a, b, strict, seenA, seenB) {
   if (types.isDate(a) || types.isDate(b)) {
-    return types.isDate(a) && types.isDate(b) && Object.is(a.getTime(), b.getTime());
+    if (!types.isDate(a) || !types.isDate(b)) return false;
+    if (!Object.is(a.getTime(), b.getTime())) return false;
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
   }
   if (types.isRegExp(a) || types.isRegExp(b)) {
-    return types.isRegExp(a) && types.isRegExp(b) && a.source === b.source && a.flags === b.flags;
+    if (!types.isRegExp(a) || !types.isRegExp(b)) return false;
+    if (a.source !== b.source || a.flags !== b.flags) return false;
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
+  }
+  if (types.isNativeError(a) || types.isNativeError(b)) {
+    if (!types.isNativeError(a) || !types.isNativeError(b)) return false;
+    if (a.name !== b.name || a.message !== b.message) return false;
+    if (("cause" in a) !== ("cause" in b)) return false;
+    if ("cause" in a && !isDeepEqualInternal(a.cause, b.cause, strict, seenA, seenB)) return false;
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
+  }
+  if (types.isArrayBuffer(a) || types.isArrayBuffer(b)) {
+    if (!types.isArrayBuffer(a) || !types.isArrayBuffer(b)) return false;
+    if (a.byteLength !== b.byteLength) return false;
+    const va = new Uint8Array(a);
+    const vb = new Uint8Array(b);
+    for (let i = 0; i < va.length; i++) {
+      if (va[i] !== vb[i]) return false;
+    }
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
   }
   if (types.isArrayBufferView(a) || types.isArrayBufferView(b)) {
     if (!types.isArrayBufferView(a) || !types.isArrayBufferView(b)) return false;
@@ -342,60 +451,58 @@ function isDeepEqualInternal(a, b, strict, seen) {
     for (let i = 0; i < va.length; i++) {
       if (va[i] !== vb[i]) return false;
     }
-    return true;
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
-      if (!isDeepEqualInternal(a[i], b[i], strict, seen)) return false;
+      const hasA = Object.prototype.hasOwnProperty.call(a, i);
+      const hasB = Object.prototype.hasOwnProperty.call(b, i);
+      if (hasA !== hasB) return false;
+      if (hasA && !isDeepEqualInternal(a[i], b[i], strict, seenA, seenB)) return false;
     }
-    return true;
+    return compareExtraKeys(a, b, strict, seenA, seenB, true);
   }
   if (types.isSet(a) || types.isSet(b)) {
     if (!types.isSet(a) || !types.isSet(b) || a.size !== b.size) return false;
+    const remaining = Array.from(b);
     for (const v of a) {
-      let found = false;
-      for (const w of b) {
-        if (isDeepEqualInternal(v, w, strict, new Map(seen))) {
-          found = true;
+      let matchedIdx = -1;
+      for (let i = 0; i < remaining.length; i++) {
+        if (isDeepEqualInternal(v, remaining[i], strict, new Map(seenA), new Map(seenB))) {
+          matchedIdx = i;
           break;
         }
       }
-      if (!found) return false;
+      if (matchedIdx === -1) return false;
+      remaining.splice(matchedIdx, 1);
     }
-    return true;
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
   }
   if (types.isMap(a) || types.isMap(b)) {
     if (!types.isMap(a) || !types.isMap(b) || a.size !== b.size) return false;
-    for (const [k, v] of a.entries()) {
-      if (!b.has(k) || !isDeepEqualInternal(v, b.get(k), strict, seen)) return false;
+    const remaining = Array.from(b.entries());
+    for (const [ka, va] of a.entries()) {
+      let matchedIdx = -1;
+      for (let i = 0; i < remaining.length; i++) {
+        const [kb, vb] = remaining[i];
+        if (isDeepEqualInternal(ka, kb, strict, new Map(seenA), new Map(seenB)) &&
+            isDeepEqualInternal(va, vb, strict, new Map(seenA), new Map(seenB))) {
+          matchedIdx = i;
+          break;
+        }
+      }
+      if (matchedIdx === -1) return false;
+      remaining.splice(matchedIdx, 1);
     }
-    return true;
+    return compareExtraKeys(a, b, strict, seenA, seenB, false);
   }
 
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i++) {
-    const k = keysA[i];
-    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
-    if (!isDeepEqualInternal(a[k], b[k], strict, seen)) return false;
-  }
-  if (strict) {
-    const symsA = Object.getOwnPropertySymbols(a).filter((s) => Object.prototype.propertyIsEnumerable.call(a, s));
-    const symsB = Object.getOwnPropertySymbols(b).filter((s) => Object.prototype.propertyIsEnumerable.call(b, s));
-    if (symsA.length !== symsB.length) return false;
-    for (let i = 0; i < symsA.length; i++) {
-      const s = symsA[i];
-      if (!Object.prototype.propertyIsEnumerable.call(b, s)) return false;
-      if (!isDeepEqualInternal(a[s], b[s], strict, seen)) return false;
-    }
-  }
-  return true;
+  return compareExtraKeys(a, b, strict, seenA, seenB, false);
 }
 
 function isDeepStrictEqual(a, b) {
-  return isDeepEqualInternal(a, b, true, new Map());
+  return isDeepEqualInternal(a, b, true, new Map(), new Map());
 }
 
 function stripVTControlCharacters(str) {
@@ -418,6 +525,6 @@ module.exports = {
   types,
   TextEncoder: globalThis.TextEncoder,
   TextDecoder: globalThis.TextDecoder,
-  _isDeepEqual: function (a, b, strict) { return isDeepEqualInternal(a, b, Boolean(strict), new Map()); },
+  _isDeepEqual: function (a, b, strict) { return isDeepEqualInternal(a, b, Boolean(strict), new Map(), new Map()); },
 };
 `

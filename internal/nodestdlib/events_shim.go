@@ -3,6 +3,7 @@ package nodestdlib
 const eventsJS = `"use strict";
 
 const errorMonitor = Symbol.for("nodejs.events.errorMonitor");
+const captureRejectionSymbol = Symbol.for("nodejs.rejection");
 
 function EventEmitter(opts) {
   if (!(this instanceof EventEmitter)) {
@@ -11,13 +12,15 @@ function EventEmitter(opts) {
   this._events = Object.create(null);
   this._eventsCount = 0;
   this._maxListeners = undefined;
-  if (opts && opts.captureRejections) {
-    this._captureRejections = true;
+  if (opts && opts.captureRejections !== undefined) {
+    this._captureRejections = Boolean(opts.captureRejections);
   }
 }
 
 EventEmitter.defaultMaxListeners = 10;
 EventEmitter.errorMonitor = errorMonitor;
+EventEmitter.captureRejectionSymbol = captureRejectionSymbol;
+EventEmitter.captureRejections = false;
 EventEmitter.EventEmitter = EventEmitter;
 
 function ensureEvents(em) {
@@ -208,12 +211,40 @@ EventEmitter.prototype.emit = function emit(type) {
   }
 
   const args = Array.prototype.slice.call(arguments, 1);
+  const capture = this._captureRejections !== undefined ? this._captureRejections : Boolean(EventEmitter.captureRejections);
+  const self = this;
+  const invokeListener = function (fn) {
+    const res = fn.apply(self, args);
+    if (capture && res !== null && (typeof res === "object" || typeof res === "function") && typeof res.then === "function") {
+      if (type === "error") {
+        // Prevent recursive rejection loops from async error listeners.
+        res.then(undefined, function (err) {
+          queueMicrotask(function () { throw err; });
+        });
+      } else {
+        res.then(undefined, function (err) {
+          const custom = self[captureRejectionSymbol];
+          if (typeof custom === "function") {
+            custom.apply(self, [err, type].concat(args));
+          } else {
+            const prevCapture = self._captureRejections;
+            self._captureRejections = false;
+            try {
+              self.emit("error", err);
+            } finally {
+              self._captureRejections = prevCapture;
+            }
+          }
+        });
+      }
+    }
+  };
   if (typeof handler === "function") {
-    handler.apply(this, args);
+    invokeListener(handler);
   } else {
     const copy = handler.slice();
     for (let i = 0; i < copy.length; i++) {
-      copy[i].apply(this, args);
+      invokeListener(copy[i]);
     }
   }
   return true;
@@ -319,12 +350,24 @@ EventEmitter.once = function onceStatic(emitter, name, options) {
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
     }
+    if (settled) {
+      cleanup();
+      return;
+    }
     if (targetMode) {
       emitter.addEventListener(name, onEvent, { once: true });
+      if (settled) cleanup();
     } else {
       emitter.once(name, onEvent);
+      if (settled) {
+        cleanup();
+        return;
+      }
       if (name !== "error") {
         emitter.once("error", onError);
+        if (settled) {
+          cleanup();
+        }
       }
     }
   });
@@ -344,6 +387,9 @@ EventEmitter.on = function onStatic(emitter, event, options) {
   function cleanup() {
     if (targetMode) {
       emitter.removeEventListener(event, eventHandler);
+      for (let i = 0; i < closeEvents.length; i++) {
+        emitter.removeEventListener(closeEvents[i], closeHandler);
+      }
     } else if (typeof emitter.removeListener === "function") {
       emitter.removeListener(event, eventHandler);
       if (event !== "error") {
@@ -404,15 +450,36 @@ EventEmitter.on = function onStatic(emitter, event, options) {
     if (signal) {
       signal.addEventListener("abort", abortHandler, { once: true });
     }
-    if (targetMode) {
-      emitter.addEventListener(event, eventHandler);
-    } else {
-      emitter.on(event, eventHandler);
-      if (event !== "error") {
-        emitter.on("error", errorHandler);
-      }
-      for (let i = 0; i < closeEvents.length; i++) {
-        emitter.on(closeEvents[i], closeHandler);
+    if (!finished) {
+      if (targetMode) {
+        emitter.addEventListener(event, eventHandler);
+        if (finished) {
+          cleanup();
+        } else {
+          for (let i = 0; i < closeEvents.length; i++) {
+            if (finished) break;
+            emitter.addEventListener(closeEvents[i], closeHandler);
+          }
+          if (finished) cleanup();
+        }
+      } else {
+        emitter.on(event, eventHandler);
+        if (finished) {
+          cleanup();
+        } else {
+          if (event !== "error") {
+            emitter.on("error", errorHandler);
+          }
+          if (finished) {
+            cleanup();
+          } else {
+            for (let i = 0; i < closeEvents.length; i++) {
+              if (finished) break;
+              emitter.on(closeEvents[i], closeHandler);
+            }
+            if (finished) cleanup();
+          }
+        }
       }
     }
   }
@@ -446,6 +513,11 @@ EventEmitter.on = function onStatic(emitter, event, options) {
     throw(err) {
       finished = true;
       cleanup();
+      while (unconsumedPromises.length > 0) {
+        unconsumedPromises.shift().reject(err);
+      }
+      error = null;
+      hasError = false;
       return Promise.reject(err);
     },
     [Symbol.asyncIterator]() {

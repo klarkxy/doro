@@ -171,13 +171,24 @@ const globalsBootstrapJSBody = `
             return;
           }
         }
-        const entry = { listener, capture, once };
+        const entry = { listener, capture, once, removed: false, cleanupSignal: null };
         list.push(entry);
         if (signal && typeof signal.addEventListener === "function") {
           const self = this;
-          signal.addEventListener("abort", function onSigAbort() {
-            self.removeEventListener(key, listener, capture);
-          }, { once: true });
+          const onSigAbort = function onSigAbort() {
+            if (entry.removed) return;
+            entry.removed = true;
+            entry.cleanupSignal = null;
+            const cur = self[kListeners][key];
+            if (cur) {
+              const idx = cur.indexOf(entry);
+              if (idx >= 0) cur.splice(idx, 1);
+            }
+          };
+          entry.cleanupSignal = function () {
+            signal.removeEventListener("abort", onSigAbort);
+          };
+          signal.addEventListener("abort", onSigAbort, { once: true });
         }
       }
       removeEventListener(type, listener, options) {
@@ -187,6 +198,13 @@ const globalsBootstrapJSBody = `
         const capture = typeof options === "boolean" ? options : Boolean(options && options.capture);
         for (let i = 0; i < list.length; i++) {
           if (list[i].listener === listener && list[i].capture === capture) {
+            const entry = list[i];
+            entry.removed = true;
+            if (entry.cleanupSignal) {
+              const fn = entry.cleanupSignal;
+              entry.cleanupSignal = null;
+              fn();
+            }
             list.splice(i, 1);
             return;
           }
@@ -206,8 +224,19 @@ const globalsBootstrapJSBody = `
           for (let i = 0; i < snapshot.length; i++) {
             if (event._stopImmediate) break;
             const entry = snapshot[i];
+            if (entry.removed) continue;
             if (entry.once) {
-              this.removeEventListener(event.type, entry.listener, entry.capture);
+              entry.removed = true;
+              if (entry.cleanupSignal) {
+                const fn = entry.cleanupSignal;
+                entry.cleanupSignal = null;
+                fn();
+              }
+              const cur = this[kListeners][event.type];
+              if (cur) {
+                const idx = cur.indexOf(entry);
+                if (idx >= 0) cur.splice(idx, 1);
+              }
             }
             if (typeof entry.listener === "function") {
               entry.listener.call(this, event);
@@ -286,11 +315,22 @@ const globalsBootstrapJSBody = `
             return sig;
           }
         }
+        const cleanups = [];
+        function detachAll() {
+          for (let j = 0; j < cleanups.length; j++) {
+            const pair = cleanups[j];
+            pair[0].removeEventListener("abort", pair[1]);
+          }
+          cleanups.length = 0;
+        }
         for (let i = 0; i < list.length; i++) {
           const s = list[i];
-          s.addEventListener("abort", function () {
+          const onSourceAbort = function () {
+            detachAll();
             sig[kAbort](s.reason);
-          }, { once: true });
+          };
+          cleanups.push([s, onSourceAbort]);
+          s.addEventListener("abort", onSourceAbort, { once: true });
         }
         return sig;
       }
@@ -570,12 +610,14 @@ const globalsBootstrapJSBody = `
     }
 
     function normalizePathSegments(rawPath, isFile) {
-      const trailingSlash = rawPath.endsWith("/") || rawPath.endsWith("/.") || rawPath.endsWith("/..");
+      if (!rawPath || rawPath === "/") return "/";
+      const endsWithDot = rawPath.endsWith("/.") || rawPath.endsWith("/..");
       const parts = rawPath.split("/");
+      const start = parts[0] === "" ? 1 : 0;
       const out = [];
-      for (let i = 0; i < parts.length; i++) {
+      for (let i = start; i < parts.length; i++) {
         const seg = parts[i];
-        if (seg === "" || seg === ".") {
+        if (seg === ".") {
           continue;
         }
         if (seg === "..") {
@@ -589,11 +631,62 @@ const globalsBootstrapJSBody = `
         }
         out.push(seg);
       }
-      let result = "/" + out.join("/");
-      if (trailingSlash && result !== "/") {
-        result += "/";
+      if (endsWithDot && (out.length === 0 || out[out.length - 1] !== "")) {
+        out.push("");
       }
-      return result;
+      return "/" + out.join("/");
+    }
+
+    function isValidIPv6(addr) {
+      if (!addr) return false;
+      const doubleParts = addr.split("::");
+      if (doubleParts.length > 2) return false;
+      const left = doubleParts[0] === "" ? [] : doubleParts[0].split(":");
+      const right = doubleParts.length === 2 ? (doubleParts[1] === "" ? [] : doubleParts[1].split(":")) : [];
+      let totalGroups = 0;
+      const checkGroup = function (g, allowIPv4) {
+        if (allowIPv4 && g.includes(".")) {
+          const octets = g.split(".");
+          if (octets.length !== 4) return -1;
+          for (let k = 0; k < 4; k++) {
+            if (!/^(?:0|[1-9]\d{0,2})$/.test(octets[k])) return -1;
+            const n = Number(octets[k]);
+            if (n < 0 || n > 255) return -1;
+          }
+          return 2;
+        }
+        if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return -1;
+        return 1;
+      };
+      for (let i = 0; i < left.length; i++) {
+        const isLast = doubleParts.length === 1 && i === left.length - 1;
+        const c = checkGroup(left[i], isLast);
+        if (c < 0) return false;
+        totalGroups += c;
+      }
+      for (let i = 0; i < right.length; i++) {
+        const isLast = i === right.length - 1;
+        const c = checkGroup(right[i], isLast);
+        if (c < 0) return false;
+        totalGroups += c;
+      }
+      if (doubleParts.length === 1) return totalGroups === 8;
+      return totalGroups < 8;
+    }
+
+    function encodeQueryPart(str, special) {
+      let out = "";
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        const cp = str.codePointAt(i);
+        if (cp > 0xffff) i++;
+        if (cp < 0x20 || cp > 0x7e || ch === " " || ch === "\"" || ch === "#" || ch === "<" || ch === ">" || (special && ch === "'")) {
+          out += encodeURIComponent(String.fromCodePoint(cp));
+        } else {
+          out += String.fromCodePoint(cp);
+        }
+      }
+      return out;
     }
 
     function encodePathPart(pathStr) {
@@ -639,6 +732,10 @@ const globalsBootstrapJSBody = `
         if (closeIdx === -1) {
           throw invalidURLError(authority);
         }
+        const ipv6Inner = hostPort.slice(1, closeIdx);
+        if (!isValidIPv6(ipv6Inner)) {
+          throw invalidURLError(authority);
+        }
         hostname = hostPort.slice(0, closeIdx + 1).toLowerCase();
         const rest = hostPort.slice(closeIdx + 1);
         if (rest) {
@@ -652,6 +749,14 @@ const globalsBootstrapJSBody = `
           port = hostPort.slice(colonIdx + 1);
         } else {
           hostname = hostPort.toLowerCase();
+        }
+        if (isSpecialScheme(scheme)) {
+          if (hostname === "" && scheme !== "file") {
+            throw invalidURLError(authority);
+          }
+          if (/[\x00-\x20#/:<>?@[\\\]^|\x7f]/.test(hostname)) {
+            throw invalidURLError(authority);
+          }
         }
       }
       if (port !== "") {
@@ -890,7 +995,8 @@ const globalsBootstrapJSBody = `
         if (!s || s === "?") {
           this._search = "";
         } else {
-          this._search = s.startsWith("?") ? s : "?" + s;
+          const rawQuery = s.startsWith("?") ? s.slice(1) : s;
+          this._search = "?" + encodeQueryPart(rawQuery, isSpecialScheme(this._scheme));
         }
         this._searchParams._parseString(this._search);
       }

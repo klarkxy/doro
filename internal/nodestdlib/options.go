@@ -20,6 +20,7 @@ package nodestdlib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -411,6 +412,20 @@ func registerAllPackages(static *mode.StaticRegistry, preserveProcess bool) erro
 	pkgOrder := make([]string, 0, 16)
 	for _, e := range builtinCatalog {
 		if e.pkg == "process" && preserveProcess {
+			// Preserve the host-mounted process implementation while also registering
+			// the canonical "process" builtin source so explicit `require("node:process")`
+			// and `import("node:process")` share the exact same host singleton.
+			var hostSrc []byte
+			if src, err := static.LoadSource("/node_modules/process/index.js"); err == nil && len(src) > 0 {
+				hostSrc = src
+			} else if src, err := static.LoadSource("/node_modules/process.js"); err == nil && len(src) > 0 {
+				hostSrc = src
+			} else {
+				hostSrc = []byte("\"use strict\";\nmodule.exports = globalThis.process;\n")
+			}
+			if err := static.RegisterBuiltinSource("process", hostSrc); err != nil {
+				return fmt.Errorf("nodestdlib: register preserved process builtin: %w", err)
+			}
 			continue
 		}
 		if err := static.RegisterBuiltinSource(builtinBareName(e), []byte(e.source)); err != nil {
@@ -427,7 +442,9 @@ func registerAllPackages(static *mode.StaticRegistry, preserveProcess bool) erro
 		files := make(map[string]string, len(entries)+1)
 		var expParts []string
 		for _, e := range entries {
-			files[e.file] = e.source
+			// Thin forwarding wrapper so file aliases (e.g. "events/index.js",
+			// "path/posix.js") always return the exact canonical "node:*" singleton.
+			files[e.file] = "\"use strict\";\nmodule.exports = require(\"node:" + builtinBareName(e) + "\");\n"
 			if e.subpath == "" {
 				expParts = append(expParts, `".":"./`+e.file+`"`, `"./index":"./`+e.file+`"`, `"./index.js":"./`+e.file+`"`)
 			} else {
@@ -492,13 +509,56 @@ func (o *overlayRegistry) UnwrapModuleSources() mode.ModuleRegistry {
 	return o.base
 }
 
+// UnwrapInMemoryHelp opts nodestdlib's additive host-bridge overlay into
+// in-memory subpath help delegation (e.g. help("doro/edit"), help("doro/grep")).
+func (o *overlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry {
+	if o == nil {
+		return nil
+	}
+	return o.base
+}
+
+func (o *overlayRegistry) LookupBuiltinSource(bareName string) ([]byte, bool) {
+	if o == nil {
+		return nil, false
+	}
+	if o.static != nil {
+		if src, ok := o.static.LookupBuiltinSource(bareName); ok {
+			return src, true
+		}
+	}
+	if o.base != nil && o.base != o.static {
+		if bl, ok := o.base.(interface {
+			LookupBuiltinSource(string) ([]byte, bool)
+		}); ok {
+			return bl.LookupBuiltinSource(bareName)
+		}
+	}
+	return nil, false
+}
+
 func (o *overlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
-	return mode.LoadSourceWithOrigin(o.base, virtualPath)
+	if o.base != nil {
+		src, origin, err := mode.LoadSourceWithOrigin(o.base, virtualPath)
+		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+			return src, origin, err
+		}
+	}
+	if o.static != nil && o.static != o.base {
+		return mode.LoadSourceWithOrigin(o.static, virtualPath)
+	}
+	return nil, "", mode.ErrModuleNotFound
 }
 
 func (o *overlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
 	if o.base != nil {
-		return o.base.LoadSource(virtualPath)
+		src, err := o.base.LoadSource(virtualPath)
+		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+			return src, err
+		}
+	}
+	if o.static != nil && o.static != o.base {
+		return o.static.LoadSource(virtualPath)
 	}
 	return nil, mode.ErrModuleNotFound
 }
@@ -520,10 +580,27 @@ func (o *overlayRegistry) ListNative() []string {
 }
 
 func (o *overlayRegistry) ListAvailable() []mode.ModuleInfo {
-	if o == nil || o.base == nil {
+	if o == nil {
 		return nil
 	}
-	return slices.DeleteFunc(mode.ModuleCandidates(o.base), func(info mode.ModuleInfo) bool {
+	var out []mode.ModuleInfo
+	if o.base != nil {
+		out = append(out, mode.ModuleCandidates(o.base)...)
+	}
+	if o.static != nil && o.static != o.base {
+		seen := make(map[string]struct{}, len(out))
+		for _, info := range out {
+			seen[info.Kind+":"+info.Name] = struct{}{}
+		}
+		for _, info := range mode.ModuleCandidates(o.static) {
+			k := info.Kind + ":" + info.Name
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				out = append(out, info)
+			}
+		}
+	}
+	return slices.DeleteFunc(out, func(info mode.ModuleInfo) bool {
 		return IsReservedInternalModule(info.Name)
 	})
 }
@@ -542,11 +619,21 @@ func (o *overlayRegistry) HostContextInitializer() func(context.Context) {
 }
 
 func (o *overlayRegistry) ListSourcePackages() []string {
-	if o == nil || o.base == nil {
+	if o == nil {
 		return nil
 	}
-	if l, ok := o.base.(interface{ ListSourcePackages() []string }); ok {
-		return l.ListSourcePackages()
+	var out []string
+	if o.base != nil {
+		if l, ok := o.base.(interface{ ListSourcePackages() []string }); ok {
+			out = append(out, l.ListSourcePackages()...)
+		}
 	}
-	return nil
+	if o.static != nil && o.static != o.base {
+		out = append(out, o.static.ListSourcePackages()...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }

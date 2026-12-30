@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -76,8 +77,9 @@ func isHiddenEnvName(key string, ws *capstate.WindowState, opts Options) bool {
 	if secrets.IsSecretEnvVar(key) {
 		return true
 	}
+	fold := runtime.GOOS == "windows" || (ws != nil && ws.CaseFold())
 	match := func(name string) bool {
-		if runtime.GOOS == "windows" {
+		if fold {
 			return strings.EqualFold(key, name)
 		}
 		return key == name
@@ -140,6 +142,9 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 			return map[string]any{"text": clipped, "handled": false, "truncated": truncated}, nil
 		}),
 		"argv": mode.NewSyncFunc("process.argv", func(ctx context.Context, _ []any) (any, error) {
+			if !opts.RunMode {
+				return []any{"doro"}, nil
+			}
 			if ws := activeWindowState(ctx, opts); ws != nil {
 				if wsArgv := ws.Argv(); len(wsArgv) > 0 {
 					out := make([]any, len(wsArgv))
@@ -201,6 +206,23 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 	}
 
 	if allowEnv {
+		var (
+			fallbackMu  sync.Mutex
+			fallbackEnv = make(map[string]string)
+		)
+		fallbackLookupKey := func(k string) (string, bool) {
+			if _, ok := fallbackEnv[k]; ok {
+				return k, true
+			}
+			if runtime.GOOS == "windows" {
+				for existing := range fallbackEnv {
+					if strings.EqualFold(existing, k) {
+						return existing, true
+					}
+				}
+			}
+			return "", false
+		}
 		exports["envGet"] = mode.NewSyncFunc("process.envGet", func(ctx context.Context, args []any) (any, error) {
 			if len(args) < 1 {
 				return nil, nil
@@ -213,10 +235,17 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 			if isHiddenEnvName(k, ws, opts) {
 				return nil, nil
 			}
-			if ws == nil {
-				return nil, nil
+			var v string
+			var exists bool
+			if ws != nil {
+				v, exists = ws.EnvGet(k)
+			} else {
+				fallbackMu.Lock()
+				if actual, found := fallbackLookupKey(k); found {
+					v, exists = fallbackEnv[actual], true
+				}
+				fallbackMu.Unlock()
 			}
-			v, exists := ws.EnvGet(k)
 			if !exists {
 				return nil, nil
 			}
@@ -250,6 +279,13 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 				return nil, fmt.Errorf("%w: refusing to store registered secret value in environment variable", mode.ErrInvalidArgument)
 			}
 			if ws == nil {
+				fallbackMu.Lock()
+				if actual, found := fallbackLookupKey(k); found {
+					fallbackEnv[actual] = v
+				} else {
+					fallbackEnv[k] = v
+				}
+				fallbackMu.Unlock()
 				return nil, nil
 			}
 			return nil, ws.EnvSetWithScrubber(ctx, k, v, sc)
@@ -261,24 +297,47 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 			if k, ok := args[0].(string); ok {
 				if ws := activeWindowState(ctx, opts); ws != nil {
 					ws.EnvDeleteCtx(ctx, k)
+				} else {
+					fallbackMu.Lock()
+					if actual, found := fallbackLookupKey(k); found {
+						delete(fallbackEnv, actual)
+					}
+					fallbackMu.Unlock()
 				}
 			}
 			return true, nil
 		})
 		exports["envKeys"] = mode.NewSyncFunc("process.envKeys", func(ctx context.Context, _ []any) (any, error) {
 			ws := activeWindowState(ctx, opts)
-			if ws == nil {
-				return []any{}, nil
-			}
 			sc := effectiveScrubber(ws, opts.Scrubber)
-			keys := ws.EnvKeys()
+			var keys []string
+			if ws != nil {
+				keys = ws.EnvKeys()
+			} else {
+				fallbackMu.Lock()
+				keys = make([]string, 0, len(fallbackEnv))
+				for k := range fallbackEnv {
+					keys = append(keys, k)
+				}
+				fallbackMu.Unlock()
+				slices.Sort(keys)
+			}
 			out := make([]any, 0, len(keys))
 			for _, k := range keys {
 				if isHiddenEnvName(k, ws, opts) {
 					continue
 				}
 				if !secrets.IsProtectedInternalEnvVar(k) {
-					if v, ok := ws.EnvGet(k); ok && sc.MatchesValue(v) {
+					var v string
+					var exists bool
+					if ws != nil {
+						v, exists = ws.EnvGet(k)
+					} else {
+						fallbackMu.Lock()
+						v, exists = fallbackEnv[k]
+						fallbackMu.Unlock()
+					}
+					if exists && sc.MatchesValue(v) {
 						continue
 					}
 				}

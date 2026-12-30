@@ -107,8 +107,8 @@ func TestWindowInputModes(t *testing.T) {
 		}
 	}
 	prompts := terminal.String()
-	if !strings.HasPrefix(prompts, "user [JS] › ") || !strings.Contains(prompts, "  user [AI] › ") ||
-		!strings.Contains(prompts, "          · ") || strings.LastIndex(prompts, "[JS]") < strings.LastIndex(prompts, "[AI]") {
+	if !strings.HasPrefix(prompts, "JS › ") || !strings.Contains(prompts, "  问 doro › ") ||
+		!strings.Contains(prompts, "        · ") || strings.LastIndex(prompts, "JS › ") < strings.LastIndex(prompts, "问 doro › ") {
 		t.Errorf("unexpected prompt sequence: %q", prompts)
 	}
 }
@@ -249,7 +249,7 @@ func TestWindowInputModesNoModel(t *testing.T) {
 		Mode: ModeREPL, Common: DefaultCommonFlagsForMode(ModeREPL),
 		Effective: EffectiveConfig{WorkDir: app.WorkDir}, Editor: ed,
 	})
-	if code != 6 || strings.Count(stdout.String(), "未配置模型") != 2 || strings.Contains(terminal.String(), "[AI]") {
+	if code != 6 || strings.Count(stdout.String(), "未配置模型") != 2 || strings.Contains(terminal.String(), "问 doro › ") {
 		t.Fatalf("exit=%d stdout=%s stderr=%s terminal=%q", code, stdout, stderr, terminal.String())
 	}
 }

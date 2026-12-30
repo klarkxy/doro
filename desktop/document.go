@@ -37,6 +37,7 @@ func (a *workspace) document(p *sheet) {
 						case "form":
 							a.formRow(p, r)
 						default:
+							a.speakerHeader(r)
 							a.line(p, r)
 						}
 					}
@@ -163,7 +164,7 @@ func (a *workspace) prompt(p *sheet, r *row) {
 		ui.Column().Unselectable().Style(s.Padding(28, 10, 7, 24), s.Gap(6)).Children(func() {
 			ui.Text(func() string {
 				if p.ai.Get() {
-					return "向 doro 提问"
+					return "向 " + p.activeRecipientReactive() + " 提问"
 				}
 				return "JavaScript"
 			}).Style(s.FontWeight(s.Semibold), s.FontSize(19))
@@ -175,163 +176,170 @@ func (a *workspace) prompt(p *sheet, r *row) {
 			}).Style(muted, s.FontSize(13))
 		})
 	}
-	ui.Row().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		mode := ui.ButtonBase().KeepFocus().Unselectable().Label("切换 AI 和 JS").OnClick(func() { p.toggleMode(); a.c.Post(a.focus) }).Style(s.Width(90), s.Shrink(0))
-		mode.DimDisabled(false).Disabled(func() bool { return p.model.Get() == "" })
-		mode.Children(func() {
-			ui.Text(func() string {
-				if p.ai.Get() {
-					return "user  AI ›"
+	ui.Column().Style(s.Width(s.Fill), s.Padding(18, 0, 70, 0), s.Gap(6)).Children(func() {
+		a.renderRecipientSelector(p)
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10)).Children(func() {
+			mode := ui.ButtonBase().KeepFocus().Unselectable().Label("切换 AI 和 JS").Tooltip(func() string {
+				return modeToggleTooltip(p.ai.Get(), p.activeRecipientReactive(), p.model.Get() != "")
+			}).OnClick(func() { p.togglePromptMode(); a.c.Post(a.focus) }).Style(s.MinWidth(90), s.Shrink(0))
+			mode.DimDisabled(false).Disabled(func() bool { return p.model.Get() == "" && !p.ai.Get() })
+			mode.Children(func() {
+				ui.Text(func() string {
+					return activePromptText(p.ai.Get(), p.activeRecipientReactive())
+				}).Style(s.MinWidth(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.TextAlign(s.End), s.FontWeight(s.Bold), s.TextColor(pink), s.NoWrap(true))
+			})
+			ui.Column().Style(flex).Children(func() {
+				type key struct {
+					font      int
+					ai        bool
+					recipient string
 				}
-				return "user  JS ›"
-			}).Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.TextAlign(s.End), s.FontWeight(s.Bold), s.TextColor(pink))
-		})
-		ui.Column().Style(flex).Children(func() {
-			type key struct {
-				font int
-				ai   bool
-			}
-			ui.DynamicOn(func() key { return key{a.font.Get(), p.ai.Get()} }, func(k key) {
-				font := k.font
-				// The full CrychicUI CodeEditor always adds a status bar and
-				// fixed height. Use the same editor engine with FitContent.
-				st := p.editors[p.draft]
-				if st == nil {
-					st = &editor.State{
-						Buffer: p.draft, Label: "JavaScript 输入", Font: editor.Font{Size: float32(font)},
-						LineNumbers: editor.LineNumbersOff, FitContent: true, SoftWrap: true,
-						GutterPadding: -1, NoStickyScroll: true, NoIndentGuides: true, NoActiveLine: true, NoFolding: true,
-						Placeholder: "1 + 2",
+				ui.DynamicOn(func() key { return key{a.font.Get(), p.ai.Get(), p.activeRecipientReactive()} }, func(k key) {
+					font := k.font
+					// The full CrychicUI CodeEditor always adds a status bar and
+					// fixed height. Use the same editor engine with FitContent.
+					st := p.editors[p.draft]
+					if st == nil {
+						st = &editor.State{
+							Buffer: p.draft, Label: promptEditorAccessibleName(k.ai, k.recipient), Font: editor.Font{Size: float32(font)},
+							LineNumbers: editor.LineNumbersOff, FitContent: true, SoftWrap: true,
+							GutterPadding: -1, NoStickyScroll: true, NoIndentGuides: true, NoActiveLine: true, NoFolding: true,
+							Placeholder: "1 + 2",
+						}
+						p.editors[p.draft] = st
+						// The inspector can insert a reference before the first JS mount.
+						if end := p.draft.Len(); end > 0 {
+							st.Select(end, end)
+						}
 					}
-					p.editors[p.draft] = st
-					// The inspector can insert a reference before the first JS mount.
-					if end := p.draft.Len(); end > 0 {
-						st.Select(end, end)
+					st.Label = promptEditorAccessibleName(k.ai, k.recipient)
+					if k.ai {
+						st.NoAutoClose = true
+						st.Placeholder = fmt.Sprintf("向 %s 提问…", k.recipient)
+						st.Font.Family = ui.Untrack(a.c.Theme).Font
+					} else {
+						st.NoAutoClose = false
+						st.Placeholder = "1 + 2"
 					}
-				}
-				if k.ai {
-					st.NoAutoClose = true
-					st.Label = "AI 输入"
-					st.Placeholder = "输入问题…"
-					st.Font.Family = ui.Untrack(a.c.Theme).Font
-				}
-				st.Font.Size = float32(font)
-				ui.Watch(st.Composing, func(composing, _ bool) {
-					if !composing && len(p.pendingFollowups.Peek()) > 0 {
-						a.c.Post(func() { a.flushPendingFollowups(p) })
+					st.Font.Size = float32(font)
+					ui.Watch(st.Composing, func(composing, _ bool) {
+						if !composing && len(p.pendingFollowups.Peek()) > 0 {
+							a.c.Post(func() { a.flushPendingFollowups(p) })
+						}
+					})
+					var checkCompletion func(editor.InputEvent) (bool, bool)
+					if !k.ai {
+						checkCompletion = a.hookCompletion(p, st)
 					}
-				})
-				var checkCompletion func(editor.InputEvent) (bool, bool)
-				if !k.ai {
-					checkCompletion = a.hookCompletion(p, st)
-				}
-				st.OnInput = func(ev editor.InputEvent) bool {
-					if ev.Kind == editor.InputKeyDown && ev.Key == ui.KeyE && ev.Mods == ui.Cmd && !st.Composing() {
-						if a.failedCount(p) > 0 {
+					st.OnInput = func(ev editor.InputEvent) bool {
+						if ev.Kind == editor.InputKeyDown && ev.Key == ui.KeyE && ev.Mods == ui.Cmd && !st.Composing() {
+							if a.failedCount(p) > 0 {
+								if !ev.Repeat {
+									a.jumpToFailedStep(p, "")
+								}
+								return true
+							}
+						}
+						if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
+							a.revealCaret(p, st)
+						}
+						if ev.Kind != editor.InputKeyDown {
+							if checkCompletion != nil && (ev.Kind == editor.InputCommand || ev.Kind == editor.InputText) {
+								checkCompletion(ev)
+							}
+							if !st.Composing() && len(p.pendingFollowups.Peek()) > 0 {
+								a.c.Post(func() { a.flushPendingFollowups(p) })
+							}
+							return false
+						}
+						if st.Composing() {
+							return ev.Mods == ui.Cmd && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySlash)
+						}
+						if checkCompletion != nil {
+							if take, handled := checkCompletion(ev); handled {
+								return take
+							}
+						}
+						switch {
+						case ev.Key == ui.KeyJ && ev.Mods == ui.Cmd:
 							if !ev.Repeat {
-								a.jumpToFailedStep(p, "")
+								a.openInspector()
 							}
 							return true
-						}
-					}
-					if ev.Kind == editor.InputKeyDown || ev.Kind == editor.InputText || ev.Kind == editor.InputCommand {
-						a.revealCaret(p, st)
-					}
-					if ev.Kind != editor.InputKeyDown {
-						if checkCompletion != nil && (ev.Kind == editor.InputCommand || ev.Kind == editor.InputText) {
-							checkCompletion(ev)
-						}
-						if !st.Composing() && len(p.pendingFollowups.Peek()) > 0 {
-							a.c.Post(func() { a.flushPendingFollowups(p) })
+						case ev.Key == ui.KeyK && ev.Mods == ui.Cmd:
+							if !ev.Repeat {
+								a.focusSearch()
+							}
+							return true
+						case ev.Key == ui.KeySlash && ev.Mods == ui.Cmd:
+							if !ev.Repeat {
+								p.togglePromptMode()
+							}
+							return true
+						case ev.Key == ui.KeyEnd && ev.Mods == ui.Cmd:
+							a.bottom()
+							return true
+						case ev.Key == ui.KeyEnter && (ev.Mods == 0 || ev.Mods == ui.Cmd):
+							if ev.Repeat {
+								return true
+							}
+							if !k.ai && ev.Mods == 0 && console.IsIncompleteJS(p.draft.String()) {
+								return false
+							}
+							a.submit(p)
+							return true
+						case ev.Key == ui.KeyC && ev.Mods == ui.Cmd && st.SelectedText() == "":
+							p.draft.Reset("")
+							p.pos = len(p.history)
+							return true
+						case ev.Mods == 0 && (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && st.SelectedText() == "":
+							if len(st.Selections()) != 1 {
+								return false
+							}
+							caret, ok := st.Rect(st.Cursor())
+							edge := 0
+							if ev.Key == ui.KeyDown {
+								edge = p.draft.Len()
+							}
+							limit, shown := st.Rect(edge)
+							// Delegate to the editor between visual rows, even on
+							// a single logical line wrapped across the viewport.
+							if !ok || !shown || caret.Y != limit.Y {
+								return false
+							}
+							if ev.Key == ui.KeyUp && p.pos > 0 {
+								p.recall(-1)
+							} else if ev.Key == ui.KeyDown && p.pos < len(p.history) {
+								p.recall(1)
+							} else {
+								return false
+							}
+							st.Select(p.draft.Len(), p.draft.Len())
+							return true
 						}
 						return false
 					}
-					if st.Composing() {
-						return ev.Mods == ui.Cmd && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySlash)
-					}
-					if checkCompletion != nil {
-						if take, handled := checkCompletion(ev); handled {
-							return take
+					p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
+					if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() && !a.addProjectOpen.Peek() && !a.renameOpen.Peek() && !a.isSearchFocused() {
+						if p.suppressPromptAutoFocus {
+							p.suppressPromptAutoFocus = false
+						} else if a.current.Peek() == p.id {
+							p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
 						}
 					}
-					switch {
-					case ev.Key == ui.KeyJ && ev.Mods == ui.Cmd:
-						if !ev.Repeat {
-							a.openInspector()
-						}
-						return true
-					case ev.Key == ui.KeyK && ev.Mods == ui.Cmd:
-						if !ev.Repeat {
-							a.focusSearch()
-						}
-						return true
-					case ev.Key == ui.KeySlash && ev.Mods == ui.Cmd:
-						if !ev.Repeat {
-							p.toggleMode()
-						}
-						return true
-					case ev.Key == ui.KeyEnd && ev.Mods == ui.Cmd:
-						a.bottom()
-						return true
-					case ev.Key == ui.KeyEnter && (ev.Mods == 0 || ev.Mods == ui.Cmd):
-						if ev.Repeat {
-							return true
-						}
-						if !k.ai && ev.Mods == 0 && console.IsIncompleteJS(p.draft.String()) {
-							return false
-						}
-						a.submit(p)
-						return true
-					case ev.Key == ui.KeyC && ev.Mods == ui.Cmd && st.SelectedText() == "":
-						p.draft.Reset("")
-						p.pos = len(p.history)
-						return true
-					case ev.Mods == 0 && (ev.Key == ui.KeyUp || ev.Key == ui.KeyDown) && st.SelectedText() == "":
-						if len(st.Selections()) != 1 {
-							return false
-						}
-						caret, ok := st.Rect(st.Cursor())
-						edge := 0
-						if ev.Key == ui.KeyDown {
-							edge = p.draft.Len()
-						}
-						limit, shown := st.Rect(edge)
-						// Delegate to the editor between visual rows, even on
-						// a single logical line wrapped across the viewport.
-						if !ok || !shown || caret.Y != limit.Y {
-							return false
-						}
-						if ev.Key == ui.KeyUp && p.pos > 0 {
-							p.recall(-1)
-						} else if ev.Key == ui.KeyDown && p.pos < len(p.history) {
-							p.recall(1)
-						} else {
-							return false
-						}
-						st.Select(p.draft.Len(), p.draft.Len())
-						return true
-					}
-					return false
-				}
-				p.field = editor.View(st).Style(s.Width(s.Fill), s.MinHeight(26))
-				if !a.picker.Peek() && !a.drawer.Peek() && !a.inspector.Peek() && !a.addProjectOpen.Peek() && !a.renameOpen.Peek() && !a.isSearchFocused() {
-					if p.suppressPromptAutoFocus {
-						p.suppressPromptAutoFocus = false
-					} else if a.current.Peek() == p.id {
-						p.field.AutoFocus(ui.FocusOptions{PreventScroll: true})
-					}
-				}
+				})
 			})
-		})
-		buttonLabel := "运行代码"
-		if p.win.Doro() != nil {
-			buttonLabel = "提交"
-		}
-		action("play", buttonLabel, "", func() {
-			if strings.TrimSpace(p.draft.String()) != "" {
-				a.submit(p)
+			buttonLabel := "运行代码"
+			if p.win.Doro() != nil {
+				buttonLabel = "提交"
 			}
-		}).KeepFocus().Unselectable().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
+			action("play", buttonLabel, "", func() {
+				if strings.TrimSpace(p.draft.String()) != "" {
+					a.submit(p)
+				}
+			}).KeepFocus().Unselectable().Disabled(func() bool { st := p.editors[p.draft]; return st != nil && st.Composing() }).Style(s.TextColor(pink))
+		})
+		a.renderPromptNotice(p)
 	})
 }
 

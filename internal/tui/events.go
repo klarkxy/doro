@@ -296,11 +296,68 @@ type draftPreserver interface {
 	WithPreservedDraft(fn func(draftActive bool) error) error
 }
 
+type consumerSpeakerState struct {
+	tracker            console.SpeakerSegmentTracker
+	activeSessionID    string
+	activeVMGeneration int
+}
+
+func eventVMGeneration(ev console.WindowEvent) int {
+	if ev.VMGeneration > 0 {
+		return ev.VMGeneration
+	}
+	if ev.ToolResult != nil && ev.ToolResult.VMGeneration > 0 {
+		return ev.ToolResult.VMGeneration
+	}
+	return 0
+}
+
+func (s *consumerSpeakerState) isStale(ev console.WindowEvent, vmGen int) bool {
+	if s.activeSessionID != "" && ev.SessionID != "" && ev.SessionID != s.activeSessionID {
+		return true
+	}
+	if s.activeVMGeneration > 0 && vmGen > 0 && vmGen < s.activeVMGeneration {
+		if s.activeSessionID == "" || ev.SessionID == "" || ev.SessionID == s.activeSessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *consumerSpeakerState) observe(ev console.WindowEvent, actor string, kind console.ActorKind, detached bool) console.SpeakerSegmentDecision {
+	vmGen := eventVMGeneration(ev)
+	late := s.isStale(ev, vmGen)
+	if late {
+		detached = true
+	} else if !detached {
+		if ev.SessionID != "" && s.activeSessionID == "" {
+			s.activeSessionID = ev.SessionID
+		}
+		if vmGen > s.activeVMGeneration && (s.activeSessionID == "" || ev.SessionID == "" || ev.SessionID == s.activeSessionID) {
+			s.activeVMGeneration = vmGen
+		}
+	}
+	return s.tracker.Observe(console.SpeakerSegmentInput{
+		Actor:        actor,
+		ActorKind:    kind,
+		SessionID:    ev.SessionID,
+		VMGeneration: vmGen,
+		FloorDepth:   ev.FloorDepth,
+		Detached:     detached,
+		Late:         late,
+	})
+}
+
+func (s *consumerSpeakerState) breakSegment() {
+	s.tracker.Observe(console.SpeakerSegmentInput{BreakOnly: true})
+}
+
 // TUIConsumer renders WindowEvents in IPython-style scrolling format using *console.Renderer.
 type TUIConsumer struct {
 	mu               sync.Mutex
 	renderer         *console.Renderer
 	tracker          *summaryTracker
+	speaker          consumerSpeakerState
 	preserver        draftPreserver
 	interactiveHints bool
 	wroteText        bool
@@ -412,15 +469,27 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 			return err
 		}
 		c.lastSource = ev.Code
+		actor := strings.TrimSpace(ev.Actor)
+		isHuman := ev.IsHuman || ev.ActorKind == console.ActorHuman || actor == "user" || (actor != "" && actor == c.renderer.HumanActor())
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown {
+			if isHuman {
+				kind = console.ActorHuman
+			} else if actor != "" {
+				kind = console.ActorAgent
+			}
+		}
+		dec := c.speaker.observe(ev, actor, kind, ev.Detached)
 		if ev.AlreadyEchoed {
 			return nil
 		}
-		actor := ev.Actor
-		if actor == "" {
-			actor = "user"
+		if dec.ShowSpeaker && (!isHuman || dec.Late || dec.Detached) {
+			if err := c.renderer.WriteSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); err != nil {
+				return err
+			}
 		}
-		isHuman := ev.IsHuman || actor == "user"
-		_, err := c.renderer.WriteCodeBlock(actor, ev.FloorDepth, ev.Code, ev.TurnIndex, isHuman)
+		isQuestion := ev.IsCommentOnly || console.ClassifyInput(ev.Code).Kind == console.InputCommentOnly
+		_, err := c.renderer.WriteHistoryCodeBlock(ev.FloorDepth, ev.Code, ev.TurnIndex, isHuman, isQuestion)
 		return err
 
 	case console.EventThinkingDelta:
@@ -430,6 +499,20 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 	case console.EventTextDelta:
 		if ev.Text == "" {
 			return nil
+		}
+		actor := strings.TrimSpace(ev.Actor)
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown && actor != "" {
+			kind = console.ActorAgent
+		}
+		dec := c.speaker.observe(ev, actor, kind, ev.Detached)
+		if dec.ShowSpeaker {
+			if err := c.finishTextLine(); err != nil {
+				return err
+			}
+			if err := c.renderer.WriteSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); err != nil {
+				return err
+			}
 		}
 		if err := c.renderer.WriteDelta(ev.FloorDepth, ev.Text, !c.wroteText || c.endsNewline); err != nil {
 			return err
@@ -447,14 +530,21 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 			code = ev.ToolCall.Code
 		}
 		c.lastSource = code
-		actor := ev.Actor
-		if actor == "" {
-			actor = "doro"
-		}
 		if strings.TrimSpace(code) == "" {
 			return nil
 		}
-		_, err := c.renderer.WriteCodeBlock(actor, ev.FloorDepth, code, ev.TurnIndex, false)
+		actor := strings.TrimSpace(ev.Actor)
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown && actor != "" {
+			kind = console.ActorAgent
+		}
+		dec := c.speaker.observe(ev, actor, kind, ev.Detached)
+		if dec.ShowSpeaker {
+			if err := c.renderer.WriteSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); err != nil {
+				return err
+			}
+		}
+		_, err := c.renderer.WriteHistoryCodeBlock(ev.FloorDepth, code, ev.TurnIndex, false, false)
 		return err
 
 	case console.EventBackgroundLogs:
@@ -464,12 +554,40 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if ev.BackgroundLogs == nil {
 			return nil
 		}
+		actor := strings.TrimSpace(ev.Actor)
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown && actor != "" {
+			kind = console.ActorAgent
+		}
+		dec := c.speaker.observe(ev, actor, kind, true)
+		if dec.ShowSpeaker {
+			if err := c.renderer.WriteSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); err != nil {
+				return err
+			}
+		}
 		out := c.renderer.RenderLogs(ev.FloorDepth, ev.BackgroundLogs.Entries, ev.BackgroundLogs.Truncated, ev.BackgroundLogs.Dropped, true)
 		return c.renderer.WriteLine(out)
 
 	case console.EventToolCallResult:
 		if err := c.finishTextLine(); err != nil {
 			return err
+		}
+		if ev.Detached || c.speaker.isStale(ev, eventVMGeneration(ev)) {
+			actor := strings.TrimSpace(ev.Actor)
+			kind := ev.ActorKind
+			if kind == console.ActorUnknown && actor != "" {
+				if ev.IsHuman || actor == "user" || actor == c.renderer.HumanActor() {
+					kind = console.ActorHuman
+				} else {
+					kind = console.ActorAgent
+				}
+			}
+			dec := c.speaker.observe(ev, actor, kind, true)
+			if dec.ShowSpeaker {
+				if err := c.renderer.WriteSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); err != nil {
+					return err
+				}
+			}
 		}
 		if tr := ev.ToolResult; tr != nil {
 			if len(tr.Logs) > 0 || tr.LogsTruncated {
@@ -577,6 +695,7 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
+		c.speaker.breakSegment()
 		if lr := ev.LimitReminder; lr != nil {
 			var msg string
 			isPureStep := len(lr.Reasons) <= 1 && (lr.Reason == "" || lr.Reason == agent.LimitReminderReasonStepLimit || lr.Reason == "max_steps") && lr.MaxSteps > 0
@@ -596,6 +715,7 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
+		c.speaker.breakSegment()
 		if cp := ev.ContextPruned; cp != nil {
 			msg := fmt.Sprintf("pruned %d historical thinking block(s) (source=%s)", cp.RemovedBlocks, cp.Source)
 			if cp.EstimatedTokensBefore != nil && cp.EstimatedTokensAfter != nil {
@@ -610,6 +730,7 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
+		c.speaker.breakSegment()
 		if lg := ev.LoopGuard; lg != nil && lg.Message != "" {
 			return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, lg.Message))
 		}
@@ -619,6 +740,7 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
+		c.speaker.breakSegment()
 		if sr := ev.StreamRetry; sr != nil {
 			var msg string
 			if sr.HadPartialOutput {
@@ -635,6 +757,20 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 			return err
 		}
 		if ap := ev.AskPrompt; ap != nil && ap.Question != "" {
+			actor := strings.TrimSpace(ev.Actor)
+			if actor == "" {
+				actor = strings.TrimSpace(ap.FromActor)
+			}
+			kind := ev.ActorKind
+			if kind == console.ActorUnknown && actor != "" {
+				kind = console.ActorAgent
+			}
+			dec := c.speaker.observe(ev, actor, kind, ev.Detached)
+			if dec.ShowSpeaker {
+				if err := c.renderer.WriteSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); err != nil {
+					return err
+				}
+			}
 			q := ap.Question
 			if ap.Secret {
 				q += " (secret input — echo disabled)"
@@ -651,6 +787,7 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
+		c.speaker.breakSegment()
 		te := ev.TurnEnd
 		if te == nil {
 			return nil
@@ -690,6 +827,7 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.finishTextLine(); err != nil {
 			return err
 		}
+		c.speaker.breakSegment()
 		return c.renderer.WriteLine(c.renderer.RenderSystemNotice(ev.FloorDepth, ev.Notice))
 	}
 	return nil
@@ -728,6 +866,7 @@ type PlainConsumer struct {
 	stderr      io.Writer
 	renderer    *console.Renderer
 	tracker     *summaryTracker
+	speaker     consumerSpeakerState
 	wroteText   bool
 	endsNewline bool
 	lastSource  string
@@ -808,15 +947,29 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			return err
 		}
 		p.lastSource = ev.Code
+		actor := strings.TrimSpace(ev.Actor)
+		isHuman := ev.IsHuman || ev.ActorKind == console.ActorHuman || actor == "user" || (actor != "" && actor == p.renderer.HumanActor())
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown {
+			if isHuman {
+				kind = console.ActorHuman
+			} else if actor != "" {
+				kind = console.ActorAgent
+			}
+		}
+		dec := p.speaker.observe(ev, actor, kind, ev.Detached)
 		if ev.AlreadyEchoed {
 			return nil
 		}
-		actor := ev.Actor
-		if actor == "" {
-			actor = "user"
+		if dec.ShowSpeaker && (!isHuman || dec.Late || dec.Detached) {
+			if hdr := p.renderer.RenderSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); hdr != "" {
+				if _, err := io.WriteString(p.stderr, hdr+"\n"); err != nil {
+					return err
+				}
+			}
 		}
-		isHuman := ev.IsHuman || actor == "user"
-		block, _ := p.renderer.RenderCodeBlock(actor, ev.FloorDepth, ev.Code, ev.TurnIndex, isHuman)
+		isQuestion := ev.IsCommentOnly || console.ClassifyInput(ev.Code).Kind == console.InputCommentOnly
+		block, _ := p.renderer.RenderHistoryCodeBlock(ev.FloorDepth, ev.Code, ev.TurnIndex, isHuman, isQuestion)
 		_, err := io.WriteString(p.stderr, block+"\n")
 		return err
 
@@ -826,6 +979,22 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 	case console.EventTextDelta:
 		if ev.Text == "" {
 			return nil
+		}
+		actor := strings.TrimSpace(ev.Actor)
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown && actor != "" {
+			kind = console.ActorAgent
+		}
+		dec := p.speaker.observe(ev, actor, kind, ev.Detached)
+		if dec.ShowSpeaker {
+			if err := p.finishTextLine(); err != nil {
+				return err
+			}
+			if hdr := p.renderer.RenderSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); hdr != "" {
+				if _, err := io.WriteString(p.stderr, hdr+"\n"); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := io.WriteString(p.stdout, ev.Text); err != nil {
 			return err
@@ -843,14 +1012,23 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			code = ev.ToolCall.Code
 		}
 		p.lastSource = code
-		actor := ev.Actor
-		if actor == "" {
-			actor = "doro"
-		}
 		if strings.TrimSpace(code) == "" {
 			return nil
 		}
-		block, _ := p.renderer.RenderCodeBlock(actor, ev.FloorDepth, code, ev.TurnIndex, false)
+		actor := strings.TrimSpace(ev.Actor)
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown && actor != "" {
+			kind = console.ActorAgent
+		}
+		dec := p.speaker.observe(ev, actor, kind, ev.Detached)
+		if dec.ShowSpeaker {
+			if hdr := p.renderer.RenderSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); hdr != "" {
+				if _, err := io.WriteString(p.stderr, hdr+"\n"); err != nil {
+					return err
+				}
+			}
+		}
+		block, _ := p.renderer.RenderHistoryCodeBlock(ev.FloorDepth, code, ev.TurnIndex, false, false)
 		_, err := io.WriteString(p.stderr, block+"\n")
 		return err
 
@@ -860,6 +1038,19 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		}
 		if ev.BackgroundLogs == nil {
 			return nil
+		}
+		actor := strings.TrimSpace(ev.Actor)
+		kind := ev.ActorKind
+		if kind == console.ActorUnknown && actor != "" {
+			kind = console.ActorAgent
+		}
+		dec := p.speaker.observe(ev, actor, kind, true)
+		if dec.ShowSpeaker {
+			if hdr := p.renderer.RenderSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); hdr != "" {
+				if _, err := io.WriteString(p.stderr, hdr+"\n"); err != nil {
+					return err
+				}
+			}
 		}
 		out := p.renderer.RenderLogs(ev.FloorDepth, ev.BackgroundLogs.Entries, ev.BackgroundLogs.Truncated, ev.BackgroundLogs.Dropped, true)
 		if out != "" {
@@ -871,6 +1062,25 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 	case console.EventToolCallResult:
 		if err := p.finishTextLine(); err != nil {
 			return err
+		}
+		if ev.Detached || p.speaker.isStale(ev, eventVMGeneration(ev)) {
+			actor := strings.TrimSpace(ev.Actor)
+			kind := ev.ActorKind
+			if kind == console.ActorUnknown && actor != "" {
+				if ev.IsHuman || actor == "user" || actor == p.renderer.HumanActor() {
+					kind = console.ActorHuman
+				} else {
+					kind = console.ActorAgent
+				}
+			}
+			dec := p.speaker.observe(ev, actor, kind, true)
+			if dec.ShowSpeaker {
+				if hdr := p.renderer.RenderSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); hdr != "" {
+					if _, err := io.WriteString(p.stderr, hdr+"\n"); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if tr := ev.ToolResult; tr != nil {
 			if len(tr.Logs) > 0 || tr.LogsTruncated {
@@ -980,6 +1190,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
+		p.speaker.breakSegment()
 		if lr := ev.LimitReminder; lr != nil {
 			isPureStep := len(lr.Reasons) <= 1 && (lr.Reason == "" || lr.Reason == agent.LimitReminderReasonStepLimit || lr.Reason == "max_steps") && lr.MaxSteps > 0
 			switch {
@@ -1000,6 +1211,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
+		p.speaker.breakSegment()
 		if cp := ev.ContextPruned; cp != nil {
 			if cp.EstimatedTokensBefore != nil && cp.EstimatedTokensAfter != nil {
 				_, err := fmt.Fprintf(p.stderr, "%spruned %d historical thinking block(s) (~%d -> ~%d tokens, source=%s)\n",
@@ -1016,6 +1228,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
+		p.speaker.breakSegment()
 		if lg := ev.LoopGuard; lg != nil && lg.Message != "" {
 			_, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), lg.Message)
 			return err
@@ -1026,6 +1239,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
+		p.speaker.breakSegment()
 		if sr := ev.StreamRetry; sr != nil {
 			if sr.HadPartialOutput {
 				_, err := fmt.Fprintf(p.stderr, "%sretrying stream (%d/%d) in %dms (discarding partial output: %s)\n", console.FloorIndent(ev.FloorDepth), sr.Attempt, sr.MaxRetries, sr.DelayMs, sr.Error)
@@ -1041,6 +1255,22 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 			return err
 		}
 		if ap := ev.AskPrompt; ap != nil && ap.Question != "" {
+			actor := strings.TrimSpace(ev.Actor)
+			if actor == "" {
+				actor = strings.TrimSpace(ap.FromActor)
+			}
+			kind := ev.ActorKind
+			if kind == console.ActorUnknown && actor != "" {
+				kind = console.ActorAgent
+			}
+			dec := p.speaker.observe(ev, actor, kind, ev.Detached)
+			if dec.ShowSpeaker {
+				if hdr := p.renderer.RenderSpeakerHeader(dec.Actor, ev.FloorDepth, dec.Late); hdr != "" {
+					if _, err := io.WriteString(p.stderr, hdr+"\n"); err != nil {
+						return err
+					}
+				}
+			}
 			q := ap.Question
 			if ap.Secret {
 				q += " (secret input — echo disabled)"
@@ -1057,6 +1287,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
+		p.speaker.breakSegment()
 		if te := ev.TurnEnd; te != nil {
 			if te.Notice != "" {
 				if _, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), te.Notice); err != nil {
@@ -1096,6 +1327,7 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 		if err := p.finishTextLine(); err != nil {
 			return err
 		}
+		p.speaker.breakSegment()
 		if ev.Notice != "" {
 			_, err := fmt.Fprintf(p.stderr, "%s%s\n", console.FloorIndent(ev.FloorDepth), ev.Notice)
 			return err

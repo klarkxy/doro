@@ -17,10 +17,11 @@ func (a *workspace) busy(p *sheet) {
 				ui.Row().Style(s.Gap(8), s.Padding(8, 0, 12, 90)).Children(func() {
 					ui.Icon(icon.Must("clock")).Style(muted, s.Width(15), s.Height(15))
 					ui.Text(func() string {
+						stopping := false
 						if e := p.run.Get(); e != nil && e.stopping.Get() {
-							return "正在停止…"
+							stopping = true
 						}
-						return "运行中…"
+						return runningStatusText(stopping, p.runningAI, p.runningRecipient)
 					}).Style(muted)
 				})
 				return
@@ -159,21 +160,26 @@ func (a *workspace) formRow(p *sheet, r *row) {
 	if r.form == nil {
 		return
 	}
-	ui.Row().Style(s.Width(s.Fill), s.Padding(8, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		ui.Text(r.caption).Unselectable().Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(quiet), s.TextAlign(s.End))
-		ui.Column().Style(flex).Children(func() {
-			a.drawFormCard(p, r.form, nil, true)
+	ui.Column().Style(s.Width(s.Fill)).Children(func() {
+		a.speakerHeader(r)
+		ui.Row().Style(s.Width(s.Fill), s.Padding(8, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
+			ui.Text(r.caption).Unselectable().Style(s.Width(90), s.Shrink(0), s.Font(mono), s.FontSize(14), s.LineHeight(1.6), s.FontWeight(s.Semibold), s.TextColor(quiet), s.TextAlign(s.End))
+			ui.Column().Style(flex).Children(func() {
+				a.drawFormCard(p, r.form, nil, true)
+			})
 		})
 	})
 }
 
 func (a *workspace) markdownRow(p *sheet, r *row) {
-	ui.Row().Style(s.Width(s.Fill), s.Padding(13, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
-		ui.Text("doro ›").Unselectable().Style(s.Width(90), s.Font(mono), s.FontWeight(s.Semibold), s.TextColor(ink), s.TextAlign(s.End))
-		ui.Column().Style(flex).Children(func() {
-			markdown.Stream(r.live, r.done, &markdown.Options{ShareSelection: true, Code: map[string]func(*markdown.CodeBlockView){
-				"deepui": func(b *markdown.CodeBlockView) { a.deepFence(p, r, b) },
-			}})
+	ui.Column().Style(s.Width(s.Fill)).Children(func() {
+		a.speakerHeader(r)
+		ui.Row().Style(s.Width(s.Fill), s.Padding(6, 0, 10, 0), s.Align(s.Start), s.Gap(10)).Children(func() {
+			ui.Column().Style(flex).Children(func() {
+				markdown.Stream(r.live, r.done, &markdown.Options{ShareSelection: true, Code: map[string]func(*markdown.CodeBlockView){
+					"deepui": func(b *markdown.CodeBlockView) { a.deepFence(p, r, b) },
+				}})
+			})
 		})
 	})
 }

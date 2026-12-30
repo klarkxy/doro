@@ -204,8 +204,8 @@ func TestMultilinePasteCJKLongPathResizeHistoryModeAndCancel(t *testing.T) {
 				"\x1b[200~", pastedBlock, "\x1b[201~",
 				keys.Left, keys.Left, "修改",
 				keys.Enter,
-				// 2. Recall pasted AI entry with Up, verify Ctrl+/ does NOT clobber non-empty draft, cancel with Ctrl+C.
-				keys.Up, keys.CtrlUnderbar, keys.CtrlC,
+				// 2. Recall pasted AI entry with Up, verify Ctrl+/ round-trip preserves AI draft across JS without clobbering, then cancel with Ctrl+C.
+				keys.Up, keys.CtrlUnderbar, keys.CtrlUnderbar, keys.CtrlC,
 				// 3. Switch back to JS via `.mode js`, type CJK + long path JS, resize narrow & wide, submit.
 				".mode js", keys.Enter,
 				`const 文件 = "` + strings.ReplaceAll(longPath, `\`, `\\`) + `"`,

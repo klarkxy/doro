@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,17 @@ type Config struct {
 	Backend console.WindowBackend
 	// HasModel enables AI input in the interactive editor. Pipes always read JS.
 	HasModel bool
+	// Recipient optionally sets the initial active AI recipient (defaults to "doro").
+	Recipient string
+	// AvailableRecipients optionally returns the currently valid AI recipient names.
+	// When nil and HasModel is true, only DefaultAgentRecipient ("doro") is valid.
+	AvailableRecipients func() []string
+	// RecipientValidator optionally validates whether an AI recipient is currently
+	// available. When nil, AvailableRecipients / HasModel determines availability.
+	RecipientValidator func(recipient string) (ok bool, reason string)
+	// InitialMode optionally sets the startup interactive mode ("js" or "ai").
+	// Defaults to JS when empty or when AI is unavailable.
+	InitialMode string
 	// Actor is the prompt name for the human user (defaults to "user").
 	Actor string
 	// Stdin, Stdout, Stderr default to os.Stdin, os.Stdout, os.Stderr.
@@ -79,6 +91,11 @@ type Config struct {
 	CompleterProvider func() *Completer
 }
 
+type tuiDraftState struct {
+	text   string
+	cursor int
+}
+
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
 // fixed bottom input bar or status bar).
 type TUI struct {
@@ -89,6 +106,8 @@ type TUI struct {
 	stderr            io.Writer
 	interactive       bool
 	inputMode         inputMode
+	recipient         string
+	modeDrafts        map[string]tuiDraftState
 	inputMu           sync.Mutex
 	ttyReadSemMu      sync.Mutex
 	ttyReadSem        chan struct{}
@@ -206,18 +225,24 @@ func New(cfg Config) *TUI {
 		grace = 0
 	}
 
+	recipient := console.NormalizeRecipient(cfg.Recipient)
 	var initialMode inputMode
 	if !plain {
 		initialMode = jsInput
+		if strings.EqualFold(strings.TrimSpace(cfg.InitialMode), "ai") && cfg.HasModel {
+			initialMode = aiInput
+		}
 	}
 	if tc, ok := consumer.(*TUIConsumer); ok {
 		tc.SetInteractiveHints(!plain)
 		tc.SetDraftPreserver(ed)
 	}
 
-	return &TUI{
+	ui := &TUI{
 		cfg:               cfg,
 		inputMode:         initialMode,
+		recipient:         recipient,
+		modeDrafts:        make(map[string]tuiDraftState),
 		ttyReadSem:        make(chan struct{}, 1),
 		queuedDraftCursor: -1,
 		actor:             actor,
@@ -233,6 +258,115 @@ func New(cfg Config) *TUI {
 		consumer:          consumer,
 		interrupts:        NewInterruptController(grace),
 	}
+	if ui.inputMode == aiInput {
+		if ok, _ := ui.validateRecipientLocked(ui.recipient); !ok {
+			ui.inputMode = jsInput
+		}
+	}
+	return ui
+}
+
+// InputMode returns the active interactive input mode ("JS", "AI", or "" in plain mode).
+func (t *TUI) InputMode() string {
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	return string(t.inputMode)
+}
+
+// ActiveRecipient returns the active AI recipient name (defaults to "doro").
+func (t *TUI) ActiveRecipient() string {
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	return console.NormalizeRecipient(t.recipient)
+}
+
+// SetRecipient switches the active AI recipient after validating availability.
+// Invalid/unavailable recipients return an error without rerouting or touching drafts.
+func (t *TUI) SetRecipient(name string) error {
+	target := strings.TrimSpace(name)
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	if ok, reason := t.validateRecipientLocked(target); !ok {
+		return fmt.Errorf("recipient %q unavailable: %s", target, reason)
+	}
+	t.recipient = target
+	return nil
+}
+
+// ModeDraft returns the preserved draft text and cursor for the given mode ("JS"/"AI")
+// and recipient (ignored for JS).
+func (t *TUI) ModeDraft(mode, recipient string) (string, int) {
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	m := inputMode(strings.ToUpper(strings.TrimSpace(mode)))
+	st, ok := t.modeDrafts[draftSlotKey(m, recipient)]
+	if !ok {
+		return "", -1
+	}
+	return st.text, st.cursor
+}
+
+func draftSlotKey(mode inputMode, recipient string) string {
+	if mode == aiInput {
+		return "AI:" + console.NormalizeRecipient(recipient)
+	}
+	return "JS"
+}
+
+func (t *TUI) saveDraftLocked(mode inputMode, recipient, text string, cursor int) {
+	if mode == "" {
+		return
+	}
+	if t.modeDrafts == nil {
+		t.modeDrafts = make(map[string]tuiDraftState)
+	}
+	key := draftSlotKey(mode, recipient)
+	if text == "" {
+		delete(t.modeDrafts, key)
+		return
+	}
+	t.modeDrafts[key] = tuiDraftState{text: text, cursor: cursor}
+}
+
+func (t *TUI) takeDraftLocked(mode inputMode, recipient string) (string, int) {
+	if mode == "" || t.modeDrafts == nil {
+		return "", -1
+	}
+	key := draftSlotKey(mode, recipient)
+	st, ok := t.modeDrafts[key]
+	if !ok {
+		return "", -1
+	}
+	delete(t.modeDrafts, key)
+	return st.text, st.cursor
+}
+
+func (t *TUI) validateRecipientLocked(recipient string) (bool, string) {
+	name := strings.TrimSpace(recipient)
+	if name == "" {
+		return false, "未指定收件人"
+	}
+	if !t.cfg.HasModel {
+		return false, "未配置模型"
+	}
+	if t.cfg.RecipientValidator != nil {
+		ok, reason := t.cfg.RecipientValidator(name)
+		if !ok && strings.TrimSpace(reason) == "" {
+			reason = "收件人不可用"
+		}
+		return ok, reason
+	}
+	if t.cfg.AvailableRecipients != nil {
+		avail := t.cfg.AvailableRecipients()
+		if !slices.Contains(avail, name) {
+			return false, "不在当前可用收件人列表中"
+		}
+		return true, ""
+	}
+	if name != console.DefaultAgentRecipient {
+		return false, "未找到该收件人"
+	}
+	return true, ""
 }
 
 // PlainMode reports whether the TUI resolved to plain line-mode fallback.

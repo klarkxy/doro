@@ -234,6 +234,13 @@ func (r *Renderer) isHumanActor(actor string) bool {
 	return actor == "" || actor == human
 }
 
+// HumanActor returns the configured human actor name (defaults to "user").
+func (r *Renderer) HumanActor() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.humanActor
+}
+
 // FormatPrompt formats the primary prompt (`user › ` / `doro › `) for actor at floorDepth.
 func (r *Renderer) FormatPrompt(actor string, floorDepth int) string {
 	theme, _, _, _, _, _, _ := r.snapshot()
@@ -244,6 +251,101 @@ func (r *Renderer) FormatPrompt(actor string, floorDepth int) string {
 func (r *Renderer) FormatContPrompt(actor string, floorDepth int) string {
 	theme, _, _, _, _, _, _ := r.snapshot()
 	return FormatContPrompt(actor, floorDepth, theme)
+}
+
+// FormatActivePrompt formats the explicit active input prompt (`JS › `,
+// `问 doro › `, `问 Gemini › `) using the Renderer's current theme.
+func (r *Renderer) FormatActivePrompt(isAI bool, recipient string, floorDepth int) string {
+	theme, _, _, _, _, _, _ := r.snapshot()
+	return FormatActivePrompt(isAI, recipient, floorDepth, theme)
+}
+
+// FormatActiveContPrompt formats the multiline continuation prompt aligned
+// under the active prompt's `›` glyph.
+func (r *Renderer) FormatActiveContPrompt(isAI bool, recipient string, floorDepth int) string {
+	theme, _, _, _, _, _, _ := r.snapshot()
+	return FormatActiveContPrompt(isAI, recipient, floorDepth, theme)
+}
+
+// RenderSpeakerHeader formats a per-segment speaker attribution header
+// (e.g. `◉ doro`, `  ◉ Gemini`, `  ◉ doro (延迟)`).
+func (r *Renderer) RenderSpeakerHeader(actor string, floorDepth int, late bool) string {
+	theme, _, _, _, _, _, _ := r.snapshot()
+	return FormatSpeakerHeader(actor, floorDepth, late, theme)
+}
+
+// WriteSpeakerHeader writes RenderSpeakerHeader followed by a newline if non-empty.
+func (r *Renderer) WriteSpeakerHeader(actor string, floorDepth int, late bool) error {
+	return r.WriteLine(r.RenderSpeakerHeader(actor, floorDepth, late))
+}
+
+// RenderHistoryCodeBlock formats a submitted historical input with lightweight
+// prompt glyphs (`› ` for JS, `? ` for AI questions) and aligned `· `
+// continuations. Display prefixes never alter underlying JS/comment semantics.
+func (r *Renderer) RenderHistoryCodeBlock(floorDepth int, code string, turnIndex int, isHuman bool, isQuestion bool) (string, int) {
+	theme, agentFold, _, _, _, _, _ := r.snapshot()
+	return r.renderHistoryCodeBlock(floorDepth, code, turnIndex, isHuman, isQuestion, false, theme, agentFold)
+}
+
+func (r *Renderer) renderHistoryCodeBlock(floorDepth int, code string, turnIndex int, isHuman, isQuestion, unfolded bool, theme Theme, agentFold int) (string, int) {
+	display := code
+	if isQuestion {
+		if cls := ClassifyInput(code); cls.Kind == InputCommentOnly && strings.TrimSpace(cls.CommentText) != "" {
+			display = cls.CommentText
+		}
+	}
+	normalized := strings.ReplaceAll(display, "\r\n", "\n")
+	normalized = strings.TrimRight(normalized, "\n")
+	rawLines := strings.Split(normalized, "\n")
+
+	var styledLines []string
+	if isQuestion {
+		styledLines = make([]string, len(rawLines))
+		for i, line := range rawLines {
+			styledLines[i] = theme.wrap(theme.CommentUser, line)
+		}
+	} else {
+		highlighted := HighlightJS(normalized, isHuman, theme)
+		styledLines = strings.Split(highlighted, "\n")
+		if len(styledLines) != len(rawLines) {
+			styledLines = rawLines
+		}
+	}
+
+	folded := 0
+	visible := styledLines
+	if !isHuman && !isQuestion && !unfolded && agentFold > 0 && len(styledLines) > agentFold {
+		folded = len(styledLines) - agentFold
+		visible = styledLines[:agentFold]
+	}
+
+	primary := FormatHistoryPrompt(isQuestion, floorDepth, isHuman, theme)
+	cont := FormatHistoryContPrompt(floorDepth, theme)
+
+	var b strings.Builder
+	for i, line := range visible {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if i == 0 {
+			b.WriteString(primary)
+		} else {
+			b.WriteString(cont)
+		}
+		b.WriteString(line)
+	}
+	if folded > 0 {
+		b.WriteByte('\n')
+		b.WriteString(formatFoldNotice(floorDepth, folded, turnIndex, 0, theme))
+	}
+	return b.String(), folded
+}
+
+// WriteHistoryCodeBlock writes RenderHistoryCodeBlock followed by a newline.
+func (r *Renderer) WriteHistoryCodeBlock(floorDepth int, code string, turnIndex int, isHuman bool, isQuestion bool) (int, error) {
+	rendered, folded := r.RenderHistoryCodeBlock(floorDepth, code, turnIndex, isHuman, isQuestion)
+	_, err := io.WriteString(r.out, rendered+"\n")
+	return folded, err
 }
 
 // RenderCodeBlock formats a code submission with actor prompt, aligned continuation

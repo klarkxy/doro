@@ -450,17 +450,28 @@ func TestMargo441P2_14_UnlockedNestedImportsChecksNearestNodeModules(t *testing.
 	}
 }
 
-// Regression test: bare package lookup (e.g. require("entry")) must not probe
-// the extensionless package directory path "/node_modules/entry" before trying
-// "/node_modules/entry/index.js", because protected-dir loaders deny reads on
-// the directory path itself when only entry/index.js is explicitly allowed.
+// Regression test (#548/#550): defer ErrModuleAccessDenied on extensionless
+// probes in BOTH resolveDirectSingleFile and resolveCJSFileOrDir so protected
+// directories with an explicitly allowed index.js still resolve, while denied
+// directories without allowed entries still fail with ErrModuleAccessDenied AND
+// genuine extensionless bare single-file packages still resolve cleanly.
 func TestMargo441P2_15_BarePackageDoesNotProbeExtensionlessPackageDir(t *testing.T) {
 	reg := NewStaticRegistry(SourceLoaderFunc(func(vp string) ([]byte, error) {
 		switch vp {
 		case "/node_modules/entry":
-			return nil, ErrInvalidSpecifier
+			return nil, ErrModuleAccessDenied
 		case "/node_modules/entry/index.js":
 			return []byte(`module.exports = "entry";`), nil
+		case "/node_modules/blocked":
+			return nil, ErrModuleAccessDenied
+		case "/node_modules/plainbin":
+			return []byte(`module.exports = "plainbin";`), nil
+		case "/node_modules/pkg/protected":
+			return nil, ErrModuleAccessDenied
+		case "/node_modules/pkg/protected/index.js":
+			return []byte(`module.exports = "protected-entry";`), nil
+		case "/node_modules/pkg/blockedSub":
+			return nil, ErrModuleAccessDenied
 		default:
 			return nil, ErrModuleNotFound
 		}
@@ -470,5 +481,29 @@ func TestMargo441P2_15_BarePackageDoesNotProbeExtensionlessPackageDir(t *testing
 		if err != nil || m.VirtualPath != "/node_modules/entry/index.js" {
 			t.Fatalf("ResolveUnified(%s, entry) = (%+v, %v), want /node_modules/entry/index.js", mode, m, err)
 		}
+		if _, err := ResolveUnified(reg, ResolveRequest{Specifier: "blocked", Mode: mode}); !errors.Is(err, ErrModuleAccessDenied) {
+			t.Fatalf("ResolveUnified(%s, blocked) err = %v, want ErrModuleAccessDenied", mode, err)
+		}
+		mp, err := ResolveUnified(reg, ResolveRequest{Specifier: "plainbin", Mode: mode})
+		if err != nil || mp.VirtualPath != "/node_modules/plainbin" {
+			t.Fatalf("ResolveUnified(%s, plainbin) = (%+v, %v), want /node_modules/plainbin", mode, mp, err)
+		}
+	}
+
+	// Relative / subpath CJS probes through a protected directory with allowed index.js vs fully blocked dir.
+	mSub, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:  "/node_modules/pkg/main.js",
+		Specifier: "./protected",
+		Mode:      ModeRequire,
+	})
+	if err != nil || mSub.VirtualPath != "/node_modules/pkg/protected/index.js" {
+		t.Fatalf("require('./protected') = (%+v, %v), want /node_modules/pkg/protected/index.js", mSub, err)
+	}
+	if _, err := ResolveUnified(reg, ResolveRequest{
+		Referrer:  "/node_modules/pkg/main.js",
+		Specifier: "./blockedSub",
+		Mode:      ModeRequire,
+	}); !errors.Is(err, ErrModuleAccessDenied) {
+		t.Fatalf("require('./blockedSub') err = %v, want ErrModuleAccessDenied", err)
 	}
 }

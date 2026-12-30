@@ -1010,11 +1010,21 @@ func (r *unifiedResolver) resolveInPackageDir(pkgDir, pkgName, subpath, origSpec
 	}
 
 	// 4. Fallback: direct single-file module (e.g. /node_modules/cyc_a.js) or directory index.
-	if mod, fErr := r.resolveDirectSingleFile(cleanPkgDir, path.Dir(cleanPkgDir), resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath); fErr == nil || !errors.Is(fErr, ErrModuleNotFound) {
-		return mod, false, fErr
+	mod, deferredDenied, fErr := r.resolveDirectSingleFile(cleanPkgDir, path.Dir(cleanPkgDir), resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
+	if fErr == nil {
+		return mod, false, nil
+	}
+	if !errors.Is(fErr, ErrModuleNotFound) {
+		return nil, false, fErr
 	}
 	mod, idxErr := r.resolveDirIndexUnified(cleanPkgDir, cleanPkgDir, resolvedPkgName, resolvedPkgVer, subpathKey, origSpec, refPath)
-	return mod, false, idxErr
+	if idxErr == nil {
+		return mod, false, nil
+	}
+	if deferredDenied != nil && errors.Is(idxErr, ErrModuleNotFound) {
+		return nil, false, deferredDenied
+	}
+	return nil, false, idxErr
 }
 
 type targetMatchStatus uint8
@@ -1447,16 +1457,28 @@ func (r *unifiedResolver) resolveLegacyMain(mainTarget, pkgRoot, pkgName, pkgVer
 	return nil, newResolveError(CodeModuleNotFound, ErrModuleNotFound, origSpec, refPath, fmt.Sprintf("cannot find main entry %q for package %q", mainTarget, pkgName))
 }
 
-func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string) (*ResolvedModule, error) {
+func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string) (*ResolvedModule, error, error) {
 	if strings.EqualFold(path.Ext(targetPath), ".node") {
-		return nil, newResolveError(CodeUnsupportedFormat, ErrUnsupportedFormat, origSpec, refPath, fmt.Sprintf("native addon %q (.node) is not supported", targetPath))
+		return nil, nil, newResolveError(CodeUnsupportedFormat, ErrUnsupportedFormat, origSpec, refPath, fmt.Sprintf("native addon %q (.node) is not supported", targetPath))
+	}
+	var deferredDenied error
+	ext := strings.ToLower(path.Ext(targetPath))
+	if ext == "" {
+		// Allow extensionless single-file bare packages while deferring directory-level
+		// ErrModuleAccessDenied so allowed extensioned siblings or package/index.js
+		// entries inside a protected directory can still resolve.
+		mod, err := r.loadExactUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
+		if err == nil {
+			return mod, nil, nil
+		}
+		if errors.Is(err, ErrModuleAccessDenied) {
+			deferredDenied = err
+		} else if !errors.Is(err, ErrModuleNotFound) {
+			return nil, nil, err
+		}
 	}
 	var candidates []string
-	// Bare package roots (e.g. /node_modules/entry) are only direct single files
-	// when the specifier itself carries a supported extension or after appending
-	// extensions below; probing the bare extensionless package directory path can
-	// trip directory-level access rules when only entry/index.js is allowed.
-	switch strings.ToLower(path.Ext(targetPath)) {
+	switch ext {
 	case ".js", ".cjs", ".json", ".mjs":
 		candidates = append(candidates, targetPath)
 	}
@@ -1464,16 +1486,19 @@ func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, 
 	if r.mode == ModeImport {
 		exts = []string{".js", ".mjs", ".cjs", ".json"}
 	}
-	for _, ext := range exts {
-		candidates = append(candidates, targetPath+ext)
+	for _, probeExt := range exts {
+		candidates = append(candidates, targetPath+probeExt)
 	}
 	for _, cand := range candidates {
 		mod, err := r.loadExactUnified(cand, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
-		if err == nil || !errors.Is(err, ErrModuleNotFound) {
-			return mod, err
+		if err == nil {
+			return mod, nil, nil
+		}
+		if !errors.Is(err, ErrModuleNotFound) {
+			return nil, nil, err
 		}
 	}
-	return nil, newResolveError(CodeModuleNotFound, ErrModuleNotFound, origSpec, refPath, fmt.Sprintf("cannot find module %q", origSpec))
+	return nil, deferredDenied, newResolveError(CodeModuleNotFound, ErrModuleNotFound, origSpec, refPath, fmt.Sprintf("cannot find module %q", origSpec))
 }
 
 func (r *unifiedResolver) resolveDirIndexUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath string) (*ResolvedModule, error) {
@@ -1499,18 +1524,25 @@ func (r *unifiedResolver) resolveCJSFileOrDir(targetPath, pkgRoot, pkgName, pkgV
 	// (e.g. require(".") inside a package) or explicitly requested a directory
 	// (trailing "/"), so appending an extension can never probe sibling files
 	// outside pkgRoot.
+	var deferredDenied error
 	if !dirOnly && targetPath != "/" && targetPath != pkgRoot && isWithinVirtualRoot(targetPath, pkgRoot) {
-		switch strings.ToLower(path.Ext(targetPath)) {
+		ext := strings.ToLower(path.Ext(targetPath))
+		switch ext {
 		case "", ".js", ".cjs", ".json", ".mjs":
 			mod, err := r.loadExactUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
-			if err == nil || !errors.Is(err, ErrModuleNotFound) {
-				return mod, err
+			if err == nil {
+				return mod, nil
+			}
+			if ext == "" && errors.Is(err, ErrModuleAccessDenied) {
+				deferredDenied = err
+			} else if !errors.Is(err, ErrModuleNotFound) {
+				return nil, err
 			}
 		}
 
 		// CJS extension probing order: .js, .cjs, .json (matching legacy Resolve; never .mjs implicitly).
-		for _, ext := range cjsProbeExts {
-			cand := targetPath + ext
+		for _, probeExt := range cjsProbeExts {
+			cand := targetPath + probeExt
 			if !isWithinVirtualRoot(cand, pkgRoot) {
 				continue
 			}
@@ -1546,7 +1578,14 @@ func (r *unifiedResolver) resolveCJSFileOrDir(targetPath, pkgRoot, pkgName, pkgV
 		}
 	}
 
-	return r.resolveDirIndexUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
+	mod, idxErr := r.resolveDirIndexUnified(targetPath, pkgRoot, pkgName, pkgVer, subpath, origSpec, refPath)
+	if idxErr == nil {
+		return mod, nil
+	}
+	if deferredDenied != nil && errors.Is(idxErr, ErrModuleNotFound) {
+		return nil, deferredDenied
+	}
+	return nil, idxErr
 }
 
 func (r *unifiedResolver) looksLikeVirtualDir(dirPath string) bool {

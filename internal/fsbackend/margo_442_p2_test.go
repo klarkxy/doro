@@ -708,3 +708,79 @@ func TestMargo442P2_64419bb142ae_GrepIOErrorClearsNextOffsetWarning(t *testing.T
 		t.Fatalf("Readlink did not redact registered secret in link target: %q", got)
 	}
 }
+
+// TestMargo442P2_RecordRemovedDirEnablesUndoAfterRmAndRmdir verifies cross-package
+// integration between fsbackend (rm -rf / rmdir) and filediff's strict anchored
+// undo (#542 / f672c624877f): task-removed directories are recorded via
+// Tracker.RecordRemovedDir so Undo restores files inside them, while externally
+// removed parent directories are still rejected with ErrUndoConflict.
+func TestMargo442P2_RecordRemovedDirEnablesUndoAfterRmAndRmdir(t *testing.T) {
+	ws := t.TempDir()
+	ctx := context.Background()
+	b, tracker := newTestBackend(t, []string{ws}, true, capstate.FSReadWrite, nil, nil)
+
+	// 1. Recursive rm followed by Undo restores file and its task-removed parent hierarchy.
+	nestedDir := filepath.Join(ws, "tree", "sub")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(nestedDir, "keep.txt")
+	if err := os.WriteFile(nestedFile, []byte("restore-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Rm(ctx, "tree", RmOptions{Recursive: true}); err != nil {
+		t.Fatalf("Rm recursive failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "tree")); !os.IsNotExist(err) {
+		t.Fatalf("expected tree directory removed, err=%v", err)
+	}
+	if _, err := tracker.Undo(ctx, nestedFile); err != nil {
+		t.Fatalf("tracker.Undo after recursive Rm failed: %v", err)
+	}
+	got, err := os.ReadFile(nestedFile)
+	if err != nil || string(got) != "restore-me" {
+		t.Fatalf("restored file mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// 2. Unlink + Rmdir followed by Undo also restores the file cleanly.
+	singleDir := filepath.Join(ws, "empty_after_unlink")
+	if err := os.MkdirAll(singleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	singleFile := filepath.Join(singleDir, "one.txt")
+	if err := os.WriteFile(singleFile, []byte("single-ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlink(ctx, filepath.Join("empty_after_unlink", "one.txt")); err != nil {
+		t.Fatalf("Unlink failed: %v", err)
+	}
+	if err := b.Rmdir(ctx, "empty_after_unlink", RmdirOptions{}); err != nil {
+		t.Fatalf("Rmdir failed: %v", err)
+	}
+	if _, err := tracker.Undo(ctx, singleFile); err != nil {
+		t.Fatalf("tracker.Undo after Unlink+Rmdir failed: %v", err)
+	}
+	got2, err := os.ReadFile(singleFile)
+	if err != nil || string(got2) != "single-ok" {
+		t.Fatalf("restored single file mismatch: got=%q err=%v", string(got2), err)
+	}
+
+	// 3. Externally removed parent directory is NOT recorded -> Undo must reject with ErrUndoConflict.
+	extDir := filepath.Join(ws, "ext_removed")
+	if err := os.MkdirAll(extDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extFile := filepath.Join(extDir, "gone.txt")
+	if err := os.WriteFile(extFile, []byte("ext-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Unlink(ctx, filepath.Join("ext_removed", "gone.txt")); err != nil {
+		t.Fatalf("Unlink ext file failed: %v", err)
+	}
+	if err := os.Remove(extDir); err != nil {
+		t.Fatalf("external os.Remove failed: %v", err)
+	}
+	if _, err := tracker.Undo(ctx, extFile); !errors.Is(err, filediff.ErrUndoConflict) {
+		t.Fatalf("expected ErrUndoConflict for externally removed parent dir, got %v", err)
+	}
+}

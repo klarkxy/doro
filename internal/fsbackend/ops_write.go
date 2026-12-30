@@ -922,10 +922,15 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		rel  string
 		disp string
 	}
+	type rmDir struct {
+		rel  string
+		abs  string
+		perm fs.FileMode
+	}
 	var (
 		files            []rmFile
 		nonFileEntries   []rmNonFile
-		subDirs          []string // relative paths inside root (excluding ".")
+		subDirs          []rmDir // relative paths inside root (excluding ".")
 		snapBytes        int64
 		snapshotOverflow bool
 		cwd              = b.activeCWD(ctx)
@@ -970,7 +975,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 				return err
 			}
 			if linfo.IsDir() {
-				subDirs = append(subDirs, childRel)
+				subDirs = append(subDirs, rmDir{rel: childRel, abs: childAbs, perm: linfo.Mode().Perm()})
 				if err := walkRoot(childRel); err != nil {
 					return err
 				}
@@ -1162,10 +1167,15 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		}
 		deletedRecords = append(deletedRecords, deletedRec{disp: nf.disp})
 	}
-	// Remove subdirectories bottom-up strictly through *os.Root.
+	// Remove subdirectories bottom-up strictly through *os.Root and record each
+	// task-removed directory with its original mode for anchored undo (#542).
 	for i := len(subDirs) - 1; i >= 0; i-- {
-		if err := root.Remove(subDirs[i]); err != nil && !os.IsNotExist(err) {
+		sd := subDirs[i]
+		if err := root.Remove(sd.rel); err != nil && !os.IsNotExist(err) {
 			return failPartial(err, safeDisplay)
+		}
+		if tracker != nil {
+			tracker.RecordRemovedDir(sd.abs, sd.perm)
 		}
 	}
 	// Close root handle before removing absPath itself (required on Windows),
@@ -1175,11 +1185,15 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	if err != nil || !sameResolvedPath(absPath, reAbsFinal) {
 		return failPartial(newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory changed before final removal", filediff.ErrConcurrentModification), safeDisplay)
 	}
-	if curRootInfo, lErr := os.Lstat(absPath); lErr != nil || !curRootInfo.IsDir() || !os.SameFile(info, curRootInfo) {
+	curRootInfo, lErr := os.Lstat(absPath)
+	if lErr != nil || !curRootInfo.IsDir() || !os.SameFile(info, curRootInfo) {
 		return failPartial(newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory identity changed before final removal", filediff.ErrConcurrentModification), safeDisplay)
 	}
 	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
 		return failPartial(err, safeDisplay)
+	}
+	if tracker != nil {
+		tracker.RecordRemovedDir(absPath, curRootInfo.Mode().Perm())
 	}
 
 	diffStat := &receipts.DiffStat{ChangeType: "deleted"}
@@ -1417,6 +1431,9 @@ func (b *Backend) rmdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 		return mapped
+	}
+	if tr := b.activeTracker(ctx); tr != nil {
+		tr.RecordRemovedDir(absPath, info.Mode().Perm())
 	}
 	rh.MarkCompleted(nil, nil)
 	return nil

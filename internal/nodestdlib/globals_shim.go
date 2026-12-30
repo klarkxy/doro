@@ -1025,11 +1025,64 @@ const globalsBootstrapJSBody = `
     if (proc.env === undefined) {
       proc.env = {};
     }
+    function _makePreservedStdStream(fd, streamName) {
+      const { EventEmitter } = require("events");
+      const s = new EventEmitter();
+      s.fd = fd;
+      s.isTTY = false;
+      s.columns = undefined;
+      s.rows = undefined;
+      s.write = function write(chunk, enc, cb) {
+        let fn = cb;
+        if (typeof enc === "function") {
+          fn = enc;
+          enc = undefined;
+        }
+        let text;
+        if (typeof chunk === "string") text = chunk;
+        else if (chunk instanceof Uint8Array) text = new TextDecoder("utf-8").decode(chunk);
+        else if (ArrayBuffer.isView(chunk)) text = new TextDecoder("utf-8").decode(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        else text = String(chunk);
+        const res = typeof _procHost.writeStd === "function"
+          ? _procHost.writeStd(streamName, text)
+          : { text: text, handled: false, truncated: false };
+        if (!res.handled && res.text) {
+          const out = res.text.endsWith("\r\n")
+            ? res.text.slice(0, -2)
+            : (res.text.endsWith("\n") ? res.text.slice(0, -1) : res.text);
+          if (streamName === "stderr") {
+            if (typeof console !== "undefined" && typeof console.error === "function") console.error(out);
+          } else {
+            if (typeof console !== "undefined" && typeof console.log === "function") console.log(out);
+          }
+        }
+        if (typeof fn === "function") queueMicrotask(fn);
+        return !res.truncated;
+      };
+      s.end = function end(chunk, enc, cb) {
+        let fn = cb;
+        let data = chunk;
+        if (typeof chunk === "function") {
+          fn = chunk;
+          data = undefined;
+          enc = undefined;
+        } else if (typeof enc === "function") {
+          fn = enc;
+          enc = undefined;
+        }
+        if (data !== undefined && data !== null) {
+          s.write(data, enc);
+        }
+        if (typeof fn === "function") queueMicrotask(fn);
+        return this;
+      };
+      return s;
+    }
     if (!proc.stdout) {
-      proc.stdout = { isTTY: false, fd: 1, write(chunk, enc, cb) { const fn = typeof enc === "function" ? enc : cb; if (typeof fn === "function") queueMicrotask(fn); return true; }, on() { return this; }, once() { return this; }, off() { return this; }, removeListener() { return this; } };
+      proc.stdout = _makePreservedStdStream(1, "stdout");
     }
     if (!proc.stderr) {
-      proc.stderr = { isTTY: false, fd: 2, write(chunk, enc, cb) { const fn = typeof enc === "function" ? enc : cb; if (typeof fn === "function") queueMicrotask(fn); return true; }, on() { return this; }, once() { return this; }, off() { return this; }, removeListener() { return this; } };
+      proc.stderr = _makePreservedStdStream(2, "stderr");
     }
     if (!proc.stdin) {
       proc.stdin = { isTTY: false, fd: 0, on() { return this; }, once() { return this; }, off() { return this; }, removeListener() { return this; }, resume() { return this; }, pause() { return this; } };

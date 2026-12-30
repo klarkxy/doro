@@ -112,6 +112,15 @@ type Options struct {
 	// node:child_process (default 4 MiB, hard cap 32 MiB).
 	MaxExecOutputBytes int
 
+	// OnOutput optionally receives secret-redacted, bounded chunks written to
+	// process.stdout ("stdout") and process.stderr ("stderr"). When nil,
+	// process.stdout/stderr forward redacted chunks to console.log / console.error.
+	OnOutput func(stream, chunk string)
+
+	// MaxStdioBytes optionally bounds per-stream bytes written via
+	// process.stdout / process.stderr (default 4 MiB, hard cap 32 MiB).
+	MaxStdioBytes int
+
 	// PreserveHostProcess skips overwriting an existing "process" package in
 	// static (for example when hostcap.Build already mounted its own process
 	// package) and instead enriches globalThis.process during bootstrap.
@@ -136,6 +145,12 @@ func (o Options) normalized() Options {
 	}
 	if o.MaxExecOutputBytes > hardChildProcMaxOutput {
 		o.MaxExecOutputBytes = hardChildProcMaxOutput
+	}
+	if o.MaxStdioBytes <= 0 {
+		o.MaxStdioBytes = defaultChildProcMaxOutput
+	}
+	if o.MaxStdioBytes > hardChildProcMaxOutput {
+		o.MaxStdioBytes = hardChildProcMaxOutput
 	}
 	if len(o.Argv) == 0 {
 		o.Argv = []string{"doro"}

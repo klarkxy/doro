@@ -3,6 +3,7 @@ package nodestdlib
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -10,7 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -27,32 +31,169 @@ const (
 	childProcWaitDelay        = 2 * time.Second
 )
 
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
+// overflowCancelWriter pipes subprocess output through secrets.StreamRedactor
+// (preserving lookahead so secrets straddling maxBuffer are never partially
+// leaked) and immediately cancels the subprocess if maxBuffer is exceeded.
+type overflowCancelWriter struct {
+	mu         sync.Mutex
+	sr         *secrets.StreamRedactor
+	buf        *bytes.Buffer
+	maxBytes   int
+	overflowed bool
+	onOverflow func()
 }
 
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.limit <= 0 {
-		return len(p), nil
+func newOverflowCancelWriter(scrubber *secrets.SecretScrubber, maxBytes int, onOverflow func()) *overflowCancelWriter {
+	buf := &bytes.Buffer{}
+	w := &overflowCancelWriter{
+		buf:        buf,
+		maxBytes:   maxBytes,
+		onOverflow: onOverflow,
 	}
-	rem := b.limit - b.buf.Len()
-	if rem <= 0 {
-		b.truncated = true
-		return len(p), nil
+	w.sr = secrets.NewStreamRedactor(buf, scrubber, secrets.StreamRedactorOptions{
+		MaxBytes: maxBytes,
+	})
+	return w
+}
+
+func (w *overflowCancelWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if len(p) > rem {
-		_, _ = b.buf.Write(p[:rem])
-		b.truncated = true
-		return len(p), nil
+	w.mu.Lock()
+	n, err := w.sr.Write(p)
+	justOverflowed := false
+	if w.sr.Truncated() && !w.overflowed {
+		w.overflowed = true
+		justOverflowed = true
 	}
-	_, _ = b.buf.Write(p)
-	return len(p), nil
+	onOverflow := w.onOverflow
+	w.mu.Unlock()
+	if justOverflowed && onOverflow != nil {
+		onOverflow()
+	}
+	return n, err
+}
+
+func (w *overflowCancelWriter) Finalize(interrupted bool) ([]byte, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	exceededBeforeFlush := w.overflowed || w.sr.Truncated()
+	_ = w.sr.Flush(interrupted || exceededBeforeFlush)
+	// When interrupted is true (timeout/cancel), Flush(true) sets
+	// StreamRedactor.Truncated() to mask partial secret prefixes even if
+	// maxBuffer was never exceeded. Only report maxBuffer overflow when Write()
+	// exceeded maxBytes or when a non-interrupted Flush() exceeded maxBytes.
+	maxBufferExceeded := exceededBeforeFlush || (!interrupted && w.sr.Truncated())
+	out := make([]byte, w.buf.Len())
+	copy(out, w.buf.Bytes())
+	return out, maxBufferExceeded
+}
+
+// activeChildHandle tracks one cancelable async child_process execution so
+// child.kill() and AbortSignal genuinely terminate the running OS process.
+type activeChildHandle struct {
+	mu       sync.Mutex
+	cancel   context.CancelFunc
+	killed   bool
+	finished bool
+	signal   string
+}
+
+type childHandleRegistry struct {
+	mu      sync.Mutex
+	nextID  atomic.Int64
+	handles map[int64]*activeChildHandle
+}
+
+func newChildHandleRegistry() *childHandleRegistry {
+	return &childHandleRegistry{
+		handles: make(map[int64]*activeChildHandle),
+	}
+}
+
+func (r *childHandleRegistry) alloc() int64 {
+	id := r.nextID.Add(1)
+	r.mu.Lock()
+	r.handles[id] = &activeChildHandle{}
+	r.mu.Unlock()
+	return id
+}
+
+func (r *childHandleRegistry) attachCancel(id int64, cancel context.CancelFunc) (alreadyKilled bool, sig string) {
+	r.mu.Lock()
+	h := r.handles[id]
+	r.mu.Unlock()
+	if h == nil {
+		return false, ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.killed {
+		if cancel != nil {
+			cancel()
+		}
+		return true, h.signal
+	}
+	h.cancel = cancel
+	return false, ""
+}
+
+func (r *childHandleRegistry) kill(id int64, signal string) bool {
+	if strings.TrimSpace(signal) == "" {
+		signal = "SIGTERM"
+	}
+	r.mu.Lock()
+	h := r.handles[id]
+	r.mu.Unlock()
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	if h.finished {
+		h.mu.Unlock()
+		return false
+	}
+	if !h.killed {
+		h.killed = true
+		h.signal = signal
+	}
+	cancel := h.cancel
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return true
+}
+
+func (r *childHandleRegistry) killState(id int64) (bool, string) {
+	r.mu.Lock()
+	h := r.handles[id]
+	r.mu.Unlock()
+	if h == nil {
+		return false, ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.killed, h.signal
+}
+
+func (r *childHandleRegistry) release(id int64) {
+	r.mu.Lock()
+	h := r.handles[id]
+	delete(r.handles, id)
+	r.mu.Unlock()
+	if h != nil {
+		h.mu.Lock()
+		h.finished = true
+		h.cancel = nil
+		h.mu.Unlock()
+	}
 }
 
 func buildChildProcessHostExports(opts Options) map[string]any {
 	execEnabled := opts.HostCaps.Exec
+	handles := newChildHandleRegistry()
 
 	runHandler := func(ctx context.Context, args []any, syncMode bool) (any, error) {
 		if !execEnabled {
@@ -94,11 +235,45 @@ func buildChildProcessHostExports(opts Options) map[string]any {
 			reqOpts = m
 		}
 
-		return executeChildProcess(ctx, opts, file, cmdArgs, reqOpts, syncMode)
+		var handleID int64
+		if len(args) >= 4 && args[3] != nil {
+			if id, err := toNonNegativeInt64(args[3], "handleId"); err == nil {
+				handleID = id
+			}
+		}
+
+		return executeChildProcess(ctx, opts, handles, handleID, file, cmdArgs, reqOpts, syncMode)
 	}
 
 	return map[string]any{
 		"execEnabled": execEnabled,
+		"allocHandle": mode.NewSyncFunc("child_process.allocHandle", func(_ context.Context, _ []any) (any, error) {
+			return handles.alloc(), nil
+		}),
+		"killHandle": mode.NewSyncFunc("child_process.killHandle", func(_ context.Context, args []any) (any, error) {
+			if len(args) < 1 {
+				return false, nil
+			}
+			id, err := toNonNegativeInt64(args[0], "handleId")
+			if err != nil {
+				return false, nil
+			}
+			sig := "SIGTERM"
+			if len(args) >= 2 {
+				if s, ok := args[1].(string); ok && strings.TrimSpace(s) != "" {
+					sig = strings.TrimSpace(s)
+				}
+			}
+			return handles.kill(id, sig), nil
+		}),
+		"releaseHandle": mode.NewSyncFunc("child_process.releaseHandle", func(_ context.Context, args []any) (any, error) {
+			if len(args) >= 1 {
+				if id, err := toNonNegativeInt64(args[0], "handleId"); err == nil {
+					handles.release(id)
+				}
+			}
+			return true, nil
+		}),
 		"execAsync": mode.NewFunc("child_process.execFile", func(ctx context.Context, args []any) (any, error) {
 			return runHandler(ctx, args, false)
 		}),
@@ -108,7 +283,14 @@ func buildChildProcessHostExports(opts Options) map[string]any {
 	}
 }
 
-func resolveEffectiveGuard(opts Options, ws *capstate.WindowState) (*pathguard.PathGuard, error) {
+func resolveEffectiveGuard(ctx context.Context, opts Options, ws *capstate.WindowState) (*pathguard.PathGuard, error) {
+	// Prefer the active window's configured PathGuard so custom protected_paths,
+	// multi-root WorkDirs, and confinement settings are never lost.
+	if ws != nil {
+		if g := ws.Guard(); g != nil {
+			return g, nil
+		}
+	}
 	if opts.Guard != nil {
 		return opts.Guard, nil
 	}
@@ -142,7 +324,7 @@ func resolveAndVerifyChildCWD(ctx context.Context, guard *pathguard.PathGuard, r
 		return filepath.Clean(resolved), nil
 	}
 	if confineWorkDir {
-		return "", fmt.Errorf("ERR_DORO_CAPABILITY_DENIED: child_process options.cwd requires PathGuard when ConfineWorkDir is enabled")
+		return "", fmt.Errorf("ERR_DORO_CAPABILITY_DENIED: child_process requires PathGuard when ConfineWorkDir is enabled")
 	}
 	abs, err := filepath.Abs(rawCWD)
 	if err != nil {
@@ -167,44 +349,254 @@ func sameCanonicalPath(a, b string) bool {
 	return ca == cb
 }
 
+// boundedRedactedPreview redacts secrets on the raw text first, then quotes the
+// result via strconv.Quote so newlines and control characters remain visibly
+// escaped (preserving shell command separator semantics) before bounding length.
 func boundedRedactedPreview(text string, scrubber *secrets.SecretScrubber, maxBytes int) string {
-	s := strings.ReplaceAll(strings.ReplaceAll(text, "\r", " "), "\n", " ")
+	s := text
 	if scrubber != nil {
 		s = scrubber.RedactOverlapping(s)
 	}
-	if maxBytes > 0 && len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && (s[cut]&0xc0) == 0x80 {
-			cut--
+	quoted := strconv.Quote(s)
+	if maxBytes > 0 && len(quoted) > maxBytes {
+		cut := secrets.TruncateUTF8Bytes(quoted, maxBytes)
+		if scrubber != nil {
+			cut = scrubber.RedactTrailingPrefix(cut)
 		}
-		s = s[:cut] + "..."
+		return cut + "..."
 	}
-	return s
+	return quoted
+}
+
+func hasOSPathSeparator(name string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.ContainsAny(name, `/\`)
+	}
+	return strings.ContainsRune(name, '/')
+}
+
+func lookupEnvInSlice(env []string, key string) (string, bool) {
+	caseFold := runtime.GOOS == "windows"
+	for i := len(env) - 1; i >= 0; i-- {
+		k, v, ok := strings.Cut(env[i], "=")
+		if !ok {
+			continue
+		}
+		if (caseFold && strings.EqualFold(k, key)) || (!caseFold && k == key) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// lookupCommandInEnv resolves cmdName against the final child environment's
+// PATH / PATHEXT and cwdAbs (skipping relative PATH entries to preserve Go's
+// os/exec.ErrDot protection against workspace-planted binary hijacking).
+// Returns (resolvedPath, statErrCode).
+func lookupCommandInEnv(cmdName, cwdAbs string, env []string) (string, string) {
+	if strings.TrimSpace(cmdName) == "" {
+		return "", "ENOENT"
+	}
+	hasSep := hasOSPathSeparator(cmdName)
+	if runtime.GOOS == "windows" {
+		pathExt, _ := lookupEnvInSlice(env, "PATHEXT")
+		if strings.TrimSpace(pathExt) == "" {
+			pathExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		var exts []string
+		for _, e := range strings.Split(pathExt, ";") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			exts = append(exts, e)
+		}
+		findWin := func(base string) (string, string) {
+			if filepath.Ext(base) != "" {
+				if fi, err := os.Stat(base); err == nil {
+					if fi.IsDir() {
+						return "", "EACCES"
+					}
+					return base, ""
+				}
+			}
+			for _, ext := range exts {
+				cand := base + ext
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return cand, ""
+				}
+			}
+			return "", "ENOENT"
+		}
+		if hasSep || filepath.VolumeName(cmdName) != "" {
+			base := cmdName
+			if !filepath.IsAbs(base) {
+				if cwdAbs != "" {
+					base = filepath.Join(cwdAbs, base)
+				} else if abs, err := filepath.Abs(base); err == nil {
+					base = abs
+				}
+			}
+			return findWin(base)
+		}
+		pathVal, ok := lookupEnvInSlice(env, "PATH")
+		if !ok || strings.TrimSpace(pathVal) == "" {
+			return "", "ENOENT"
+		}
+		for _, dir := range filepath.SplitList(pathVal) {
+			if dir == "" || !filepath.IsAbs(dir) {
+				continue
+			}
+			if found, _ := findWin(filepath.Join(dir, cmdName)); found != "" {
+				return found, ""
+			}
+		}
+		return "", "ENOENT"
+	}
+
+	// Unix: resolve explicit path or search absolute child PATH dirs.
+	checkUnix := func(p string) (string, string) {
+		fi, err := os.Stat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				return "", "EACCES"
+			}
+			return "", "ENOENT"
+		}
+		if fi.IsDir() {
+			return "", "EACCES"
+		}
+		if fi.Mode().Perm()&0o111 == 0 {
+			return "", "EACCES"
+		}
+		return p, ""
+	}
+	if hasSep {
+		base := cmdName
+		if !filepath.IsAbs(base) {
+			if cwdAbs != "" {
+				base = filepath.Join(cwdAbs, base)
+			} else if abs, err := filepath.Abs(base); err == nil {
+				base = abs
+			}
+		}
+		return checkUnix(base)
+	}
+	pathVal, ok := lookupEnvInSlice(env, "PATH")
+	if !ok || strings.TrimSpace(pathVal) == "" {
+		return "", "ENOENT"
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, cmdName)
+		if found, _ := checkUnix(cand); found != "" {
+			return found, ""
+		}
+	}
+	return "", "ENOENT"
+}
+
+func preserveInheritedNestingEnv(merged, inherited []string) []string {
+	out := make([]string, 0, len(merged)+2)
+	for _, entry := range merged {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for _, entry := range inherited {
+		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func defaultNestedChildEnv(base []string) []string {
+	depth := 0
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
+			if d, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && d > depth {
+				depth = d
+			} else if strings.TrimSpace(v) != "" {
+				depth = max(depth, 1)
+			}
+		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
+			depth = max(depth, 1)
+		}
+	}
+	out := make([]string, 0, len(base)+2)
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && secrets.IsProtectedInternalEnvVar(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
+	return out
+}
+
+func matchHiddenName(key string, extra []string) bool {
+	for _, h := range extra {
+		if h == "" {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(key, h) {
+				return true
+			}
+		} else if key == h {
+			return true
+		}
+	}
+	return false
 }
 
 func executeChildProcess(
 	ctx context.Context,
 	opts Options,
+	handles *childHandleRegistry,
+	handleID int64,
 	file string,
 	cmdArgs []string,
 	reqOpts map[string]any,
 	syncMode bool,
 ) (map[string]any, error) {
+	if handleID > 0 {
+		defer handles.release(handleID)
+	}
+
 	ws := activeWindowState(ctx, opts)
 
-	// 1. Resolve effective PathGuard (falling back to WindowState's workspace root)
-	// and validate CWD.
-	guard, err := resolveEffectiveGuard(opts, ws)
+	// 1. Resolve effective PathGuard (reusing ws.Guard() when present) and enforce
+	// ConfineWorkDir unconditionally — even when options.cwd is omitted.
+	guard, err := resolveEffectiveGuard(ctx, opts, ws)
 	if err != nil {
 		return nil, err
 	}
+	confine := opts.ConfineWorkDir || (guard != nil && guard.Confined())
 
-	cwdAbs := ""
+	baseCWD := ""
 	if ws != nil {
-		cwdAbs = ws.EffectiveCWD(ctx)
+		baseCWD = ws.EffectiveCWD(ctx)
 	} else if guard != nil {
-		cwdAbs = guard.EffectiveCWD(ctx)
+		baseCWD = guard.EffectiveCWD(ctx)
 	}
+	if baseCWD != "" {
+		ctx = pathguard.WithCWD(ctx, baseCWD)
+	}
+
+	cwdAbs := baseCWD
 	explicitCWD := ""
 	if reqOpts != nil {
 		if rawCwd, ok := reqOpts["cwd"]; ok && rawCwd != nil {
@@ -212,7 +604,7 @@ func executeChildProcess(
 			if !ok {
 				return nil, fmt.Errorf("%w: child_process options.cwd must be a string", mode.ErrInvalidArgument)
 			}
-			resolved, err := resolveAndVerifyChildCWD(ctx, guard, cwdStr, opts.ConfineWorkDir)
+			resolved, err := resolveAndVerifyChildCWD(ctx, guard, cwdStr, confine)
 			if err != nil {
 				return nil, err
 			}
@@ -220,11 +612,23 @@ func executeChildProcess(
 			cwdAbs = resolved
 		}
 	}
+	if confine {
+		if guard == nil || strings.TrimSpace(cwdAbs) == "" {
+			return nil, fmt.Errorf("ERR_DORO_CAPABILITY_DENIED: child_process requires a mounted workspace/PathGuard when ConfineWorkDir is enabled")
+		}
+		if explicitCWD == "" {
+			resolved, err := resolveAndVerifyChildCWD(ctx, guard, cwdAbs, true)
+			if err != nil {
+				return nil, err
+			}
+			cwdAbs = resolved
+		}
+	}
 
-	// 2. Parse timeout, maxBuffer, stdin input, and shell mode.
+	// 2. Parse timeout, maxBuffer, lossless stdin bytes (inputB64/input), and shell mode.
 	var timeout time.Duration
 	maxOutput := opts.MaxExecOutputBytes
-	var stdinText string
+	var stdinBytes []byte
 	useShell := false
 
 	if reqOpts != nil {
@@ -247,12 +651,22 @@ func executeChildProcess(
 				maxOutput = int(min(n, hardChildProcMaxOutput))
 			}
 		}
-		if v, ok := reqOpts["input"]; ok && v != nil {
+		if v, ok := reqOpts["inputB64"]; ok && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: child_process options.input must be a string or Buffer", mode.ErrInvalidArgument)
+			}
+			decoded, err := base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid child_process input encoding", mode.ErrInvalidArgument)
+			}
+			stdinBytes = decoded
+		} else if v, ok := reqOpts["input"]; ok && v != nil {
 			s, ok := v.(string)
 			if !ok {
 				return nil, fmt.Errorf("%w: child_process options.input must be a string", mode.ErrInvalidArgument)
 			}
-			stdinText = s
+			stdinBytes = []byte(s)
 		}
 		if v, ok := reqOpts["shell"]; ok && v != nil {
 			b, ok := v.(bool)
@@ -263,17 +677,27 @@ func executeChildProcess(
 		}
 	}
 
-	// 3. Build merged secret scrubber (host env + opts.Scrubber + ws.Vault().Scrubber())
-	// and clean subprocess environment.
+	// 3. Build merged secret scrubber and clean subprocess environment.
+	// When WindowState is nil, run the exact same secrets.Vault developer-secret
+	// classification on os.Environ() so host credentials (e.g. GITHUB_TOKEN) never leak.
 	scrubber := effectiveScrubber(ws, opts.Scrubber)
-
-	var baseEnv []string
+	var extraHiddenNames []string
+	var inheritedEnv []string
 	if ws != nil {
-		baseEnv = ws.Environ()
+		inheritedEnv = ws.Environ()
 	} else {
-		baseEnv = os.Environ()
+		ephemeralVault := secrets.NewVault(scrubber)
+		cleanHostEnv, hiddenHostNames := ephemeralVault.SeedFromEnv(os.Environ(), opts.ExtraSecretEnvVars)
+		inheritedEnv = cleanHostEnv
+		extraHiddenNames = hiddenHostNames
+		// Merge any newly classified values into scrubber before closing ephemeral vault.
+		if vs := ephemeralVault.Scrubber(); vs != nil {
+			scrubber.CopyFrom(vs)
+		}
+		ephemeralVault.Close()
 	}
 
+	baseEnv := inheritedEnv
 	if reqOpts != nil {
 		if rawEnv, ok := reqOpts["env"]; ok && rawEnv != nil {
 			envMap, ok := rawEnv.(map[string]any)
@@ -285,14 +709,18 @@ func executeChildProcess(
 				if val == nil {
 					continue
 				}
-				if isHiddenEnvName(k, ws, opts) {
+				// Never let caller override recursion guards or pass hidden secret names.
+				if secrets.IsProtectedInternalEnvVar(k) {
+					continue
+				}
+				if isHiddenEnvName(k, ws, opts) || matchHiddenName(k, extraHiddenNames) {
 					continue
 				}
 				sv := fmt.Sprint(val)
 				if strings.ContainsRune(k, '=') || strings.ContainsRune(k, '\x00') || strings.ContainsRune(sv, '\x00') {
 					return nil, fmt.Errorf("%w: invalid child_process env entry", mode.ErrInvalidArgument)
 				}
-				if !secrets.IsProtectedInternalEnvVar(k) && scrubber.MatchesValue(sv) {
+				if scrubber.MatchesValue(sv) {
 					return nil, fmt.Errorf("%w: refusing to pass registered secret in child_process env", mode.ErrInvalidArgument)
 				}
 				custom = append(custom, k+"="+sv)
@@ -301,25 +729,36 @@ func executeChildProcess(
 		}
 	}
 
-	// Strip any hidden env var names from baseEnv (e.g. --secret-env / Vault) before ScrubEnv.
+	// Strip hidden env names, restore inherited recursion-guard markers, apply
+	// ChildEnv (or default nesting increment), and scrub secret values.
 	filteredEnv := make([]string, 0, len(baseEnv))
 	for _, entry := range baseEnv {
 		k, _, ok := strings.Cut(entry, "=")
-		if !ok || isHiddenEnvName(k, ws, opts) {
+		if !ok || isHiddenEnvName(k, ws, opts) || matchHiddenName(k, extraHiddenNames) {
 			continue
 		}
 		filteredEnv = append(filteredEnv, entry)
 	}
+	filteredEnv = preserveInheritedNestingEnv(filteredEnv, inheritedEnv)
 	if opts.ChildEnv != nil {
 		filteredEnv = opts.ChildEnv(filteredEnv)
+	} else {
+		filteredEnv = defaultNestedChildEnv(filteredEnv)
 	}
 	cleanEnv := scrubber.ScrubEnv(filteredEnv)
 
-	// 4. Record receipt attempt & enforce dispatch-time approval with unspoofable target/detail.
+	// 4. Resolve executable against final child PATH/PATHEXT BEFORE approval so
+	// approval detail and execution reference the exact same binary.
 	shellBin := "/bin/sh"
 	if runtime.GOOS == "windows" {
 		shellBin = "cmd.exe"
 	}
+	resolvedCmd := ""
+	lookupErrCode := ""
+	if !useShell {
+		resolvedCmd, lookupErrCode = lookupCommandInEnv(file, cwdAbs, cleanEnv)
+	}
+
 	var cmdBase, detail string
 	if useShell {
 		fullCmd := file
@@ -330,9 +769,13 @@ func executeChildProcess(
 		detail = fmt.Sprintf("child_process shell=true (%s): %s", shellBin, boundedRedactedPreview(fullCmd, scrubber, 240))
 	} else {
 		cmdBase = commandBasenameSafe(file)
-		preview := file
+		previewTarget := file
+		if resolvedCmd != "" {
+			previewTarget = resolvedCmd
+		}
+		preview := previewTarget
 		if len(cmdArgs) > 0 {
-			preview = file + " " + strings.Join(cmdArgs, " ")
+			preview = previewTarget + " " + strings.Join(cmdArgs, " ")
 		}
 		detail = fmt.Sprintf("child_process %s", boundedRedactedPreview(preview, scrubber, 240))
 	}
@@ -376,7 +819,7 @@ func executeChildProcess(
 
 	// 4b. Post-approval TOCTOU re-verification of CWD.
 	if explicitCWD != "" {
-		reverified, err := resolveAndVerifyChildCWD(ctx, guard, explicitCWD, opts.ConfineWorkDir)
+		reverified, err := resolveAndVerifyChildCWD(ctx, guard, explicitCWD, confine)
 		if err != nil {
 			rh.MarkDenied("cwd_invalid", err.Error())
 			return nil, err
@@ -388,20 +831,99 @@ func executeChildProcess(
 		}
 		cwdAbs = reverified
 	} else if guard != nil && cwdAbs != "" {
-		reverified, err := resolveAndVerifyChildCWD(ctx, guard, cwdAbs, opts.ConfineWorkDir)
+		reverified, err := resolveAndVerifyChildCWD(ctx, guard, cwdAbs, confine)
 		if err != nil {
 			rh.MarkDenied("cwd_invalid", err.Error())
 			return nil, err
 		}
+		if !sameCanonicalPath(cwdAbs, reverified) {
+			msg := "ERR_DORO_CONFLICT: child_process cwd changed during approval"
+			rh.MarkDenied("cwd_changed", msg)
+			return nil, errors.New(msg)
+		}
 		cwdAbs = reverified
 	}
 
-	// 5. Execute bounded command.
-	runCtx := ctx
-	var cancel context.CancelFunc
+	// Check if already killed before spawning (via child.kill() or pre-aborted AbortSignal).
+	if handleID > 0 {
+		if killed, killSig := handles.killState(handleID); killed {
+			errMsg := scrubber.RedactOverlapping(fmt.Sprintf("Command canceled before start: %s", cmdBase))
+			rh.MarkDenied("canceled", errMsg)
+			return map[string]any{
+				"stdoutB64": "",
+				"stderrB64": "",
+				"status":    int64(-1),
+				"started":   false,
+				"signal":    killSig,
+				"timedOut":  false,
+				"truncated": false,
+				"killed":    true,
+				"errCode":   "ABORT_ERR",
+				"errMsg":    errMsg,
+			}, nil
+		}
+	}
+
+	// For non-shell execution, if lookupCommandInEnv failed to locate an executable
+	// in the child's PATH/PATHEXT/cwd, return ENOENT/EACCES cleanly without falling
+	// back to the host process's PATH.
+	if !useShell && resolvedCmd == "" {
+		code := lookupErrCode
+		if code == "" {
+			code = "ENOENT"
+		}
+		errMsg := scrubber.RedactOverlapping(fmt.Sprintf("spawn %s %s", cmdBase, code))
+		ec := -1
+		cat := "not_found"
+		if code == "EACCES" {
+			cat = "permission_denied"
+		}
+		rh.MarkFailed(cat, errMsg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs), ExitCode: &ec})
+		return map[string]any{
+			"stdoutB64": "",
+			"stderrB64": "",
+			"status":    int64(-1),
+			"started":   false,
+			"signal":    "",
+			"timedOut":  false,
+			"truncated": false,
+			"killed":    false,
+			"errCode":   code,
+			"errMsg":    errMsg,
+		}, nil
+	}
+
+	// 5. Execute bounded command with streaming secret redaction & active cancellation.
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var timedOut atomic.Bool
+	var timeoutTimer *time.Timer
 	if timeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+		timeoutTimer = time.AfterFunc(timeout, func() {
+			timedOut.Store(true)
+			cancelRun()
+		})
+		defer timeoutTimer.Stop()
+	}
+
+	if handleID > 0 {
+		if alreadyKilled, killSig := handles.attachCancel(handleID, cancelRun); alreadyKilled {
+			errMsg := scrubber.RedactOverlapping(fmt.Sprintf("Command canceled before start: %s", cmdBase))
+			rh.MarkDenied("canceled", errMsg)
+			return map[string]any{
+				"stdoutB64": "",
+				"stderrB64": "",
+				"status":    int64(-1),
+				"started":   false,
+				"signal":    killSig,
+				"timedOut":  false,
+				"truncated": false,
+				"killed":    true,
+				"errCode":   "ABORT_ERR",
+				"errMsg":    errMsg,
+			}, nil
+		}
 	}
 
 	var cmd *exec.Cmd
@@ -416,9 +938,12 @@ func executeChildProcess(
 			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", fullCmd)
 		}
 	} else {
-		cmd = exec.CommandContext(runCtx, file, cmdArgs...)
+		cmd = exec.CommandContext(runCtx, resolvedCmd, cmdArgs...)
+		if len(cmd.Args) > 0 {
+			cmd.Args[0] = file
+		}
 		if runtime.GOOS == "windows" {
-			if err := capstate.ValidateBatchArgs(file, cmd.Path, cmdArgs); err != nil {
+			if err := capstate.ValidateBatchArgs(file, resolvedCmd, cmdArgs); err != nil {
 				rh.MarkDenied("invalid_argument", err.Error())
 				return nil, err
 			}
@@ -430,41 +955,105 @@ func executeChildProcess(
 	cmd.Env = cleanEnv
 	cmd.WaitDelay = childProcWaitDelay
 
-	stdoutBuf := &limitedBuffer{limit: maxOutput}
-	stderrBuf := &limitedBuffer{limit: maxOutput}
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
-	if stdinText != "" {
-		cmd.Stdin = strings.NewReader(stdinText)
+	var overflowed atomic.Bool
+	onOverflow := func() {
+		overflowed.Store(true)
+		cancelRun()
+	}
+	stdoutW := newOverflowCancelWriter(scrubber, maxOutput, onOverflow)
+	stderrW := newOverflowCancelWriter(scrubber, maxOutput, onOverflow)
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	if len(stdinBytes) > 0 {
+		cmd.Stdin = bytes.NewReader(stdinBytes)
 	}
 
 	rh.MarkStarted(&receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
-	runErr := cmd.Run()
 
-	stdoutStr := scrubber.RedactOverlapping(stdoutBuf.buf.String())
-	stderrStr := scrubber.RedactOverlapping(stderrBuf.buf.String())
-	timedOut := timeout > 0 && errors.Is(runCtx.Err(), context.DeadlineExceeded)
-	truncated := stdoutBuf.truncated || stderrBuf.truncated
+	startErr := cmd.Start()
+	if startErr != nil {
+		code := classifyStartErrorCode(startErr)
+		errMsg := scrubber.RedactOverlapping(fmt.Sprintf("spawn %s %s", cmdBase, code))
+		ec := -1
+		rh.MarkFailed("spawn_failed", errMsg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs), ExitCode: &ec})
+		return map[string]any{
+			"stdoutB64": "",
+			"stderrB64": "",
+			"status":    int64(-1),
+			"started":   false,
+			"signal":    "",
+			"timedOut":  false,
+			"truncated": false,
+			"killed":    false,
+			"errCode":   code,
+			"errMsg":    errMsg,
+		}, nil
+	}
+
+	waitErr := cmd.Wait()
+	if timeoutTimer != nil {
+		timeoutTimer.Stop()
+	}
+
+	killedByHandle, killSig := false, ""
+	if handleID > 0 {
+		killedByHandle, killSig = handles.killState(handleID)
+	}
+	didTimeout := timedOut.Load()
+	didOverflow := overflowed.Load()
+	parentCanceled := ctx.Err() != nil
+	interrupted := didTimeout || didOverflow || killedByHandle || parentCanceled
+
+	stdoutBytes, stdoutTrunc := stdoutW.Finalize(interrupted)
+	stderrBytes, stderrTrunc := stderrW.Finalize(interrupted)
+	truncated := didOverflow || stdoutTrunc || stderrTrunc
 
 	exitCode := 0
+	signalStr := ""
 	errCode := ""
 	errMsg := ""
-	if runErr != nil {
+	killed := didTimeout || didOverflow || killedByHandle || parentCanceled
+
+	switch {
+	case didOverflow || stdoutTrunc || stderrTrunc:
+		exitCode = -1
+		signalStr = "SIGTERM"
+		errCode = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+		errMsg = scrubber.RedactOverlapping(fmt.Sprintf("%s maxBuffer length exceeded (%d bytes)", cmdBase, maxOutput))
+	case killedByHandle:
+		exitCode = -1
+		signalStr = killSig
+		if signalStr == "" {
+			signalStr = "SIGTERM"
+		}
+		errCode = "ABORT_ERR"
+		errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command killed (%s): %s", signalStr, cmdBase))
+	case didTimeout:
+		exitCode = -1
+		signalStr = "SIGTERM"
+		errCode = "ETIMEDOUT"
+		errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command timed out: %s", cmdBase))
+	case parentCanceled:
+		exitCode = -1
+		signalStr = "SIGTERM"
+		errCode = "ABORT_ERR"
+		errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command canceled: %s", cmdBase))
+	case waitErr != nil:
 		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
+		if errors.As(waitErr, &exitErr) {
 			exitCode = exitErr.ExitCode()
-			errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command failed: %s (exit code %d)", cmdBase, exitCode))
-		} else if errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist) {
-			exitCode = -1
-			errCode = "ENOENT"
-			errMsg = scrubber.RedactOverlapping(fmt.Sprintf("spawn %s ENOENT", cmdBase))
-		} else if timedOut {
-			exitCode = -1
-			errCode = "ETIMEDOUT"
-			errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command timed out: %s", cmdBase))
+			if exitCode < 0 {
+				signalStr = "SIGTERM"
+				killed = true
+				errCode = "ERR_CHILD_PROCESS_SIGNALED"
+				errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command terminated by signal: %s", cmdBase))
+			} else {
+				errMsg = scrubber.RedactOverlapping(fmt.Sprintf("Command failed: %s (exit code %d)", cmdBase, exitCode))
+			}
 		} else {
 			exitCode = -1
-			errMsg = scrubber.RedactOverlapping(runErr.Error())
+			errCode = "ERR_CHILD_PROCESS_FAILED"
+			errMsg = scrubber.RedactOverlapping(waitErr.Error())
 		}
 	}
 
@@ -473,15 +1062,18 @@ func executeChildProcess(
 		Command:   cmdBase,
 		ArgCount:  len(cmdArgs),
 		ExitCode:  &ec,
-		TimedOut:  timedOut,
+		TimedOut:  didTimeout,
 		Truncated: truncated,
 	}
-	if runErr != nil {
+	if errMsg != "" {
 		cat := "exec_failed"
-		if errCode == "ENOENT" {
-			cat = "not_found"
-		} else if timedOut {
+		switch errCode {
+		case "ETIMEDOUT":
 			cat = "timeout"
+		case "ERR_CHILD_PROCESS_STDIO_MAXBUFFER":
+			cat = "max_buffer"
+		case "ABORT_ERR":
+			cat = "canceled"
 		}
 		rh.MarkFailed(cat, errMsg, meta)
 	} else {
@@ -489,14 +1081,38 @@ func executeChildProcess(
 	}
 
 	return map[string]any{
-		"stdout":    stdoutStr,
-		"stderr":    stderrStr,
+		"stdoutB64": base64.StdEncoding.EncodeToString(stdoutBytes),
+		"stderrB64": base64.StdEncoding.EncodeToString(stderrBytes),
 		"status":    int64(exitCode),
-		"timedOut":  timedOut,
+		"started":   true,
+		"signal":    signalStr,
+		"timedOut":  didTimeout,
 		"truncated": truncated,
+		"killed":    killed,
 		"errCode":   errCode,
 		"errMsg":    errMsg,
 	}, nil
+}
+
+func classifyStartErrorCode(err error) string {
+	switch {
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return "ENOENT"
+	case errors.Is(err, os.ErrPermission):
+		return "EACCES"
+	default:
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "permission denied") || strings.Contains(msg, "access is denied") {
+			return "EACCES"
+		}
+		if strings.Contains(msg, "no such file") || strings.Contains(msg, "file not found") || strings.Contains(msg, "cannot find the file") {
+			return "ENOENT"
+		}
+		if strings.Contains(msg, "is a directory") {
+			return "EISDIR"
+		}
+		return "ERR_CHILD_PROCESS_SPAWN_FAILED"
+	}
 }
 
 func commandBasenameSafe(cmd string) string {
@@ -532,6 +1148,109 @@ const EventEmitter = require("events");
 const { Readable } = require("stream");
 const util = require("util");
 
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_LOOKUP = new Uint8Array(128);
+B64_LOOKUP.fill(255);
+for (let i = 0; i < B64_ALPHABET.length; i++) {
+  B64_LOOKUP[B64_ALPHABET.charCodeAt(i)] = i;
+}
+
+function bytesToBase64(bytes) {
+  let out = "";
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += B64_ALPHABET[(n >>> 18) & 63] + B64_ALPHABET[(n >>> 12) & 63] + B64_ALPHABET[(n >>> 6) & 63] + B64_ALPHABET[n & 63];
+  }
+  const rem = bytes.length - i;
+  if (rem === 1) {
+    const n = bytes[i] << 16;
+    out += B64_ALPHABET[(n >>> 18) & 63] + B64_ALPHABET[(n >>> 12) & 63] + "==";
+  } else if (rem === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += B64_ALPHABET[(n >>> 18) & 63] + B64_ALPHABET[(n >>> 12) & 63] + B64_ALPHABET[(n >>> 6) & 63] + "=";
+  }
+  return out;
+}
+
+function base64ToBytes(b64) {
+  if (!b64) return new Uint8Array(0);
+  const len = b64.length;
+  let pad = 0;
+  if (len >= 1 && b64[len - 1] === "=") pad++;
+  if (len >= 2 && b64[len - 2] === "=") pad++;
+  const outLen = ((len * 3) >> 2) - pad;
+  const out = new Uint8Array(Math.max(outLen, 0));
+  let o = 0;
+  for (let i = 0; i < len; i += 4) {
+    const c0 = B64_LOOKUP[b64.charCodeAt(i)] || 0;
+    const c1 = B64_LOOKUP[b64.charCodeAt(i + 1)] || 0;
+    const c2 = i + 2 < len && b64[i + 2] !== "=" ? (B64_LOOKUP[b64.charCodeAt(i + 2)] || 0) : 0;
+    const c3 = i + 3 < len && b64[i + 3] !== "=" ? (B64_LOOKUP[b64.charCodeAt(i + 3)] || 0) : 0;
+    const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (o < outLen) out[o++] = (n >>> 16) & 255;
+    if (o < outLen) out[o++] = (n >>> 8) & 255;
+    if (o < outLen) out[o++] = n & 255;
+  }
+  return out;
+}
+
+function toBufferOrUint8(bytes) {
+  if (typeof globalThis.Buffer === "function" && typeof globalThis.Buffer.from === "function") {
+    return globalThis.Buffer.from(bytes);
+  }
+  return bytes;
+}
+
+function encodeBytesOutput(b64, encoding) {
+  const bytes = base64ToBytes(b64 || "");
+  const enc = encoding ? String(encoding).toLowerCase() : "utf8";
+  switch (enc) {
+    case "buffer":
+      return toBufferOrUint8(bytes);
+    case "utf8":
+    case "utf-8":
+      return new TextDecoder("utf-8").decode(bytes);
+    case "hex": {
+      let out = "";
+      for (let i = 0; i < bytes.length; i++) {
+        out += bytes[i].toString(16).padStart(2, "0");
+      }
+      return out;
+    }
+    case "base64":
+      return b64 || "";
+    case "base64url":
+      return (b64 || "").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    case "latin1":
+    case "binary": {
+      let out = "";
+      for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+      return out;
+    }
+    case "ascii": {
+      let out = "";
+      for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 0x7f);
+      return out;
+    }
+    case "utf16le":
+    case "utf-16le":
+    case "ucs2":
+    case "ucs-2": {
+      let out = "";
+      for (let i = 0; i + 1 < bytes.length; i += 2) {
+        out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+      }
+      return out;
+    }
+    default: {
+      const err = new TypeError("Unknown encoding: " + String(encoding));
+      err.code = "ERR_UNKNOWN_ENCODING";
+      throw err;
+    }
+  }
+}
+
 function makeCapDenied(fnName) {
   const err = new Error("child_process." + fnName + " requires --cap exec");
   err.code = "ERR_DORO_CAPABILITY_DENIED";
@@ -541,6 +1260,16 @@ function makeCapDenied(fnName) {
 function makeUnsupported(fnName) {
   const err = new Error("child_process." + fnName + " is not supported in doro");
   err.code = "ERR_DORO_UNSUPPORTED";
+  return err;
+}
+
+function makeAbortError(signal) {
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  if (signal && signal.reason !== undefined) {
+    err.cause = signal.reason;
+  }
   return err;
 }
 
@@ -559,13 +1288,14 @@ function normalizeHostError(err) {
   return err;
 }
 
-function makeExecResultError(res) {
+function makeExecResultError(res, stdoutEncoded, stderrEncoded) {
   const err = new Error(res.errMsg || ("Command failed with exit code " + res.status));
   err.code = res.errCode || res.status;
-  err.status = res.status;
-  err.stdout = res.stdout;
-  err.stderr = res.stderr;
-  err.killed = Boolean(res.timedOut);
+  err.status = res.started && res.status >= 0 ? res.status : null;
+  err.signal = res.signal || null;
+  err.stdout = stdoutEncoded;
+  err.stderr = stderrEncoded;
+  err.killed = Boolean(res.killed || res.timedOut);
   return err;
 }
 
@@ -606,7 +1336,19 @@ function normalizeHostOpts(opts, forceShell) {
     if (opts.env !== undefined) out.env = opts.env;
     if (opts.timeout !== undefined) out.timeout = opts.timeout;
     if (opts.maxBuffer !== undefined) out.maxBuffer = opts.maxBuffer;
-    if (opts.input !== undefined) out.input = typeof opts.input === "string" ? opts.input : new TextDecoder().decode(opts.input);
+    if (opts.input !== undefined && opts.input !== null) {
+      if (typeof opts.input === "string") {
+        out.inputB64 = bytesToBase64(new TextEncoder().encode(opts.input));
+      } else if (opts.input instanceof Uint8Array) {
+        out.inputB64 = bytesToBase64(opts.input);
+      } else if (ArrayBuffer.isView(opts.input)) {
+        out.inputB64 = bytesToBase64(new Uint8Array(opts.input.buffer, opts.input.byteOffset, opts.input.byteLength));
+      } else {
+        const err = new TypeError('The "options.input" property must be a string, Buffer, TypedArray, or DataView');
+        err.code = "ERR_INVALID_ARG_TYPE";
+        throw err;
+      }
+    }
     if (typeof opts.shell === "string") {
       const err = new Error("child_process custom shell path is not supported in doro");
       err.code = "ERR_DORO_UNSUPPORTED";
@@ -618,25 +1360,52 @@ function normalizeHostOpts(opts, forceShell) {
   return out;
 }
 
-function encodeOutput(str, encoding) {
-  if (!encoding || encoding === "utf8" || encoding === "utf-8") return str;
-  if (encoding === "buffer") {
-    if (typeof globalThis.Buffer === "function" && typeof globalThis.Buffer.from === "function") {
-      return globalThis.Buffer.from(str, "utf8");
-    }
-    return new TextEncoder().encode(str);
+function wireSignal(signal, handleId) {
+  if (!signal) return { preAborted: false, cleanup() {} };
+  if (signal.aborted) {
+    host.releaseHandle(handleId);
+    return { preAborted: true, cleanup() {} };
   }
-  return str;
+  function onAbort() {
+    host.killHandle(handleId, "SIGTERM");
+  }
+  if (typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    preAborted: false,
+    cleanup() {
+      if (typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+function attachKillMethod(child, handleId) {
+  child.killed = false;
+  child.kill = function kill(sig) {
+    if (sig !== undefined && typeof sig !== "string" && typeof sig !== "number") {
+      const err = new TypeError('The "signal" argument must be a string or number');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    const ok = Boolean(host.killHandle(handleId, sig === undefined ? "SIGTERM" : String(sig)));
+    if (ok) child.killed = true;
+    return ok;
+  };
 }
 
 function execFile(file, args, options, callback) {
   const parsed = normalizeExecFileArgs(file, args, options, callback);
   const child = new EventEmitter();
   child.pid = undefined;
-  child.killed = false;
-  child.kill = function kill() { child.killed = true; return false; };
+  child.exitCode = null;
+  child.signalCode = null;
 
   if (!host.execEnabled) {
+    child.killed = false;
+    child.kill = function kill() { return false; };
     const err = makeCapDenied("execFile");
     if (parsed.cb) {
       queueMicrotask(function () { parsed.cb(err, "", ""); });
@@ -646,26 +1415,53 @@ function execFile(file, args, options, callback) {
   }
   assertNonEmptyCommand(file, "execFile");
 
-  const enc = parsed.opts && parsed.opts.encoding;
+  const enc = (parsed.opts && parsed.opts.encoding) || "utf8";
   const hostOpts = normalizeHostOpts(parsed.opts, false);
-  host.execAsync(parsed.file, parsed.argList, hostOpts).then(
+  const handleId = host.allocHandle();
+  attachKillMethod(child, handleId);
+
+  const sigWire = wireSignal(parsed.opts && parsed.opts.signal, handleId);
+  if (sigWire.preAborted) {
+    const abortErr = makeAbortError(parsed.opts.signal);
+    const emptyOut = encodeBytesOutput("", enc);
+    if (parsed.cb) {
+      queueMicrotask(function () { parsed.cb(abortErr, emptyOut, emptyOut); });
+    } else {
+      queueMicrotask(function () { child.emit("error", abortErr); });
+    }
+    return child;
+  }
+
+  host.execAsync(parsed.file, parsed.argList, hostOpts, handleId).then(
     function (res) {
-      const stdout = encodeOutput(res.stdout || "", enc);
-      const stderr = encodeOutput(res.stderr || "", enc);
+      sigWire.cleanup();
+      const stdout = encodeBytesOutput(res.stdoutB64, enc);
+      const stderr = encodeBytesOutput(res.stderrB64, enc);
+      if (res.started) {
+        child.exitCode = res.status >= 0 ? res.status : null;
+        child.signalCode = res.signal || null;
+      }
       if (res.errMsg) {
-        const err = makeExecResultError(res);
+        const err = (parsed.opts && parsed.opts.signal && parsed.opts.signal.aborted)
+          ? Object.assign(makeAbortError(parsed.opts.signal), { stdout, stderr })
+          : makeExecResultError(res, stdout, stderr);
         if (parsed.cb) parsed.cb(err, stdout, stderr);
         else child.emit("error", err);
-      } else {
-        if (parsed.cb) parsed.cb(null, stdout, stderr);
+      } else if (parsed.cb) {
+        parsed.cb(null, stdout, stderr);
       }
-      child.emit("exit", res.status, null);
-      child.emit("close", res.status, null);
+      if (res.started) {
+        child.emit("exit", child.exitCode, child.signalCode);
+      }
+      child.emit("close", child.exitCode, child.signalCode);
     },
     function (rawErr) {
+      sigWire.cleanup();
       const err = normalizeHostError(rawErr);
-      if (parsed.cb) parsed.cb(err, "", "");
+      const emptyOut = encodeBytesOutput("", enc);
+      if (parsed.cb) parsed.cb(err, emptyOut, emptyOut);
       else child.emit("error", err);
+      child.emit("close", null, null);
     }
   );
   return child;
@@ -676,21 +1472,38 @@ execFile[util.promisify.custom] = function execFilePromisified(file, args, optio
   if (!host.execEnabled) {
     return Promise.reject(makeCapDenied("execFile"));
   }
-  const enc = parsed.opts && parsed.opts.encoding;
-  const hostOpts = normalizeHostOpts(parsed.opts, false);
-  return host.execAsync(parsed.file, parsed.argList, hostOpts).then(
+  try {
+    assertNonEmptyCommand(file, "execFile");
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  const enc = (parsed.opts && parsed.opts.encoding) || "utf8";
+  let hostOpts;
+  try {
+    hostOpts = normalizeHostOpts(parsed.opts, false);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  const handleId = host.allocHandle();
+  const sigWire = wireSignal(parsed.opts && parsed.opts.signal, handleId);
+  if (sigWire.preAborted) {
+    return Promise.reject(makeAbortError(parsed.opts.signal));
+  }
+  return host.execAsync(parsed.file, parsed.argList, hostOpts, handleId).then(
     function (res) {
-      const stdout = encodeOutput(res.stdout || "", enc);
-      const stderr = encodeOutput(res.stderr || "", enc);
+      sigWire.cleanup();
+      const stdout = encodeBytesOutput(res.stdoutB64, enc);
+      const stderr = encodeBytesOutput(res.stderrB64, enc);
       if (res.errMsg) {
-        const err = makeExecResultError(res);
-        err.stdout = stdout;
-        err.stderr = stderr;
-        throw err;
+        if (parsed.opts && parsed.opts.signal && parsed.opts.signal.aborted) {
+          throw Object.assign(makeAbortError(parsed.opts.signal), { stdout, stderr });
+        }
+        throw makeExecResultError(res, stdout, stderr);
       }
       return { stdout, stderr };
     },
     function (rawErr) {
+      sigWire.cleanup();
       throw normalizeHostError(rawErr);
     }
   );
@@ -709,17 +1522,19 @@ function execFileSync(file, args, options) {
   } else if (args && typeof args === "object") {
     opts = args;
   }
+  const enc = (opts && opts.encoding) || "buffer";
   let res;
   try {
     res = host.execSync(String(file), argList, normalizeHostOpts(opts, false));
   } catch (rawErr) {
     throw normalizeHostError(rawErr);
   }
+  const stdout = encodeBytesOutput(res.stdoutB64, enc);
+  const stderr = encodeBytesOutput(res.stderrB64, enc);
   if (res.errMsg) {
-    throw makeExecResultError(res);
+    throw makeExecResultError(res, stdout, stderr);
   }
-  const enc = opts && opts.encoding;
-  return encodeOutput(res.stdout || "", enc || "buffer");
+  return stdout;
 }
 
 function exec(command, options, callback) {
@@ -733,10 +1548,12 @@ function exec(command, options, callback) {
   }
   const child = new EventEmitter();
   child.pid = undefined;
-  child.killed = false;
-  child.kill = function kill() { child.killed = true; return false; };
+  child.exitCode = null;
+  child.signalCode = null;
 
   if (!host.execEnabled) {
+    child.killed = false;
+    child.kill = function kill() { return false; };
     const err = makeCapDenied("exec");
     if (cb) {
       queueMicrotask(function () { cb(err, "", ""); });
@@ -744,25 +1561,52 @@ function exec(command, options, callback) {
     }
     throw err;
   }
-  const enc = opts && opts.encoding;
-  host.execAsync(String(command), [], normalizeHostOpts(opts, true)).then(
+  assertNonEmptyCommand(command, "exec");
+
+  const enc = (opts && opts.encoding) || "utf8";
+  const hostOpts = normalizeHostOpts(opts, true);
+  const handleId = host.allocHandle();
+  attachKillMethod(child, handleId);
+
+  const sigWire = wireSignal(opts && opts.signal, handleId);
+  if (sigWire.preAborted) {
+    const abortErr = makeAbortError(opts.signal);
+    const emptyOut = encodeBytesOutput("", enc);
+    if (cb) queueMicrotask(function () { cb(abortErr, emptyOut, emptyOut); });
+    else queueMicrotask(function () { child.emit("error", abortErr); });
+    return child;
+  }
+
+  host.execAsync(String(command), [], hostOpts, handleId).then(
     function (res) {
-      const stdout = encodeOutput(res.stdout || "", enc);
-      const stderr = encodeOutput(res.stderr || "", enc);
+      sigWire.cleanup();
+      const stdout = encodeBytesOutput(res.stdoutB64, enc);
+      const stderr = encodeBytesOutput(res.stderrB64, enc);
+      if (res.started) {
+        child.exitCode = res.status >= 0 ? res.status : null;
+        child.signalCode = res.signal || null;
+      }
       if (res.errMsg) {
-        const err = makeExecResultError(res);
+        const err = (opts && opts.signal && opts.signal.aborted)
+          ? Object.assign(makeAbortError(opts.signal), { stdout, stderr })
+          : makeExecResultError(res, stdout, stderr);
         if (cb) cb(err, stdout, stderr);
         else child.emit("error", err);
-      } else {
-        if (cb) cb(null, stdout, stderr);
+      } else if (cb) {
+        cb(null, stdout, stderr);
       }
-      child.emit("exit", res.status, null);
-      child.emit("close", res.status, null);
+      if (res.started) {
+        child.emit("exit", child.exitCode, child.signalCode);
+      }
+      child.emit("close", child.exitCode, child.signalCode);
     },
     function (rawErr) {
+      sigWire.cleanup();
       const err = normalizeHostError(rawErr);
-      if (cb) cb(err, "", "");
+      const emptyOut = encodeBytesOutput("", enc);
+      if (cb) cb(err, emptyOut, emptyOut);
       else child.emit("error", err);
+      child.emit("close", null, null);
     }
   );
   return child;
@@ -772,21 +1616,39 @@ exec[util.promisify.custom] = function execPromisified(command, options) {
   if (!host.execEnabled) {
     return Promise.reject(makeCapDenied("exec"));
   }
+  try {
+    assertNonEmptyCommand(command, "exec");
+  } catch (e) {
+    return Promise.reject(e);
+  }
   const opts = options && typeof options === "object" ? options : {};
-  const enc = opts.encoding;
-  return host.execAsync(String(command), [], normalizeHostOpts(opts, true)).then(
+  const enc = opts.encoding || "utf8";
+  let hostOpts;
+  try {
+    hostOpts = normalizeHostOpts(opts, true);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  const handleId = host.allocHandle();
+  const sigWire = wireSignal(opts && opts.signal, handleId);
+  if (sigWire.preAborted) {
+    return Promise.reject(makeAbortError(opts.signal));
+  }
+  return host.execAsync(String(command), [], hostOpts, handleId).then(
     function (res) {
-      const stdout = encodeOutput(res.stdout || "", enc);
-      const stderr = encodeOutput(res.stderr || "", enc);
+      sigWire.cleanup();
+      const stdout = encodeBytesOutput(res.stdoutB64, enc);
+      const stderr = encodeBytesOutput(res.stderrB64, enc);
       if (res.errMsg) {
-        const err = makeExecResultError(res);
-        err.stdout = stdout;
-        err.stderr = stderr;
-        throw err;
+        if (opts && opts.signal && opts.signal.aborted) {
+          throw Object.assign(makeAbortError(opts.signal), { stdout, stderr });
+        }
+        throw makeExecResultError(res, stdout, stderr);
       }
       return { stdout, stderr };
     },
     function (rawErr) {
+      sigWire.cleanup();
       throw normalizeHostError(rawErr);
     }
   );
@@ -798,16 +1660,19 @@ function execSync(command, options) {
   }
   assertNonEmptyCommand(command, "execSync");
   const opts = options && typeof options === "object" ? options : {};
+  const enc = opts.encoding || "buffer";
   let res;
   try {
     res = host.execSync(String(command), [], normalizeHostOpts(opts, true));
   } catch (rawErr) {
     throw normalizeHostError(rawErr);
   }
+  const stdout = encodeBytesOutput(res.stdoutB64, enc);
+  const stderr = encodeBytesOutput(res.stderrB64, enc);
   if (res.errMsg) {
-    throw makeExecResultError(res);
+    throw makeExecResultError(res, stdout, stderr);
   }
-  return encodeOutput(res.stdout || "", opts.encoding || "buffer");
+  return stdout;
 }
 
 function spawn(command, args, options) {
@@ -830,23 +1695,57 @@ function spawn(command, args, options) {
   child.pid = undefined;
   child.exitCode = null;
   child.signalCode = null;
-  child.killed = false;
-  child.kill = function kill() { child.killed = true; return false; };
 
-  host.execAsync(String(command), argList, normalizeHostOpts(opts, Boolean(opts.shell))).then(
-    function (res) {
-      if (res.stdout) child.stdout.push(res.stdout);
+  const hostOpts = normalizeHostOpts(opts, Boolean(opts.shell));
+  const handleId = host.allocHandle();
+  attachKillMethod(child, handleId);
+
+  const sigWire = wireSignal(opts && opts.signal, handleId);
+  if (sigWire.preAborted) {
+    const abortErr = makeAbortError(opts.signal);
+    queueMicrotask(function () {
       child.stdout.push(null);
-      if (res.stderr) child.stderr.push(res.stderr);
       child.stderr.push(null);
-      if (res.errCode === "ENOENT") {
-        child.emit("error", makeExecResultError(res));
+      child.emit("error", abortErr);
+      child.emit("close", null, null);
+    });
+    return child;
+  }
+
+  host.execAsync(String(command), argList, hostOpts, handleId).then(
+    function (res) {
+      sigWire.cleanup();
+      const outBytes = toBufferOrUint8(base64ToBytes(res.stdoutB64 || ""));
+      const errBytes = toBufferOrUint8(base64ToBytes(res.stderrB64 || ""));
+      if (outBytes.byteLength > 0) child.stdout.push(outBytes);
+      child.stdout.push(null);
+      if (errBytes.byteLength > 0) child.stderr.push(errBytes);
+      child.stderr.push(null);
+
+      if (!res.started) {
+        const spawnErr = (opts && opts.signal && opts.signal.aborted)
+          ? makeAbortError(opts.signal)
+          : makeExecResultError(res, outBytes, errBytes);
+        child.emit("error", spawnErr);
+        child.emit("close", null, null);
+        return;
       }
-      child.exitCode = res.status;
-      child.emit("exit", res.status, null);
-      child.emit("close", res.status, null);
+
+      child.exitCode = res.status >= 0 ? res.status : null;
+      child.signalCode = res.signal || null;
+      if (res.errCode && res.errCode !== "ERR_CHILD_PROCESS_SIGNALED") {
+        const err = (opts && opts.signal && opts.signal.aborted)
+          ? makeAbortError(opts.signal)
+          : makeExecResultError(res, outBytes, errBytes);
+        if (child.listenerCount("error") > 0 || res.errCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || res.errCode === "ABORT_ERR") {
+          child.emit("error", err);
+        }
+      }
+      child.emit("exit", child.exitCode, child.signalCode);
+      child.emit("close", child.exitCode, child.signalCode);
     },
     function (rawErr) {
+      sigWire.cleanup();
       child.stdout.push(null);
       child.stderr.push(null);
       child.emit("error", normalizeHostError(rawErr));
@@ -869,23 +1768,26 @@ function spawnSync(command, args, options) {
   } else if (args && typeof args === "object") {
     opts = args;
   }
+  const enc = (opts && opts.encoding) || "buffer";
   let res;
   try {
     res = host.execSync(String(command), argList, normalizeHostOpts(opts, Boolean(opts.shell)));
   } catch (rawErr) {
     throw normalizeHostError(rawErr);
   }
-  const enc = opts && opts.encoding;
-  const stdout = encodeOutput(res.stdout || "", enc || "buffer");
-  const stderr = encodeOutput(res.stderr || "", enc || "buffer");
+  const stdout = encodeBytesOutput(res.stdoutB64, enc);
+  const stderr = encodeBytesOutput(res.stderrB64, enc);
+  const status = res.started && res.status >= 0 ? res.status : null;
+  const signal = res.signal || null;
+  const hasErr = Boolean(!res.started || res.errCode);
   return {
     pid: 0,
     output: [null, stdout, stderr],
     stdout,
     stderr,
-    status: res.status >= 0 ? res.status : null,
-    signal: res.timedOut ? "SIGTERM" : null,
-    error: res.errCode ? makeExecResultError(res) : undefined,
+    status,
+    signal,
+    error: hasErr ? makeExecResultError(res, stdout, stderr) : undefined,
   };
 }
 

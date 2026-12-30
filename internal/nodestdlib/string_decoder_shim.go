@@ -53,6 +53,14 @@ function concatBytes(a, b) {
   return out;
 }
 
+function copyPendingBytes(bytes, start) {
+  const len = bytes.length - start;
+  if (len <= 0) return new Uint8Array(0);
+  const copy = new Uint8Array(len);
+  copy.set(bytes.subarray(start), 0);
+  return copy;
+}
+
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 function encodeBase64(bytes, urlSafe) {
   let out = "";
@@ -114,7 +122,7 @@ StringDecoder.prototype.write = function write(buf) {
     case "utf8": {
       const rem = utf8TrailingIncomplete(bytes);
       if (rem > 0) {
-        this._pending = bytes.slice(bytes.length - rem);
+        this._pending = copyPendingBytes(bytes, bytes.length - rem);
         const ready = bytes.subarray(0, bytes.length - rem);
         return ready.length > 0 ? this._utf8Decoder.decode(ready) : "";
       }
@@ -129,7 +137,7 @@ StringDecoder.prototype.write = function write(buf) {
         }
       }
       if (usable < bytes.length) {
-        this._pending = bytes.slice(usable);
+        this._pending = copyPendingBytes(bytes, usable);
       }
       let out = "";
       for (let i = 0; i < usable; i += 2) {
@@ -141,7 +149,7 @@ StringDecoder.prototype.write = function write(buf) {
     case "base64url": {
       const usable = bytes.length - (bytes.length % 3);
       if (usable < bytes.length) {
-        this._pending = bytes.slice(usable);
+        this._pending = copyPendingBytes(bytes, usable);
       }
       return usable > 0 ? encodeBase64(bytes.subarray(0, usable), this.encoding === "base64url") : "";
     }

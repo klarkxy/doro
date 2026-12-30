@@ -244,6 +244,15 @@ Readable.prototype.push = function push(chunk, encoding) {
       }
     }
     if (data === "" || (data && data.byteLength === 0)) {
+      st.reading = false;
+      if (!st.ended && !st.destroyed && (st.flowing === true || st.needReadable || this.listenerCount("readable") > 0)) {
+        const self = this;
+        queueMicrotask(function () {
+          if (!st.destroyed && !st.ended && !st.reading && st.length < st.highWaterMark) {
+            self.read(0);
+          }
+        });
+      }
       return st.length < st.highWaterMark;
     }
   }
@@ -415,6 +424,10 @@ Readable.prototype.read = function read(n) {
         try { this._read(st.highWaterMark); } finally { st.sync = false; }
       }
     }
+  } else if (!st.ended && st.length < st.highWaterMark && !st.reading) {
+    st.reading = true;
+    st.sync = true;
+    try { this._read(st.highWaterMark); } finally { st.sync = false; }
   }
   return ret;
 };
@@ -503,6 +516,9 @@ Readable.prototype.destroy = function destroy(err, cb) {
   const self = this;
   this._destroy(err || null, function (destroyErr) {
     const finalErr = destroyErr || err || null;
+    if (self._writableState) {
+      drainWritableOnDestroy(self, finalErr);
+    }
     if (typeof cb === "function") cb(finalErr);
     queueMicrotask(function () {
       if (finalErr) self.emit("error", finalErr);
@@ -624,23 +640,37 @@ Readable.from = function from(iterable, opts) {
   }
   const iter = isAsync ? iterable[Symbol.asyncIterator]() : iterable[Symbol.iterator]();
   let pulling = false;
+  let iterDone = false;
   const r = new Readable(Object.assign({}, options, {
     read() {
-      if (pulling) return;
+      if (pulling || iterDone || r.destroyed) return;
       pulling = true;
       const step = () => {
         Promise.resolve().then(() => iter.next()).then((res) => {
-          pulling = false;
-          if (r.destroyed) return;
+          if (r.destroyed) {
+            pulling = false;
+            return;
+          }
           if (res.done) {
+            iterDone = true;
+            pulling = false;
             r.push(null);
             return;
           }
-          if (r.push(res.value)) {
-            pulling = true;
+          // Keep pulling=true across r.push so reentrant read(0) calls cannot
+          // start a concurrent iter.next() while this step still owns the loop.
+          const wantMore = r.push(res.value);
+          if (r.destroyed) {
+            pulling = false;
+            return;
+          }
+          if (wantMore) {
             step();
+          } else {
+            pulling = false;
           }
         }, (err) => {
+          iterDone = true;
           pulling = false;
           r.destroy(err);
         });
@@ -776,6 +806,24 @@ Object.defineProperties(Writable.prototype, {
   writableEnded: { get() { return this._writableState.ended; }, configurable: true },
   writableFinished: { get() { return this._writableState.finished; }, configurable: true },
   writableNeedDrain: { get() { return this._writableState.needDrain; }, configurable: true },
+  destroyed: {
+    get() {
+      return Boolean(this._writableState && this._writableState.destroyed);
+    },
+    configurable: true,
+  },
+  closed: {
+    get() {
+      return Boolean(this._writableState && this._writableState.closed);
+    },
+    configurable: true,
+  },
+  errored: {
+    get() {
+      return (this._writableState && this._writableState.errored) || null;
+    },
+    configurable: true,
+  },
 });
 
 Writable.prototype._write = function _write(chunk, encoding, cb) {
@@ -900,6 +948,7 @@ Writable.prototype.end = function end(chunk, encoding, cb) {
   }
   st.ending = true;
   st.ended = true;
+  st.corked = 0;
   pumpWritable(this);
   return this;
 };
@@ -916,6 +965,29 @@ Writable.prototype.uncork = function uncork() {
   }
 };
 
+function drainWritableOnDestroy(stream, err) {
+  const st = stream._writableState;
+  if (!st || st.drainedOnDestroy) return;
+  st.drainedOnDestroy = true;
+  const settleErr = err || Object.assign(new Error("Stream was destroyed"), { code: "ERR_STREAM_DESTROYED" });
+  const pendingTransform = st.pendingTransformCb;
+  st.pendingTransformCb = null;
+  const queued = st.queue.splice(0);
+  st.length = 0;
+  const finishCbs = st.finishCallbacks.splice(0);
+  if (typeof pendingTransform === "function") {
+    try { pendingTransform(settleErr); } catch (_) {}
+  }
+  for (let i = 0; i < queued.length; i++) {
+    if (typeof queued[i].cb === "function") {
+      try { queued[i].cb(settleErr); } catch (_) {}
+    }
+  }
+  for (let i = 0; i < finishCbs.length; i++) {
+    try { finishCbs[i](settleErr); } catch (_) {}
+  }
+}
+
 Writable.prototype.destroy = function destroy(err, cb) {
   const st = this._writableState;
   if (st.destroyed) {
@@ -928,6 +1000,7 @@ Writable.prototype.destroy = function destroy(err, cb) {
   const self = this;
   this._destroy(err || null, function (destroyErr) {
     const finalErr = destroyErr || err || null;
+    drainWritableOnDestroy(self, finalErr);
     if (typeof cb === "function") cb(finalErr);
     queueMicrotask(function () {
       if (finalErr) self.emit("error", finalErr);
@@ -977,6 +1050,15 @@ Transform.prototype._flush = function _flush(cb) {
   cb();
 };
 
+Transform.prototype._read = function _read() {
+  const ws = this._writableState;
+  if (ws && typeof ws.pendingTransformCb === "function") {
+    const cb = ws.pendingTransformCb;
+    ws.pendingTransformCb = null;
+    cb();
+  }
+};
+
 Transform.prototype._write = function _write(chunk, encoding, cb) {
   const self = this;
   this._transform(chunk, encoding, function (err, data) {
@@ -984,8 +1066,16 @@ Transform.prototype._write = function _write(chunk, encoding, cb) {
       cb(err);
       return;
     }
+    let hasRoom = true;
     if (data !== undefined && data !== null) {
-      self.push(data);
+      hasRoom = self.push(data);
+    } else if (self._readableState) {
+      hasRoom = self._readableState.length < self._readableState.highWaterMark;
+    }
+    const rs = self._readableState;
+    if (!hasRoom && rs && !rs.destroyed && !rs.ended && rs.flowing !== true) {
+      self._writableState.pendingTransformCb = cb;
+      return;
     }
     cb();
   });
@@ -1107,9 +1197,15 @@ function pipeline() {
   }
 
   let settled = false;
+  let remaining = streams.length;
+  const cleanups = [];
+
   function done(err) {
     if (settled) return;
     settled = true;
+    for (let i = 0; i < cleanups.length; i++) {
+      try { cleanups[i](); } catch (_) {}
+    }
     if (err) {
       for (let i = 0; i < streams.length; i++) {
         if (streams[i] && typeof streams[i].destroy === "function" && !streams[i].destroyed) {
@@ -1121,14 +1217,30 @@ function pipeline() {
   }
 
   for (let i = 0; i < streams.length; i++) {
-    streams[i].once("error", done);
+    const s = streams[i];
+    const isFirst = i === 0;
+    const isLast = i === streams.length - 1;
+    const stageOpts = {
+      readable: !isLast,
+      writable: !isFirst,
+      error: true,
+    };
+    const cleanup = finished(s, stageOpts, function (err) {
+      if (err) {
+        done(err);
+        return;
+      }
+      remaining--;
+      if (remaining === 0) {
+        done(null);
+      }
+    });
+    cleanups.push(cleanup);
   }
   for (let i = 0; i < streams.length - 1; i++) {
     streams[i].pipe(streams[i + 1]);
   }
-  const last = streams[streams.length - 1];
-  finished(last, { readable: false }, done);
-  return last;
+  return streams[streams.length - 1];
 }
 
 Stream.Stream = Stream;
@@ -1437,6 +1549,7 @@ class WritableStream {
       },
       close() {
         if (released) return Promise.reject(new TypeError("Writer has been released"));
+        if (self._errored) return Promise.reject(self._error);
         self._closed = true;
         chain = chain.then(function () {
           if (typeof self._sink.close === "function") {
@@ -1487,29 +1600,52 @@ class TransformStream {
       },
     };
 
+    let writableRef = null;
+    function failTransform(reason) {
+      if (readCtrl) readCtrl.error(reason);
+      if (writableRef && writableRef._controller) {
+        writableRef._controller.error(reason);
+      }
+    }
+
     this.writable = new WritableStream({
       start() {
         if (typeof t.start === "function") {
-          return t.start(transformController);
+          return Promise.resolve().then(() => t.start(transformController)).catch((err) => {
+            failTransform(err);
+            throw err;
+          });
         }
       },
       write(chunk) {
         if (typeof t.transform === "function") {
-          return t.transform(chunk, transformController);
+          return Promise.resolve().then(() => t.transform(chunk, transformController)).catch((err) => {
+            failTransform(err);
+            throw err;
+          });
         }
-        transformController.enqueue(chunk);
+        try {
+          transformController.enqueue(chunk);
+        } catch (err) {
+          failTransform(err);
+          throw err;
+        }
       },
       close() {
         const finish = () => readCtrl.close();
         if (typeof t.flush === "function") {
-          return Promise.resolve(t.flush(transformController)).then(finish);
+          return Promise.resolve().then(() => t.flush(transformController)).then(finish, (err) => {
+            failTransform(err);
+            throw err;
+          });
         }
         finish();
       },
       abort(reason) {
-        readCtrl.error(reason);
+        failTransform(reason);
       },
     }, writableStrategy);
+    writableRef = this.writable;
   }
 }
 

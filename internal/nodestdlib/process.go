@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/hostcap/capstate"
@@ -32,12 +33,43 @@ func effectiveScrubber(ws *capstate.WindowState, base *secrets.SecretScrubber) *
 	if base != nil {
 		sc.CopyFrom(base)
 	}
-	if ws != nil && ws.Vault() != nil {
-		if vs := ws.Vault().Scrubber(); vs != nil {
-			sc.CopyFrom(vs)
+	if ws != nil {
+		if wsSc := ws.Secrets(); wsSc != nil {
+			sc.CopyFrom(wsSc)
+		}
+		if ws.Vault() != nil {
+			if vs := ws.Vault().Scrubber(); vs != nil {
+				sc.CopyFrom(vs)
+			}
 		}
 	}
 	return sc
+}
+
+type boundedStdioState struct {
+	mu      sync.Mutex
+	emitted map[string]int
+	limit   int
+}
+
+func (b *boundedStdioState) consume(stream, text string) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		return text, false
+	}
+	used := b.emitted[stream]
+	if used >= b.limit {
+		return "", true
+	}
+	rem := b.limit - used
+	if len(text) <= rem {
+		b.emitted[stream] = used + len(text)
+		return text, false
+	}
+	cut := secrets.TruncateUTF8Bytes(text, rem)
+	b.emitted[stream] = b.limit
+	return cut, true
 }
 
 func isHiddenEnvName(key string, ws *capstate.WindowState, opts Options) bool {
@@ -71,6 +103,11 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 	allowExit := opts.RunMode
 	argvCopy := opts.Argv
 
+	stdioBudget := &boundedStdioState{
+		emitted: make(map[string]int),
+		limit:   opts.MaxStdioBytes,
+	}
+
 	exports := map[string]any{
 		"platform":    opts.Platform,
 		"arch":        opts.Arch,
@@ -78,6 +115,30 @@ func buildProcessHostExports(opts Options, startTime time.Time) map[string]any {
 		"allowEnv":    allowEnv,
 		"allowChdir":  allowChdir,
 		"allowExit":   allowExit,
+		"writeStd": mode.NewSyncFunc("process.stdio.write", func(ctx context.Context, args []any) (any, error) {
+			if len(args) < 2 {
+				return map[string]any{"text": "", "handled": opts.OnOutput != nil, "truncated": false}, nil
+			}
+			streamName, _ := args[0].(string)
+			if streamName != "stdout" && streamName != "stderr" {
+				streamName = "stdout"
+			}
+			rawText, _ := args[1].(string)
+			ws := activeWindowState(ctx, opts)
+			sc := effectiveScrubber(ws, opts.Scrubber)
+			redacted := sc.RedactOverlapping(rawText)
+			clipped, truncated := stdioBudget.consume(streamName, redacted)
+			if truncated && clipped != "" {
+				clipped = sc.RedactTrailingPrefix(clipped)
+			}
+			if opts.OnOutput != nil {
+				if clipped != "" {
+					opts.OnOutput(streamName, clipped)
+				}
+				return map[string]any{"text": "", "handled": true, "truncated": truncated}, nil
+			}
+			return map[string]any{"text": clipped, "handled": false, "truncated": truncated}, nil
+		}),
 		"argv": mode.NewSyncFunc("process.argv", func(ctx context.Context, _ []any) (any, error) {
 			if ws := activeWindowState(ctx, opts); ws != nil {
 				if wsArgv := ws.Argv(); len(wsArgv) > 0 {
@@ -449,27 +510,66 @@ proc.exit = function exit(code) {
   host.exit(resolved | 0);
 };
 
-function makeStdStream(fd) {
+function decodeStdChunk(chunk, enc) {
+  if (typeof chunk === "string") return chunk;
+  if (chunk instanceof Uint8Array) return new TextDecoder("utf-8").decode(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new TextDecoder("utf-8").decode(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+  }
+  return String(chunk);
+}
+
+function makeStdStream(fd, streamName) {
   const s = new EventEmitter();
   s.fd = fd;
   s.isTTY = false;
   s.columns = undefined;
   s.rows = undefined;
   s.write = function write(chunk, enc, cb) {
-    const fn = typeof enc === "function" ? enc : cb;
+    let fn = cb;
+    if (typeof enc === "function") {
+      fn = enc;
+      enc = undefined;
+    }
+    const text = decodeStdChunk(chunk, enc);
+    const res = typeof host.writeStd === "function"
+      ? host.writeStd(streamName, text)
+      : { text: text, handled: false, truncated: false };
+    if (!res.handled && res.text) {
+      const out = res.text.endsWith("\r\n")
+        ? res.text.slice(0, -2)
+        : (res.text.endsWith("\n") ? res.text.slice(0, -1) : res.text);
+      if (streamName === "stderr") {
+        if (typeof console !== "undefined" && typeof console.error === "function") console.error(out);
+      } else {
+        if (typeof console !== "undefined" && typeof console.log === "function") console.log(out);
+      }
+    }
     if (typeof fn === "function") queueMicrotask(fn);
-    return true;
+    return !res.truncated;
   };
   s.end = function end(chunk, enc, cb) {
-    const fn = typeof chunk === "function" ? chunk : (typeof enc === "function" ? enc : cb);
+    let fn = cb;
+    let data = chunk;
+    if (typeof chunk === "function") {
+      fn = chunk;
+      data = undefined;
+      enc = undefined;
+    } else if (typeof enc === "function") {
+      fn = enc;
+      enc = undefined;
+    }
+    if (data !== undefined && data !== null) {
+      s.write(data, enc);
+    }
     if (typeof fn === "function") queueMicrotask(fn);
     return this;
   };
   return s;
 }
 
-proc.stdout = makeStdStream(1);
-proc.stderr = makeStdStream(2);
+proc.stdout = makeStdStream(1, "stdout");
+proc.stderr = makeStdStream(2, "stderr");
 const stdinStream = new EventEmitter();
 stdinStream.fd = 0;
 stdinStream.isTTY = false;

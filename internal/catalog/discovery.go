@@ -112,7 +112,7 @@ func BuildDiscoverySnapshot(reg mode.ModuleRegistry, opts DiscoveryOptions) *Dis
 	nativeSet := make(map[string]bool)
 	pkgSet := make(map[string]bool)
 	for _, c := range rawItems {
-		if hostcap.IsReservedInternalModule(c.Module) || hostcap.IsReservedInternalModule(c.Name) {
+		if isReservedInternalModule(c.Module) || isReservedInternalModule(c.Name) {
 			continue
 		}
 		if opts.Redact != nil {
@@ -124,8 +124,14 @@ func BuildDiscoverySnapshot(reg mode.ModuleRegistry, opts DiscoveryOptions) *Dis
 			}
 			if c.FormatSummary != nil {
 				c.Summary, _ = c.FormatSummary(opts.Redact)
+				c.FormatSummary = nil
 			}
 			c.Summary = opts.Redact(c.Summary)
+			if c.FormatDetail != nil {
+				c.Detail = c.FormatDetail(opts.Redact)
+				c.FormatDetail = nil
+			}
+			c.Detail = opts.Redact(c.Detail)
 			if len(c.Keywords) > 0 {
 				kw := make([]string, len(c.Keywords))
 				for i, k := range c.Keywords {
@@ -163,12 +169,35 @@ func BuildDiscoverySnapshot(reg mode.ModuleRegistry, opts DiscoveryOptions) *Dis
 	}
 	slices.Sort(snap.LocalPackages)
 
-	// 2. Extract compiled HostCaps boundary metadata when present.
+	// 2. Extract compiled HostCaps boundary metadata when present, intersecting
+	//    it against actual publicly visible mounts unless reg is a metadata-only
+	//    prompt descriptor (direct HostCapBoundary with no mounted core host APIs).
+	_, directBoundary := reg.(interface {
+		HostCapBoundary() hostcap.BoundaryMetadata
+	})
+	hasMountedCoreHost := nativeSet["fs"] || pkgSet["fs"] || nativeSet["node:fs"] || nativeSet["node:fs/promises"] ||
+		nativeSet["workspace"] || nativeSet["exec"] || pkgSet["$"] ||
+		pkgSet["doro"] || nativeSet["doro/grep"] || nativeSet["doro/edit"] ||
+		pkgSet["path"] || nativeSet["process"] || pkgSet["process"] || nativeSet["session"]
+	metadataOnly := directBoundary && !hasMountedCoreHost
+
 	if meta, ok := hostcap.BoundaryMetadataForRegistry(reg); ok {
 		snap.HasBoundaryMeta = true
 		snap.Caps = meta.Caps.Normalize()
 		snap.ConfineWorkDir = meta.ConfineWorkDir
 		snap.RunMode = meta.RunMode
+		if !metadataOnly {
+			// Compiled boundary acts as an upper bound; a narrowing wrapper that
+			// hides mounted FS/exec/process modules must not advertise them.
+			fsMounted := nativeSet["fs"] || pkgSet["fs"] || nativeSet["node:fs"] || nativeSet["node:fs/promises"]
+			if !fsMounted {
+				snap.Caps.FS = hostcap.FSNone
+			}
+			execMounted := nativeSet["exec"] || pkgSet["$"]
+			if !execMounted {
+				snap.Caps.Exec = false
+			}
+		}
 		for _, wd := range meta.WorkDirs {
 			clean := sanitizeWorkDir(wd)
 			if clean == "" {
@@ -189,32 +218,63 @@ func BuildDiscoverySnapshot(reg mode.ModuleRegistry, opts DiscoveryOptions) *Dis
 	}
 
 	// 3. Derive mounted standard Node built-ins strictly from active capabilities
-	//    plus any explicitly registered node:* modules.
+	//    intersected with actually mounted modules (except metadata-only descriptors).
 	builtinSet := make(map[string]bool)
 	for _, mod := range snap.NativeModules {
 		if strings.HasPrefix(mod, "node:") && isSafeDiscoveryToken(mod) {
 			builtinSet[mod] = true
 		}
 	}
-	if snap.Caps.HasFS() {
+	fsMounted := nativeSet["fs"] || pkgSet["fs"] || nativeSet["node:fs"] || nativeSet["node:fs/promises"]
+	hasNodeFS := metadataOnly && snap.Caps.HasFS()
+	if !hasNodeFS && snap.Caps.HasFS() && fsMounted {
+		hasNodeFS = nativeSet["node:fs/promises"] ||
+			hasLoadableSource(reg, "/node_modules/fs/promises.js") ||
+			hasDirectBuiltinSource(reg, "fs/promises")
+	}
+	if hasNodeFS {
 		builtinSet["node:fs/promises"] = true
+	}
+	if (metadataOnly && snap.Caps.HasFS()) || nativeSet["node:path"] || pkgSet["path"] || nativeSet["path"] {
 		builtinSet["node:path"] = true
+	}
+	if (metadataOnly && snap.Caps.HasFS()) || hasNodeFS || nativeSet["node:buffer"] || pkgSet["buffer"] || nativeSet["buffer"] || pkgSet["path"] {
 		builtinSet["node:buffer"] = true
 	}
-	if snap.Caps.HasProcess(snap.RunMode) || snap.Caps.HasFS() || nativeSet["process"] || pkgSet["process"] {
+	if (metadataOnly && (snap.Caps.HasProcess(snap.RunMode) || snap.Caps.HasFS())) ||
+		nativeSet["node:process"] || nativeSet["process"] || pkgSet["process"] {
 		builtinSet["node:process"] = true
+	}
+	for _, stdName := range []string{"assert", "child_process", "events", "os", "stream", "string_decoder", "timers", "tty", "url", "util"} {
+		if pkgSet[stdName] || nativeSet[stdName] || nativeSet["node:"+stdName] {
+			if stdName == "child_process" && snap.HasBoundaryMeta && !snap.Caps.Exec {
+				continue
+			}
+			builtinSet["node:"+stdName] = true
+		}
 	}
 	for b := range builtinSet {
 		snap.NodeBuiltins = append(snap.NodeBuiltins, b)
 	}
 	slices.Sort(snap.NodeBuiltins)
 
-	// 4. Derive authorized doro/* helpers strictly from mounted capabilities.
+	// 4. Derive authorized doro/* helpers strictly from mounted capabilities
+	//    intersected with actually mounted doro/* entries. Note that
+	//    /node_modules/doro/package.json exports only "./grep" and "./edit"
+	//    (no "." root export), so verify LoadSource on the live registry
+	//    alongside FS visibility (a narrowing wrapper hides fsMounted and
+	//    refuses LoadSource).
 	helperSet := make(map[string]bool)
-	if snap.Caps.HasFS() || nativeSet["doro/grep"] {
+	hasDoroGrep := (metadataOnly && snap.Caps.HasFS()) ||
+		(snap.Caps.HasFS() && fsMounted && (nativeSet["doro/grep"] || hasLoadableSource(reg, "/node_modules/doro/grep.js"))) ||
+		(!snap.HasBoundaryMeta && (nativeSet["doro/grep"] || hasLoadableSource(reg, "/node_modules/doro/grep.js")))
+	hasDoroEdit := (metadataOnly && snap.Caps.HasFSWrite()) ||
+		(snap.Caps.HasFSWrite() && fsMounted && (nativeSet["doro/edit"] || hasLoadableSource(reg, "/node_modules/doro/edit.js"))) ||
+		(!snap.HasBoundaryMeta && (nativeSet["doro/edit"] || hasLoadableSource(reg, "/node_modules/doro/edit.js")))
+	if hasDoroGrep {
 		helperSet["doro/grep"] = true
 	}
-	if snap.Caps.HasFSWrite() || nativeSet["doro/edit"] {
+	if hasDoroEdit {
 		helperSet["doro/edit"] = true
 	}
 	for h := range helperSet {
@@ -222,8 +282,9 @@ func BuildDiscoverySnapshot(reg mode.ModuleRegistry, opts DiscoveryOptions) *Dis
 	}
 	slices.Sort(snap.Helpers)
 
-	// 5. Session diff/undo controls (gated by FS capability; optional override).
-	sessionEnabled := snap.Caps.HasFS() || nativeSet["session"]
+	// 5. Session diff/undo controls (gated by FS capability and actual session
+	//    mount unless explicitly overridden or metadata-only descriptor).
+	sessionEnabled := nativeSet["session"] || (metadataOnly && snap.Caps.HasFS())
 	if opts.HasSessionControls != nil {
 		sessionEnabled = *opts.HasSessionControls
 	}
@@ -279,14 +340,49 @@ func BuildDiscoverySnapshot(reg mode.ModuleRegistry, opts DiscoveryOptions) *Dis
 	return snap
 }
 
+func isReservedInternalModule(name string) bool {
+	return hostcap.IsReservedInternalModule(name) || strings.HasPrefix(name, "doro/internal/")
+}
+
+func hasLoadableSource(reg mode.ModuleRegistry, virtualPath string) bool {
+	if reg == nil {
+		return false
+	}
+	_, err := reg.LoadSource(virtualPath)
+	return err == nil
+}
+
+func hasDirectBuiltinSource(reg mode.ModuleRegistry, bareName string) bool {
+	if reg == nil {
+		return false
+	}
+	type builtinLookup interface {
+		LookupBuiltinSource(bareName string) ([]byte, bool)
+	}
+	if bl, ok := reg.(builtinLookup); ok {
+		_, found := bl.LookupBuiltinSource(bareName)
+		return found
+	}
+	return false
+}
+
 func inferCapsFromVisible(visible []mode.Capability, nativeSet, pkgSet map[string]bool) hostcap.HostCaps {
 	var caps hostcap.HostCaps
 	if nativeSet["exec"] || pkgSet["$"] {
 		caps.Exec = true
 		caps.Env = true
 	}
-	if nativeSet["process"] || pkgSet["process"] || nativeSet["node:process"] {
-		caps.Env = true
+	// Do NOT infer host env access merely from a JS "process" package (such as
+	// standalone nodestdlib.Build(Options{}) where process.env is an empty
+	// in-memory map). Only infer Env when a native "process" module explicitly
+	// advertises host env operations or when exec is mounted.
+	if nativeSet["process"] || nativeSet["node:process"] {
+		for _, c := range visible {
+			if (c.Module == "process" || c.Module == "node:process") && c.Name == "env" {
+				caps.Env = true
+				break
+			}
+		}
 	}
 	if nativeSet["fs"] || nativeSet["node:fs"] || nativeSet["node:fs/promises"] {
 		caps.FS = hostcap.FSRead
@@ -445,26 +541,50 @@ func (s *DiscoverySnapshot) renderFSLine() string {
 	if !s.Caps.HasFS() {
 		return ""
 	}
-	procPart := ""
-	if s.Caps.Env {
-		procPart = ", `node:process` (`cwd`, `chdir`, `env`)"
-	} else {
-		procPart = ", `node:process` (`cwd`, `chdir`)"
+	hasNodeFS := slices.Contains(s.NodeBuiltins, "node:fs/promises")
+	var extraBuiltins []string
+	if slices.Contains(s.NodeBuiltins, "node:path") {
+		extraBuiltins = append(extraBuiltins, "`node:path`")
 	}
+	if slices.Contains(s.NodeBuiltins, "node:buffer") {
+		extraBuiltins = append(extraBuiltins, "`node:buffer`")
+	}
+	if slices.Contains(s.NodeBuiltins, "node:process") {
+		if s.Caps.Env {
+			extraBuiltins = append(extraBuiltins, "`node:process` (`cwd`, `chdir`, `env`)")
+		} else {
+			extraBuiltins = append(extraBuiltins, "`node:process` (`cwd`, `chdir`)")
+		}
+	}
+	extras := ""
+	if len(extraBuiltins) > 0 {
+		extras = " + " + strings.Join(extraBuiltins, ", ")
+	}
+	var apiDesc string
 	if s.Caps.HasFSWrite() {
-		return "  - FS: `import fs from \"node:fs/promises\"` (`readFile`, `writeFile`, `appendFile`, `readdir`, `stat`, `lstat`, `rm`, `mkdir`, `rename`, `copyFile`, `glob`) + `node:path`, `node:buffer`" + procPart + ". Writes are atomic and tracked for diff/undo."
+		if hasNodeFS {
+			apiDesc = "`import fs from \"node:fs/promises\"` (`readFile`, `writeFile`, `appendFile`, `readdir`, `stat`, `lstat`, `rm`, `mkdir`, `rename`, `copyFile`, `glob`)"
+		} else {
+			apiDesc = "`fs` (`read`, `write`, `edit`, `list`, `grep`, `glob`, `stat`, `remove`, `diff`)"
+		}
+		return "  - FS: " + apiDesc + extras + ". Writes are atomic and tracked for diff/undo."
+	}
+	if hasNodeFS {
+		apiDesc = "`import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`)"
+	} else {
+		apiDesc = "`fs` (`read`, `list`, `grep`, `glob`, `stat`, `diff`)"
 	}
 	if s.Caps.Exec {
 		extra := ""
 		if s.HasOtherCaps {
 			extra = " Other mounted modules/MCP tools below may also have side effects."
 		}
-		return "  - FS (inspection-only): `import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`) + `node:path`, `node:buffer`" + procPart + ". No FS write access (exec subprocesses are NOT OS-sandboxed)." + extra
+		return "  - FS (inspection-only): " + apiDesc + extras + ". No FS write access (exec subprocesses are NOT OS-sandboxed)." + extra
 	}
 	if s.HasOtherCaps {
-		return "  - FS (inspection-only): `import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`) + `node:path`, `node:buffer`" + procPart + ". Other mounted modules/MCP tools below may have side effects."
+		return "  - FS (inspection-only): " + apiDesc + extras + ". Other mounted modules/MCP tools below may have side effects."
 	}
-	return "  - FS (read-only): `import fs from \"node:fs/promises\"` (`readFile`, `readdir`, `stat`, `lstat`, `realpath`, `glob`) + `node:path`, `node:buffer`" + procPart + ". No write or exec access."
+	return "  - FS (read-only): " + apiDesc + extras + ". No write or exec access."
 }
 
 func (s *DiscoverySnapshot) renderHelpersLine() string {
@@ -591,10 +711,32 @@ func isCoreHostModule(mod string) bool {
 func (s *DiscoverySnapshot) renderCompactCard(budget int) string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("Host profile [%s]", s.Caps.String()))
-	if s.Caps.HasFSWrite() {
-		parts = append(parts, "FS: node:fs/promises (rw), doro/edit, doro/grep, session.diff/undo")
-	} else if s.Caps.HasFS() {
-		parts = append(parts, "FS: node:fs/promises (ro), doro/grep, session.diff")
+	if s.Caps.HasFS() {
+		var fsItems []string
+		fsMode := "ro"
+		if s.Caps.HasFSWrite() {
+			fsMode = "rw"
+		}
+		if slices.Contains(s.NodeBuiltins, "node:fs/promises") {
+			fsItems = append(fsItems, "node:fs/promises ("+fsMode+")")
+		} else {
+			fsItems = append(fsItems, "fs ("+fsMode+")")
+		}
+		if slices.Contains(s.Helpers, "doro/edit") {
+			fsItems = append(fsItems, "doro/edit")
+		}
+		if slices.Contains(s.Helpers, "doro/grep") {
+			fsItems = append(fsItems, "doro/grep")
+		}
+		switch {
+		case s.HasSessionDiff && s.HasSessionUndo:
+			fsItems = append(fsItems, "session.diff/undo")
+		case s.HasSessionDiff:
+			fsItems = append(fsItems, "session.diff")
+		case s.HasSessionUndo:
+			fsItems = append(fsItems, "session.undo")
+		}
+		parts = append(parts, "FS: "+strings.Join(fsItems, ", "))
 	}
 	if s.Caps.Exec {
 		parts = append(parts, "Exec: exec, $ (not OS-sandboxed)")
@@ -611,9 +753,11 @@ func (s *DiscoverySnapshot) renderCompactCard(budget int) string {
 		parts = append(parts, "npm: "+strings.Join(names, ",")+suffix)
 	}
 	tail := ". " + searchCall
-	body := strings.Join(parts, "; ")
-	if len(body)+len(tail) <= budget {
-		return body + tail
+	for n := len(parts); n >= 1; n-- {
+		body := strings.Join(parts[:n], "; ")
+		if len(body)+len(tail) <= budget {
+			return body + tail
+		}
 	}
 	return renderMinimalCard(s, budget)
 }

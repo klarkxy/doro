@@ -29,7 +29,7 @@ type CompatCase struct {
 	TrustMode              bool
 	SetupFiles             map[string]string
 	ExpectSideEffects      []string
-	InitTrackPackage       string // primary package name whose load/init count is verified == 1 across turns
+	InitTrackPackage       string // primary package name whose max per-module source load count is verified == 1 across turns (cache reuse check alongside in-JS sameInstance assertions)
 	Turn1Code              string
 	Turn2Code              string
 	ExpectPermissionDenied bool
@@ -286,7 +286,12 @@ return {
 			InitTrackPackage:       "globby",
 			ExpectPermissionDenied: true,
 			Turn1Code: `
-const { globby } = await import("globby");
+let globby;
+try {
+  ({ globby } = await import("globby"));
+} catch (err) {
+  throw new Error("IMPORT_STAGE_FAILED: " + String(err && err.message || err));
+}
 const files = (await globby(["**/*.js"])).sort();
 return { files };
 `,

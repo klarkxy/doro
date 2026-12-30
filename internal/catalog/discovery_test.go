@@ -8,9 +8,47 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/klarkxy/doro/internal/fsbackend"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/nodestdlib"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
+
+func mountModernNodeFSAndSession(t *testing.T, res *hostcap.BuildResult, ws string, caps hostcap.HostCaps) mode.ModuleRegistry {
+	t.Helper()
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsb, err := fsbackend.New(fsbackend.Config{
+		FSAccess:    caps.FS,
+		Guard:       guard,
+		WindowState: res.WindowState,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsbackend.RegisterNodeFSModules(res.Static, fsb); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsbackend.RegisterDoroHelperModules(res.Static, fsb); err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Static.RegisterNative("session", map[string]any{"diff": func() {}}); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := nodestdlib.Install(res.Registry, res.Static, nodestdlib.Options{
+		HostCaps:       caps,
+		WindowState:    res.WindowState,
+		Guard:          guard,
+		ConfineWorkDir: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bundle.Registry
+}
 
 func completionLabels(cands []CompletionCandidate) []string {
 	out := make([]string, len(cands))
@@ -40,8 +78,9 @@ func TestDiscoverySnapshot_FullLocalFSExec(t *testing.T) {
 		t.Fatalf("hostcap.Build(FullLocal): %v", err)
 	}
 	defer res.Close()
+	reg := mountModernNodeFSAndSession(t, res, ws, hostcap.FullLocal())
 
-	snap := BuildDiscoverySnapshot(res.Registry, DiscoveryOptions{
+	snap := BuildDiscoverySnapshot(reg, DiscoveryOptions{
 		InstalledPackages: []InstalledPackage{
 			{Name: "zod", Version: "3.25.76", Format: "dual"},
 			{Name: "globby", Version: "14.1.0", Format: "esm"},
@@ -100,8 +139,9 @@ func TestDiscoverySnapshot_ReadOnlyHidesWriteAndExec(t *testing.T) {
 		t.Fatalf("hostcap.Build(ReadOnly): %v", err)
 	}
 	defer res.Close()
+	reg := mountModernNodeFSAndSession(t, res, ws, hostcap.ReadOnly())
 
-	snap := BuildDiscoverySnapshot(res.Registry, DiscoveryOptions{})
+	snap := BuildDiscoverySnapshot(reg, DiscoveryOptions{})
 	card := snap.RenderCapabilityCard()
 
 	for _, want := range []string{"Host profile [fs:read]", "FS (read-only)", "readFile", "`doro/grep`", "`session.diff(path?)`"} {
@@ -169,7 +209,7 @@ func TestDiscoverySnapshot_ReadOnlyHidesWriteAndExec(t *testing.T) {
 	}
 
 	// DynamicWorkDir preserves per-session confinement wording for unpinned ACP.
-	cardDyn := BuildDiscoverySnapshot(res.Registry, DiscoveryOptions{DynamicWorkDir: true}).RenderCapabilityCard()
+	cardDyn := BuildDiscoverySnapshot(reg, DiscoveryOptions{DynamicWorkDir: true}).RenderCapabilityCard()
 	if !strings.Contains(cardDyn, "confined to each session's working directory") {
 		t.Fatalf("DynamicWorkDir card missing per-session wording:\n%s", cardDyn)
 	}
@@ -439,6 +479,172 @@ func TestDiscoverySnapshot_StrictBudgetAndUTF8Safety(t *testing.T) {
 		}
 		if !strings.Contains(card, "help.search(query)") {
 			t.Fatalf("budget=%d dropped help.search(query) pointer:\n%s", budget, card)
+		}
+	}
+}
+
+type hidingRegistryWrapper struct {
+	base mode.ModuleRegistry
+}
+
+func (w hidingRegistryWrapper) LookupNative(name string) (*mode.NativeModule, bool) {
+	return nil, false
+}
+func (w hidingRegistryWrapper) LoadSource(virtualPath string) ([]byte, error) {
+	return nil, mode.ErrModuleNotFound
+}
+func (w hidingRegistryWrapper) ListNative() []string             { return nil }
+func (w hidingRegistryWrapper) ListAvailable() []mode.ModuleInfo { return nil }
+func (w hidingRegistryWrapper) UnwrapModuleSources() mode.ModuleRegistry {
+	return w.base
+}
+
+func TestMargo442_5906a792ff41_PrivateFSBackendBridgeHidden(t *testing.T) {
+	ws := t.TempDir()
+	guard, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsb, err := fsbackend.New(fsbackend.Config{FSAccess: hostcap.FSReadWrite, Guard: guard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := mode.NewStaticRegistry(nil)
+	if err := fsbackend.RegisterNodeFSModules(reg, fsb); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsbackend.RegisterDoroHelperModules(reg, fsb); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := BuildDiscoverySnapshot(reg, DiscoveryOptions{})
+	card := snap.RenderCapabilityCard()
+	cands := completionLabels(snap.CompletionCandidates())
+	summary, native, pkgs := StartupCatalog(reg, nil)
+	for _, priv := range []string{
+		fsbackend.InternalBridgeModuleName,
+		fsbackend.InternalEditBridgeModuleName,
+		fsbackend.InternalGrepBridgeModuleName,
+	} {
+		if containsStr(snap.NativeModules, priv) || containsStr(cands, priv) || containsStr(native, priv) || containsStr(pkgs, priv) {
+			t.Fatalf("leaked private fsbackend bridge %q (native=%v cands=%v)", priv, snap.NativeModules, cands)
+		}
+		if strings.Contains(card, priv) || strings.Contains(summary, priv) {
+			t.Fatalf("card/summary leaked private bridge %q:\ncard=%s\nsummary=%s", priv, card, summary)
+		}
+		for _, c := range snap.VisibleCaps {
+			if c.Module == priv || c.Name == priv {
+				t.Fatalf("VisibleCaps leaked private bridge %q: %+v", priv, c)
+			}
+		}
+	}
+}
+
+func TestMargo442_3dcb9c9aaafd_RedactedSnapshotScrubsDetailAndFormatters(t *testing.T) {
+	const secret = "tok-super-secret-987654"
+	reg := mode.NewStaticRegistry(nil)
+	if err := reg.RegisterModule(mode.NativeModule{
+		Name: "mcp/docs",
+		Discover: func() []mode.Operation {
+			return []mode.Operation{{
+				Source:  "mcp",
+				Name:    "search_docs",
+				Summary: "Search docs with " + secret,
+				Detail:  "Example header Authorization: Bearer " + secret,
+				FormatDetail: func(redact func(string) string) string {
+					return "Formatted detail: " + redact(secret)
+				},
+			}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	redact := func(s string) string { return strings.ReplaceAll(s, secret, "[REDACTED]") }
+	snap := BuildDiscoverySnapshot(reg, DiscoveryOptions{Redact: redact})
+	found := false
+	for _, c := range snap.VisibleCaps {
+		if c.Name == "search_docs" {
+			found = true
+			if strings.Contains(c.Detail, secret) || strings.Contains(c.Summary, secret) {
+				t.Fatalf("VisibleCaps leaked unredacted secret in Detail/Summary: %+v", c)
+			}
+			if c.FormatDetail != nil || c.FormatSummary != nil {
+				t.Fatalf("VisibleCaps retained raw unredacted formatter callbacks: %+v", c)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected search_docs capability in VisibleCaps")
+	}
+}
+
+func TestMargo442_692ae8cfad4e_UnmountedNodeFSAndSessionNotAdvertised(t *testing.T) {
+	ws := t.TempDir()
+	res, err := hostcap.Build(context.Background(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDir:        ws,
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	// 1. Plain hostcap.Build (legacy fs only, no fsbackend/doro/session mounted) must NOT advertise unmounted Node FS, doro/grep, or session.diff.
+	snap := BuildDiscoverySnapshot(res.Registry, DiscoveryOptions{})
+	card := snap.RenderCapabilityCard()
+	cands := completionLabels(snap.CompletionCandidates())
+	for _, forbid := range []string{"node:fs/promises", "doro/grep", "doro/edit", "session.diff", "session.undo"} {
+		if strings.Contains(card, forbid) || containsStr(cands, forbid) {
+			t.Fatalf("plain legacy hostcap.Build falsely advertised unmounted %q:\ncard=%s\ncands=%v", forbid, card, cands)
+		}
+	}
+
+	// 2. Narrowing wrapper hiding mounted modules must NOT advertise FS even though UnwrapModuleSources points to hostcap.Build.
+	narrowSnap := BuildDiscoverySnapshot(hidingRegistryWrapper{base: res.Registry}, DiscoveryOptions{})
+	if narrowSnap.Caps.HasFS() || len(narrowSnap.Helpers) > 0 || narrowSnap.HasSessionDiff {
+		t.Fatalf("narrowing wrapper leaked underlying hostcap FS/helpers/session: %+v", narrowSnap)
+	}
+}
+
+func TestMargo442_57f155a196d1_StandaloneNodeStdlibNotMarkedEnv(t *testing.T) {
+	bundle, err := nodestdlib.Build(nodestdlib.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := BuildDiscoverySnapshot(bundle.Registry, DiscoveryOptions{})
+	if snap.Caps.Env || !snap.Caps.IsEmpty() {
+		t.Fatalf("standalone nodestdlib with empty HostCaps misclassified caps: %+v", snap.Caps)
+	}
+	card := snap.RenderCapabilityCard()
+	if !strings.Contains(card, "Host profile [none]") {
+		t.Fatalf("standalone zero-cap nodestdlib card did not report [none]:\n%s", card)
+	}
+}
+
+func TestMargo442_c08a04817d81_CompactCardRespectsDisabledSessionControls(t *testing.T) {
+	ws := t.TempDir()
+	res, err := hostcap.Build(context.Background(), hostcap.ReadOnly(), hostcap.ApplyOptions{
+		WorkDir:        ws,
+		ConfineWorkDir: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	reg := mountModernNodeFSAndSession(t, res, ws, hostcap.ReadOnly())
+
+	disabled := false
+	for _, budget := range []int{160, 240, 320, 1536} {
+		snap := BuildDiscoverySnapshot(reg, DiscoveryOptions{
+			SummaryBytes:       budget,
+			HasSessionControls: &disabled,
+		})
+		card := snap.RenderCapabilityCard()
+		if strings.Contains(card, "session.diff") || strings.Contains(card, "session.undo") {
+			t.Fatalf("budget=%d card advertised disabled session controls:\n%s", budget, card)
+		}
+		if containsStr(completionLabels(snap.CompletionCandidates()), "session.diff") {
+			t.Fatalf("budget=%d completions advertised disabled session.diff", budget)
 		}
 	}
 }

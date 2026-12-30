@@ -115,6 +115,46 @@ func TestExtractFixture_SecurityGuards(t *testing.T) {
 	if err := extractTarGzBytes(symlink, t.TempDir()); err == nil {
 		t.Fatal("expected symlink tar entry to be rejected")
 	}
+
+	// 4. Directory-only archive exceeding maxExtractFiles must be rejected (933b9ac018df).
+	var dirBuf bytes.Buffer
+	gz := gzip.NewWriter(&dirBuf)
+	tw := tar.NewWriter(gz)
+	for i := range maxExtractFiles + 1 {
+		name := filepath.ToSlash(filepath.Join("d", strings.Repeat("x", 1), string(rune('a'+(i%26))), strings.ReplaceAll(strings.TrimSpace(string(rune('a'+(i/26)%26))), "", "")))
+		_ = name
+		hdr := &tar.Header{
+			Name:     "dirs/d" + strings.Repeat("0", 0) + "/" + itoaSmall(i) + "/",
+			Mode:     0o755,
+			Typeflag: tar.TypeDir,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTarGzBytes(dirBuf.Bytes(), t.TempDir()); err == nil {
+		t.Fatal("expected directory-only archive exceeding maxExtractFiles to be rejected")
+	}
+}
+
+func itoaSmall(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [16]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }
 
 func TestClassifyFailure_SixBuckets(t *testing.T) {
@@ -169,26 +209,44 @@ func TestNPMCompatBaseline(t *testing.T) {
 	forceOffline := os.Getenv("DORO_NPMCOMPAT_OFFLINE") == "1"
 
 	nodeBin := ""
+	actualNodeVer := ""
 	if !forceOffline {
 		if found, lookErr := exec.LookPath("node"); lookErr == nil {
-			nodeBin = found
+			ver, verErr := DetectNodeVersion(ctx, found)
+			if verErr != nil {
+				if updateGolden {
+					t.Fatalf("DORO_NPMCOMPAT_UPDATE_GOLDEN=1 failed to detect node version: %v", verErr)
+				}
+				t.Logf("Skipping live Node oracle (%v); falling back to offline recorded golden", verErr)
+			} else if ver != manifest.ReferenceNodeVersion {
+				if updateGolden {
+					t.Fatalf("DORO_NPMCOMPAT_UPDATE_GOLDEN=1 requires Node.js %s (manifest reference), found %s at %s", manifest.ReferenceNodeVersion, ver, found)
+				}
+				t.Logf("Local Node.js %s != manifest reference %s; switching to offline recorded golden", ver, manifest.ReferenceNodeVersion)
+			} else {
+				nodeBin = found
+				actualNodeVer = ver
+			}
 		}
 	}
 	if updateGolden && nodeBin == "" {
-		t.Fatal("DORO_NPMCOMPAT_UPDATE_GOLDEN=1 requires node on PATH")
+		t.Fatalf("DORO_NPMCOMPAT_UPDATE_GOLDEN=1 requires Node.js %s on PATH", manifest.ReferenceNodeVersion)
 	}
 
 	var golden *GoldenFile
 	if updateGolden {
 		golden = &GoldenFile{
 			SchemaVersion:        1,
-			ReferenceNodeVersion: manifest.ReferenceNodeVersion,
+			ReferenceNodeVersion: actualNodeVer,
 			Cases:                make(map[string]GoldenResult),
 		}
 	} else {
 		golden, err = LoadGolden(td)
 		if err != nil {
 			t.Fatalf("LoadGolden: %v", err)
+		}
+		if err := ValidateGolden(golden, manifest); err != nil {
+			t.Fatalf("ValidateGolden: %v", err)
 		}
 	}
 
@@ -316,10 +374,14 @@ func TestNPMCompatBaseline(t *testing.T) {
 	}
 
 	if updateGolden {
+		if t.Failed() || len(golden.Cases) != len(cases) {
+			t.Fatalf("refusing to overwrite golden.json with incomplete/failed update (recorded=%d/%d, failed=%v); run full TestNPMCompatBaseline without -run subtest filter",
+				len(golden.Cases), len(cases), t.Failed())
+		}
 		if err := WriteGolden(td, golden); err != nil {
 			t.Fatalf("WriteGolden: %v", err)
 		}
-		t.Logf("Updated %s with %d golden cases", filepath.Join(td, "golden.json"), len(golden.Cases))
+		t.Logf("Updated %s with %d golden cases (Node %s)", filepath.Join(td, "golden.json"), len(golden.Cases), golden.ReferenceNodeVersion)
 	}
 
 	passedCount := 0
@@ -406,4 +468,101 @@ try { z = null; } catch (e) { roThrown = e instanceof TypeError; }
 		t.Fatalf("initCount = %d, want 1", out.InitCount)
 	}
 	t.Logf("[PASS] interactive_static_import_438 (zod + unified + remark-parse + ms, initCount=%d)", out.InitCount)
+}
+
+func TestMargo442_NPMCompatHarnessRegressions(t *testing.T) {
+	// 1. 84ee2facc852: ValidateGolden rejects mismatched reference Node.js version.
+	m := &Manifest{SchemaVersion: 1, ReferenceNodeVersion: "v26.10.0"}
+	badGolden := &GoldenFile{SchemaVersion: 1, ReferenceNodeVersion: "v22.0.0"}
+	if err := ValidateGolden(badGolden, m); err == nil {
+		t.Fatal("expected ValidateGolden to reject mismatched ReferenceNodeVersion")
+	}
+	goodGolden := &GoldenFile{SchemaVersion: 1, ReferenceNodeVersion: "v26.10.0"}
+	if err := ValidateGolden(goodGolden, m); err != nil {
+		t.Fatalf("ValidateGolden rejected matching version: %v", err)
+	}
+
+	// 2. 40ae2e716f0a: WriteGolden writes atomically and round-trips cleanly.
+	tmpDir := t.TempDir()
+	goodGolden.Cases = map[string]GoldenResult{"c1": {Turn1JSON: "1", Turn2JSON: "2", InitCount: 1}}
+	if err := WriteGolden(tmpDir, goodGolden); err != nil {
+		t.Fatalf("WriteGolden: %v", err)
+	}
+	loaded, err := LoadGolden(tmpDir)
+	if err != nil || loaded.ReferenceNodeVersion != "v26.10.0" || loaded.Cases["c1"].Turn1JSON != "1" {
+		t.Fatalf("LoadGolden mismatch after atomic WriteGolden: loaded=%+v err=%v", loaded, err)
+	}
+
+	// 3. 34f5f2f41b27: DiffWorkspaceSideEffects catches extra writes and unexpected input modifications.
+	ws := t.TempDir()
+	if err := SetupWorkspace(ws, map[string]string{"src/a.js": "export const a = 1;\n"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := SnapshotWorkspace(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "globby-out.json"), []byte(`{"ok":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "unexpected.tmp"), []byte("junk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "src", "a.js"), []byte("MUTATED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diff, err := DiffWorkspaceSideEffects(ws, before, []string{"globby-out.json"}, true)
+	if err != nil {
+		t.Fatalf("DiffWorkspaceSideEffects: %v", err)
+	}
+	if diff["unexpected.tmp"] != "junk" || diff["src/a.js"] != "MUTATED" || diff["globby-out.json"] != `{"ok":true}` {
+		t.Fatalf("DiffWorkspaceSideEffects missed extra write or input modification: %+v", diff)
+	}
+	tcSide := CompatCase{ID: "side_test"}
+	repSide := CompareOutcomes(
+		tcSide,
+		RunOutcome{Status: "completed", Turn1JSON: "1", Turn2JSON: "2", SideEffects: map[string]string{"globby-out.json": `{"ok":true}`}},
+		RunOutcome{Status: "completed", Turn1JSON: "1", Turn2JSON: "2", SideEffects: diff},
+	)
+	if repSide.Passed {
+		t.Fatal("CompareOutcomes passed despite unexpected extra file and modified input")
+	}
+
+	// 4. 66103091f47e: computeCrossTurnCacheInitCount distinguishes new Turn 2 subpaths from true reloads.
+	initNewSub, readsNewSub := computeCrossTurnCacheInitCount(
+		map[string]int{"zod/index.mjs": 4},
+		map[string]int{"zod/index.mjs": 4, "zod/v3.mjs": 1},
+	)
+	if initNewSub != 1 || readsNewSub != 5 {
+		t.Fatalf("new Turn 2 subpath misclassified as reload: init=%d reads=%d", initNewSub, readsNewSub)
+	}
+	initReload, _ := computeCrossTurnCacheInitCount(
+		map[string]int{"zod/index.mjs": 1},
+		map[string]int{"zod/index.mjs": 2},
+	)
+	if initReload != 2 {
+		t.Fatalf("reloaded Turn 1 file not detected: init=%d", initReload)
+	}
+
+	// 5. 779e7be6b19d: permission-denied case must NOT pass on unrelated builtin failure, import failure, or build error.
+	permCase := CompatCase{ID: "globby_14_permission_denied", ExpectPermissionDenied: true}
+	oracleOK := RunOutcome{Status: "completed", Turn1JSON: `{"files":["secret.js"]}`}
+	for _, bad := range []RunOutcome{
+		{Status: "runtime_error", Error: `module "process" is unavailable in this window`},
+		{Status: "runtime_error", Error: `IMPORT_STAGE_FAILED: EACCES: permission denied`},
+		{Status: "build_error", Error: `permission denied during build`},
+		{Status: "syntax_error", Error: `SyntaxError: permission denied`},
+	} {
+		rep := CompareOutcomes(permCase, oracleOK, bad)
+		if rep.Passed {
+			t.Fatalf("permission case falsely passed on %+v", bad)
+		}
+	}
+	repGood := CompareOutcomes(permCase, oracleOK, RunOutcome{
+		Status: "runtime_error",
+		Error:  `EACCES: permission denied, scandir "."`,
+	})
+	if !repGood.Passed || repGood.Bucket != BucketNone {
+		t.Fatalf("permission case failed on genuine EACCES: %+v", repGood)
+	}
 }

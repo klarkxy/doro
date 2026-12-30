@@ -1208,9 +1208,6 @@ walk:
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
-			if isInvalidPathNameNotExist(err) {
-				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
-			}
 			if os.IsNotExist(err) {
 				if slices.Contains(remaining, "..") {
 					return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
@@ -1224,7 +1221,7 @@ walk:
 				}
 				return finalPath, hopPaths, nil
 			}
-			return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, ErrPathInspection)
+			return "", hopPaths, pathInspectionError(rawPath, err)
 		}
 
 		if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
@@ -1316,11 +1313,8 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
-			if isInvalidPathNameNotExist(err) {
-				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
-			}
 			if !os.IsNotExist(err) {
-				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, ErrPathInspection)
+				return "", hopPaths, pathInspectionError(rawPath, err)
 			}
 			if slices.Contains(remaining, "..") {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
@@ -1366,21 +1360,17 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 	return cur, hopPaths, nil
 }
 
-// isInvalidPathNameNotExist reports Windows Win32 invalid-filename errors
-// (ERROR_INVALID_NAME=123, ERROR_BAD_PATHNAME=161, ERROR_FILENAME_EXCED_RANGE=206)
-// that Node.js/libuv maps to ENOENT (e.g. globby stat'ing glob patterns like "**/*.js").
-func isInvalidPathNameNotExist(err error) bool {
-	if runtime.GOOS != "windows" {
-		return false
-	}
+// pathInspectionError preserves both ErrPathInspection (used by traversal and
+// legacy callers to distinguish inspection failures from real ENOENT) and the
+// underlying syscall.Errno (e.g. ENAMETOOLONG / Windows ERROR_FILENAME_EXCED_RANGE=206
+// or ERROR_INVALID_NAME=123 for Node fs adapters) without wrapping os.PathError
+// (which would leak host OS paths).
+func pathInspectionError(rawPath string, err error) error {
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
-		switch errno {
-		case syscall.Errno(123), syscall.Errno(161), syscall.Errno(206):
-			return true
-		}
+		return fmt.Errorf("access path %q: %w: %w", rawPath, ErrPathInspection, errno)
 	}
-	return false
+	return fmt.Errorf("access path %q: %w", rawPath, ErrPathInspection)
 }
 
 // Keep both the inspection failure used by traversal and the permission

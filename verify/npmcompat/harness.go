@@ -26,12 +26,14 @@ import (
 // CompatCase (Turn 1 + Turn 2) in either reference Node.js or doro.
 type RunOutcome struct {
 	Engine      string            // "live_node", "recorded_golden", or "doro"
+	NodeVersion string            // actual Node.js --version when Engine == "live_node"
 	Status      string            // "completed", "error", or mode.Status string
 	Turn1JSON   string            // canonical JSON of Turn 1 return value
 	Turn2JSON   string            // canonical JSON of Turn 2 return value
 	Error       string            // first error message encountered, if any
-	InitCount   int               // observed module initialization count for InitTrackPackage
-	SideEffects map[string]string // workspace-relative path -> file contents
+	InitCount   int               // cache-reuse check for InitTrackPackage (1 = loaded in Turn 1 and reused from cache in Turn 2, >=2 = previously loaded module reloaded)
+	SourceReads int               // raw source file read count for InitTrackPackage (separate from cache-reuse InitCount)
+	SideEffects map[string]string // workspace-relative path -> added/modified content or "<deleted>"
 }
 
 // CaseReport captures the differential comparison for one CompatCase.
@@ -46,17 +48,17 @@ type CaseReport struct {
 
 // dirSourceLoader serves unmodified files strictly from an extracted
 // node_modules directory without ever touching paths outside it, while
-// tracking package load counts for init-count verification.
+// tracking per-module source load counts for cache-reuse verification.
 type dirSourceLoader struct {
 	nodeModulesDir string
 	mu             sync.Mutex
-	entryLoads     map[string]int // package name -> count of JS/CJS/MJS loads
+	fileLoads      map[string]map[string]int // package name -> rel file path -> load count
 }
 
 func newDirSourceLoader(nodeModulesDir string) *dirSourceLoader {
 	return &dirSourceLoader{
 		nodeModulesDir: nodeModulesDir,
-		entryLoads:     make(map[string]int),
+		fileLoads:      make(map[string]map[string]int),
 	}
 }
 
@@ -87,21 +89,55 @@ func (l *dirSourceLoader) Load(virtualPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Record initial entry load (package.json is metadata, not JS init).
+	// Record per-file JS/CJS/MJS loads (package.json is metadata, not JS init).
 	if strings.HasSuffix(rel, ".js") || strings.HasSuffix(rel, ".cjs") || strings.HasSuffix(rel, ".mjs") {
 		if pkg := packageNameFromNodeModulesRel(rel); pkg != "" {
 			l.mu.Lock()
-			l.entryLoads[pkg]++
+			perFile := l.fileLoads[pkg]
+			if perFile == nil {
+				perFile = make(map[string]int)
+				l.fileLoads[pkg] = perFile
+			}
+			perFile[rel]++
 			l.mu.Unlock()
 		}
 	}
 	return data, nil
 }
 
-func (l *dirSourceLoader) PackageFileLoads(pkgName string) int {
+// SnapshotPackageFiles returns a copy of the per-file JS/CJS/MJS source read
+// counts recorded for pkgName so callers can separate raw source reads from
+// cross-turn cache reuse (ignoring new subpaths first loaded in Turn 2).
+func (l *dirSourceLoader) SnapshotPackageFiles(pkgName string) map[string]int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.entryLoads[pkgName]
+	src := l.fileLoads[pkgName]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func computeCrossTurnCacheInitCount(turn1, turn2 map[string]int) (initCount, totalReads int) {
+	for _, n := range turn2 {
+		totalReads += n
+	}
+	if len(turn1) == 0 {
+		if len(turn2) == 0 {
+			return 0, 0
+		}
+		return 1, totalReads
+	}
+	for rel, n1 := range turn1 {
+		if turn2[rel] > n1 {
+			return 2, totalReads
+		}
+	}
+	return 1, totalReads
 }
 
 func packageNameFromNodeModulesRel(rel string) string {
@@ -132,29 +168,119 @@ func SetupWorkspace(workDir string, setupFiles map[string]string) error {
 	return nil
 }
 
-// ReadSideEffects reads all expected workspace side-effect files into a
-// deterministic map.
-func ReadSideEffects(workDir string, relPaths []string) map[string]string {
-	if len(relPaths) == 0 {
+// isHarnessInfraPath excludes test runner harness files from workspace side-effect diffs.
+func isHarnessInfraPath(relSlash string) bool {
+	return relSlash == "package.json" ||
+		relSlash == "__oracle_runner.mjs" ||
+		relSlash == "node_modules" ||
+		strings.HasPrefix(relSlash, "node_modules/")
+}
+
+// SnapshotWorkspace captures every regular user file under workDir (excluding
+// harness infrastructure paths) so execution side effects can detect extra
+// writes, unexpected input modifications, and deletions.
+func SnapshotWorkspace(workDir string) (map[string]string, error) {
+	snap := make(map[string]string)
+	err := filepath.WalkDir(workDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == workDir {
+			return nil
+		}
+		rel, err := filepath.Rel(workDir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if isHarnessInfraPath(relSlash) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("snapshot read %q: %w", relSlash, err)
+		}
+		snap[relSlash] = string(data)
 		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	out := make(map[string]string, len(relPaths))
-	for _, rel := range relPaths {
-		target := filepath.Join(workDir, filepath.FromSlash(rel))
-		if data, err := os.ReadFile(target); err == nil {
-			out[rel] = string(data)
+	return snap, nil
+}
+
+// DiffWorkspaceSideEffects compares workDir's post-execution state against
+// before, recording every added, modified, or deleted file, and fails if any
+// expected output path cannot be read (unless it was intentionally omitted on error).
+func DiffWorkspaceSideEffects(workDir string, before map[string]string, expectPaths []string, requireExpected bool) (map[string]string, error) {
+	after, err := SnapshotWorkspace(workDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string)
+	for rel, afterContent := range after {
+		beforeContent, existed := before[rel]
+		if !existed || beforeContent != afterContent {
+			out[rel] = afterContent
+		}
+	}
+	for rel := range before {
+		if _, exists := after[rel]; !exists {
+			out[rel] = "<deleted>"
+		}
+	}
+	for _, rel := range expectPaths {
+		norm := filepath.ToSlash(filepath.Clean(rel))
+		if _, ok := after[norm]; !ok {
+			if requireExpected {
+				return nil, fmt.Errorf("expected side-effect file %q missing or unreadable", rel)
+			}
+		} else if _, changed := out[norm]; !changed {
+			// Expected output existed identically before & after; keep visible for parity.
+			out[norm] = after[norm]
 		}
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, nil
 	}
-	return out
+	return out, nil
+}
+
+// DetectNodeVersion queries `node --version` for nodeBin and returns the
+// trimmed version string (e.g. "v26.10.0").
+func DetectNodeVersion(ctx context.Context, nodeBin string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(runCtx, nodeBin, "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("detect node version (%s): %w", nodeBin, err)
+	}
+	ver := strings.TrimSpace(string(out))
+	if ver == "" {
+		return "", fmt.Errorf("detect node version (%s): empty output", nodeBin)
+	}
+	return ver, nil
 }
 
 // RunNodeOracle executes tc in a completely separate Node.js subprocess
 // anchored at workDir (which already contains node_modules/ extracted from the
 // verified fixture archive). It never shares memory with doro.
 func RunNodeOracle(ctx context.Context, nodeBin string, tc CompatCase, workDir string) (RunOutcome, error) {
+	nodeVer, err := DetectNodeVersion(ctx, nodeBin)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	beforeSnap, err := SnapshotWorkspace(workDir)
+	if err != nil {
+		return RunOutcome{}, fmt.Errorf("snapshot node workspace: %w", err)
+	}
+
 	if err := os.WriteFile(filepath.Join(workDir, "package.json"), []byte(`{"name":"npmcompat-oracle","private":true,"type":"module"}`+"\n"), 0o644); err != nil {
 		return RunOutcome{}, fmt.Errorf("write oracle package.json: %w", err)
 	}
@@ -173,7 +299,7 @@ func RunNodeOracle(ctx context.Context, nodeBin string, tc CompatCase, workDir s
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	if err != nil {
 		return RunOutcome{}, fmt.Errorf("node oracle subprocess failed (%v): stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
@@ -188,12 +314,18 @@ func RunNodeOracle(ctx context.Context, nodeBin string, tc CompatCase, workDir s
 		return RunOutcome{}, fmt.Errorf("parse node oracle stdout %q (stderr=%q): %w", stdout.String(), stderr.String(), err)
 	}
 
+	sideEffects, err := DiffWorkspaceSideEffects(workDir, beforeSnap, tc.ExpectSideEffects, parsed.Error == "")
+	if err != nil {
+		return RunOutcome{}, fmt.Errorf("diff node workspace side effects: %w", err)
+	}
+
 	out := RunOutcome{
 		Engine:      "live_node",
+		NodeVersion: nodeVer,
 		Status:      "completed",
 		Error:       parsed.Error,
 		InitCount:   parsed.InitCount,
-		SideEffects: ReadSideEffects(workDir, tc.ExpectSideEffects),
+		SideEffects: sideEffects,
 	}
 	if parsed.Error != "" {
 		out.Status = "error"
@@ -221,15 +353,13 @@ func buildNodeRunnerScript(tc CompatCase) string {
 import { createRequire, registerHooks } from "node:module";
 
 const trackPkg = %s;
-let esmInits = 0;
-const seenESMUrls = new Set();
+const esmUrlLoads = new Map();
 if (typeof registerHooks === "function" && trackPkg) {
   registerHooks({
     load(url, context, nextLoad) {
       const res = nextLoad(url, context);
-      if (url.includes("/node_modules/" + trackPkg + "/") && !seenESMUrls.has(url)) {
-        seenESMUrls.add(url);
-        esmInits++;
+      if (url.includes("/node_modules/" + trackPkg + "/")) {
+        esmUrlLoads.set(url, (esmUrlLoads.get(url) || 0) + 1);
       }
       return res;
     },
@@ -237,7 +367,7 @@ if (typeof registerHooks === "function" && trackPkg) {
 }
 
 const req = createRequire(path.join(process.cwd(), "package.json"));
-const cjsInitsBefore = Object.keys(req.cache).filter((k) => k.replace(/\\/g, "/").includes("/node_modules/" + trackPkg + "/")).length;
+const cjsKeysBefore = new Set(Object.keys(req.cache).filter((k) => k.replace(/\\/g, "/").includes("/node_modules/" + trackPkg + "/")));
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const runTurn1 = new AsyncFunction("require", %s);
@@ -251,10 +381,20 @@ try {
   result.error = err && err.stack ? String(err.message || err) : String(err);
 }
 
-const cjsInitsAfter = Object.keys(req.cache).filter((k) => k.replace(/\\/g, "/").includes("/node_modules/" + trackPkg + "/")).length;
-const loadedCount = (cjsInitsAfter - cjsInitsBefore) + esmInits;
-// Normalize to logical package initialization count: 1 if package initialized once and reused across Turn 2.
-result.init_count = loadedCount > 0 ? 1 : 0;
+let maxLoads = 0;
+for (const count of esmUrlLoads.values()) {
+  if (count > maxLoads) maxLoads = count;
+}
+if (maxLoads === 0 && trackPkg) {
+  const cjsKeysAfter = Object.keys(req.cache).filter((k) => k.replace(/\\/g, "/").includes("/node_modules/" + trackPkg + "/"));
+  for (const k of cjsKeysAfter) {
+    if (!cjsKeysBefore.has(k)) {
+      maxLoads = 1;
+      break;
+    }
+  }
+}
+result.init_count = maxLoads;
 process.stdout.write(JSON.stringify(result));
 `, string(trackJSON), string(t1JSON), string(t2JSON))
 }
@@ -387,43 +527,53 @@ func RunDoroCase(ctx context.Context, tc CompatCase, workDir, nodeModulesDir str
 		}, nil
 	}
 
+	beforeSnap, err := SnapshotWorkspace(workDir)
+	if err != nil {
+		return RunOutcome{}, fmt.Errorf("snapshot doro workspace: %w", err)
+	}
+
 	res1, err1 := sess.Submit(runCtx, mode.Request{Code: tc.Turn1Code})
 	if err1 != nil {
+		se, _ := DiffWorkspaceSideEffects(workDir, beforeSnap, tc.ExpectSideEffects, false)
 		return RunOutcome{
 			Engine:      "doro",
 			Status:      string(res1.Status),
 			Error:       err1.Error(),
-			SideEffects: ReadSideEffects(workDir, tc.ExpectSideEffects),
+			SideEffects: se,
 		}, nil
 	}
 	if res1.Status != mode.StatusCompleted {
+		se, _ := DiffWorkspaceSideEffects(workDir, beforeSnap, tc.ExpectSideEffects, false)
 		return RunOutcome{
 			Engine:      "doro",
 			Status:      string(res1.Status),
 			Error:       formatModeError(res1),
-			SideEffects: ReadSideEffects(workDir, tc.ExpectSideEffects),
+			SideEffects: se,
 		}, nil
 	}
-	loadsAfterTurn1 := loader.PackageFileLoads(tc.InitTrackPackage)
+
+	turn1Files := loader.SnapshotPackageFiles(tc.InitTrackPackage)
 
 	res2, err2 := sess.Submit(runCtx, mode.Request{Code: tc.Turn2Code})
 	if err2 != nil {
+		se, _ := DiffWorkspaceSideEffects(workDir, beforeSnap, tc.ExpectSideEffects, false)
 		return RunOutcome{
 			Engine:      "doro",
 			Status:      string(res2.Status),
 			Error:       err2.Error(),
-			SideEffects: ReadSideEffects(workDir, tc.ExpectSideEffects),
+			SideEffects: se,
 		}, nil
 	}
 	if res2.Status != mode.StatusCompleted {
+		se, _ := DiffWorkspaceSideEffects(workDir, beforeSnap, tc.ExpectSideEffects, false)
 		return RunOutcome{
 			Engine:      "doro",
 			Status:      string(res2.Status),
 			Error:       formatModeError(res2),
-			SideEffects: ReadSideEffects(workDir, tc.ExpectSideEffects),
+			SideEffects: se,
 		}, nil
 	}
-	loadsAfterTurn2 := loader.PackageFileLoads(tc.InitTrackPackage)
+	turn2Files := loader.SnapshotPackageFiles(tc.InitTrackPackage)
 
 	t1JSON, err := canonicalJSON(res1.Value)
 	if err != nil {
@@ -434,13 +584,18 @@ func RunDoroCase(ctx context.Context, tc CompatCase, workDir, nodeModulesDir str
 		return RunOutcome{}, fmt.Errorf("canonicalize doro turn2: %w", err)
 	}
 
-	initCount := 0
-	if loadsAfterTurn1 > 0 {
-		if loadsAfterTurn2 == loadsAfterTurn1 {
-			initCount = 1 // loaded once in Turn 1, served from cache in Turn 2
-		} else {
-			initCount = 2 // re-initialized on Turn 2
-		}
+	initCount, sourceReads := computeCrossTurnCacheInitCount(turn1Files, turn2Files)
+	sideEffects, err := DiffWorkspaceSideEffects(workDir, beforeSnap, tc.ExpectSideEffects, true)
+	if err != nil {
+		return RunOutcome{
+			Engine:      "doro",
+			Status:      "runtime_error",
+			Turn1JSON:   t1JSON,
+			Turn2JSON:   t2JSON,
+			Error:       err.Error(),
+			InitCount:   initCount,
+			SourceReads: sourceReads,
+		}, nil
 	}
 
 	return RunOutcome{
@@ -449,7 +604,8 @@ func RunDoroCase(ctx context.Context, tc CompatCase, workDir, nodeModulesDir str
 		Turn1JSON:   t1JSON,
 		Turn2JSON:   t2JSON,
 		InitCount:   initCount,
-		SideEffects: ReadSideEffects(workDir, tc.ExpectSideEffects),
+		SourceReads: sourceReads,
+		SideEffects: sideEffects,
 	}, nil
 }
 
@@ -480,15 +636,22 @@ func ClassifyFailure(status, errMsg string, permissionCase bool) FailureBucket {
 		return BucketFetch
 	}
 
-	// 2. Permission / capability boundary denials
-	if strings.Contains(lower, "permission denied") ||
+	// 2. Permission / capability boundary denials.
+	// Never classify build/bootstrap/syntax/import-stage failures or unrelated
+	// non-FS built-in unavailability (e.g. "process is unavailable") as FS
+	// permission denials.
+	isSetupOrImportFailure := status == "build_error" ||
+		status == "bootstrap_error" ||
+		status == string(mode.StatusSyntaxError) ||
+		strings.Contains(lower, "import_stage_failed:")
+	if !isSetupOrImportFailure && (strings.Contains(lower, "permission denied") ||
 		strings.Contains(lower, "access denied") ||
 		strings.Contains(lower, "eacces") ||
 		strings.Contains(lower, "erofs") ||
 		strings.Contains(lower, "trust-mode") ||
 		strings.Contains(lower, "path guardrail") ||
 		strings.Contains(lower, "outside workspace") ||
-		(permissionCase && strings.Contains(lower, "is unavailable in this window")) {
+		(permissionCase && isFSModuleUnavailableError(lower))) {
 		return BucketPermission
 	}
 
@@ -548,6 +711,18 @@ var knownBareBuiltins = []string{
 	`'fs'`, `'path'`, `'events'`, `'stream'`, `'os'`, `'util'`, `'url'`, `'buffer'`, `'process'`, `'tty'`, `'child_process'`,
 }
 
+func isFSModuleUnavailableError(lower string) bool {
+	if !strings.Contains(lower, "is unavailable in this window") {
+		return false
+	}
+	for _, tok := range []string{`"fs"`, `'fs'`, `"node:fs"`, `'node:fs'`, `"fs/promises"`, `'fs/promises'`, `"node:fs/promises"`, `'node:fs/promises'`} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func isMissingBuiltinError(lower string) bool {
 	for _, g := range knownBuiltinGlobals {
 		if strings.Contains(lower, g) {
@@ -576,12 +751,22 @@ func CompareOutcomes(tc CompatCase, oracle, doro RunOutcome) CaseReport {
 	}
 
 	// Permission-denied boundary cases: Node has host access, while doro under
-	// HostCaps=none MUST fail (and once ESM+fs ship, specifically with BucketPermission).
+	// HostCaps=none MUST succeed at importing the package and then fail at actual
+	// filesystem access with BucketPermission (never on build/bootstrap/import errors
+	// or unrelated built-in unavailability).
 	if tc.ExpectPermissionDenied {
 		if doro.Error == "" {
 			rep.Passed = false
 			rep.Bucket = BucketPermission
 			rep.FirstFailure = fmt.Sprintf("security violation: doro succeeded under HostCaps=none (turn1=%s)", doro.Turn1JSON)
+			return rep
+		}
+		if doro.Status == "build_error" || doro.Status == "bootstrap_error" ||
+			doro.Status == string(mode.StatusSyntaxError) ||
+			strings.Contains(strings.ToLower(doro.Error), "import_stage_failed:") {
+			rep.Passed = false
+			rep.Bucket = ClassifyFailure(doro.Status, doro.Error, false)
+			rep.FirstFailure = doro.Error
 			return rep
 		}
 		bucket := ClassifyFailure(doro.Status, doro.Error, true)
@@ -590,7 +775,7 @@ func CompareOutcomes(tc CompatCase, oracle, doro RunOutcome) CaseReport {
 			rep.Bucket = BucketNone
 			return rep
 		}
-		// Failed earlier in pipeline (e.g. ESM link before reaching FS permission check).
+		// Failed earlier in pipeline (e.g. ESM link or unrelated missing builtin before reaching FS permission check).
 		rep.Passed = false
 		rep.Bucket = bucket
 		rep.FirstFailure = doro.Error

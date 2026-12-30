@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxExtractFiles = 10000
-	maxExtractBytes = 64 << 20 // 64 MiB anti-zip-bomb ceiling
+	maxExtractFiles     = 10000
+	maxExtractPathDepth = 64
+	maxExtractBytes     = 64 << 20 // 64 MiB anti-zip-bomb ceiling
 )
 
 // Manifest describes the pinned, offline-reproducible npm fixture corpus.
@@ -107,14 +108,56 @@ func LoadGolden(testdataDir string) (*GoldenFile, error) {
 	return &g, nil
 }
 
-// WriteGolden writes testdata/golden.json deterministically.
+// ValidateGolden verifies that g matches the manifest's pinned schema and
+// reference Node.js version.
+func ValidateGolden(g *GoldenFile, m *Manifest) error {
+	if g == nil {
+		return errors.New("golden.json is nil")
+	}
+	if g.SchemaVersion != 1 {
+		return fmt.Errorf("unsupported golden schema_version %d", g.SchemaVersion)
+	}
+	if m != nil && strings.TrimSpace(g.ReferenceNodeVersion) != strings.TrimSpace(m.ReferenceNodeVersion) {
+		return fmt.Errorf("golden.json reference_node_version=%q does not match manifest %q", g.ReferenceNodeVersion, m.ReferenceNodeVersion)
+	}
+	return nil
+}
+
+// WriteGolden writes testdata/golden.json deterministically via atomic temp-file
+// replacement so interrupted or failed runs never leave a truncated golden file.
 func WriteGolden(testdataDir string, g *GoldenFile) error {
 	raw, err := json.MarshalIndent(g, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal golden.json: %w", err)
 	}
 	raw = append(raw, '\n')
-	return os.WriteFile(filepath.Join(testdataDir, "golden.json"), raw, 0o644)
+	tmp, err := os.CreateTemp(testdataDir, ".golden-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp golden.json: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp golden.json: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp golden.json: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp golden.json: %w", err)
+	}
+	if err := os.Rename(tmpPath, filepath.Join(testdataDir, "golden.json")); err != nil {
+		return fmt.Errorf("replace golden.json: %w", err)
+	}
+	cleanup = false
+	return nil
 }
 
 // VerifySRI validates raw bytes against a Subresource Integrity sha512 token
@@ -167,7 +210,7 @@ func extractTarGzBytes(raw []byte, destDir string) error {
 	}
 	tr := tar.NewReader(gzr)
 	var totalBytes int64
-	fileCount := 0
+	entryCount := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -186,17 +229,31 @@ func extractTarGzBytes(raw []byte, destDir string) error {
 			if cleanRel == "." {
 				continue
 			}
-			if err := os.MkdirAll(filepath.Join(absDest, filepath.FromSlash(cleanRel)), 0o755); err != nil {
+			entryCount++
+			if entryCount > maxExtractFiles {
+				return fmt.Errorf("tar archive exceeded max entry count %d", maxExtractFiles)
+			}
+			if strings.Count(cleanRel, "/")+1 > maxExtractPathDepth {
+				return fmt.Errorf("tar archive path depth exceeded limit %d: %q", maxExtractPathDepth, cleanRel)
+			}
+			targetDir := filepath.Join(absDest, filepath.FromSlash(cleanRel))
+			if !isWithinDir(absDest, targetDir) {
+				return fmt.Errorf("tar path %q escapes destination %q", hdr.Name, absDest)
+			}
+			if err := os.MkdirAll(targetDir, 0o755); err != nil {
 				return fmt.Errorf("mkdir %s: %w", cleanRel, err)
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			fileCount++
-			if fileCount > maxExtractFiles {
-				return fmt.Errorf("tar archive exceeded max file count %d", maxExtractFiles)
+			entryCount++
+			if entryCount > maxExtractFiles {
+				return fmt.Errorf("tar archive exceeded max entry count %d", maxExtractFiles)
 			}
 			cleanRel, err := validateTarRelPath(hdr.Name)
 			if err != nil {
 				return err
+			}
+			if strings.Count(cleanRel, "/")+1 > maxExtractPathDepth {
+				return fmt.Errorf("tar archive path depth exceeded limit %d: %q", maxExtractPathDepth, cleanRel)
 			}
 			if hdr.Size < 0 || totalBytes+hdr.Size > maxExtractBytes {
 				return fmt.Errorf("tar archive exceeded max extracted bytes %d", maxExtractBytes)

@@ -321,6 +321,13 @@ func (w *Window) activeApproval(ctx context.Context) *approval.Engine {
 	return w.cfg.Approval
 }
 
+func (w *Window) turnApproval(ctx context.Context) *approval.Engine {
+	if eng := approval.FromContext(ctx); eng != nil {
+		return eng
+	}
+	return w.activeApproval(ctx)
+}
+
 func (w *Window) activePathGuard() *pathguard.PathGuard {
 	if w.cfg.PathGuard != nil {
 		return w.cfg.PathGuard
@@ -813,7 +820,7 @@ func (w *Window) sessionDiffJS(ctx context.Context, args []any) (any, error) {
 	redact := func(s string) string { return w.redactTarget(ctx, s) }
 
 	if len(args) == 0 || args[0] == nil {
-		return host.AuthorizedBatchDiffs(ctx, tracker, w.activePathGuard(), w.activeApproval(ctx), w.liveActiveDir(ctx), w.snapshotVisitedCWDs(), redact)
+		return host.AuthorizedBatchDiffs(ctx, tracker, w.activePathGuard(), w.turnApproval(ctx), w.liveActiveDir(ctx), w.snapshotVisitedCWDs(), redact)
 	}
 
 	rawPath, ok := args[0].(string)
@@ -821,7 +828,7 @@ func (w *Window) sessionDiffJS(ctx context.Context, args []any) (any, error) {
 		return nil, fmt.Errorf("%w: session.diff(path?) expects a string path", mode.ErrInvalidArgument)
 	}
 	if strings.TrimSpace(rawPath) == "" {
-		return host.AuthorizedBatchDiffs(ctx, tracker, w.activePathGuard(), w.activeApproval(ctx), w.liveActiveDir(ctx), w.snapshotVisitedCWDs(), redact)
+		return host.AuthorizedBatchDiffs(ctx, tracker, w.activePathGuard(), w.turnApproval(ctx), w.liveActiveDir(ctx), w.snapshotVisitedCWDs(), redact)
 	}
 
 	if pathguard.CWDFromContext(ctx) == "" {
@@ -862,7 +869,7 @@ func (w *Window) sessionDiffJS(ctx context.Context, args []any) (any, error) {
 
 	safeDisplay := redact(displayPath)
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, safeDisplay)
-	if eng := w.activeApproval(ctx); eng != nil {
+	if eng := w.turnApproval(ctx); eng != nil {
 		if err := eng.Check(ctx, approval.Action{
 			Kind:           approval.ActionFSRead,
 			Mutating:       false,
@@ -1005,7 +1012,7 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		}
 
 		rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay)
-		if eng := w.activeApproval(ctx); eng != nil {
+		if eng := w.turnApproval(ctx); eng != nil {
 			if err := eng.Check(ctx, approval.Action{
 				Kind:           actKind,
 				Mutating:       true,
@@ -1068,7 +1075,7 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		targets[i] = resolvedChange{diff: ch, absPath: absPath, ok: found}
 	}
 
-	eng := w.activeApproval(ctx)
+	eng := w.turnApproval(ctx)
 	undone := make([]any, 0, len(changes))
 	conflicts := make([]any, 0)
 	for i := len(targets) - 1; i >= 0; i-- {
@@ -1088,6 +1095,17 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 		targetAbs := tc.absPath
 		displayTarget := ch.Path
 		outOfWS := false
+		if err := host.CheckRawUndoSymlink(ctx, tracker, guard, tc.absPath, ch.ID, func(s string) string { return w.redactTarget(ctx, s) }); err != nil {
+			safeDisp := w.redactTarget(ctx, ch.Path)
+			if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
+				rh.MarkFailed("undo_error", err.Error(), nil)
+			}
+			conflicts = append(conflicts, map[string]any{
+				"path":  safeDisp,
+				"error": err.Error(),
+			})
+			continue
+		}
 		if guard != nil {
 			checkBase := guard.PrimaryRoot()
 			if checkBase == "" {
@@ -1122,6 +1140,18 @@ func (w *Window) sessionUndoJS(ctx context.Context, args []any) (any, error) {
 			targetAbs = resolved
 			_, inWS := guard.MatchRoot(targetAbs)
 			outOfWS = !inWS
+		}
+		if liveDiff, ok := tracker.GetDiff(targetAbs); !ok || liveDiff.ID != ch.ID {
+			safeDisp := w.redactTarget(ctx, displayTarget)
+			err := fmt.Errorf("%w: %s resolved away from tracked record", filediff.ErrUndoConflict, safeDisp)
+			if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
+				rh.MarkFailed("undo_error", err.Error(), nil)
+			}
+			conflicts = append(conflicts, map[string]any{
+				"path":  safeDisp,
+				"error": err.Error(),
+			})
+			continue
 		}
 		safeDisplay := w.redactTarget(ctx, displayTarget)
 		rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay)

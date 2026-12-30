@@ -308,8 +308,26 @@ type RunCodeOutput struct {
 	Reconcile *host.ReconcileReport `json:"reconcile,omitempty"`
 }
 
+func unwrapHostBaseRegistry(reg mode.ModuleRegistry) mode.ModuleRegistry {
+	cur := reg
+	for range 16 {
+		if cur == nil {
+			return nil
+		}
+		switch r := cur.(type) {
+		case *mcpNPMOverlayRegistry:
+			cur = r.base
+		case *mcpDiscoveryNPMRegistry:
+			cur = r.base
+		default:
+			return cur
+		}
+	}
+	return cur
+}
+
 func extractHostCapBoundary(reg mode.ModuleRegistry) (hostcap.BoundaryMetadata, bool) {
-	return hostcap.BoundaryMetadataForRegistry(reg)
+	return hostcap.BoundaryMetadataForRegistry(unwrapHostBaseRegistry(reg))
 }
 
 func randomBoundaryToken() string {
@@ -463,13 +481,21 @@ func (cfg Config) effectiveBoundaryAndGuardrailsWithRuntime(reg mode.ModuleRegis
 		}
 	}
 
-	if cfg.NPMBridgeFactory != nil && !slices.Contains(customModules, "native:npm") {
+	if (cfg.NPMBridgeFactory != nil || cfg.NPMBridge != nil) && !slices.Contains(customModules, "native:npm") {
 		customModules = append(customModules, "native:npm")
+	}
+	if cfg.NPMBridge != nil {
+		for _, pkg := range cfg.NPMBridge.ListPackages() {
+			tag := "package:" + pkg
+			if !slices.Contains(customModules, tag) {
+				customModules = append(customModules, tag)
+			}
+		}
 	}
 	if d := strings.TrimSpace(cfg.NPMBoundaryDigest); d != "" {
 		customModules = append(customModules, "npm:"+d)
 	}
-	if cfg.CompatLegacyFS {
+	if cfg.CompatLegacyFS || (hasMeta && meta.CompatLegacyFS) {
 		customModules = append(customModules, "compat:legacy-fs")
 	}
 
@@ -534,6 +560,35 @@ func validateExplicitArchiveBoundary(explicit host.ArchiveBoundary, cfg Config, 
 	}
 	if len(der.MCPServers) > 0 && !slices.Equal(exp.MCPServers, der.MCPServers) {
 		return errors.New("mcpserver: explicit ArchiveBoundary mcp_servers do not match runtime MCP servers")
+	}
+	// Enforce exact consistency of npm module, npm digest, and legacy-fs compat
+	// markers between explicit ArchiveBoundary and effective runtime config, while
+	// preserving any embedder-supplied custom module tags.
+	expHasNPMNative := slices.Contains(exp.CustomModules, "native:npm")
+	derHasNPMNative := slices.Contains(der.CustomModules, "native:npm")
+	if expHasNPMNative != derHasNPMNative {
+		return fmt.Errorf("mcpserver: explicit ArchiveBoundary native:npm (%t) does not match runtime (%t)", expHasNPMNative, derHasNPMNative)
+	}
+	var expNPMDigests, derNPMDigests []string
+	for _, m := range exp.CustomModules {
+		if strings.HasPrefix(m, "npm:") {
+			expNPMDigests = append(expNPMDigests, m)
+		}
+	}
+	for _, m := range der.CustomModules {
+		if strings.HasPrefix(m, "npm:") {
+			derNPMDigests = append(derNPMDigests, m)
+		}
+	}
+	if cfg.NPMBridgeFactory != nil && len(derNPMDigests) == 0 && len(expNPMDigests) > 0 {
+		// Embedder supplied explicit npm:* identity in ArchiveBoundary for a factory.
+	} else if !slices.Equal(expNPMDigests, derNPMDigests) {
+		return fmt.Errorf("mcpserver: explicit ArchiveBoundary npm digest (%v) does not match runtime (%v)", expNPMDigests, derNPMDigests)
+	}
+	expCompatLegacy := slices.Contains(exp.CustomModules, "compat:legacy-fs")
+	derCompatLegacy := slices.Contains(der.CustomModules, "compat:legacy-fs")
+	if expCompatLegacy != derCompatLegacy {
+		return fmt.Errorf("mcpserver: explicit ArchiveBoundary compat:legacy-fs (%t) does not match runtime (%t)", expCompatLegacy, derCompatLegacy)
 	}
 	if reg != nil {
 		// Verify mounted native/package modules are accounted for by explicit boundary.
@@ -605,6 +660,9 @@ func validatePerVMRegistryAgainstBoundary(perVMReg mode.ModuleRegistry, boundary
 		metaGuard := host.GuardrailBoundaryFromConfig(meta.Guardrails)
 		if !guardrailBoundariesEqual(metaGuard, exp.Guardrails) {
 			return errors.New("mcpserver: ModuleFactory registry guardrails do not match ArchiveBoundary")
+		}
+		if meta.CompatLegacyFS != slices.Contains(exp.CustomModules, "compat:legacy-fs") {
+			return fmt.Errorf("mcpserver: ModuleFactory registry compat_legacy_fs (%t) does not match ArchiveBoundary (%t)", meta.CompatLegacyFS, slices.Contains(exp.CustomModules, "compat:legacy-fs"))
 		}
 		return nil
 	}
@@ -785,8 +843,27 @@ func New(cfg Config) (server *Server, err error) {
 	if cfg.ModuleFactory != nil && cfg.ArchiveBoundary == nil && persistentArchive {
 		return nil, errors.New("mcpserver: persistent archiving with ModuleFactory requires an explicit ArchiveBoundary describing the factory's effective capability boundary")
 	}
+	if persistentArchive && cfg.NPMBridgeFactory != nil && strings.TrimSpace(cfg.NPMBoundaryDigest) == "" {
+		hasExplicitNPMTag := false
+		if cfg.ArchiveBoundary != nil {
+			for _, m := range cfg.ArchiveBoundary.Normalize().CustomModules {
+				if strings.HasPrefix(m, "npm:") {
+					hasExplicitNPMTag = true
+					break
+				}
+			}
+		}
+		if !hasExplicitNPMTag {
+			return nil, errors.New("mcpserver: persistent archiving with NPMBridgeFactory requires NPMBoundaryDigest or an explicit ArchiveBoundary npm identity")
+		}
+	}
 
 	reg := cfg.Modules
+	if reg != nil && cfg.CompatLegacyFS {
+		if preMeta, ok := extractHostCapBoundary(reg); ok && !preMeta.CompatLegacyFS {
+			return nil, errors.New("mcpserver: Config.CompatLegacyFS=true contradicts pre-built Modules registry built with CompatLegacyFS=false")
+		}
+	}
 	hasLocalModules := cfg.HasLocalModules
 	var (
 		closeModules        func() error
@@ -830,6 +907,12 @@ func New(cfg Config) (server *Server, err error) {
 			return nil, err
 		}
 		reg = npmReg
+	} else if reg != nil && cfg.NPMBridge != nil && cfg.NPMBridgeFactory == nil {
+		reg = &mcpNPMOverlayRegistry{
+			base:   reg,
+			bridge: cfg.NPMBridge,
+			mod:    npmpkg.BuildNPMModule(cfg.NPMBridge),
+		}
 	}
 
 	factoryToken := ""
@@ -1082,10 +1165,15 @@ func New(cfg Config) (server *Server, err error) {
 		summary = "Capabilities vary by window. Use help.search(query)."
 	} else {
 		var native, packages []string
-		summary, native, packages = catalog.StartupCatalogWithBudget(reg, redact, cfg.MaxSummaryBytes)
+		discoveryReg := reg
+		if cfg.NPMBridgeFactory != nil {
+			discoveryReg = &mcpDiscoveryNPMRegistry{base: reg}
+		}
+		installedPkgs := mcpInstalledPackagesForDiscovery(cfg.NPMBridge, npmPkgCtx)
+		summary, native, packages = catalog.StartupCatalogWithBudget(discoveryReg, redact, cfg.MaxSummaryBytes)
 		var local []string
 		localSet := make(map[string]bool)
-		if sr, ok := reg.(interface{ ListSourcePackages() []string }); hasLocalModules && ok {
+		if sr, ok := unwrapHostBaseRegistry(reg).(interface{ ListSourcePackages() []string }); hasLocalModules && ok {
 			for _, name := range sr.ListSourcePackages() {
 				if _, visible := slices.BinarySearch(packages, name); visible {
 					local = append(local, name)
@@ -1099,7 +1187,7 @@ func New(cfg Config) (server *Server, err error) {
 				builtinPackages = append(builtinPackages, pkg)
 			}
 		}
-		builtinCaps, hasBuiltinCaps := hostcap.BuiltinHostCapsForRegistry(reg)
+		builtinCaps, hasBuiltinCaps := hostcap.BuiltinHostCapsForRegistry(unwrapHostBaseRegistry(reg))
 		if hasBuiltinCaps && !cfg.HostCaps.IsEmpty() {
 			reqCaps := cfg.HostCaps.Normalize()
 			if !reqCaps.Exec {
@@ -1113,10 +1201,11 @@ func New(cfg Config) (server *Server, err error) {
 			}
 		}
 		toolDesc, serverInstructions = describeMCPCapabilities(native, builtinPackages, hasLocalModules, local, builtinCaps, hasBuiltinCaps)
-		if hasBuiltinCaps {
-			if card := strings.TrimSpace(BuildMCPCapabilityCard(reg, MCPDiscoveryOptions{
-				Redact:       redact,
-				SummaryBytes: cfg.MaxSummaryBytes,
+		if hasBuiltinCaps || cfg.NPMBridgeFactory != nil || cfg.NPMBridge != nil || len(installedPkgs) > 0 {
+			if card := strings.TrimSpace(BuildMCPCapabilityCard(discoveryReg, MCPDiscoveryOptions{
+				InstalledPackages: installedPkgs,
+				Redact:            redact,
+				SummaryBytes:      cfg.MaxSummaryBytes,
 			})); card != "" {
 				toolDesc = strings.TrimSpace(toolDesc) + "\n" + card
 				serverInstructions = strings.TrimSpace(serverInstructions) + "\n" + card
@@ -1872,6 +1961,34 @@ func (l *mcpNPMSourceLoader) Load(virtualPath string) ([]byte, error) {
 	return loadNPMBridgeWithNested(l.bridge, clean)
 }
 
+func (l *mcpNPMSourceLoader) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	if err := validateMCPVirtualPath(virtualPath); err != nil {
+		return nil, "", err
+	}
+	clean := path.Clean(virtualPath)
+	if strings.HasPrefix(clean, "/pkg/") {
+		data, err := l.bridge.Load(clean)
+		return data, "", err
+	}
+	if l.local != nil {
+		if ol, ok := l.local.(interface {
+			LoadSourceWithOrigin(string) ([]byte, string, error)
+		}); ok {
+			data, origin, err := ol.LoadSourceWithOrigin(virtualPath)
+			if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+				return data, origin, err
+			}
+		} else {
+			data, err := l.local.Load(virtualPath)
+			if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+				return data, "", err
+			}
+		}
+	}
+	data, err := loadNPMBridgeWithNested(l.bridge, clean)
+	return data, "", err
+}
+
 func (l *mcpNPMSourceLoader) ListPackages() []string {
 	var out []string
 	if pl, ok := l.local.(mode.PackageLister); ok {
@@ -1887,12 +2004,136 @@ func (l *mcpNPMSourceLoader) ListPackages() []string {
 	return slices.Compact(out)
 }
 
+// mcpDiscoveryNPMRegistry is a lightweight read-only startup discovery overlay
+// that advertises the guaranteed per-VM `npm` module without instantiating a
+// mutable per-VM *npmpkg.Bridge at server startup.
+type mcpDiscoveryNPMRegistry struct {
+	base mode.ModuleRegistry
+}
+
+func (r *mcpDiscoveryNPMRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if name == "npm" {
+		return &mode.NativeModule{
+			Name:        "npm",
+			Description: "Controlled npm package search, inspection, and installation",
+			Exports:     map[string]any{},
+		}, true
+	}
+	if r.base != nil {
+		return r.base.LookupNative(name)
+	}
+	return nil, false
+}
+
+func (r *mcpDiscoveryNPMRegistry) ListNative() []string {
+	var out []string
+	if r.base != nil {
+		out = append(out, r.base.ListNative()...)
+	}
+	out = append(out, "npm")
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (r *mcpDiscoveryNPMRegistry) ListAvailable() []mode.ModuleInfo {
+	var out []mode.ModuleInfo
+	if r.base != nil {
+		out = append(out, mode.ModuleCandidates(r.base)...)
+	}
+	for _, item := range out {
+		if item.Kind == "native" && item.Name == "npm" {
+			return out
+		}
+	}
+	out = append(out, mode.ModuleInfo{
+		Name:        "npm",
+		Kind:        "native",
+		Description: "Controlled npm package search, inspection, and installation",
+	})
+	return out
+}
+
+func (r *mcpDiscoveryNPMRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	if r.base != nil {
+		return r.base.LoadSource(virtualPath)
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (r *mcpDiscoveryNPMRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry {
+	if r == nil {
+		return nil
+	}
+	return r.base
+}
+
+func mcpInstalledPackagesForDiscovery(bridge *npmpkg.Bridge, pkgCtx *mode.PackageContext) []catalog.InstalledPackage {
+	seen := make(map[string]catalog.InstalledPackage)
+	if pkgCtx != nil {
+		for rootName, vRoot := range pkgCtx.RootDependencies {
+			name := strings.TrimSpace(rootName)
+			if name == "" {
+				continue
+			}
+			version := ""
+			if inst := pkgCtx.Packages[vRoot]; inst != nil {
+				if strings.TrimSpace(inst.Name) != "" {
+					name = strings.TrimSpace(inst.Name)
+				}
+				version = strings.TrimSpace(inst.Version)
+			}
+			seen[name] = catalog.InstalledPackage{Name: name, Version: version}
+		}
+	}
+	if bridge != nil {
+		if lock := bridge.Lockfile(); lock != nil {
+			for rootName, id := range lock.Roots {
+				name := strings.TrimSpace(rootName)
+				if name == "" {
+					continue
+				}
+				version := ""
+				if entry, ok := lock.Packages[id]; ok {
+					if strings.TrimSpace(entry.Name) != "" {
+						name = strings.TrimSpace(entry.Name)
+					}
+					version = strings.TrimSpace(entry.Version)
+				}
+				seen[name] = catalog.InstalledPackage{Name: name, Version: version}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(seen))
+	for k := range seen {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	out := make([]catalog.InstalledPackage, 0, len(names))
+	for _, k := range names {
+		out = append(out, seen[k])
+	}
+	return out
+}
+
 // mcpNPMOverlayRegistry layers a per-VM isolated *npmpkg.Bridge + `npm` module
 // over a shared base registry without mutating the shared base across windows.
 type mcpNPMOverlayRegistry struct {
 	base   mode.ModuleRegistry
 	bridge *npmpkg.Bridge
 	mod    mode.NativeModule
+}
+
+func (r *mcpNPMOverlayRegistry) HostContextInitializer() func(context.Context) {
+	if r == nil || r.base == nil {
+		return nil
+	}
+	if h, ok := r.base.(interface{ HostContextInitializer() func(context.Context) }); ok && h != nil {
+		return h.HostContextInitializer()
+	}
+	return nil
 }
 
 func (r *mcpNPMOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {

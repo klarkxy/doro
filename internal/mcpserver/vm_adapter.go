@@ -173,10 +173,11 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		}
 	}
 
+	hostMetaReg := unwrapHostBaseRegistry(cfg.BaseRegistry)
 	overlay := &vmOverlayRegistry{
 		base: cfg.BaseRegistry,
 	}
-	effectiveCaps := effectiveVMHostCaps(cfg.HostCaps, cfg.BaseRegistry)
+	effectiveCaps := effectiveVMHostCaps(cfg.HostCaps, hostMetaReg)
 	isNamed := !cfg.Spec.Ephemeral && cfg.HostMgr != nil
 	if isNamed {
 		hostCaps := effectiveCaps.Names()
@@ -261,12 +262,16 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 		}
 	}()
 
-	vm.inner = host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay))
-	vm.hasExecBG = registryHasHostFuncs(cfg.BaseRegistry, "exec", "list", "stop")
-	vm.hasFSDiff = effectiveCaps.HasFS() || registryHasHostFuncs(cfg.BaseRegistry, "fs", "diff")
+	protectedGlobals := host.ProtectedGlobalsForRegistry(&vmOverlayRegistry{
+		base:           hostMetaReg,
+		sessionExports: overlay.sessionExports,
+	})
+	vm.inner = host.NewModeVMWithProtectedGlobals(sess, protectedGlobals)
+	vm.hasExecBG = registryHasHostFuncs(hostMetaReg, "exec", "list", "stop")
+	vm.hasFSDiff = effectiveCaps.HasFS() || registryHasHostFuncs(hostMetaReg, "fs", "diff")
 	hasSessionDiff := overlay.sessionExports != nil && overlay.sessionExports["diff"] != nil
 	hasSessionUndo := overlay.sessionExports != nil && overlay.sessionExports["undo"] != nil
-	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
+	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, hostMetaReg)
 	if err := vm.bootstrapSession(ctx, isNamed, hasSessionDiff, hasSessionUndo, bootstrapScripts); err != nil {
 		return nil, err
 	}
@@ -306,6 +311,7 @@ func publicNativeModules(reg mode.ModuleRegistry) []string {
 // without hostcap metadata), declared capabilities are narrowed to the host
 // modules actually mounted in reg without inferring write access from names.
 func effectiveVMHostCaps(declared hostcap.HostCaps, reg mode.ModuleRegistry) hostcap.HostCaps {
+	reg = unwrapHostBaseRegistry(reg)
 	if reg == nil {
 		return hostcap.HostCaps{}
 	}
@@ -320,19 +326,24 @@ func effectiveVMHostCaps(declared hostcap.HostCaps, reg mode.ModuleRegistry) hos
 		return hostcap.HostCaps{}
 	}
 	if caps.HasFS() {
-		hasFS := false
-		if mod, ok := reg.LookupNative("fs"); ok && mod != nil {
-			hasFS = true
-		} else {
-			for _, info := range mode.ModuleCandidates(reg) {
-				if info.Name == "fs" {
-					hasFS = true
+		// Without authoritative hostcap metadata, never infer FS write access
+		// merely from a module or JS package named "fs": require a native "fs"
+		// module, and narrow FSReadWrite to FSRead unless a mutating host func
+		// is actually exported on that native module.
+		mod, ok := reg.LookupNative("fs")
+		if !ok || mod == nil {
+			caps.FS = hostcap.FSNone
+		} else if caps.FS == hostcap.FSReadWrite {
+			hasWriteExport := false
+			for _, name := range []string{"write", "writeFile", "edit", "remove", "rm", "mkdir"} {
+				if _, exists := mod.Exports[name]; exists {
+					hasWriteExport = true
 					break
 				}
 			}
-		}
-		if !hasFS {
-			caps.FS = hostcap.FSNone
+			if !hasWriteExport {
+				caps.FS = hostcap.FSRead
+			}
 		}
 	}
 	if caps.Exec {
@@ -341,18 +352,7 @@ func effectiveVMHostCaps(declared hostcap.HostCaps, reg mode.ModuleRegistry) hos
 		}
 	}
 	if caps.Env {
-		hasProcess := false
-		if mod, ok := reg.LookupNative("process"); ok && mod != nil {
-			hasProcess = true
-		} else {
-			for _, info := range mode.ModuleCandidates(reg) {
-				if info.Name == "process" {
-					hasProcess = true
-					break
-				}
-			}
-		}
-		if !hasProcess {
+		if mod, ok := reg.LookupNative("process"); !ok || mod == nil {
 			caps.Env = false
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,8 +37,9 @@ type DiscoveryABMetrics struct {
 	FirstEffectiveTurn int // 1-based turn index of first non-help domain call (0 if none)
 	PureHelpTurns      int // turns that only ran help/help.search/dir/require.available
 	GuessedAPIErrors   int // turns failing with API-mismatch / TypeError / ReferenceError / module not found
-	InputTokens        int64
-	OutputTokens       int64
+	InputTokens        *int64
+	OutputTokens       *int64
+	UsageCoverage      agent.UsageCoverage
 	Succeeded          bool
 	FinalAnswer        string
 	FailureNote        string
@@ -442,17 +444,76 @@ func TestDiscoveryABHarness_MetricsAndScoring(t *testing.T) {
 		t.Fatal("ENOENT should not be counted as guessed API error")
 	}
 
-	// Verify report formatting produces both arms and honest failure retention.
+	// Verify report formatting produces both arms, honest failure retention,
+	// and preserves unknown/partial input token coverage instead of counting nil as 0.
+	tok := func(v int64) *int64 { return &v }
+	completeCov := agent.UsageCoverage{Status: agent.UsageCoverageComplete}
+	partialCov := agent.UsageCoverage{Status: agent.UsageCoveragePartial}
 	md := renderDiscoveryABMarkdown("test-model", "http://127.0.0.1:3425/v1", []DiscoveryABMetrics{
-		{TaskID: "t1", Arm: "legacy", TotalTurns: 3, FirstEffectiveTurn: 2, PureHelpTurns: 1, GuessedAPIErrors: 1, InputTokens: 1200, Succeeded: true},
-		{TaskID: "t1", Arm: "card_439", TotalTurns: 1, FirstEffectiveTurn: 1, PureHelpTurns: 0, GuessedAPIErrors: 0, InputTokens: 650, Succeeded: true},
-		{TaskID: "t2", Arm: "legacy", TotalTurns: 2, FirstEffectiveTurn: 1, PureHelpTurns: 0, GuessedAPIErrors: 1, InputTokens: 1400, Succeeded: false, FailureNote: "wrong api"},
-		{TaskID: "t2", Arm: "card_439", TotalTurns: 1, FirstEffectiveTurn: 1, PureHelpTurns: 0, GuessedAPIErrors: 0, InputTokens: 700, Succeeded: true},
+		{TaskID: "t1", Arm: "legacy", TotalTurns: 3, FirstEffectiveTurn: 2, PureHelpTurns: 1, GuessedAPIErrors: 1, InputTokens: tok(1200), UsageCoverage: completeCov, Succeeded: true},
+		{TaskID: "t1", Arm: "card_439", TotalTurns: 1, FirstEffectiveTurn: 1, PureHelpTurns: 0, GuessedAPIErrors: 0, InputTokens: nil, UsageCoverage: agent.UsageCoverage{Status: agent.UsageCoverageNone}, Succeeded: true},
+		{TaskID: "t2", Arm: "legacy", TotalTurns: 2, FirstEffectiveTurn: 0, PureHelpTurns: 0, GuessedAPIErrors: 1, InputTokens: tok(1400), UsageCoverage: partialCov, Succeeded: false, FailureNote: "wrong api"},
+		{TaskID: "t2", Arm: "card_439", TotalTurns: 1, FirstEffectiveTurn: 1, PureHelpTurns: 0, GuessedAPIErrors: 0, InputTokens: tok(700), UsageCoverage: completeCov, Succeeded: true},
 	})
-	for _, want := range []string{"test-model", "| `t1` |", "wrong api", "card_439", "legacy"} {
+	for _, want := range []string{"test-model", "| `t1` |", "wrong api", "card_439", "legacy", "unknown", "1400 (partial)", "partial: 1/2"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("report missing %q:\n%s", want, md)
 		}
+	}
+
+	// Verify staticNodeModulesLoader enumerates installed packages (so both legacy
+	// require.available() and card_439 derive from the exact same fixture) and
+	// eval session.diff matches production single-file + batch contract.
+	fakeNM := filepath.Join(t.TempDir(), "node_modules")
+	if err := os.MkdirAll(filepath.Join(fakeNM, "zod"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeNM, "zod", "package.json"), []byte(`{"name":"zod","version":"3.25.76","main":"index.cjs","module":"index.mjs"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	enumLoader := staticNodeModulesLoader{nmDir: fakeNM}
+	if pkgs := enumLoader.ListPackages(); !slices.Equal(pkgs, []string{"zod"}) {
+		t.Fatalf("staticNodeModulesLoader.ListPackages() = %v, want [zod]", pkgs)
+	}
+	inst := enumLoader.InstalledPackages()
+	if len(inst) != 1 || inst[0].Name != "zod" || inst[0].Version != "3.25.76" || inst[0].Format != "dual" {
+		t.Fatalf("staticNodeModulesLoader.InstalledPackages() = %+v", inst)
+	}
+
+	// Verify evalSessionDiffFunc matches production single-file object ({unified, can_undo, ...})
+	// and batch array contract.
+	diffWS := t.TempDir()
+	cfgFile := filepath.Join(diffWS, "src", "config.go")
+	if err := os.MkdirAll(filepath.Dir(cfgFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgFile, []byte("DefaultPort = 9090\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g, err := pathguard.NewPathGuard([]string{diffWS}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := filediff.NewTracker(g, nil)
+	tr.CaptureBaselineOnce(cfgFile, "src/config.go", []byte("DefaultPort = 8080\n"), 0o644, true, filediff.GitStateNonGit)
+	tr.RecordMutation(cfgFile, "src/config.go", "modified", []byte("DefaultPort = 8080\n"), []byte("DefaultPort = 9090\n"), "")
+	diffObs := &discoveryObservation{}
+	ctx := pathguard.WithCWD(context.Background(), diffWS)
+	singleRes, err := evalSessionDiff(ctx, tr, g, diffObs, []any{"src/config.go"})
+	if err != nil {
+		t.Fatalf("evalSessionDiff(single): %v", err)
+	}
+	singleMap, ok := singleRes.(map[string]any)
+	if !ok || !strings.Contains(fmt.Sprint(singleMap["unified"]), "9090") || singleMap["can_undo"] != true {
+		t.Fatalf("evalSessionDiff(single) = %#v, want production FileDiff map with unified & can_undo", singleRes)
+	}
+	batchRes, err := evalSessionDiff(ctx, tr, g, diffObs, nil)
+	if err != nil {
+		t.Fatalf("evalSessionDiff(batch): %v", err)
+	}
+	batchSlice, ok := batchRes.([]any)
+	if !ok || len(batchSlice) != 1 {
+		t.Fatalf("evalSessionDiff(batch) = %#v, want 1-element slice", batchRes)
 	}
 }
 
@@ -687,6 +748,134 @@ func (l staticNodeModulesLoader) Load(virtualPath string) ([]byte, error) {
 	return data, nil
 }
 
+// ListPackages implements mode.PackageLister so `require.available()` in the
+// legacy arm discovers the exact same mounted npm packages as the card arm.
+func (l staticNodeModulesLoader) ListPackages() []string {
+	entries, err := os.ReadDir(l.nmDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		if strings.HasPrefix(ent.Name(), "@") {
+			subEntries, subErr := os.ReadDir(filepath.Join(l.nmDir, ent.Name()))
+			if subErr != nil {
+				continue
+			}
+			for _, sub := range subEntries {
+				if sub.IsDir() {
+					out = append(out, ent.Name()+"/"+sub.Name())
+				}
+			}
+			continue
+		}
+		out = append(out, ent.Name())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// InstalledPackages derives catalog.InstalledPackage metadata directly from
+// each mounted package's package.json instead of hardcoding fixture values.
+func (l staticNodeModulesLoader) InstalledPackages() []catalog.InstalledPackage {
+	pkgs := l.ListPackages()
+	out := make([]catalog.InstalledPackage, 0, len(pkgs))
+	for _, name := range pkgs {
+		pkgJSONPath := filepath.Join(l.nmDir, filepath.FromSlash(name), "package.json")
+		raw, err := os.ReadFile(pkgJSONPath)
+		if err != nil {
+			out = append(out, catalog.InstalledPackage{Name: name})
+			continue
+		}
+		var manifest struct {
+			Name    string         `json:"name"`
+			Version string         `json:"version"`
+			Type    string         `json:"type"`
+			Main    string         `json:"main"`
+			Module  string         `json:"module"`
+			Exports map[string]any `json:"exports"`
+		}
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			out = append(out, catalog.InstalledPackage{Name: name})
+			continue
+		}
+		format := "cjs"
+		if manifest.Type == "module" {
+			format = "esm"
+		}
+		if manifest.Main != "" && manifest.Module != "" {
+			format = "dual"
+		} else if rootExp, ok := manifest.Exports["."].(map[string]any); ok {
+			_, hasImp := rootExp["import"]
+			_, hasReq := rootExp["require"]
+			if hasImp && hasReq {
+				format = "dual"
+			} else if hasImp {
+				format = "esm"
+			}
+		}
+		pkgName := manifest.Name
+		if pkgName == "" {
+			pkgName = name
+		}
+		out = append(out, catalog.InstalledPackage{
+			Name:    pkgName,
+			Version: manifest.Version,
+			Format:  format,
+		})
+	}
+	return out
+}
+
+// evalSessionDiff mirrors production session.diff(path?) contract:
+//   - no arg / null / whitespace -> []any of hostcap.FileDiffToJSMap entries
+//   - string path -> single hostcap.FileDiffToJSMap entry (with `unified`, `can_undo`, etc.) or nil
+//   - non-string -> mode.ErrInvalidArgument
+func evalSessionDiff(ctx context.Context, tr *filediff.Tracker, guard *pathguard.PathGuard, obs *discoveryObservation, args []any) (any, error) {
+	obs.recordSessionDiff()
+	listAll := func() (any, error) {
+		if tr == nil {
+			return []any{}, nil
+		}
+		changes := tr.ListChanges()
+		out := make([]any, len(changes))
+		for i, ch := range changes {
+			out[i] = hostcap.FileDiffToJSMap(ch, nil)
+		}
+		return out, nil
+	}
+	if len(args) == 0 || args[0] == nil {
+		return listAll()
+	}
+	rawPath, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: session.diff(path?) expects a string path", mode.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(rawPath) == "" {
+		return listAll()
+	}
+	absPath := rawPath
+	if guard != nil {
+		resolved, _, _, err := guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if resolved != "" {
+			absPath = resolved
+		}
+	}
+	if tr == nil {
+		return nil, nil
+	}
+	if diff, found := tr.GetDiff(absPath); found {
+		return hostcap.FileDiffToJSMap(diff, nil), nil
+	}
+	return nil, nil
+}
+
 // TestDiscoveryAB_LiveMagpie runs the fixed-model #439 A/B evaluation against
 // local Magpie (default http://127.0.0.1:3425/v1, opencode-go/deepseek-v4.1-flash).
 // Gated behind DORO_LIVE_MAGPIE=1 so offline CI never makes network calls.
@@ -735,8 +924,12 @@ func TestDiscoveryAB_LiveMagpie(t *testing.T) {
 		for _, arm := range []string{"legacy", "card_439"} {
 			m := runLiveDiscoveryABTrial(t, client, modelID, task, arm, zodNM)
 			allResults = append(allResults, m)
-			t.Logf("[%s | %s] ok=%v turns=%d firstEff=%d pureHelp=%d apiErrs=%d inTok=%d note=%q",
-				m.TaskID, m.Arm, m.Succeeded, m.TotalTurns, m.FirstEffectiveTurn, m.PureHelpTurns, m.GuessedAPIErrors, m.InputTokens, m.FailureNote)
+			inTokStr := "unknown"
+			if m.InputTokens != nil {
+				inTokStr = fmt.Sprintf("%d", *m.InputTokens)
+			}
+			t.Logf("[%s | %s] ok=%v turns=%d firstEff=%d pureHelp=%d apiErrs=%s inTok=%s cov=%s note=%q",
+				m.TaskID, m.Arm, m.Succeeded, m.TotalTurns, m.FirstEffectiveTurn, m.PureHelpTurns, fmt.Sprintf("%d", m.GuessedAPIErrors), inTokStr, m.UsageCoverage.Status, m.FailureNote)
 		}
 	}
 
@@ -773,7 +966,7 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 	var loader mode.SourceLoader
 	var installed []catalog.InstalledPackage
 	if task.UseZod {
-		loader = staticNodeModulesLoader{
+		enumLoader := staticNodeModulesLoader{
 			nmDir: zodNM,
 			onLoad: func(virtualPath string) {
 				if strings.HasPrefix(virtualPath, "/node_modules/zod/") {
@@ -781,7 +974,8 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 				}
 			},
 		}
-		installed = []catalog.InstalledPackage{{Name: "zod", Version: "3.25.76", Format: "dual"}}
+		loader = enumLoader
+		installed = enumLoader.InstalledPackages()
 	}
 
 	built, err := hostcap.Build(ctx, task.Caps, hostcap.ApplyOptions{
@@ -828,24 +1022,24 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 	if err := fsbackend.RegisterDoroHelperModules(static, fsBack); err != nil {
 		t.Fatal(err)
 	}
+	sessionExports := map[string]any{}
+	if task.Caps.HasFS() {
+		sessionExports["diff"] = mode.NewHostFunc(mode.HostFuncOptions{
+			Name:           "session.diff",
+			CaptureContext: pathguard.CaptureCWD,
+		}, func(callCtx context.Context, args []any) (any, error) {
+			if pathguard.CWDFromContext(callCtx) == "" {
+				if dir := strings.TrimSpace(ws.EffectiveCWD(callCtx)); dir != "" {
+					callCtx = pathguard.WithCWD(callCtx, dir)
+				}
+			}
+			return evalSessionDiff(callCtx, ws.Tracker(), guard, obs, args)
+		})
+	}
 	if err := static.RegisterModule(mode.NativeModule{
 		Name:        "session",
 		Description: "Session diff and undo controls",
-		Exports: map[string]any{
-			"diff": mode.NewHostFunc(mode.HostFuncOptions{Name: "session.diff"}, func(_ context.Context, args []any) (any, error) {
-				obs.recordSessionDiff()
-				tr := ws.Tracker()
-				if tr == nil {
-					return []any{}, nil
-				}
-				changes := tr.ListChanges()
-				out := make([]map[string]any, 0, len(changes))
-				for _, ch := range changes {
-					out = append(out, map[string]any{"path": ch.Path, "changeType": ch.ChangeType, "diff": ch.Unified})
-				}
-				return out, nil
-			}),
-		},
+		Exports:     sessionExports,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -969,11 +1163,16 @@ func runLiveDiscoveryABTrial(t *testing.T, client llm.Client, modelID string, ta
 		metrics.FailureNote = fmt.Sprintf("loop error: %v", err)
 		return metrics
 	}
+	if turnRes.UsageCoverage != nil {
+		metrics.UsageCoverage = *turnRes.UsageCoverage
+	}
 	if turnRes.Usage.InputTokens != nil {
-		metrics.InputTokens = *turnRes.Usage.InputTokens
+		v := *turnRes.Usage.InputTokens
+		metrics.InputTokens = &v
 	}
 	if turnRes.Usage.OutputTokens != nil {
-		metrics.OutputTokens = *turnRes.Usage.OutputTokens
+		v := *turnRes.Usage.OutputTokens
+		metrics.OutputTokens = &v
 	}
 	metrics.FinalAnswer = turnRes.FinalText
 	if turnRes.StopReason != agent.StopCompleted {
@@ -1030,6 +1229,7 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 	type agg struct {
 		n, ok, totalTurns, firstEffSum, firstEffN, pureHelp, apiErrs int
 		inTok, outTok                                                int64
+		inTokCompleteN, inTokReportedN                               int
 	}
 	byArm := map[string]*agg{"legacy": {}, "card_439": {}}
 	for _, r := range results {
@@ -1049,8 +1249,16 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 		}
 		a.pureHelp += r.PureHelpTurns
 		a.apiErrs += r.GuessedAPIErrors
-		a.inTok += r.InputTokens
-		a.outTok += r.OutputTokens
+		if r.InputTokens != nil {
+			a.inTok += *r.InputTokens
+			a.inTokReportedN++
+			if r.UsageCoverage.Status == "" || r.UsageCoverage.Status == agent.UsageCoverageComplete {
+				a.inTokCompleteN++
+			}
+		}
+		if r.OutputTokens != nil {
+			a.outTok += *r.OutputTokens
+		}
 	}
 
 	sb.WriteString("## Aggregate Comparison\n\n")
@@ -1062,12 +1270,33 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 		}
 		return fmt.Sprintf("%.2f", float64(a.firstEffSum)/float64(a.firstEffN))
 	}
+	fmtAggInputTokens := func(a *agg) string {
+		if a.inTokReportedN == 0 {
+			return "n/a (unreported)"
+		}
+		if a.inTokCompleteN < a.n {
+			return fmt.Sprintf("%d (partial: %d/%d complete)", a.inTok, a.inTokCompleteN, a.n)
+		}
+		return fmt.Sprintf("%d", a.inTok)
+	}
+	fmtRowInputTokens := func(r DiscoveryABMetrics) string {
+		if r.InputTokens == nil {
+			return "unknown"
+		}
+		if r.UsageCoverage.Status == agent.UsageCoveragePartial {
+			return fmt.Sprintf("%d (partial)", *r.InputTokens)
+		}
+		if r.UsageCoverage.Status == agent.UsageCoverageNone {
+			return "unknown"
+		}
+		return fmt.Sprintf("%d", *r.InputTokens)
+	}
 	sb.WriteString(fmt.Sprintf("| Task Success Rate | %d/%d | %d/%d |\n", leg.ok, leg.n, card.ok, card.n))
 	sb.WriteString(fmt.Sprintf("| Avg Turn of First Effective Action | %s | %s |\n", avgFirst(leg), avgFirst(card)))
 	sb.WriteString(fmt.Sprintf("| Total Pure-Help Turns | %d | %d |\n", leg.pureHelp, card.pureHelp))
 	sb.WriteString(fmt.Sprintf("| Total Guessed-API Errors | %d | %d |\n", leg.apiErrs, card.apiErrs))
 	sb.WriteString(fmt.Sprintf("| Total `run_code` Turns | %d | %d |\n", leg.totalTurns, card.totalTurns))
-	sb.WriteString(fmt.Sprintf("| Total Input Tokens | %d | %d |\n\n", leg.inTok, card.inTok))
+	sb.WriteString(fmt.Sprintf("| Total Input Tokens | %s | %s |\n\n", fmtAggInputTokens(leg), fmtAggInputTokens(card)))
 
 	sb.WriteString("## Per-Task Breakdown\n\n")
 	sb.WriteString("| Task | Arm | Success | Turns | First Effective Turn | Pure-Help Turns | Guessed-API Errors | Input Tokens | Notes |\n")
@@ -1081,8 +1310,8 @@ func renderDiscoveryABMarkdown(modelID, baseURL string, results []DiscoveryABMet
 		if note == "" {
 			note = "—"
 		}
-		sb.WriteString(fmt.Sprintf("| `%s` | `%s` | %s | %d | %d | %d | %d | %d | %s |\n",
-			r.TaskID, r.Arm, okStr, r.TotalTurns, r.FirstEffectiveTurn, r.PureHelpTurns, r.GuessedAPIErrors, r.InputTokens, strings.ReplaceAll(note, "|", "/")))
+		sb.WriteString(fmt.Sprintf("| `%s` | `%s` | %s | %d | %d | %d | %d | %s | %s |\n",
+			r.TaskID, r.Arm, okStr, r.TotalTurns, r.FirstEffectiveTurn, r.PureHelpTurns, r.GuessedAPIErrors, fmtRowInputTokens(r), strings.ReplaceAll(note, "|", "/")))
 	}
 
 	sb.WriteString("\n## Turn Logs (Including Any Retained Failures)\n\n")

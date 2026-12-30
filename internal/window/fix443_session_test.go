@@ -245,3 +245,69 @@ func TestFix443_InspectionSurfacesSessionDiffUndoAndLiveDiscoverySnapshot(t *tes
 		t.Fatalf("unexpected windowSessionHelp(diff) summary: %q", sum)
 	}
 }
+
+func TestFix443P2_SessionDiffEmitsApprovalEvents(t *testing.T) {
+	wsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsDir, "app.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &approval.Engine{
+		Mode: approval.ModeAll,
+		Decider: approval.DeciderFunc(func(_ context.Context, _ approval.Action) (approval.Reply, error) {
+			return approval.Reply{Decision: approval.AllowOnce}, nil
+		}),
+	}
+
+	built, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite}, hostcap.ApplyOptions{
+		WorkDirs:       []string{wsDir},
+		ConfineWorkDir: true,
+		TrustMode:      true,
+		Approval:       eng,
+	}, nil)
+	if err != nil {
+		t.Fatalf("hostcap.Build: %v", err)
+	}
+	defer built.Close()
+
+	win, err := New(Config{
+		WorkDir:        wsDir,
+		WorkDirs:       []string{wsDir},
+		ConfineWorkDir: true,
+		HostCaps:       []string{"fs"},
+		PathGuard:      built.WindowState.Guard(),
+		WindowState:    built.WindowState,
+		Approval:       eng,
+		ModeOptions:    built.ApplyModeOptions(mode.Options{}),
+	})
+	if err != nil {
+		t.Fatalf("window.New: %v", err)
+	}
+	defer win.Close()
+
+	var diffReqCount, diffReplyCount int
+	_, err = win.Submit(context.Background(), console.SubmitRequest{
+		Actor: "user",
+		Code: `
+			const fsp = require("node:fs/promises");
+			await fsp.writeFile("app.txt", "v2\n", "utf8");
+			await session.diff("app.txt");
+			await session.diff();
+			"ok";
+		`,
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventActionApprovalRequest && ev.ActionApprovalRequest != nil && ev.ActionApprovalRequest.Action.Detail == "session.diff" {
+			diffReqCount++
+		}
+		if ev.Type == console.EventActionApprovalReply && ev.ActionApprovalReply != nil && diffReqCount > diffReplyCount {
+			diffReplyCount++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+	if diffReqCount < 2 || diffReplyCount < 2 {
+		t.Fatalf("expected >=2 session.diff approval request & reply events, got req=%d reply=%d", diffReqCount, diffReplyCount)
+	}
+}

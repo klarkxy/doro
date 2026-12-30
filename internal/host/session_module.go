@@ -861,6 +861,17 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 		targetAbs := tc.absPath
 		displayTarget := ch.Path
 		outOfWS := false
+		if err := CheckRawUndoSymlink(ctx, tracker, guard, tc.absPath, ch.ID, redact); err != nil {
+			safeDisp := clean(ch.Path)
+			if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
+				rh.MarkFailed("undo_error", err.Error(), nil)
+			}
+			conflicts = append(conflicts, map[string]any{
+				"path":  safeDisp,
+				"error": err.Error(),
+			})
+			continue
+		}
 		if guard != nil {
 			checkBase := guard.PrimaryRoot()
 			if checkBase == "" {
@@ -895,6 +906,21 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 			targetAbs = resolved
 			_, inWS := guard.MatchRoot(targetAbs)
 			outOfWS = !inWS
+		}
+		// Verify the resolved target still belongs to the exact tracked snapshot
+		// record ch.ID BEFORE prompting approval so a symlink swap or record
+		// replacement cannot approve fs.write for one file and delete another.
+		if liveDiff, ok := tracker.GetDiff(targetAbs); !ok || liveDiff.ID != ch.ID {
+			safeDisp := clean(displayTarget)
+			err := fmt.Errorf("%w: %s resolved away from tracked record", filediff.ErrUndoConflict, safeDisp)
+			if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
+				rh.MarkFailed("undo_error", err.Error(), nil)
+			}
+			conflicts = append(conflicts, map[string]any{
+				"path":  safeDisp,
+				"error": err.Error(),
+			})
+			continue
 		}
 		safeDisplay := clean(displayTarget)
 		rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay)

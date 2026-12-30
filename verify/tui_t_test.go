@@ -658,9 +658,9 @@ func (s *tuiVerSignalingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestVerify_T06 verifies append-only scroll rendering (no alt-screen), user › / doro › / ·
-// prompts & nested ask indentation, and folding long output/agent code with _n hint while
-// keeping full value live in _ and session.show(n).
+// TestVerify_T06 verifies append-only scroll rendering (no alt-screen), lightweight
+// historical ? / ◉ / › / · prompts & nested ask indentation, and folding long output/agent
+// code with _n hint while keeping full value live in _ and session.show(n).
 func TestVerify_T06(t *testing.T) {
 	guardCanonicalEvidence(t, "T06", evidence.LayerL0, 0, "tui-render+window", "Append-only scroll rendering, prompts, and result/code folding with _n hint")
 	var tuiBuf bytes.Buffer
@@ -697,9 +697,10 @@ func TestVerify_T06(t *testing.T) {
 	}
 	stripped := console.StripANSI(raw)
 	for _, want := range []string{
-		"user › // 请处理",
-		"  doro › const a = 1;",
-		"       · const b = 2;",
+		"? 请处理",
+		"  ◉ doro",
+		"  › const a = 1;",
+		"  · const b = 2;",
 		"  …已折叠 3 行，_2 取全部",
 		"  …已折叠 4 行，_2 取全部",
 	} {
@@ -736,7 +737,7 @@ func TestVerify_T06(t *testing.T) {
 		Layer:        evidence.LayerL0,
 		Status:       evidence.StatusPass,
 		Env:          evidence.EnvSnapshot{Entry: "tui-render+window"},
-		Expected:     "Append-only scroll rendering (no alt-screen), user › / doro › / · prompts & nested ask indentation, folding long output & agent code with _n hint while preserving full live value.",
+		Expected:     "Append-only scroll rendering (no alt-screen), lightweight ? / ◉ / › / · prompts & nested ask indentation, folding long output & agent code with _n hint while preserving full live value.",
 		Actual:       "Zero alt-screen escapes, exact prompt/continuation/nested indentation, and agent-code + result folding with intact _ retrieval verified.",
 		ReproCommand: "go test -race -count=1 ./verify -run TestVerify_T06",
 	})

@@ -3,26 +3,32 @@
 The Skill ID changes from `doro-code-mode` to `doro-mode`. The CLI and plugin
 are still `doro`. Keep your MCP server key `mode` and tool `run_code`.
 
-> **Host capability (`HostCaps`), approval & archive scope upgrade**: Launch arguments and
+> **Host capability (`HostCaps`), Node-first FS (`#435`/`#436`), approval & archive scope upgrade**: Launch arguments and
 > MCP config files now use `--cap` / `"host_caps"` (`--cap fs,exec` for dev
 > filesystem + command execution + background processes with implicit `env`, or
-> `--cap fs:read` for read-only filesystem inspection + `workspace`; legacy
+> `--cap fs:read` for read-only filesystem inspection; legacy
 > `--preset` and `"presets"` flags are removed with exit code `2` and migration
-> errors — see [CLI.md](../CLI.md)). Optional `"approval"` (`yolo`, `mutating`,
-> `all`, `readonly`) and `"extra_secret_env_vars"` are supported in explicit MCP
-> config files and strictly rejected in workspace `.doro.json`. `run_code` now
-> attaches bounded `receipts`, compact `diff_summary` (drill down via
-> `await fs.diff(path)`), and Beat-1 `reconcile` notices on archive wake-up.
-> Physical cold archive scopes incorporate a canonical capability and
+> errors — see [CLI.md](../CLI.md)). The default filesystem API is standard
+> `node:fs/promises` + `node:path`, paired with optional `doro/edit` (`--cap fs`),
+> `doro/grep` (`--cap fs:read`+), and `await session.diff(path)` / `await session.undo(path)`.
+> Existing scripts that still call legacy `fs.read`/`fs.write`/`fs.diff` can opt into
+> `--compat-legacy-fs` (or `"compat_legacy_fs": true`) while migrating — see
+> [docs/upgrade-and-rollback.md](../docs/upgrade-and-rollback.md) and
+> [docs/node-npm-compatibility.md](../docs/node-npm-compatibility.md).
+> Optional `"approval"` (`yolo`, `mutating`, `all`, `readonly`), `"extra_secret_env_vars"`,
+> and npm lockfile/registry options are supported in explicit MCP config files and strictly
+> rejected in workspace `.doro.json`. `run_code` attaches bounded `receipts`, compact
+> `diff_summary` (drill down via `await session.diff(path)`), and Beat-1 `reconcile` notices
+> on archive wake-up. Physical cold archive scopes incorporate a canonical capability and
 > resource boundary fingerprint (workspaces, `host_caps`, `confine_workdir`,
-> guardrails, `modules_dir`, and downstream MCP targets); sessions archived
-> under legacy un-fingerprinted scopes do not auto-fallback, and different
+> guardrails, `modules_dir`, npm lockfile/registry identity, and downstream MCP targets);
+> sessions archived under legacy un-fingerprinted scopes do not auto-fallback, and different
 > capability configs no longer collide.
 
 ## Choose Read-Only vs Dev Profile
 
-- **Read-only (`--cap fs:read --confine-workdir --approval readonly` / [`doro.mcp.readonly.example.json`](./doro.mcp.readonly.example.json))**: exposes read-only `fs` (`read`, `list`, `grep`, `glob`, `stat`, `diff`) and `workspace` (`cd`, `pwd`); zero writes or subprocesses.
-- **Dev (`--cap fs,exec` / [`doro.mcp.example.json`](./doro.mcp.example.json))**: adds `fs.write`/`edit`/`remove`, `exec.run`, background dev-server controls (`exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`), `$`, and `process`.
+- **Read-only (`--cap fs:read --confine-workdir --approval readonly` / [`doro.mcp.readonly.example.json`](./doro.mcp.readonly.example.json))**: exposes read-only `node:fs` / `node:fs/promises`, `doro/grep`, `node:path`, and `process.cwd()`; zero writes or subprocesses.
+- **Dev (`--cap fs,exec` / [`doro.mcp.example.json`](./doro.mcp.example.json))**: adds writable `node:fs` / `node:fs/promises`, `doro/edit`, `session.diff()` / `session.undo()`, `exec.run`, background dev-server controls (`exec.start`/`status`/`logs`/`waitReady`/`waitExit`/`stop`/`restart`/`list`), `$`, `node:child_process`, and `process.env`. (`PathGuard` is an in-process guardrail, not an OS sandbox.)
 - Validate before reloading with `doro doctor --mcp-config <path>` and `doro mcp --config <path> --show-config` (offline, zero unauthorized commands launched).
 
 ## Upgrade one installation

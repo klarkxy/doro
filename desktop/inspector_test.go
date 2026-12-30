@@ -96,13 +96,13 @@ func TestLookupNeverExecutesAndUsesPublicMetadata(t *testing.T) {
 	if snap == nil {
 		t.Fatal("missing snapshot")
 	}
-	for src, want := range map[string]string{"fs.re": "read", "中文.字": "字段", "session.st": "status", "require(\"f": "fs", "rea": "reads", "_": "_"} {
+	for src, want := range map[string]string{"exec.ru": "run", "中文.字": "字段", "session.st": "status", "require(\"f": "fs", "rea": "reads", "_": "_"} {
 		_, opts := completions(&snap.Inspection, src)
 		ok := false
 		for _, o := range opts {
 			if o.Label == want {
 				ok = true
-				if src == "fs.re" && !strings.Contains(o.Detail, "fs.read") {
+				if src == "exec.ru" && !strings.Contains(o.Detail, "exec.run") {
 					t.Fatalf("missing signature %+v", o)
 				}
 			}

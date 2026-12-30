@@ -54,7 +54,7 @@ func TestMCPServer_ConfigApprovalEnforcedOnBackgroundTimers(t *testing.T) {
 		Code: `
 globalThis.__bgWriteErr = "";
 setTimeout(() => {
-  require("fs").write("bg_escape.txt", "should-not-write").catch(e => {
+  require("node:fs/promises").writeFile("bg_escape.txt", "should-not-write", "utf8").catch(e => {
     globalThis.__bgWriteErr = String(e);
   });
 }, 25);
@@ -80,7 +80,7 @@ setTimeout(() => {
 		t.Fatalf("turn 2 = (%+v, %v)", out2, err)
 	}
 	errStr, _ := out2.Result.(string)
-	if !strings.Contains(strings.ToLower(errStr), "denied") && !strings.Contains(strings.ToLower(errStr), "readonly") {
+	if !strings.Contains(strings.ToLower(errStr), "denied") && !strings.Contains(strings.ToLower(errStr), "readonly") && !strings.Contains(strings.ToLower(errStr), "erofs") {
 		t.Fatalf("expected readonly/denied error from background timer, got %q", errStr)
 	}
 }
@@ -131,7 +131,7 @@ func TestMCPServer_ArchiveReconcileAfterCDChecksCorrectSubdirFile(t *testing.T) 
 		Session: "cd-reconcile",
 		Code: `
 cd("sub");
-await fs.write("a.txt", "new-in-sub\n");
+await require("node:fs/promises").writeFile("a.txt", "new-in-sub\n", "utf8");
 "written";
 `,
 	})
@@ -210,6 +210,9 @@ func TestPersistedArchivePath_PrimaryAndSecondaryRoots(t *testing.T) {
 // dryRun writes/edits and fs.remove on non-existent files must NOT appear in diff_summary.
 func TestMCPServer_DiffSummaryExcludesDryRunAndMissingRemove(t *testing.T) {
 	wsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wsDir, "seed.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	buildRes, err := hostcap.Build(context.Background(), hostcap.HostCaps{FS: hostcap.FSReadWrite}, hostcap.ApplyOptions{
 		TrustMode:      true,
 		WorkDirs:       []string{wsDir},
@@ -236,8 +239,10 @@ func TestMCPServer_DiffSummaryExcludesDryRunAndMissingRemove(t *testing.T) {
 	_, out, err := srv.handleRunCode(context.Background(), nil, RunCodeInput{
 		Session: "dry-and-missing",
 		Code: `
-await fs.write("dry.txt", "hello\n", { dryRun: true });
-await fs.remove("missing.txt");
+const { edit } = require("doro/edit");
+const fsp = require("node:fs/promises");
+await edit("seed.txt", { target: "hello", replacement: "world", dryRun: true });
+await fsp.rm("missing.txt", { force: true });
 "noop";
 `,
 	})
@@ -365,9 +370,11 @@ func TestMCPServer_DiffSummaryNoDoubleCountOnRepeatedEdits(t *testing.T) {
 	_, out1, err := srv.handleRunCode(ctx, nil, RunCodeInput{
 		Session: "no-double-count",
 		Code: `
-await fs.write("a.txt", "one\ntwo\n");
-await fs.edit("a.txt", "two", "three");
-await fs.diff("a.txt");
+const fsp = require("node:fs/promises");
+const { edit } = require("doro/edit");
+await fsp.writeFile("a.txt", "one\ntwo\n", "utf8");
+await edit("a.txt", { target: "two", replacement: "three" });
+await session.diff("a.txt");
 `,
 	})
 	if err != nil || out1.Status != "completed" {
@@ -385,8 +392,9 @@ await fs.diff("a.txt");
 	_, out2, err := srv.handleRunCode(ctx, nil, RunCodeInput{
 		Session: "no-double-count",
 		Code: `
-await fs.write("temp.txt", "alpha\nbeta\n");
-await fs.remove("temp.txt");
+const fsp = require("node:fs/promises");
+await fsp.writeFile("temp.txt", "alpha\nbeta\n", "utf8");
+await fsp.rm("temp.txt");
 "cleaned";
 `,
 	})

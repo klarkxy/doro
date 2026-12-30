@@ -158,9 +158,8 @@ Start `doro mcp --cap fs:read --workdir . --confine-workdir` in a workspace with
 
 ```js results-summary
 const rows = await (async () => {
-  const page = await require("fs").read("events.jsonl")
-  if (page.truncated) throw Error("Partial input. Retry smaller line ranges.")
-  return page.content.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))
+  const text = await require("node:fs/promises").readFile("events.jsonl", "utf8")
+  return text.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))
 })()
 return {
   count: rows.length,

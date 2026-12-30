@@ -61,17 +61,17 @@ func TestDoroModeCatalogExamples(t *testing.T) {
 				if resolved != nil {
 					t.Fatalf("unexpected module in empty window: %v", resolved)
 				}
-			} else if detail, ok := resolved.(string); !ok || !strings.Contains(detail, `help("fs")`) || !strings.Contains(detail, `require("fs")`) {
+			} else if detail, ok := resolved.(string); !ok || !strings.Contains(detail, `node:fs`) {
 				t.Fatalf("unexpected resolved help: %v", resolved)
 			}
 			got := run(example)
-			if scope == "empty" {
+			if scope != "fs_exec" {
 				page, ok := got.(map[string]any)
 				if !ok || page["total"] != float64(0) || page["partial"] != false {
-					t.Fatalf("unexpected empty page: %+v", got)
+					t.Fatalf("unexpected %s page: %+v", scope, got)
 				}
-			} else if detail, ok := got.(string); !ok || !strings.Contains(detail, `require("fs")["read"]`) || !strings.Contains(detail, ".content") {
-				t.Fatalf("unexpected fs.read help: %v", got)
+			} else if detail, ok := got.(string); !ok || !strings.Contains(detail, `require("exec")["run"]`) {
+				t.Fatalf("unexpected exec.run help: %v", got)
 			}
 			result := run(helper + `
 				const ids=new Set()
@@ -83,7 +83,7 @@ func TestDoroModeCatalogExamples(t *testing.T) {
 				}
 				const cli=help.search("封面转换").matches[0]
 				if(page!==null || ids.size!==first.total || !ids.has("builtin::help.search")) throw Error("pagination")
-				if(ids.has("function:fs:write")!==Boolean(cli)) throw Error("scope mismatch")
+				if(ids.has("function:exec:run")!==Boolean(cli)) throw Error("scope mismatch")
 				return cli ? [cli.id, cli.status].join(" ") : "absent"
 			`)
 			want := "absent"

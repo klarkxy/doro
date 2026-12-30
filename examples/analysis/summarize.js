@@ -1,23 +1,29 @@
-const files = require("fs");
+const fsp = require("node:fs/promises");
 
 // List each directory directly so an unreadable child fails the whole scan.
-// Ask for one extra entry, even when the shared budget is exactly exhausted.
+// Track a shared global entry budget across all levels.
 const maxEntries = 100;
 const entries = [];
 const pending = ["logs"];
 while (pending.length) {
-  const children = await files.list(pending.pop(), { maxEntries: maxEntries - entries.length + 1 });
-  entries.push(...children);
-  if (entries.length > maxEntries) throw new Error("too many entries for this example");
-  for (const child of children) {
+  const dir = pending.pop();
+  const dirents = await fsp.readdir(dir, { withFileTypes: true });
+  for (const dirent of dirents) {
+    const child = {
+      name: dirent.name,
+      path: dir + "/" + dirent.name,
+      isDir: dirent.isDirectory(),
+    };
+    entries.push(child);
+    if (entries.length > maxEntries) throw new Error("too many entries for this example");
     if (child.isDir) pending.push(child.path);
   }
 }
 
 async function readComplete(path) {
-  const { content, truncated } = await files.read(path, { maxBytes: 8192 });
-  if (truncated) throw new Error("incomplete read: " + path);
-  return content;
+  const st = await fsp.stat(path);
+  if (st.size > 8192) throw new Error("incomplete read: " + path);
+  return await fsp.readFile(path, "utf8");
 }
 
 const data = entries.filter(item => !item.isDir);

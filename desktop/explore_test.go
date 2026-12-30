@@ -36,7 +36,7 @@ func TestCompletionContextsAndBootstrap(t *testing.T) {
 	for before, want := range map[string]string{
 		"obj.क": "किताब", "किताब.": "title", "parent.child.": "right", "parent. child.": "", "parent./* comment */child.": "",
 		"myrequire(\"f": "", "x.require(\"f": "", "// require(\"f": "", "'require(\"f": "", "/*\nrequire(\"f": "", "const m = require('f": "fs",
-		"proc": "process", "process.cw": "cwd", "$.pa": "parse", "user.st": "status", "user.na": "name", "doro.na": "name", "p": "pwd", "fs.re": "read",
+		"proc": "process", "process.cw": "cwd", "$.pa": "parse", "user.st": "status", "user.na": "name", "doro.na": "name", "p": "pwd",
 	} {
 		check(before, want)
 	}

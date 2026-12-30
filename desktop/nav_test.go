@@ -1449,3 +1449,170 @@ func (f *failingLegacyDeleteStore) Delete(ctx context.Context, key host.SessionK
 	}
 	return f.base.Delete(ctx, key)
 }
+
+func TestReopenArchivedSheet_FailureRefreshesChangedBoundaryAndSearch(t *testing.T) {
+	projDir := t.TempDir()
+	layoutPath := filepath.Join(t.TempDir(), "layout.json")
+	fullBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs", "exec", "env"},
+	}.normalize()
+	narrowBoundary := capabilityBoundary{
+		Version:        archiveScopeVersion,
+		PrimaryWorkDir: projDir,
+		WorkDirs:       []string{projDir},
+		HostCaps:       []string{"fs:read"},
+	}.normalize()
+
+	app, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &fullBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.close()
+
+	projs := app.projects.Peek()
+	if len(projs) == 0 {
+		t.Fatalf("expected at least one project")
+	}
+	proj := projs[0]
+	p := newSheetShell("win_reopen_fail", proj, "reopen-fail", titleManual, stateArchived)
+	p.ws = app
+	p.boundary = proj.Boundary.normalize()
+	p.sessionKey = host.SessionKey{Namespace: p.boundary.namespace(), Name: p.id}
+	if _, err := app.archiveStore.Save(context.Background(), host.PersistedSession{
+		SessionID:    "sess_reopen_fail",
+		Key:          p.sessionKey,
+		VMGeneration: 1,
+		CWD:          projDir,
+		History:      []host.TurnRecord{{Turn: 1, Code: "code", ResultSummary: "uniqueArchiveNeedlePhrase"}},
+		Archive: host.ArchiveRecord{
+			ArchivedAt:   time.Now().UTC(),
+			Reason:       host.ArchiveReasonManual,
+			VMGeneration: 1,
+			Bindings:     []host.BindingSummary{{Name: "secretBindingName", Type: "string", Summary: "old-boundary-val", Restorable: true}},
+			Snapshots:    map[string]json.RawMessage{"secretBindingName": json.RawMessage(`"old-boundary-val"`)},
+		},
+	}, nil); err != nil {
+		t.Fatalf("seed archive: %v", err)
+	}
+	p.recovery.Set(app.buildArchiveRecoveryState(p))
+	app.sheets.Set(append(app.sheets.Peek(), p))
+
+	// Sanity: before boundary change, search matches both archived result summary and binding name.
+	app.searchQuery.Set("uniqueArchiveNeedlePhrase")
+	beforeHits := app.searchWindows("uniqueArchiveNeedlePhrase", searchScopeAll)
+	if len(beforeHits) == 0 {
+		t.Fatalf("expected archived history summary to be searchable before boundary change")
+	}
+	if bindHits := app.searchWindows("secretBindingName", searchScopeAll); len(bindHits) == 0 {
+		t.Fatalf("expected archived binding name to be searchable before boundary change")
+	}
+	beforeRev := app.searchRev.Peek()
+
+	// Simulate real desktop backend detecting changed user config during reopen:
+	// a.open updates the project boundary while p.reopening == true, then fails with errBoundaryMismatch.
+	app.open = func(a *workspace, s *sheet) error {
+		a.updateProjectBoundary(s.projectID, narrowBoundary)
+		return errBoundaryMismatch
+	}
+
+	if err := app.reopenArchivedSheet(p.id, []string{"secretBindingName"}); !errors.Is(err, errBoundaryMismatch) {
+		t.Fatalf("reopenArchivedSheet = %v, want errBoundaryMismatch", err)
+	}
+
+	if !p.boundaryChanged.Peek() {
+		t.Fatalf("failed reopen rollback did not mark boundaryChanged=true")
+	}
+	rec := p.recovery.Peek()
+	if rec == nil || rec.status != archiveStatusBoundaryChanged {
+		t.Fatalf("recovery state after failed reopen = %+v, want archiveStatusBoundaryChanged", rec)
+	}
+	if app.searchRev.Peek() <= beforeRev {
+		t.Fatalf("searchRev did not advance after failed reopen boundary refresh: before=%d after=%d", beforeRev, app.searchRev.Peek())
+	}
+	if afterHits := app.searchWindows("uniqueArchiveNeedlePhrase", searchScopeAll); len(afterHits) != 0 {
+		t.Fatalf("stale archived history remained searchable after boundary change: %+v", afterHits)
+	}
+	if afterBindHits := app.searchWindows("secretBindingName", searchScopeAll); len(afterBindHits) != 0 {
+		t.Fatalf("stale archived binding remained searchable after boundary change: %+v", afterBindHits)
+	}
+}
+
+func TestCloseSheet_PartialNewDeleteFailurePreservesLegacyIdentityForRetry(t *testing.T) {
+	projDir := t.TempDir()
+	layoutPath := filepath.Join(t.TempDir(), "layout.json")
+	archDir := archiveStoreDir(layoutPath)
+	store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{
+		Dir:            archDir,
+		SnapshotPolicy: host.DefaultSnapshotPolicy(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacyBoundary := capabilityBoundary{LegacyPresets: []string{"coding"}}.normalize()
+	upgradedBoundary := capabilityBoundary{HostCaps: []string{"fs", "exec", "env"}}.normalize()
+	winID := "win_partial_del"
+	legacyKey := host.SessionKey{Namespace: legacyBoundary.namespace(), Name: winID}
+	newKey := host.SessionKey{Namespace: upgradedBoundary.namespace(), Name: winID}
+
+	for _, key := range []host.SessionKey{legacyKey, newKey} {
+		snap := host.PersistedSession{
+			SessionID:    "sess_partial_del",
+			Key:          key,
+			VMGeneration: 1,
+			CWD:          projDir,
+			Archive: host.ArchiveRecord{
+				ArchivedAt:   time.Now().UTC(),
+				Reason:       host.ArchiveReasonManual,
+				VMGeneration: 1,
+				Bindings:     []host.BindingSummary{{Name: "val", Type: "string", Restorable: true}},
+				Snapshots:    map[string]json.RawMessage{"val": json.RawMessage(`"ok"`)},
+			},
+		}
+		if _, err := store.Save(context.Background(), snap, nil); err != nil {
+			t.Fatalf("seed archive %+v: %v", key, err)
+		}
+	}
+
+	app, err := workspaceWithOptions(projDir, layoutPath, standalone, workspaceOptions{Boundary: &upgradedBoundary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.close()
+
+	failNew := &failingLegacyDeleteStore{base: store, failKey: newKey}
+	app.archiveStore = failNew
+
+	projs := app.projects.Peek()
+	if len(projs) == 0 {
+		t.Fatalf("expected at least one project")
+	}
+	proj := projs[0]
+	s := newSheetShell(winID, proj, "partial-del", titleManual, stateArchived)
+	s.ws = app
+	s.boundary = proj.Boundary.normalize()
+	s.sessionKey = legacyKey
+	s.legacyArchiveKey = legacyKey
+	s.legacyPresets = []string{"coding"}
+	app.sheets.Set(append(app.sheets.Peek(), s))
+
+	// First close: newKey delete fails while legacyKey delete succeeds.
+	if err := app.closeSheet(winID); err == nil {
+		t.Fatalf("expected first closeSheet to fail when newKey deletion fails")
+	}
+	if s.legacyArchiveKey != legacyKey || len(s.legacyPresets) == 0 {
+		t.Fatalf("partial delete failure cleared legacy identity prematurely: key=%+v presets=%v", s.legacyArchiveKey, s.legacyPresets)
+	}
+
+	// Second close after transient delete failure resolves must succeed and remove newKey from disk.
+	app.archiveStore = store
+	if err := app.closeSheet(winID); err != nil {
+		t.Fatalf("retry closeSheet failed: %v", err)
+	}
+	if snap, err := store.Load(context.Background(), newKey); err != nil || snap != nil {
+		t.Fatalf("newKey archive survived retry closeSheet: snap=%+v err=%v", snap, err)
+	}
+}

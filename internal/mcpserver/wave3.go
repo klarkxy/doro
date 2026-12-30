@@ -33,7 +33,7 @@ const (
 // When a file is written, edited, or deleted multiple times within the same
 // turn, Additions, Deletions, Binary, ChangeType, and Version reflect the
 // latest cumulative tracker snapshot against the pre-task baseline (matching
-// `await fs.diff(path)` without double-counting).
+// `await session.diff(path)` without double-counting).
 type DiffFileSummary struct {
 	Path       string `json:"path"`
 	ChangeType string `json:"change_type"` // "created" | "modified" | "deleted"
@@ -45,7 +45,7 @@ type DiffFileSummary struct {
 }
 
 // DiffSummary provides a compact, bounded overview of files mutated during a
-// run_code turn and directs callers to `await fs.diff(path)` for unified diffs.
+// run_code turn and directs callers to `await session.diff(path)` for unified diffs.
 type DiffSummary struct {
 	Files         []DiffFileSummary `json:"files,omitempty"`
 	TotalFiles    int               `json:"total_files"`
@@ -215,9 +215,9 @@ func buildDiffSummary(summary receipts.TurnSummary, ephemeral bool, maxBytes int
 		truncated = true
 	}
 
-	hint := "Use await fs.diff(path) inside run_code for bounded unified diffs and pre_task_git / external_drift details."
+	hint := "Call await session.diff(path) inside run_code for bounded unified diffs and pre_task_git / external_drift details."
 	if ephemeral {
-		hint = "Ephemeral window closed; use a named session and await fs.diff(path) inside run_code for unified diffs."
+		hint = "Ephemeral window closed; use a named session and call await session.diff(path) inside run_code for unified diffs."
 	}
 
 	ds := &DiffSummary{

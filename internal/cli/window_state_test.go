@@ -64,7 +64,7 @@ func TestWindowCLIPreservesTrailingSpace(t *testing.T) {
 		`cd('data '); (await glob('*.txt')).join(',')`,
 		`await session.save('record.js')`,
 		`session.reset()`,
-		`pwd().endsWith('/data ') && (await fs.read('spaced.txt')).content`,
+		`pwd().endsWith('/data ') && await require('node:fs/promises').readFile('spaced.txt', 'utf8')`,
 	}, "\n") + "\n"
 	app, stdout, stderr := newTestApp(script, emptyEnv)
 	app.WorkDir = root
@@ -96,7 +96,7 @@ func TestACPSessionPinsInitialSymlinkTarget(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "initial"), link); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec"}, emptyEnv, root, runSingleTurnCodeClient(`(await fs.read("tag.txt")).content`))
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec"}, emptyEnv, root, runSingleTurnCodeClient(`await require("node:fs/promises").readFile("tag.txt", "utf8")`))
 	defer func() {
 		if rc, msg := stop(); rc != ExitOK {
 			t.Errorf("exit=%d: %s", rc, msg)
@@ -132,7 +132,7 @@ func TestACPPinnedWorkdirWinsOverClientCWD(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec", "--workdir", root}, emptyEnv, clientDir, runSingleTurnCodeClient(`(await fs.read("tag.txt")).content`))
+	client, conn, stop := startCLITestACP(t, []string{"acp", "--cap", "fs,exec", "--workdir", root}, emptyEnv, clientDir, runSingleTurnCodeClient(`await require("node:fs/promises").readFile("tag.txt", "utf8")`))
 	defer func() {
 		if rc, msg := stop(); rc != ExitOK {
 			t.Errorf("exit=%d: %s", rc, msg)

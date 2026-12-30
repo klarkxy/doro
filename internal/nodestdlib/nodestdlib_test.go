@@ -791,7 +791,7 @@ func TestOSProcessAndHostcapIntegration(t *testing.T) {
 		for _, g := range protGlobals {
 			hasProt[g] = true
 		}
-		if !hasProt["workspace"] || !hasProt["cd"] || !hasProt["pwd"] || !hasProt["exec"] || !hasProt["$"] {
+		if !hasProt["workspace"] || !hasProt["cd"] || !hasProt["pwd"] || !hasProt["exec"] || !hasProt["process"] || hasProt["fs"] {
 			t.Fatalf("hostcap.ProtectedGlobalsForRegistry unexpected globals through nodestdlib overlay: %v", protGlobals)
 		}
 		// Verify internal nodestdlib bridges stay hidden from public catalogs!

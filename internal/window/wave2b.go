@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -626,7 +627,7 @@ func (w *Window) collectTurnDiffs(ctx context.Context, before *turnDiffSnapshot)
 			turnDiff.Additions = 0
 			turnDiff.Deletions = 0
 			turnDiff.Truncated = true
-			turnDiff.Unified = fmt.Sprintf("File %s modified in this turn (run fs.diff(%q) for cumulative task diff)", after.diff.Path, after.diff.Path)
+			turnDiff.Unified = fmt.Sprintf("File %s modified in this turn (run session.diff(%q) for cumulative task diff)", after.diff.Path, after.diff.Path)
 		}
 		out = append(out, turnDiff)
 	}
@@ -789,6 +790,140 @@ func (w *Window) captureUndoContext(ctx context.Context) context.Context {
 		}
 	}
 	return ctx
+}
+
+func newSessionDiffFunc(captureFn func(context.Context) context.Context, handler mode.HostFuncHandler) *mode.HostFunc {
+	if captureFn == nil {
+		captureFn = pathguard.CaptureCWD
+	}
+	return mode.NewHostFunc(mode.HostFuncOptions{
+		Name: "session.diff", CaptureContext: captureFn,
+		Description: "await session.diff(path?) -> FileDiff | FileDiff[]",
+		Detail:      "Inspect bounded current-task unified diffs (for one file or all tracked files when omitted) with pre_task_git, can_undo, and external_drift metadata.\nExample: await session.diff(\"src/app.ts\")",
+	}, handler)
+}
+
+func (w *Window) sessionDiffJS(ctx context.Context, args []any) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !w.hasFSCapability() {
+		return nil, ErrSaveNotPermitted
+	}
+	tracker := w.activeTracker(ctx)
+	redact := func(s string) string { return w.redactTarget(ctx, s) }
+
+	if len(args) == 0 || args[0] == nil {
+		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, "session.diff")
+		if eng := w.activeApproval(ctx); eng != nil {
+			if err := eng.Check(ctx, approval.Action{
+				Kind:     approval.ActionFSRead,
+				Mutating: false,
+				Target:   "session.diff",
+				Detail:   "list current-task file diffs",
+			}, rh); err != nil {
+				return nil, err
+			}
+		}
+		if tracker == nil {
+			rh.MarkCompleted(nil, nil)
+			return []any{}, nil
+		}
+		changes := tracker.ListChanges()
+		out := make([]any, len(changes))
+		for i, ch := range changes {
+			out[i] = hostcap.FileDiffToJSMap(ch, redact)
+		}
+		rh.MarkCompleted(nil, nil)
+		return out, nil
+	}
+
+	rawPath, ok := args[0].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: session.diff(path?) expects a string path", mode.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(rawPath) == "" {
+		rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, "session.diff")
+		if eng := w.activeApproval(ctx); eng != nil {
+			if err := eng.Check(ctx, approval.Action{
+				Kind:     approval.ActionFSRead,
+				Mutating: false,
+				Target:   "session.diff",
+				Detail:   "list current-task file diffs",
+			}, rh); err != nil {
+				return nil, err
+			}
+		}
+		if tracker == nil {
+			rh.MarkCompleted(nil, nil)
+			return []any{}, nil
+		}
+		changes := tracker.ListChanges()
+		out := make([]any, len(changes))
+		for i, ch := range changes {
+			out[i] = hostcap.FileDiffToJSMap(ch, redact)
+		}
+		rh.MarkCompleted(nil, nil)
+		return out, nil
+	}
+
+	if pathguard.CWDFromContext(ctx) == "" {
+		if ws := w.activeWindowState(ctx); ws != nil {
+			if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+				ctx = pathguard.WithCWD(ctx, dir)
+			}
+		}
+	}
+
+	guard := w.activePathGuard()
+	absPath := rawPath
+	displayPath := rawPath
+	outOfWS := false
+	if guard != nil {
+		var (
+			hops []string
+			err  error
+		)
+		absPath, displayPath, hops, err = guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, redact(rawPath)); rh != nil {
+				rh.MarkDenied("path_guard", err.Error())
+			}
+			return nil, err
+		}
+		if err == nil {
+			if err := guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
+				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, redact(displayPath)); rh != nil {
+					rh.MarkDenied("path_guard", err.Error())
+				}
+				return nil, err
+			}
+		}
+		_, inWS := guard.MatchRoot(absPath)
+		outOfWS = !inWS
+	}
+
+	safeDisplay := redact(displayPath)
+	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, safeDisplay)
+	if eng := w.activeApproval(ctx); eng != nil {
+		if err := eng.Check(ctx, approval.Action{
+			Kind:           approval.ActionFSRead,
+			Mutating:       false,
+			OutOfWorkspace: outOfWS,
+			Target:         safeDisplay,
+			Detail:         "session.diff",
+		}, rh); err != nil {
+			return nil, err
+		}
+	}
+	rh.MarkCompleted(nil, nil)
+	if tracker == nil {
+		return nil, nil
+	}
+	if diff, found := tracker.GetDiff(absPath); found {
+		return hostcap.FileDiffToJSMap(diff, redact), nil
+	}
+	return nil, nil
 }
 
 func newSessionUndoFunc(captureFn func(context.Context) context.Context, handler mode.HostFuncHandler) *mode.HostFunc {

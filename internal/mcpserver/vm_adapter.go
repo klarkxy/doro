@@ -176,18 +176,14 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 	overlay := &vmOverlayRegistry{
 		base: cfg.BaseRegistry,
 	}
+	effectiveCaps := effectiveVMHostCaps(cfg.HostCaps, cfg.BaseRegistry)
 	isNamed := !cfg.Spec.Ephemeral && cfg.HostMgr != nil
 	if isNamed {
-		hostCaps := cfg.HostCaps.Normalize().Names()
+		hostCaps := effectiveCaps.Names()
 		if hostCaps == nil {
 			hostCaps = []string{}
 		}
-		modules := []string{}
-		if cfg.BaseRegistry != nil {
-			if native := cfg.BaseRegistry.ListNative(); len(native) > 0 {
-				modules = slices.Clone(native)
-			}
-		}
+		modules := publicNativeModules(cfg.BaseRegistry)
 		ctrl := cfg.HostMgr.SessionControl(cfg.Spec.Key)
 		overlay.sessionExports = ctrl.ModuleExportsWithCapabilities(cfg.ModeOpts.InputLimits, hostCaps, modules)
 		if cfg.ProjectCtx != nil || hasPublicDownstreamMCPModules(cfg.BaseRegistry) {
@@ -267,13 +263,100 @@ func newMCPSessionVM(ctx context.Context, cfg mcpVMBuildConfig) (*mcpSessionVM, 
 
 	vm.inner = host.NewModeVMWithProtectedGlobals(sess, host.ProtectedGlobalsForRegistry(overlay))
 	vm.hasExecBG = registryHasHostFuncs(cfg.BaseRegistry, "exec", "list", "stop")
-	vm.hasFSDiff = registryHasHostFuncs(cfg.BaseRegistry, "fs", "diff")
+	vm.hasFSDiff = effectiveCaps.HasFS() || registryHasHostFuncs(cfg.BaseRegistry, "fs", "diff")
+	hasSessionDiff := overlay.sessionExports != nil && overlay.sessionExports["diff"] != nil
+	hasSessionUndo := overlay.sessionExports != nil && overlay.sessionExports["undo"] != nil
 	bootstrapScripts := resolveVMBootstrapScripts(cfg.BootstrapScripts, cfg.HostCaps, cfg.BaseRegistry)
-	if err := vm.bootstrapSession(ctx, isNamed, bootstrapScripts); err != nil {
+	if err := vm.bootstrapSession(ctx, isNamed, hasSessionDiff, hasSessionUndo, bootstrapScripts); err != nil {
 		return nil, err
 	}
 	ok = true
 	return vm, nil
+}
+
+// publicNativeModules returns the sorted, deduplicated native module names
+// exposed by reg's public catalog visibility (respecting AvailableLister when
+// implemented so private/hidden modules are never leaked in session.status()).
+func publicNativeModules(reg mode.ModuleRegistry) []string {
+	if reg == nil {
+		return []string{}
+	}
+	seen := make(map[string]struct{})
+	out := []string{}
+	for _, info := range mode.ModuleCandidates(reg) {
+		if info.Kind != "native" || info.Name == "" {
+			continue
+		}
+		if _, dup := seen[info.Name]; dup {
+			continue
+		}
+		if mod, ok := reg.LookupNative(info.Name); !ok || mod == nil {
+			continue
+		}
+		seen[info.Name] = struct{}{}
+		out = append(out, info.Name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// effectiveVMHostCaps returns the effective host capabilities actually mounted
+// in reg for this VM generation. When reg carries authoritative hostcap build
+// metadata it is used directly; for custom registries (or ModuleFactory results
+// without hostcap metadata), declared capabilities are narrowed to the host
+// modules actually mounted in reg without inferring write access from names.
+func effectiveVMHostCaps(declared hostcap.HostCaps, reg mode.ModuleRegistry) hostcap.HostCaps {
+	if reg == nil {
+		return hostcap.HostCaps{}
+	}
+	if meta, ok := hostcap.BoundaryMetadataForRegistry(reg); ok {
+		return meta.Caps.Normalize()
+	}
+	if builtinCaps, ok := hostcap.BuiltinHostCapsForRegistry(reg); ok {
+		return builtinCaps.Normalize()
+	}
+	caps := declared.Normalize()
+	if caps.IsEmpty() {
+		return hostcap.HostCaps{}
+	}
+	if caps.HasFS() {
+		hasFS := false
+		if mod, ok := reg.LookupNative("fs"); ok && mod != nil {
+			hasFS = true
+		} else {
+			for _, info := range mode.ModuleCandidates(reg) {
+				if info.Name == "fs" {
+					hasFS = true
+					break
+				}
+			}
+		}
+		if !hasFS {
+			caps.FS = hostcap.FSNone
+		}
+	}
+	if caps.Exec {
+		if mod, ok := reg.LookupNative("exec"); !ok || mod == nil {
+			caps.Exec = false
+		}
+	}
+	if caps.Env {
+		hasProcess := false
+		if mod, ok := reg.LookupNative("process"); ok && mod != nil {
+			hasProcess = true
+		} else {
+			for _, info := range mode.ModuleCandidates(reg) {
+				if info.Name == "process" {
+					hasProcess = true
+					break
+				}
+			}
+		}
+		if !hasProcess {
+			caps.Env = false
+		}
+	}
+	return caps.Normalize()
 }
 
 func (v *mcpSessionVM) ID() string {
@@ -820,9 +903,16 @@ func (v *mcpSessionVM) RestoreSlots(ctx context.Context, values map[string]json.
 	return v.inner.RestoreSlots(ctx, values)
 }
 
-func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed bool, hostScripts []string) error {
+func (v *mcpSessionVM) bootstrapSession(ctx context.Context, isNamed, hasSessionDiff, hasSessionUndo bool, hostScripts []string) error {
 	if isNamed {
-		if err := v.runBootstrapScript(ctx, mcpSessionGlobalBootstrapJS); err != nil {
+		script := mcpSessionGlobalBootstrapJS
+		switch {
+		case hasSessionDiff && hasSessionUndo:
+			script = mcpSessionGlobalWithDiffUndoBootstrapJS
+		case hasSessionDiff:
+			script = mcpSessionGlobalWithDiffBootstrapJS
+		}
+		if err := v.runBootstrapScript(ctx, script); err != nil {
 			return fmt.Errorf("mcpserver: bootstrap session global: %w", err)
 		}
 	}
@@ -960,6 +1050,72 @@ const mcpSessionGlobalBootstrapJS = `{
       status: function() { return __getSess().status(); },
       reset: function() { return __getSess().reset(); },
       close: function() { return __getSess().close(); }
+    };
+    Object.defineProperty(globalThis, "session", {
+      value: __facade,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
+  }
+}`
+
+const mcpSessionGlobalWithDiffBootstrapJS = `{
+  const __doroReq = globalThis.require;
+  if (typeof globalThis.session === "undefined" && typeof __doroReq === "function") {
+    const __getSess = function() { return __doroReq("session"); };
+    const __facade = {
+      archive: function() { return __getSess().archive(); },
+      restore: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.restore() : s.restore(arguments[0]);
+      },
+      history: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.history() : s.history(arguments[0]);
+      },
+      status: function() { return __getSess().status(); },
+      reset: function() { return __getSess().reset(); },
+      close: function() { return __getSess().close(); },
+      diff: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.diff() : s.diff(arguments[0]);
+      }
+    };
+    Object.defineProperty(globalThis, "session", {
+      value: __facade,
+      writable: true,
+      enumerable: false,
+      configurable: true
+    });
+  }
+}`
+
+const mcpSessionGlobalWithDiffUndoBootstrapJS = `{
+  const __doroReq = globalThis.require;
+  if (typeof globalThis.session === "undefined" && typeof __doroReq === "function") {
+    const __getSess = function() { return __doroReq("session"); };
+    const __facade = {
+      archive: function() { return __getSess().archive(); },
+      restore: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.restore() : s.restore(arguments[0]);
+      },
+      history: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.history() : s.history(arguments[0]);
+      },
+      status: function() { return __getSess().status(); },
+      reset: function() { return __getSess().reset(); },
+      close: function() { return __getSess().close(); },
+      diff: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.diff() : s.diff(arguments[0]);
+      },
+      undo: function() {
+        const s = __getSess();
+        return arguments.length === 0 ? s.undo() : s.undo(arguments[0]);
+      }
     };
     Object.defineProperty(globalThis, "session", {
       value: __facade,

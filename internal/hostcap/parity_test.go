@@ -179,6 +179,7 @@ func parityHelperExe(t *testing.T) string {
 func runBootstrappedCodingScript(t *testing.T, opts ApplyOptions, code string, inputs map[string]any) (mode.Result, error) {
 	t.Helper()
 	opts.TrustMode = true
+	opts.CompatLegacyFS = true
 	if opts.InitialEnv == nil {
 		opts.InitialEnv = append(os.Environ(), parityHelperEnv+"=1")
 	} else {

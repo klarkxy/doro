@@ -15,6 +15,7 @@ import (
 
 func buildReadOnlySessionWithOpts(t *testing.T, applyOpts ApplyOptions) (*mode.Session, []string, func()) {
 	t.Helper()
+	applyOpts.CompatLegacyFS = true
 	res, err := Build(context.Background(), ReadOnly(), applyOpts, nil)
 	if err != nil {
 		t.Fatalf("Build ReadOnly: %v", err)
@@ -145,19 +146,33 @@ func TestReadOnlyPresetPositiveCapabilitiesAndStrictExclusion(t *testing.T) {
 		t.Fatalf("readonly exclusion check failed: %v (res=%+v)", err, resAbsent)
 	}
 	ma := resAbsent.Value.(map[string]any)
-	for _, field := range []string{"fsWrite", "fsEdit", "fsRemove", "globalExec", "globalDollar", "globalCoding", "globalReadonly", "globalProcess"} {
+	for _, field := range []string{"fsWrite", "fsEdit", "fsRemove", "globalExec", "globalDollar", "globalCoding", "globalReadonly"} {
 		if ma[field] != "undefined" {
 			t.Errorf("readonly leaked %s = %v, want undefined", field, ma[field])
 		}
 	}
-	for _, field := range []string{"reqExec", "reqDollar", "reqCoding", "reqReadonly", "reqProcess"} {
+	for _, field := range []string{"reqExec", "reqDollar", "reqCoding", "reqReadonly"} {
 		msg := strings.ToLower(ma[field].(string))
 		if !strings.Contains(msg, "capability not found") {
 			t.Errorf("require(%s) = %q, want capability not found", field, msg)
 		}
 	}
-	if !reflect.DeepEqual(ma["avail"], []any{"fs", "workspace"}) {
-		t.Fatalf("require.available() = %#v, want [fs workspace]", ma["avail"])
+	availRaw, _ := ma["avail"].([]any)
+	availStrs := make([]string, 0, len(availRaw))
+	for _, a := range availRaw {
+		if s, ok := a.(string); ok {
+			availStrs = append(availStrs, s)
+		}
+	}
+	for _, want := range []string{"fs", "workspace"} {
+		if !strings.Contains(","+strings.Join(availStrs, ",")+",", ","+want+",") {
+			t.Fatalf("require.available() missing %q: %v", want, availStrs)
+		}
+	}
+	for _, forbidden := range []string{"exec", "$", "coding", "readonly"} {
+		if strings.Contains(","+strings.Join(availStrs, ",")+",", ","+forbidden+",") {
+			t.Fatalf("require.available() leaked %q: %v", forbidden, availStrs)
+		}
 	}
 
 	// 3. PathGuard sensitive paths remain strictly blocked even under readonly + noIgnore: true.

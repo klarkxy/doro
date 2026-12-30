@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/fsbackend"
+	"github.com/klarkxy/doro/internal/nodestdlib"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/mode"
 )
@@ -21,29 +23,42 @@ const (
 )
 
 type builtinPackageRecord struct {
-	hasDollar     bool
-	dollarPkgJSON string
-	dollarSource  string
-	hasProcess    bool
-	procPkgJSON   string
-	procSource    string
+	hasDollar      bool
+	dollarPkgJSON  string
+	dollarSource   string
+	hasProcess     bool
+	procPkgJSON    string
+	procSource     string
+	hasLegacyFS    bool
+	hasNodeStdlib  bool
+	nodeBootstraps []string
 }
 
-// IsReservedInternalModule reports whether name is a reserved internal hostcap
-// module name (such as "doro/internal/process") that embedders and local
-// modules must not register or shadow.
+// IsReservedInternalModule reports whether name is a reserved internal hostcap,
+// fsbackend, or nodestdlib bridge module name that embedders and local modules
+// must not register or shadow.
 func IsReservedInternalModule(name string) bool {
-	return strings.TrimSpace(name) == internalProcessModuleName
+	trimmed := strings.TrimSpace(name)
+	return trimmed == internalProcessModuleName ||
+		fsbackend.IsReservedInternalModule(trimmed) ||
+		nodestdlib.IsReservedInternalModule(trimmed)
 }
 
-// ReservedInternalModules returns the private internal hostcap module names
-// mounted for caps and runMode (e.g. "doro/internal/process" when process is
-// enabled). These names are hidden from public catalogs and listings.
+// ReservedInternalModules returns the private internal module names hidden
+// from public catalogs and listings for caps and runMode.
 func ReservedInternalModules(caps HostCaps, runMode bool) []string {
-	if caps.Normalize().HasProcess(runMode) {
-		return []string{internalProcessModuleName}
+	c := caps.Normalize()
+	var out []string
+	if c.HasProcess(runMode) || c.Exec {
+		out = append(out, internalProcessModuleName)
 	}
-	return nil
+	if c.HasFS() {
+		out = append(out, fsbackend.InternalBridgeModuleName, fsbackend.InternalGrepBridgeModuleName)
+		if c.HasFSWrite() {
+			out = append(out, fsbackend.InternalEditBridgeModuleName)
+		}
+	}
+	return out
 }
 
 // ApplyOptions supplies host context when building host capability modules.
@@ -74,9 +89,15 @@ type ApplyOptions struct {
 	TrustMode bool
 
 	// RunMode indicates the script-runner entrypoint (`doro run`). When true,
-	// `process` is always mounted with argv, stdin, cwd(), platform, and exit(code)
-	// even when caps.Env is false (while omitting process.env unless caps.Env).
+	// `process` exposes argv, stdin.text()/read(), and exit(code).
 	RunMode bool
+
+	// CompatLegacyFS enables the explicit legacy filesystem rollback mode
+	// (--compat-legacy-fs): bare require("fs") and globals fs/glob stay bound
+	// to the legacy doro fs API (backed by the exact same PathGuard/Approval/
+	// Receipts/FileDiff pipeline) while node:fs/promises, doro/edit, doro/grep,
+	// and all Node.js stdlib built-ins remain mounted.
+	CompatLegacyFS bool
 
 	// ChildEnv returns a subprocess environment with recursion-guard markers attached.
 	ChildEnv func(base []string) []string
@@ -159,14 +180,12 @@ func (o *ApplyOptions) RegisterCleanup(fn func() error) {
 // BuildResult holds the effective module registry, metadata, bootstrap scripts,
 // diagnostics, and cleanup lifecycle produced by Build.
 type BuildResult struct {
-	// Registry is nil when neither host capabilities, RunMode, nor a SourceLoader
-	// were configured (zero modules). When non-nil, Registry is ready to pass to
-	// mode.Options.Modules.
+	// Registry is the composed ModuleRegistry ready to pass to mode.Options.Modules.
 	Registry mode.ModuleRegistry
 
 	// Static is the underlying *mode.StaticRegistry when non-nil, allowing callers
 	// to register additional host modules (such as downstream MCP bridges or CLI
-	// discovery metadata) while preserving private process bindings on Registry.
+	// discovery metadata) while preserving private bindings on Registry.
 	Static *mode.StaticRegistry
 
 	// Caps is the normalized effective HostCaps built into this result.
@@ -175,21 +194,26 @@ type BuildResult struct {
 	// RunMode records whether RunMode script process interfaces were built.
 	RunMode bool
 
+	// CompatLegacyFS records whether legacy fs/glob rollback mode was enabled.
+	CompatLegacyFS bool
+
 	// Modules lists sorted public native module names registered in Static.
 	Modules []string
 
 	// BootstrapScripts holds the auto-generated convenience-global bootstrap snippet(s).
 	BootstrapScripts []string
 
-	// MisuseHints supplies migration & unavailable-module hints (e.g. require("coding")/require("readonly")).
+	// MisuseHints supplies migration & unavailable-module hints.
 	MisuseHints []mode.MisuseHint
 
-	// UnavailableCapabilities lists intentionally omitted capabilities (e.g. process.env in run --cap none).
+	// UnavailableCapabilities lists intentionally omitted capabilities.
 	UnavailableCapabilities []mode.UnavailableCapability
 
-	// WindowState is the base per-window runtime state constructed for this build
-	// (nil when no host modules were mounted).
+	// WindowState is the base per-window runtime state constructed for this build.
 	WindowState *WindowState
+
+	// FSBackend exposes the governed Node.js filesystem backend when caps.HasFS() is true.
+	FSBackend *fsbackend.Backend
 
 	closeMu   sync.Mutex
 	cleanups  []func() error
@@ -230,8 +254,7 @@ func (r *BuildResult) Close() error {
 }
 
 // EnsureRegistry returns r.Static if non-nil, or creates a new *mode.StaticRegistry
-// and binds it to both r.Static and r.Registry. Used when attaching dynamic
-// modules (such as --mcp-server) onto a zero-capability BuildResult.
+// and binds it to both r.Static and r.Registry.
 func (r *BuildResult) EnsureRegistry(loader mode.SourceLoader) *mode.StaticRegistry {
 	if r.Static == nil {
 		r.Static = mode.NewStaticRegistry(loader)
@@ -264,11 +287,8 @@ func (r *BuildResult) PrependCleanup(fn func() error) {
 	r.closeMu.Unlock()
 }
 
-// RefreshModules recomputes BuildResult.Modules from Static.ListNative().
-// UnavailableCapabilities and MisuseHints are intentionally preserved intact so
-// runtime help() evaluates visibility per VM generation (and recovers hints if
-// an external --modules-dir package is later removed) without probing any
-// external SourceLoader at build time.
+// RefreshModules recomputes BuildResult.Modules from public native modules,
+// excluding all private internal bridge modules.
 func (r *BuildResult) RefreshModules() {
 	if r == nil {
 		return
@@ -277,7 +297,8 @@ func (r *BuildResult) RefreshModules() {
 		r.Modules = []string{}
 		return
 	}
-	mods := r.Static.ListNative()
+	mods := slices.DeleteFunc(slices.Clone(r.Static.ListNative()), IsReservedInternalModule)
+	slices.Sort(mods)
 	if mods == nil {
 		mods = []string{}
 	}
@@ -300,11 +321,9 @@ func (r *BuildResult) ApplyModeOptions(opts mode.Options) mode.Options {
 }
 
 // Build validates caps and trust-mode requirements, then positively registers
-// the corresponding neutral host modules (fs, workspace, exec, $, process) onto
-// a unified mode.StaticRegistry (optionally backed by sourceLoader).
-//
-// When no host capabilities are enabled, RunMode is false, and sourceLoader is
-// nil, Build returns a BuildResult with Registry == nil and Static == nil.
+// the governed Node.js runtime (nodestdlib + fsbackend + doro/edit + doro/grep,
+// or legacy fs under CompatLegacyFS) and neutral host modules (workspace, exec, $)
+// onto a unified mode.StaticRegistry (optionally backed by sourceLoader).
 func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader mode.SourceLoader) (*BuildResult, error) {
 	if err := caps.Validate(); err != nil {
 		return nil, err
@@ -318,22 +337,8 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		)
 	}
 
-	hasProcess := caps.HasProcess(opts.RunMode)
-	hints := MisuseHints(caps, opts.RunMode)
-	unavail := UnavailableCapabilities(caps, opts.RunMode)
-
-	needsHostModules := caps.HasFS() || caps.Exec || hasProcess
-	if !needsHostModules && sourceLoader == nil {
-		return &BuildResult{
-			Registry:                nil,
-			Static:                  nil,
-			Caps:                    caps,
-			RunMode:                 opts.RunMode,
-			Modules:                 []string{},
-			MisuseHints:             hints,
-			UnavailableCapabilities: unavail,
-		}, nil
-	}
+	hints := misuseHintsFor(caps, opts.RunMode, opts.CompatLegacyFS)
+	unavail := unavailableCapabilitiesFor(caps, opts.RunMode, opts.CompatLegacyFS)
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -356,6 +361,7 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 		Static:                  static,
 		Caps:                    caps,
 		RunMode:                 opts.RunMode,
+		CompatLegacyFS:          opts.CompatLegacyFS,
 		MisuseHints:             hints,
 		UnavailableCapabilities: unavail,
 	}
@@ -368,89 +374,139 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 
 	effectiveWorkDirs := opts.EffectiveWorkDirs()
 	effectiveGuardrails := opts.PathGuard
-	if needsHostModules {
-		ws, err := newWorkspace(applyOpts)
-		if err != nil {
-			return fail(err)
-		}
-		res.drainExec = ws.drainExec
-		if ws.guard != nil {
-			effectiveWorkDirs = ws.guard.Roots()
-			effectiveGuardrails.HomeDir = ws.guard.HomeDir()
-			effectiveGuardrails.UserConfigDir = ws.guard.UserConfigDir()
-		}
-		ws.fsAccess = caps.FS
-		ws.bindRegistry(static)
-		applyOpts.RegisterCleanup(ws.closeOwnedResources)
-		res.WindowState = ws.state
 
-		if caps.HasFS() {
+	ws, err := newWorkspace(applyOpts)
+	if err != nil {
+		return fail(err)
+	}
+	res.drainExec = ws.drainExec
+	if ws.guard != nil {
+		effectiveWorkDirs = ws.guard.Roots()
+		effectiveGuardrails.HomeDir = ws.guard.HomeDir()
+		effectiveGuardrails.UserConfigDir = ws.guard.UserConfigDir()
+	}
+	ws.fsAccess = caps.FS
+	ws.bindRegistry(static)
+	applyOpts.RegisterCleanup(ws.closeOwnedResources)
+	res.WindowState = ws.state
+
+	internals := make(map[string]map[string]any)
+	var builtinRec builtinPackageRecord
+
+	if caps.HasFS() {
+		fsb, err := fsbackend.New(fsbackend.Config{
+			FSAccess:           caps.FS,
+			Guard:              ws.guard,
+			WindowState:        ws.state,
+			ResolveWindowState: ws.activeState,
+			Approval:           ws.approval,
+			Secrets:            ws.secrets,
+			ExtraSecretNames:   ws.extraSecretNames,
+		})
+		if err != nil {
+			return fail(fmt.Errorf("init fsbackend: %w", err))
+		}
+		res.FSBackend = fsb
+
+		// Serve private fsbackend bridges exclusively through the overlay so they
+		// never leak into ListNative(), require.available(), or help() catalogs.
+		internals[fsbackend.InternalBridgeModuleName] = fsbackend.BuildNodeFSModule(fsb)
+		internals[fsbackend.InternalGrepBridgeModuleName] = fsbackend.BuildDoroGrepModule(fsb)
+		if caps.HasFSWrite() {
+			internals[fsbackend.InternalEditBridgeModuleName] = fsbackend.BuildDoroEditModule(fsb)
+		}
+		if err := fsbackend.RegisterDoroHelperWrappers(static, caps.FS); err != nil {
+			return fail(fmt.Errorf("register doro helpers: %w", err))
+		}
+
+		if opts.CompatLegacyFS {
+			// Explicit rollback mode (--compat-legacy-fs): keep legacy fs & globals
+			// active while STILL mounting node:fs/promises, doro/edit, doro/grep, and nodestdlib.
 			var fsExports map[string]any
 			var fsDesc string
 			switch {
 			case caps.HasFSWrite():
 				fsExports = ws.fsModule()
-				fsDesc = "filesystem read/write/edit/list/grep/glob/stat/remove/diff with atomic writes and sensitive-path guardrails"
+				fsDesc = "legacy filesystem read/write/edit/list/grep/glob/stat/remove/diff (--compat-legacy-fs rollback mode)"
 			case caps.Exec:
 				fsExports = ws.readOnlyFSModule()
-				fsDesc = "filesystem inspection API (read, list, grep, glob, stat, diff; PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files)"
+				fsDesc = "legacy filesystem inspection API (read, list, grep, glob, stat, diff; PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files)"
 			default:
 				fsExports = ws.readOnlyFSModule()
-				fsDesc = "filesystem inspection (read, list, grep, glob, stat, diff) with PathGuard sensitive-path guardrails (interface restriction, not an OS sandbox)"
+				fsDesc = "legacy filesystem inspection (read, list, grep, glob, stat, diff) with PathGuard sensitive-path guardrails (interface restriction, not an OS sandbox)"
 			}
 			if err := static.RegisterNativeWithDescription("fs", fsDesc, fsExports); err != nil {
-				return fail(fmt.Errorf("register fs module: %w", err))
+				return fail(fmt.Errorf("register legacy fs module: %w", err))
 			}
-		}
-
-		if caps.HasWorkspace() {
-			if err := static.RegisterNativeWithDescription(
-				"workspace",
-				"window working directory controls (cd, pwd) with sensitive-path guardrails",
-				ws.workspaceModule(),
-			); err != nil {
-				return fail(fmt.Errorf("register workspace module: %w", err))
+			if err := fsbackend.RegisterNodeFSWrappers(static, false); err != nil {
+				return fail(fmt.Errorf("register node:fs/promises compat wrapper: %w", err))
 			}
-		}
-
-		var builtinRec builtinPackageRecord
-		if caps.Exec {
-			if err := static.RegisterNativeWithDescription(
-				"exec",
-				"direct subprocess execution (exec.run, exec.start/status/logs/waitReady/waitExit/stop/restart/list) with secret scrubbing, secretEnv, and output bounds",
-				ws.execModule(),
-			); err != nil {
-				return fail(fmt.Errorf("register exec module: %w", err))
-			}
-			if err := registerHostPackage(static, "$", dollarModuleSource, dollarHelp()); err != nil {
-				return fail(fmt.Errorf("register $ module: %w", err))
-			}
-			builtinRec.hasDollar = true
-			builtinRec.dollarPkgJSON = builtinHostPackageJSON
-			builtinRec.dollarSource = dollarModuleSource
-		}
-
-		if hasProcess {
-			procSource := buildProcessModuleSource(caps.Env, opts.RunMode)
-			if err := registerHostPackage(
-				static,
-				"process",
-				procSource,
-				processHelp(caps.Env, opts.RunMode),
-			); err != nil {
-				return fail(fmt.Errorf("register process module: %w", err))
-			}
-			builtinRec.hasProcess = true
-			builtinRec.procPkgJSON = builtinHostPackageJSON
-			builtinRec.procSource = procSource
-			res.Registry = &processOverlayRegistry{
-				base:    static,
-				exports: ws.processHostExports(caps.Env, opts.RunMode),
-				builtin: builtinRec,
-				caps:    caps,
+			builtinRec.hasLegacyFS = true
+		} else {
+			// Default Node-first mode (#435/#436): mount governed node:fs / fs and
+			// node:fs/promises / fs/promises without polluting globalThis.fs / globalThis.glob.
+			if err := fsbackend.RegisterNodeFSWrappers(static, true); err != nil {
+				return fail(fmt.Errorf("register node:fs wrappers: %w", err))
 			}
 		}
 	}
+
+	if caps.HasWorkspace() {
+		if err := static.RegisterNativeWithDescription(
+			"workspace",
+			"window working directory controls (cd, pwd) converging with process.chdir/process.cwd",
+			ws.workspaceModule(),
+		); err != nil {
+			return fail(fmt.Errorf("register workspace module: %w", err))
+		}
+	}
+
+	if caps.Exec {
+		if err := static.RegisterNativeWithDescription(
+			"exec",
+			"direct subprocess execution (exec.run, exec.start/status/logs/waitReady/waitExit/stop/restart/list) with secret scrubbing, secretEnv, and output bounds",
+			ws.execModule(),
+		); err != nil {
+			return fail(fmt.Errorf("register exec module: %w", err))
+		}
+		if err := registerHostPackage(static, "$", dollarModuleSource, dollarHelp()); err != nil {
+			return fail(fmt.Errorf("register $ module: %w", err))
+		}
+		builtinRec.hasDollar = true
+		builtinRec.dollarPkgJSON = builtinHostPackageJSON
+		builtinRec.dollarSource = dollarModuleSource
+		// Keep private process helper for $.env(...) batch merging & validation.
+		internals[internalProcessModuleName] = ws.processHostExports(caps.Env, opts.RunMode)
+	}
+
+	hostOverlay := &processOverlayRegistry{
+		base:      static,
+		internals: internals,
+		builtin:   builtinRec,
+		caps:      caps,
+	}
+
+	nodeBundle, err := nodestdlib.Install(hostOverlay, static, nodestdlib.Options{
+		HostCaps:            caps,
+		WindowState:         ws.state,
+		ResolveWindowState:  ws.activeState,
+		Guard:               ws.guard,
+		Approval:            ws.approval,
+		Scrubber:            ws.secrets,
+		ExtraSecretEnvVars:  ws.extraSecretNames,
+		ChildEnv:            ws.childEnv,
+		Argv:                opts.Argv,
+		RunMode:             opts.RunMode,
+		ConfineWorkDir:      opts.ConfineWorkDir,
+		PreserveHostProcess: false,
+	})
+	if err != nil {
+		return fail(fmt.Errorf("install nodestdlib: %w", err))
+	}
+
+	hostOverlay.builtin.hasNodeStdlib = true
+	hostOverlay.builtin.nodeBootstraps = slices.Clone(nodeBundle.BootstrapScripts)
+	res.Registry = nodeBundle.Registry
 
 	res.cleanups = cleanups
 	res.RefreshModules()
@@ -469,14 +525,25 @@ func Build(ctx context.Context, caps HostCaps, opts ApplyOptions, sourceLoader m
 			ConfineWorkDir:       opts.ConfineWorkDir,
 			Guardrails:           effectiveGuardrails,
 			RunMode:              opts.RunMode,
+			CompatLegacyFS:       opts.CompatLegacyFS,
 			HasSourceLoader:      sourceLoader != nil,
 			ModulesDirConfigured: modConfigured,
 			ModulesDirReal:       modReal,
-		}, res.WindowState, static, res.Registry))
+		}, res.WindowState, static, hostOverlay, res.Registry))
 	}
-	if script := generateGlobalsBootstrapJS(caps.HasFS(), caps.HasWorkspace(), caps.Exec, caps.Exec, hasProcess); script != "" {
-		res.BootstrapScripts = []string{script}
+
+	var scripts []string
+	scripts = append(scripts, nodeBundle.BootstrapScripts...)
+	if globalsScript := generateGlobalsBootstrapJS(
+		builtinRec.hasLegacyFS,
+		caps.HasWorkspace(),
+		caps.Exec,
+		caps.Exec,
+		false, // nodestdlib bootstrap already installs globalThis.process === require("process")
+	); globalsScript != "" {
+		scripts = append(scripts, globalsScript)
 	}
+	res.BootstrapScripts = scripts
 	return res, nil
 }
 
@@ -499,61 +566,132 @@ func LegacyModuleMisuseHints() []mode.MisuseHint {
 	return []mode.MisuseHint{
 		{
 			Module:  "coding",
-			Message: `require("coding") was removed; use require("fs"), require("exec"), require("workspace"), and require("$") instead`,
+			Message: `require("coding") was removed; use require("node:fs/promises"), require("doro/edit"), require("doro/grep"), require("exec"), require("workspace"), and require("$") instead`,
 		},
 		{
 			Module:  "readonly",
-			Message: `require("readonly") was removed; use require("fs") and require("workspace") instead`,
+			Message: `require("readonly") was removed; use require("node:fs/promises"), require("doro/grep"), and require("workspace") instead`,
 		},
 	}
 }
 
 // MisuseHints returns module migration and capability-availability hints for
-// the given normalized HostCaps and RunMode.
+// the given normalized HostCaps and RunMode (using default Node-first mode).
 func MisuseHints(caps HostCaps, runMode bool) []mode.MisuseHint {
+	return misuseHintsFor(caps, runMode, false)
+}
+
+func misuseHintsFor(caps HostCaps, runMode, compatLegacyFS bool) []mode.MisuseHint {
 	caps = caps.Normalize()
 	hints := LegacyModuleMisuseHints()
-	if !caps.HasProcess(runMode) {
-		msg := `module "process" is unavailable in this window; enable --cap env or --cap exec for process.env`
-		if caps.HasWorkspace() {
-			msg = `module "process" is unavailable in this window; use pwd() from require("workspace") for the current directory or enable --cap env or --cap exec for process.env`
+
+	if !caps.HasFS() {
+		for _, mod := range []string{"fs", "node:fs", "fs/promises", "node:fs/promises", "doro/grep", "doro/edit"} {
+			hints = append(hints, mode.MisuseHint{
+				Module:  mod,
+				Message: fmt.Sprintf(`module %q requires filesystem capability; enable --cap fs:read (read-only) or --cap fs (read/write)`, mod),
+			})
 		}
-		hints = append(hints, mode.MisuseHint{
-			Module:  "process",
-			Message: msg,
-		})
+	} else {
+		if !caps.HasFSWrite() {
+			hints = append(hints, mode.MisuseHint{
+				Module:  "doro/edit",
+				Message: `module "doro/edit" requires write filesystem capability; enable --cap fs (currently --cap fs:read)`,
+			})
+		}
+		if !compatLegacyFS {
+			// Guide callers migrating from legacy doro fs.* methods to standard Node fs + doro helpers + session.diff().
+			hints = append(hints,
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "edit",
+					Message: `fs.edit() moved to require("doro/edit").edit(path, { target, replacement }) (or await import("doro/edit"))`,
+				},
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "grep",
+					Message: `fs.grep() moved to require("doro/grep").grep(pattern, opts) (or await import("doro/grep"))`,
+				},
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "diff",
+					Message: `fs.diff() moved to await session.diff(path?)`,
+				},
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "list",
+					Message: `fs.list() was replaced by standard Node.js await fs.promises.readdir(dir, { withFileTypes: true })`,
+				},
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "remove",
+					Message: `fs.remove() was replaced by standard Node.js await fs.promises.rm(path, { recursive: true, force: true })`,
+				},
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "read",
+					Message: `fs.read(path) was replaced by standard Node.js await fs.promises.readFile(path, "utf8")`,
+				},
+				mode.MisuseHint{
+					Module:  "fs",
+					Member:  "write",
+					Message: `fs.write(path, data) was replaced by standard Node.js await fs.promises.writeFile(path, data, "utf8")`,
+				},
+			)
+		}
 	}
+
+	if !caps.Exec {
+		hints = append(hints,
+			mode.MisuseHint{
+				Module:  "exec",
+				Message: `module "exec" requires command execution capability; enable --cap exec`,
+			},
+			mode.MisuseHint{
+				Module:  "$",
+				Message: `module "$" requires command execution capability; enable --cap exec`,
+			},
+		)
+	}
+
 	return hints
 }
 
 // UnavailableCapabilities returns intentionally omitted capability markers for
-// help() introspection (e.g. process and process.env when disabled).
+// help() introspection (using default Node-first mode).
 func UnavailableCapabilities(caps HostCaps, runMode bool) []mode.UnavailableCapability {
+	return unavailableCapabilitiesFor(caps, runMode, false)
+}
+
+func unavailableCapabilitiesFor(caps HostCaps, runMode, compatLegacyFS bool) []mode.UnavailableCapability {
 	caps = caps.Normalize()
 	var out []mode.UnavailableCapability
-	hasBuiltinProcess := caps.HasProcess(runMode)
-	if !hasBuiltinProcess {
-		procReason := "enable with --cap env or --cap exec"
-		if caps.HasWorkspace() {
-			procReason = `use pwd() from require("workspace") for the current directory; enable --cap env or --cap exec for process.env`
+	if !caps.HasFS() {
+		fsReason := "enable with --cap fs:read (read-only) or --cap fs (read/write)"
+		if caps.Exec {
+			fsReason = "enable with --cap fs:read (inspection-only) or --cap fs (read/write)"
 		}
 		out = append(out, mode.UnavailableCapability{
-			Name:   "process",
-			Reason: procReason,
+			Name:   "node:fs",
+			Reason: fsReason,
+		})
+	} else if !caps.HasFSWrite() {
+		out = append(out, mode.UnavailableCapability{
+			Name:   "doro/edit",
+			Reason: "enable with --cap fs (currently --cap fs:read)",
+		})
+	}
+	if !caps.Exec {
+		out = append(out, mode.UnavailableCapability{
+			Name:   "exec",
+			Reason: "enable with --cap exec",
 		})
 	}
 	if !caps.Env {
-		uc := mode.UnavailableCapability{
+		out = append(out, mode.UnavailableCapability{
 			Name:   "process.env",
 			Reason: "enable with --cap env or --cap exec",
-		}
-		if !hasBuiltinProcess {
-			// Associate process.env with omitted built-in process so an external
-			// local/embedder "process" module hides this stale built-in hint,
-			// while run --cap none (where built-in process IS mounted) keeps it.
-			uc.OwnerModule = "process"
-		}
-		out = append(out, uc)
+		})
 	}
 	return out
 }
@@ -604,8 +742,7 @@ type builtinHostCapsProvider interface {
 
 // BuiltinHostCapsForRegistry returns the authorized built-in HostCaps built
 // into reg by hostcap.Build (following UnwrapModuleSources up to 16 layers),
-// or (HostCaps{}, false) when reg does not originate from hostcap.Build with
-// built-in process/exec host capabilities.
+// or (HostCaps{}, false) when reg does not originate from hostcap.Build.
 func BuiltinHostCapsForRegistry(reg mode.ModuleRegistry) (HostCaps, bool) {
 	cur := reg
 	for range 16 {
@@ -620,7 +757,7 @@ func BuiltinHostCapsForRegistry(reg mode.ModuleRegistry) (HostCaps, bool) {
 			return HostCaps{}, false
 		}
 		next := u.UnwrapModuleSources()
-		if next == nil {
+		if next == nil || next == cur {
 			return HostCaps{}, false
 		}
 		cur = next
@@ -631,15 +768,16 @@ func BuiltinHostCapsForRegistry(reg mode.ModuleRegistry) (HostCaps, bool) {
 	return HostCaps{}, false
 }
 
-// processOverlayRegistry exposes the private internal process host binding
-// ("doro/internal/process") to the built-in "process" JS package while keeping
-// it completely hidden from ListNative, ListAvailable, help(), require.available(),
-// and capability catalogs.
+// processOverlayRegistry exposes private internal host bindings
+// ("doro/internal/process", "doro/internal/fsbackend", "doro/internal/edit",
+// "doro/internal/grep") to built-in JS wrappers while keeping them completely
+// hidden from ListNative, ListAvailable, help(), require.available(), and
+// capability catalogs.
 type processOverlayRegistry struct {
-	base    *mode.StaticRegistry
-	exports map[string]any
-	builtin builtinPackageRecord
-	caps    HostCaps
+	base      *mode.StaticRegistry
+	internals map[string]map[string]any
+	builtin   builtinPackageRecord
+	caps      HostCaps
 }
 
 func (o *processOverlayRegistry) builtinHostCaps() HostCaps {
@@ -650,20 +788,22 @@ func (o *processOverlayRegistry) builtinHostCaps() HostCaps {
 }
 
 func (o *processOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
-	if name == internalProcessModuleName {
-		return &mode.NativeModule{
-			Name:    internalProcessModuleName,
-			Exports: o.exports,
-		}, true
+	if o != nil && o.internals != nil {
+		if exports, ok := o.internals[name]; ok {
+			return &mode.NativeModule{
+				Name:    name,
+				Exports: exports,
+			}, true
+		}
 	}
-	if o.base != nil {
+	if o != nil && o.base != nil {
 		return o.base.LookupNative(name)
 	}
 	return nil, false
 }
 
 func (o *processOverlayRegistry) CatalogNativeSource(owner mode.ModuleRegistry, name string) mode.ModuleRegistry {
-	if owner != o || name == internalProcessModuleName {
+	if owner != o || IsReservedInternalModule(name) {
 		return nil
 	}
 	return o.base
@@ -688,9 +828,7 @@ func (o *processOverlayRegistry) ListNative() []string {
 	if o == nil || o.base == nil {
 		return nil
 	}
-	names := slices.DeleteFunc(slices.Clone(o.base.ListNative()), func(name string) bool {
-		return name == internalProcessModuleName
-	})
+	names := slices.DeleteFunc(slices.Clone(o.base.ListNative()), IsReservedInternalModule)
 	slices.Sort(names)
 	return names
 }
@@ -700,7 +838,7 @@ func (o *processOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 		return nil
 	}
 	return slices.DeleteFunc(mode.ModuleCandidates(o.base), func(info mode.ModuleInfo) bool {
-		return info.Name == internalProcessModuleName
+		return IsReservedInternalModule(info.Name)
 	})
 }
 

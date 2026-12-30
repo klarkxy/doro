@@ -881,7 +881,7 @@ func TestVerify_P05(t *testing.T) {
 						RequireValidToolPairs:     true,
 					},
 					ToolCalls: []llm.ToolCall{
-						scripted.RunCodeToolCall("p05-err-1", `const keptBeforeErr = 77; require("fs").readFileSync("sample.txt")`, nil),
+						scripted.RunCodeToolCall("p05-err-1", `const keptBeforeErr = 77; await require("fs").read("sample.txt")`, nil),
 					},
 				},
 				scripted.Step{
@@ -892,10 +892,10 @@ func TestVerify_P05(t *testing.T) {
 						ExpectPriorReceipt:        true,
 						ReceiptStatus:             string(mode.StatusRuntimeError),
 						ReceiptIsError:            evidence.BoolPtr(true),
-						ReceiptErrorContains:      []string{"fs.readFileSync is not available", "await fs.read(path)"},
+						ReceiptErrorContains:      []string{"ERR_INVALID_ARG_TYPE", "fs.promises.readFile"},
 					},
 					ToolCalls: []llm.ToolCall{
-						scripted.RunCodeToolCall("p05-fix-2", `const txt = (await require("fs").read("sample.txt")).content.trim(); ({ txt, keptBeforeErr })`, nil),
+						scripted.RunCodeToolCall("p05-fix-2", `const txt = (await require("node:fs/promises").readFile("sample.txt", "utf8")).trim(); ({ txt, keptBeforeErr })`, nil),
 					},
 				},
 				scripted.Step{

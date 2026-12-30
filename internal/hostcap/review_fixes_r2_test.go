@@ -76,6 +76,7 @@ func TestFSGitBaselineStripsExtraSecretEnvAndScrubberValues(t *testing.T) {
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
 		TrustMode:          true,
+		CompatLegacyFS:     true,
 		WorkDir:            wsDir,
 		ExtraSecretEnvVars: []string{"USER", "USERNAME"},
 		SecretValues:       []string{tzSecret},
@@ -128,8 +129,9 @@ func TestFSWriteOversizedFileEnforcesImplicitPrecondition(t *testing.T) {
 	}
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode: true,
-		WorkDir:   wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDir:        wsDir,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -227,9 +229,10 @@ func TestFSWriteRejectsSwappedSymlinkTargetDuringApproval(t *testing.T) {
 	}
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode: true,
-		WorkDir:   wsDir,
-		Approval:  eng,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDir:        wsDir,
+		Approval:       eng,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -276,8 +279,9 @@ func TestFSRemoveEnforcesPreconditionForSmallAndOversizedFiles(t *testing.T) {
 
 	wsDir := t.TempDir()
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode: true,
-		WorkDir:   wsDir,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDir:        wsDir,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -648,6 +652,7 @@ func TestFSGlobApprovalDisplaysWindowRelativePathWithExplicitCWD(t *testing.T) {
 		}
 		buildRes, err := Build(t.Context(), ParseMustReadOnly(), ApplyOptions{
 			TrustMode:      true,
+			CompatLegacyFS: true,
 			WorkDirs:       workDirs,
 			ConfineWorkDir: confined,
 			Approval:       eng,

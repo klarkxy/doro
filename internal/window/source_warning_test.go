@@ -25,7 +25,7 @@ func TestSourceWarningsOnSharedWindow(t *testing.T) {
 		}
 	}
 	ro, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
-		WorkDir: root, ConfineWorkDir: true,
+		WorkDir: root, ConfineWorkDir: true, CompatLegacyFS: true,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)

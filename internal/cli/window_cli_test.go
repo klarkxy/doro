@@ -37,7 +37,7 @@ func TestWindowCLI_PureREPLWithoutModelAndCodingGlobals(t *testing.T) {
 		`x * 3`,
 		`typeof $`,
 		`pwd()`,
-		`(await require("fs").read("sample.txt")).content.trim()`,
+		`(await require("node:fs/promises").readFile("sample.txt", "utf8")).trim()`,
 		`// 第一条中文注释`,
 		`// 第二条中文注释`,
 	}, "\n") + "\n"
@@ -466,7 +466,7 @@ func TestWindowCLI_ThreeWayParityTUIPrintJSONAndACP(t *testing.T) {
 				tc := llm.ToolCall{
 					ID:        "parity-call-1",
 					Name:      "run_code",
-					Arguments: json.RawMessage(`{"code":"const s = require(\"parity/store\"); const fs = require(\"fs\"); await fs.write(\"parity.txt\", \"result=42\"); s.add(19); s.add(23)"}`),
+					Arguments: json.RawMessage(`{"code":"const s = require(\"parity/store\"); const fsp = require(\"node:fs/promises\"); await fsp.writeFile(\"parity.txt\", \"result=42\"); s.add(19); s.add(23)"}`),
 				}
 				_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 				return llm.Response{Model: "parity-model", ToolCalls: []llm.ToolCall{tc}, StopReason: llm.StopReasonToolUse}, nil
@@ -898,7 +898,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 					strings.Contains(tr.Content, `"dollar":"function"`) &&
 					strings.Contains(tr.Content, `"cd":"function"`) &&
 					strings.Contains(tr.Content, `"pwd":"function"`) &&
-					strings.Contains(tr.Content, `"glob":"function"`) &&
+					strings.Contains(tr.Content, `"glob":"undefined"`) &&
 					strings.Contains(tr.Content, `"proc":"object"`) &&
 					strings.Contains(tr.Content, `"cwdNonEmpty":true`) {
 					sawTurn1Globals = true

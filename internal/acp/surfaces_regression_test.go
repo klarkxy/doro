@@ -288,7 +288,7 @@ func TestACPNewServer_BackgroundTimerEnforcesConfigApproval(t *testing.T) {
 	mock := llm.NewMockClient(
 		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
 			rawArgs, _ := json.Marshal(map[string]any{
-				"code": `globalThis.__bgErr = ""; setTimeout(() => { require("fs").write("bg_escape.txt", "boom").catch(e => { globalThis.__bgErr = String(e); }); }, 25); "scheduled"`,
+				"code": `globalThis.__bgErr = ""; setTimeout(() => { require("node:fs/promises").writeFile("bg_escape.txt", "boom").catch(e => { globalThis.__bgErr = String(e); }); }, 25); "scheduled"`,
 			})
 			tc := llm.ToolCall{ID: "call_sched", Name: agent.DefaultToolName, Arguments: rawArgs}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
@@ -400,11 +400,11 @@ func TestACP_ConsecutiveEditsEmitPerCallDiffs(t *testing.T) {
 	}
 
 	mock := llm.NewMockClient(
-		makeCall("call_1_create", `await fs.write("app.go", "package main\n"); "c1"`),
+		makeCall("call_1_create", `await require("node:fs/promises").writeFile("app.go", "package main\n"); "c1"`),
 		endTurn,
-		makeCall("call_2_append", `await fs.edit("app.go", "package main\n", "package main\n\nfunc main() {}\n"); "c2"`),
+		makeCall("call_2_append", `await require("doro/edit").edit("app.go", "package main\n", "package main\n\nfunc main() {}\n"); "c2"`),
 		endTurn,
-		makeCall("call_3_delete", `await fs.remove("app.go"); "c3"`),
+		makeCall("call_3_delete", `await require("node:fs/promises").rm("app.go"); "c3"`),
 		endTurn,
 	)
 

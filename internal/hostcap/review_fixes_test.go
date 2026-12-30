@@ -47,9 +47,10 @@ func TestExecRunFixedPointCascadingMaskRedaction(t *testing.T) {
 	var liveOut strings.Builder
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode:    true,
-		WorkDirs:     []string{dir},
-		SecretValues: []string{"12345678", "abcd***efgh"},
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
+		SecretValues:   []string{"12345678", "abcd***efgh"},
 		OnExecOutput: func(stream, chunk string) {
 			if stream == "stdout" {
 				liveMu.Lock()
@@ -90,8 +91,9 @@ func TestExecRunFixedPointCascadingMaskRedaction(t *testing.T) {
 func TestExecLogsCrossChunkDynamicSecretRedaction(t *testing.T) {
 	dir := t.TempDir()
 	ws, err := NewWindowState(ApplyOptions{
-		TrustMode: true,
-		WorkDirs:  []string{dir},
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
 	})
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
@@ -99,9 +101,10 @@ func TestExecLogsCrossChunkDynamicSecretRedaction(t *testing.T) {
 	defer ws.CloseResources()
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode:   true,
-		WorkDirs:    []string{dir},
-		WindowState: ws,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
+		WindowState:    ws,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -167,10 +170,11 @@ func TestExecApprovalDistinguishesResolvedTargetsArgsAndRestart(t *testing.T) {
 	eng := &approval.Engine{Mode: approval.ModeMutating, Decider: decider}
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode:    true,
-		WorkDirs:     []string{dir},
-		Approval:     eng,
-		SecretValues: []string{"super-secret-arg-999"},
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
+		Approval:       eng,
+		SecretValues:   []string{"super-secret-arg-999"},
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -246,8 +250,9 @@ func TestExecWaitReadyNetProbeApprovalAndModeAllQueries(t *testing.T) {
 
 	dir := t.TempDir()
 	ws, err := NewWindowState(ApplyOptions{
-		TrustMode: true,
-		WorkDirs:  []string{dir},
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
 	})
 	if err != nil {
 		t.Fatalf("NewWindowState: %v", err)
@@ -273,9 +278,10 @@ func TestExecWaitReadyNetProbeApprovalAndModeAllQueries(t *testing.T) {
 	ws.SetApprovalEngine(eng)
 
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode:   true,
-		WorkDirs:    []string{dir},
-		WindowState: ws,
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
+		WindowState:    ws,
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -356,8 +362,9 @@ func TestExecWaitReadyNetProbeApprovalAndModeAllQueries(t *testing.T) {
 func TestCloseBoundWindowReapsBGProcAndUntracksSpawnedState(t *testing.T) {
 	dir := t.TempDir()
 	buildRes, err := Build(t.Context(), FullLocal(), ApplyOptions{
-		TrustMode: true,
-		WorkDirs:  []string{dir},
+		TrustMode:      true,
+		CompatLegacyFS: true,
+		WorkDirs:       []string{dir},
 	}, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
@@ -431,6 +438,7 @@ func TestFSGlobApprovesResolvedOutOfWorkspaceStaticPrefix(t *testing.T) {
 	// 1. ModeReadOnly (unconfined): must deny "../shared/*.txt" and brace-expanded "{*.txt,../shared/*.txt}".
 	roBuild, err := Build(t.Context(), ParseMustReadOnly(), ApplyOptions{
 		TrustMode:      true,
+		CompatLegacyFS: true,
 		WorkDirs:       []string{wsDir},
 		ConfineWorkDir: false,
 		Approval:       &approval.Engine{Mode: approval.ModeReadOnly},
@@ -459,6 +467,7 @@ func TestFSGlobApprovesResolvedOutOfWorkspaceStaticPrefix(t *testing.T) {
 	var prompted []approval.Action
 	mutBuild, err := Build(t.Context(), ParseMustReadOnly(), ApplyOptions{
 		TrustMode:      true,
+		CompatLegacyFS: true,
 		WorkDirs:       []string{wsDir},
 		ConfineWorkDir: false,
 		Approval: &approval.Engine{

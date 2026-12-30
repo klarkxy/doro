@@ -69,6 +69,7 @@ type workspace struct {
 	autoOfferOnboarding         bool
 	configPathFn                func() string
 	configGetenv                func(string) string
+	extraCLIArgs                []string
 	probeHTTPClient             *http.Client
 	renameOpen                  *ui.Signal[bool]
 	renameTargetID              string
@@ -133,7 +134,8 @@ func saveLayout(path string, l layout) error {
 }
 
 type workspaceOptions struct {
-	Boundary *capabilityBoundary
+	Boundary     *capabilityBoundary
+	ExtraCLIArgs []string
 }
 
 func newWorkspace(dir, path string) (*workspace, error) {
@@ -164,7 +166,8 @@ func workspaceWithOptions(dir, path string, open openWindow, opts workspaceOptio
 	a := &workspace{
 		dir: canonDir, path: path, statePath: workspaceStatePath(path),
 		open: open, archiveStore: store,
-		closeCtx: closeCtx, closeCancel: closeCancel,
+		extraCLIArgs: slices.Clone(opts.ExtraCLIArgs),
+		closeCtx:     closeCtx, closeCancel: closeCancel,
 		panels: ui.NewSignalFunc([]*panel{}, nil), panel: ui.NewSignal[*panel](nil),
 		projects: ui.NewSignalFunc([]*projectRecord{}, nil), selectedProject: ui.NewSignal(""),
 		sheets: ui.NewSignalFunc([]*sheet{}, nil), current: ui.NewSignal(""),

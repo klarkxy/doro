@@ -35,7 +35,7 @@ func TestMCPArticleRankingOutput(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "usage.jsonl")
 	rec := debuglog.Open(logPath, debuglog.Meta{Mode: "mcp"}, nil)
 	defer rec.Close()
-	built, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{WorkDir: root, ConfineWorkDir: true}, nil)
+	built, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{WorkDir: root, ConfineWorkDir: true, CompatLegacyFS: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

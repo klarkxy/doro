@@ -357,11 +357,25 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 	t.Run("env disabled drops archived Env and UnsetEnv", func(t *testing.T) {
 		ws := host.ResolveWorkspaceDir(t.TempDir())
 		archiveDir := t.TempDir()
-		cfg := Config{
-			HostCaps:       hostcap.ReadOnly(),
+		buildRes, err := hostcap.Build(t.Context(), hostcap.ReadOnly(), hostcap.ApplyOptions{
 			WorkDirs:       []string{ws},
 			ConfineWorkDir: true,
-			ArchiveDir:     archiveDir,
+			TrustMode:      true,
+			InitialEnv:     []string{"DORO_BOUNDARY_BASE=base"},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer buildRes.Close()
+		cfg := Config{
+			HostCaps:                hostcap.ReadOnly(),
+			Modules:                 buildRes.Registry,
+			BootstrapScripts:        buildRes.BootstrapScripts,
+			MisuseHints:             buildRes.MisuseHints,
+			UnavailableCapabilities: buildRes.UnavailableCapabilities,
+			WorkDirs:                []string{ws},
+			ConfineWorkDir:          true,
+			ArchiveDir:              archiveDir,
 		}
 		scope := cfg.ResolveArchiveScope()
 		store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: archiveDir})
@@ -399,18 +413,32 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 	t.Run("session.restore refuses to overwrite mounted host modules and controls", func(t *testing.T) {
 		ws := host.ResolveWorkspaceDir(t.TempDir())
 		archiveDir := t.TempDir()
-		cfg := Config{
-			HostCaps:       hostcap.FullLocal(),
+		buildRes, err := hostcap.Build(t.Context(), hostcap.FullLocal(), hostcap.ApplyOptions{
 			WorkDirs:       []string{ws},
 			ConfineWorkDir: true,
-			ArchiveDir:     archiveDir,
+			TrustMode:      true,
+			InitialEnv:     []string{"DORO_BOUNDARY_BASE=base"},
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer buildRes.Close()
+		cfg := Config{
+			HostCaps:                hostcap.FullLocal(),
+			Modules:                 buildRes.Registry,
+			BootstrapScripts:        buildRes.BootstrapScripts,
+			MisuseHints:             buildRes.MisuseHints,
+			UnavailableCapabilities: buildRes.UnavailableCapabilities,
+			WorkDirs:                []string{ws},
+			ConfineWorkDir:          true,
+			ArchiveDir:              archiveDir,
 		}
 		scope := cfg.ResolveArchiveScope()
 		store, err := host.NewFileArchiveStore(host.FileArchiveStoreConfig{Dir: archiveDir})
 		if err != nil {
 			t.Fatal(err)
 		}
-		blocked := []string{"fs", "workspace", "session", "glob", "cd", "pwd", "exec", "$", "process"}
+		blocked := []string{"workspace", "session", "cd", "pwd", "exec", "$", "process"}
 		bindings := []host.BindingSummary{{Name: "legit", Type: "number", Restorable: true}}
 		snapshots := map[string]json.RawMessage{"legit": json.RawMessage(`42`)}
 		for _, name := range blocked {
@@ -443,9 +471,9 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 			const rep = await session.restore();
 			const skippedNames = (rep.skipped || []).map(s => s.name).sort().join(",");
 			const intact = [
-				fs === require("fs"),
-				typeof fs.read === "function",
-				typeof glob === "function",
+				typeof fs === "undefined",
+				typeof require("node:fs/promises").readFile === "function",
+				typeof glob === "undefined",
 				typeof cd === "function",
 				typeof pwd === "function",
 				typeof exec.run === "function",
@@ -456,7 +484,7 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 				legit === 42
 			].every(Boolean);
 			[rep.restored.join(","), skippedNames, String(intact)].join("|")
-		`, "legit|$,cd,exec,fs,glob,process,pwd,session,workspace|true")
+		`, "legit|$,cd,exec,process,pwd,session,workspace|true")
 	})
 
 	t.Run("hot VM LRU eviction and wake rebuilds globals without respawning downstream MCP", func(t *testing.T) {
@@ -523,7 +551,7 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 		c.want(t, "alpha", `
 			const kept = "after-lru";
 			const res = await require("mcp/counter").call("ping", {});
-			String(res.count === 1 && typeof fs.read === "function" && typeof $ === "function")
+			String(res.count === 1 && typeof require("node:fs/promises").readFile === "function" && typeof $ === "function")
 		`, "true")
 
 		// Session "beta" forces LRU eviction of "alpha" (VM 1 closed + archived).
@@ -540,7 +568,7 @@ func TestMCPArchiveBoundary_SameScopeSafeRestore(t *testing.T) {
 		c.want(t, "alpha", `
 			await session.restore("kept");
 			const res = await require("mcp/counter").call("ping", {});
-			[kept, String(res.count === 2), String(fs === require("fs")), String(typeof pwd === "function"), String(typeof $ === "function")].join("|")
+			[kept, String(res.count === 2), String(typeof require("node:fs/promises").readFile === "function"), String(typeof pwd === "function"), String(typeof $ === "function")].join("|")
 		`, "after-lru|true|true|true|true")
 
 		if gotInits := serverInstantiations.Load(); gotInits != initialInits {
@@ -838,11 +866,13 @@ func TestMCPArchiveBoundary_ReadOnlyLocalProcessPackageDoesNotBlockRestore(t *te
 	ws := t.TempDir()
 	mods := t.TempDir()
 	archDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(mods, "process"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(mods, "process", "index.js"), []byte(`module.exports = { local: true };`), 0o600); err != nil {
-		t.Fatal(err)
+	for _, pkg := range []string{"process", "$"} {
+		if err := os.MkdirAll(filepath.Join(mods, pkg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mods, pkg, "index.js"), []byte(`module.exports = { local: true };`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	newServer := func(t *testing.T) windowClient {
@@ -878,9 +908,16 @@ func TestMCPArchiveBoundary_ReadOnlyLocalProcessPackageDoesNotBlockRestore(t *te
 	}
 
 	c1 := newServer(t)
-	out := c1.run(t, "proc-var", `const process = 42; process`)
-	if out.Status != "completed" || out.Result != float64(42) {
-		t.Fatalf("seed const process = 42 failed: %+v", out)
+	// Under Node-first (#428), built-in `process` is always mounted and must not be
+	// hijacked by local mods/process/index.js; `$` is unmounted in ReadOnly so a local
+	// mods/$/index.js must not falsely block user variable `$` from session.restore().
+	out := c1.run(t, "proc-var", `const $ = 42; ({ dollar: $, builtInProc: typeof process === "object" && !process.local && Object.keys(process.env).length === 0 })`)
+	if out.Status != "completed" {
+		t.Fatalf("seed const $ = 42 failed: %+v", out)
+	}
+	seedMap, _ := out.Result.(map[string]any)
+	if seedMap["dollar"] != float64(42) || seedMap["builtInProc"] != true {
+		t.Fatalf("unexpected seed result: %+v", out.Result)
 	}
 	c1.close()
 
@@ -890,13 +927,13 @@ func TestMCPArchiveBoundary_ReadOnlyLocalProcessPackageDoesNotBlockRestore(t *te
 	if wake.Status != "session_archived" {
 		t.Fatalf("expected archive wake, got %+v", wake)
 	}
-	restored := c2.run(t, "proc-var", `const rep = await session.restore("process"); ({ restored: rep.restored || [], skipped: rep.skipped || [], val: process })`)
+	restored := c2.run(t, "proc-var", `const rep = await session.restore("$"); ({ restored: rep.restored || [], skipped: rep.skipped || [], val: $ })`)
 	if restored.Status != "completed" {
-		t.Fatalf("restore process failed: %+v", restored)
+		t.Fatalf("restore $ failed: %+v", restored)
 	}
 	m, _ := restored.Result.(map[string]any)
 	if m["val"] != float64(42) {
-		t.Fatalf("local mods/process/index.js falsely blocked session.restore('process'): %+v", restored.Result)
+		t.Fatalf("local mods/$/index.js falsely blocked session.restore('$'): %+v", restored.Result)
 	}
 }
 

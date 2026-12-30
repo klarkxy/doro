@@ -42,6 +42,8 @@ type MCPConfigFile struct {
 	TrustMode          *bool              `json:"trust_mode,omitempty"`
 	Approval           json.RawMessage    `json:"approval,omitempty"`
 	ExtraSecretEnvVars []string           `json:"extra_secret_env_vars,omitempty"`
+	CompatLegacyFS     *bool              `json:"compat_legacy_fs,omitempty"`
+	NPM                json.RawMessage    `json:"npm,omitempty"`
 	Timeout            *string            `json:"timeout,omitempty"`
 	MaxResultBytes     *int               `json:"max_result_bytes,omitempty"`
 	MaxLogBytes        *int               `json:"max_log_bytes,omitempty"`
@@ -110,6 +112,8 @@ type ResolvedMCPConfig struct {
 	Approval           approval.Mode
 	ApprovalSet        bool
 	ExtraSecretEnvVars []string
+	CompatLegacyFS     *bool
+	NPM                NPMConfig
 	Timeout            *time.Duration
 	MaxResultBytes     *int
 	MaxLogBytes        *int
@@ -149,13 +153,29 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		return ResolvedMCPConfig{}, errors.New("mcp config: --config path must not be empty")
 	}
 
+	// Resolve OS symlinks BEFORE filepath.Abs lexically collapses `link/..`
+	// components (e.g. `/repo/link/../model.json` where `link -> /repo/sub/nested`
+	// resolves via open(2) to `/repo/sub/model.json`, not `/repo/model.json`).
+	var resolvedRawPath string
+	if evalRaw, evalErr := filepath.EvalSymlinks(cleanPath); evalErr == nil && strings.TrimSpace(evalRaw) != "" {
+		if absEval, absErr := filepath.Abs(evalRaw); absErr == nil {
+			resolvedRawPath = absEval
+		} else {
+			resolvedRawPath = filepath.Clean(evalRaw)
+		}
+	}
+
 	absPath := cleanPath
 	if abs, err := filepath.Abs(cleanPath); err == nil {
 		absPath = abs
 	}
 	cfgDir := filepath.Dir(absPath)
 
-	raw, err := os.ReadFile(cleanPath)
+	readPath := cleanPath
+	if resolvedRawPath != "" {
+		readPath = resolvedRawPath
+	}
+	raw, err := os.ReadFile(readPath)
 	if err != nil {
 		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: read file: %w", cleanPath, err)
 	}
@@ -173,6 +193,7 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	}
 	var topKeys map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &topKeys)
+	topMembers, _ := scanJSONObjectMembers(raw)
 
 	// Build full candidate workspace list (CLI/process workdirs plus any declared in file)
 	// so a workspace `.doro.json` in a secondary workdir or one that changes workdir
@@ -181,23 +202,53 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 	if len(checkDirs) == 0 {
 		checkDirs = append(checkDirs, "")
 	}
+	resolvedCfgDir := ""
+	if resolvedRawPath != "" {
+		resolvedCfgDir = filepath.Dir(resolvedRawPath)
+	}
 	if wd := strings.TrimSpace(file.WorkDir); wd != "" {
 		checkDirs = append(checkDirs, resolveConfigPath(wd, cfgDir))
+		if resolvedCfgDir != "" && resolvedCfgDir != cfgDir {
+			checkDirs = append(checkDirs, resolveConfigPath(wd, resolvedCfgDir))
+		}
 	}
 	for _, rawDir := range file.WorkDirs {
 		if d := strings.TrimSpace(rawDir); d != "" {
 			checkDirs = append(checkDirs, resolveConfigPath(d, cfgDir))
+			if resolvedCfgDir != "" && resolvedCfgDir != cfgDir {
+				checkDirs = append(checkDirs, resolveConfigPath(d, resolvedCfgDir))
+			}
 		}
 	}
 	isWSConfig := false
 	resolvedAbsPath := evalSymlinksWithAncestors(absPath)
+	pathCandidates := []string{cleanPath, absPath}
+	if resolvedRawPath != "" {
+		pathCandidates = append(pathCandidates, resolvedRawPath)
+	}
+	if resolvedAbsPath != "" {
+		pathCandidates = append(pathCandidates, resolvedAbsPath)
+	}
 	for _, wd := range checkDirs {
-		if isWorkspaceConfigPath(absPath, wd) || (resolvedAbsPath != "" && isWorkspaceConfigPath(resolvedAbsPath, wd)) {
-			isWSConfig = true
+		for _, cand := range pathCandidates {
+			if isWorkspaceConfigPath(cand, wd) {
+				isWSConfig = true
+				break
+			}
+		}
+		if isWSConfig {
 			break
 		}
 	}
-	isDoroJSON := isWSConfig || strings.EqualFold(filepath.Base(absPath), ".doro.json") || strings.EqualFold(filepath.Base(resolvedAbsPath), ".doro.json")
+	isDoroJSON := isWSConfig
+	if !isDoroJSON {
+		for _, cand := range pathCandidates {
+			if strings.EqualFold(filepath.Base(cand), ".doro.json") {
+				isDoroJSON = true
+				break
+			}
+		}
+	}
 
 	if hasJSONKey(topKeys, "presets") || len(file.LegacyPresets) > 0 {
 		if isDoroJSON {
@@ -234,15 +285,21 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 		if len(file.CLI) > 0 || hasJSONKey(topKeys, "cli") {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field \"cli\": CLI discovery requires explicit host configuration outside workspace .doro.json", cleanPath)
 		}
+		if len(file.NPM) > 0 || file.CompatLegacyFS != nil ||
+			hasJSONKey(topKeys, "npm") || hasJSONKey(topKeys, "compat_legacy_fs") {
+			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceNPMConfigNotAllowed)
+		}
 	}
 	if isWSConfig || isDoroJSON {
-		if (file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0) || hasGuardrailsAllowedPathsKey(topKeys) {
+		if (file.Guardrails != nil && len(file.Guardrails.AllowedPaths) > 0) || hasGuardrailsAllowedPathsInMembers(topMembers) || hasGuardrailsAllowedPathsKey(topKeys) {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceAllowlistNotAllowed)
 		}
 		if strings.TrimSpace(file.WorkDir) != "" || len(file.WorkDirs) > 0 || file.ConfineWorkDir != nil ||
 			hasJSONKey(topKeys, "workdir") || hasJSONKey(topKeys, "workdirs") || hasJSONKey(topKeys, "confine_workdir") {
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: %w", cleanPath, ErrWorkspaceConfinementNotAllowed)
 		}
+	} else if countJSONKeyMembers(topMembers, "host_caps") > 1 {
+		return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: duplicate field \"host_caps\" (including case variants) is not allowed", cleanPath)
 	}
 
 	res := ResolvedMCPConfig{
@@ -319,6 +376,14 @@ func LoadMCPConfigFileForWorkDirs(path string, workDirs []string) (ResolvedMCPCo
 			return ResolvedMCPConfig{}, fmt.Errorf("mcp config %q: field %q must be a valid environment variable name", cleanPath, fmt.Sprintf("extra_secret_env_vars[%d]", i))
 		}
 		res.ExtraSecretEnvVars = appendUniqueStrings(res.ExtraSecretEnvVars, name)
+	}
+	res.CompatLegacyFS = file.CompatLegacyFS
+	if len(file.NPM) > 0 {
+		parsedNPM, npmErr := parseNPMUserConfigJSON(file.NPM, cleanPath, cfgDir)
+		if npmErr != nil {
+			return ResolvedMCPConfig{}, npmErr
+		}
+		res.NPM = parsedNPM
 	}
 
 	if file.Guardrails != nil {
@@ -692,6 +757,32 @@ func applyMCPConfigFile(cfg ResolvedMCPConfig, common *CommonFlags, pool *MCPPoo
 	}
 	if len(cfg.ExtraSecretEnvVars) > 0 {
 		common.ExtraSecretEnvVars = appendUniqueStrings(common.ExtraSecretEnvVars, cfg.ExtraSecretEnvVars...)
+	}
+	if !visited["compat-legacy-fs"] && cfg.CompatLegacyFS != nil {
+		common.CompatLegacyFS = *cfg.CompatLegacyFS
+		common.CompatLegacyFSSet = true
+	}
+	if cfg.NPM.Enabled() {
+		merged := cfg.NPM.Clone()
+		if visited["npm-cache-dir"] {
+			merged.CacheDir = common.NPM.CacheDir
+		}
+		if visited["npm-lockfile"] {
+			merged.Lockfile = common.NPM.Lockfile
+		}
+		if visited["npm-registry"] {
+			merged.RegistryURL = common.NPM.RegistryURL
+		}
+		if visited["npm-offline"] {
+			merged.Offline = common.NPM.Offline
+		}
+		if visited["npm-auto-fetch"] {
+			merged.AutoFetch = common.NPM.AutoFetch
+		}
+		if common.NPM.Configured {
+			merged.Configured = true
+		}
+		common.NPM = merged
 	}
 	if !visited["timeout"] && cfg.Timeout != nil {
 		common.Timeout = *cfg.Timeout

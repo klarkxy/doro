@@ -121,7 +121,7 @@ func TestWave2B_ApprovalEnforcementAndProjectContextPrompt(t *testing.T) {
 			tc := llm.ToolCall{
 				ID:        "tc-write",
 				Name:      "run_code",
-				Arguments: json.RawMessage(`{"code":"let msg = ''; try { await fs.write('blocked.txt', 'nope'); } catch (e) { msg = String(e.message || e); } msg"}`),
+				Arguments: json.RawMessage(`{"code":"let msg = ''; try { await require('node:fs/promises').writeFile('blocked.txt', 'nope'); } catch (e) { msg = String(e.message || e); } msg"}`),
 			}
 			_ = emit(llm.Event{Type: llm.EventToolCallReady, ToolCall: &tc})
 			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonToolUse})
@@ -163,7 +163,7 @@ func TestWave2B_ApprovalEnforcementAndProjectContextPrompt(t *testing.T) {
 	if !strings.Contains(capturedSystem, "Always run go test") || !strings.Contains(capturedSystem, "advisory coding conventions") {
 		t.Fatalf("system prompt missing projectctx AGENTS.md with advisory framing:\n%s", capturedSystem)
 	}
-	if !strings.Contains(capturedSystem, "Coding workflow:") || !strings.Contains(capturedSystem, "fs.diff()") {
+	if !strings.Contains(capturedSystem, "Coding workflow:") || !strings.Contains(capturedSystem, "session.diff()") {
 		t.Fatalf("system prompt missing #57 coding workflow guidance:\n%s", capturedSystem)
 	}
 
@@ -506,7 +506,7 @@ func TestCLI_InteractiveApprovalSurvivesSessionReset(t *testing.T) {
 
 	// Gen 1 write: approved via first "y\n".
 	r1, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `await require("fs").write("a.txt", "gen1"); "ok1"`,
+		Code: `await require("node:fs/promises").writeFile("a.txt", "gen1"); "ok1"`,
 	}, host.SubmitOptions{})
 	if err != nil || r1.Result.Status != mode.StatusCompleted {
 		t.Fatalf("gen1 write failed: err=%v res=%+v stderr=%q", err, r1, stderr.String())
@@ -519,7 +519,7 @@ func TestCLI_InteractiveApprovalSurvivesSessionReset(t *testing.T) {
 
 	// Gen 2 write: must STILL prompt interactiveActionDecider (second "y\n") instead of ErrNoChannel!
 	r2, err := mgr.Submit(context.Background(), key, mode.Request{
-		Code: `await require("fs").write("b.txt", "gen2"); "ok2"`,
+		Code: `await require("node:fs/promises").writeFile("b.txt", "gen2"); "ok2"`,
 	}, host.SubmitOptions{})
 	if err != nil || r2.Result.Status != mode.StatusCompleted {
 		t.Fatalf("gen2 write after session.reset() failed (lost ActionDecider?): err=%v res=%+v stderr=%q", err, r2, stderr.String())
@@ -580,7 +580,7 @@ func TestCLI_WindowManagerWiresRestorePolicyForSubdirReconcile(t *testing.T) {
 				capturedMgr = mgr
 			},
 			Run: func(ctx context.Context, win *window.Window, _ console.WindowBackend) error {
-				if _, err := win.Submit(ctx, console.SubmitRequest{Code: `cd("sub"); await fs.write("a.go", "package sub\nconst v = 2\n"); "ok"`}, nil); err != nil {
+				if _, err := win.Submit(ctx, console.SubmitRequest{Code: `cd("sub"); await require("node:fs/promises").writeFile("a.go", "package sub\nconst v = 2\n"); "ok"`}, nil); err != nil {
 					return err
 				}
 				if capturedMgr == nil {

@@ -23,10 +23,12 @@ import (
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/mcpserver"
+	"github.com/klarkxy/doro/internal/npmpkg"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/mode"
@@ -349,9 +351,10 @@ func (a *App) applyOptionsForFlags(common CommonFlags, secretValues []string) ho
 		ConfineWorkDir:     common.ConfineWorkDir,
 		PathGuard:          common.Guardrails,
 		SecretValues:       secretValues,
-		ExtraSecretEnvVars: append([]string(nil), common.ExtraSecretEnvVars...),
+		ExtraSecretEnvVars: effectiveSecretEnvVars(common),
 		Approval:           a.approvalEngineForFlags(common, secretValues),
 		TrustMode:          common.TrustMode,
+		CompatLegacyFS:     CompatLegacyFSEnabled(common),
 		ChildEnv:           ChildEnv,
 	}
 }
@@ -827,12 +830,12 @@ func (a *App) runAgent(args []string) int {
 		})
 	}
 
-	// 5. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server.
+	// 5. Build unified module registry ONCE from presets + optional --modules-dir + --mcp-server + npm.
 	var secretValues []string
 	if strings.TrimSpace(modelCfg.APIKey) != "" {
 		secretValues = append(secretValues, modelCfg.APIKey)
 	}
-	buildRes, err := a.buildModules(ctx, common, secretValues...)
+	buildRes, _, npmRes, err := a.buildModulesWithNPM(ctx, common, nil, secretValues...)
 	if err != nil {
 		return failConfig("%v", err)
 	}
@@ -843,7 +846,7 @@ func (a *App) runAgent(args []string) int {
 	if eff.WorkDir == "" {
 		eff.WorkDir = effectiveWD
 	}
-	modeOpts := a.buildModeOptions(common, buildRes, secretValues...)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx, secretValues...)
 
 	if a.AgentHandler != nil {
 		return a.AgentHandler(ctx, AgentInvocation{
@@ -1052,7 +1055,7 @@ func (a *App) runScript(args []string) int {
 	}
 
 	liveStream := !common.JSONOutput && a.RunHandler == nil
-	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(opts *hostcap.ApplyOptions) {
+	buildRes, _, npmRes, err := a.buildModulesWithNPM(ctx, common, func(opts *hostcap.ApplyOptions) {
 		opts.RunMode = true
 		opts.Argv = argv
 		opts.Stdin = scriptStdin
@@ -1077,7 +1080,7 @@ func (a *App) runScript(args []string) int {
 	ctrl.setDrain(buildRes.DrainExec)
 
 	eff := a.assembleEffectiveConfig(ModeRun, common, resolvedCaps, buildRes.Modules)
-	modeOpts := a.buildModeOptions(common, buildRes)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx)
 	if a.RunHandler == nil {
 		modeOpts.OnExit = ctrl.onExit
 		if liveStream {
@@ -1188,7 +1191,7 @@ func (a *App) runREPL(args []string) int {
 		common.ApprovalMode != "" && common.ApprovalMode != approval.ModeYOLO {
 		interactiveDecider = a.interactiveActionDecider(a.REPLPrompt, nil)
 	}
-	buildRes, _, err := a.buildModulesAndMount(ctx, common, func(ao *hostcap.ApplyOptions) {
+	buildRes, _, npmRes, err := a.buildModulesWithNPM(ctx, common, func(ao *hostcap.ApplyOptions) {
 		applyInteractiveActionDecider(ao, interactiveDecider)
 	})
 	if err != nil {
@@ -1200,7 +1203,7 @@ func (a *App) runREPL(args []string) int {
 	}
 
 	eff := a.assembleEffectiveConfig(ModeREPL, common, resolvedCaps, buildRes.Modules)
-	modeOpts := a.buildModeOptions(common, buildRes)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx)
 
 	interruptCh, stopInterrupts := forwardInterrupts(a.REPLInterrupt, 1)
 	defer stopInterrupts()
@@ -1274,6 +1277,23 @@ func (a *App) runMCP(args []string) int {
 		switch f.Name {
 		case "confine-workdir":
 			common.ConfineWorkDirSet = true
+		case "compat-legacy-fs":
+			common.CompatLegacyFSSet = true
+		case "npm-cache-dir":
+			common.NPMCacheDirSet = true
+			common.NPM.Configured = true
+		case "npm-lockfile":
+			common.NPMLockfileSet = true
+			common.NPM.Configured = true
+		case "npm-registry":
+			common.NPMRegistrySet = true
+			common.NPM.Configured = true
+		case "npm-offline":
+			common.NPMOfflineSet = true
+			common.NPM.Configured = true
+		case "npm-auto-fetch":
+			common.NPMAutoFetchSet = true
+			common.NPM.Configured = true
 		case "max-hot-vms":
 			pool.MaxHotVMsSet = true
 		case "max-sessions":
@@ -1393,7 +1413,33 @@ func (a *App) runMCP(args []string) int {
 	archiveDir := a.protectMCPPaths(&protectedCommon, pool)
 	workDirs := protectedCommon.EffectiveWorkDirs(a.workDir())
 
-	buildRes, mount, err := a.buildModulesAndMount(ctx, protectedCommon, nil)
+	// Keep the shared MCP base registry free of mutable per-window npm state:
+	// validate npm upfront and mount a fresh isolated *npmpkg.Bridge per VM via
+	// mcpserver.Config.NPMBridgeFactory so named sessions & session.reset() never
+	// leak installed packages across windows (while sharing the immutable disk cache).
+	if protectedCommon.NPM.Enabled() {
+		if !protectedCommon.NPM.Offline && !protectedCommon.TrustMode {
+			fmt.Fprintf(a.stderr(), "mcp: %v: online npm acquisition requires --trust-mode\n", ErrTrustModeRequired)
+			return 2
+		}
+		if err := ValidateNPMConfig(protectedCommon.NPM); err != nil {
+			fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
+			return 2
+		}
+		if lf := strings.TrimSpace(protectedCommon.NPM.Lockfile); lf != "" {
+			if _, _, err := BuildNPMBridge(ctx, protectedCommon.NPM, NPMBridgeBuildOptions{
+				Getenv:   a.getenv,
+				Scrubber: a.buildSecretScrubberForFlags(protectedCommon),
+			}); err != nil {
+				fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
+				return 1
+			}
+		}
+	}
+
+	baseNoNPM := protectedCommon
+	baseNoNPM.NPM = NPMConfig{}
+	buildRes, mount, _, err := a.buildModulesWithNPM(ctx, baseNoNPM, nil)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "mcp: %s\n", redactSecretErrorText(err.Error()))
 		return 1
@@ -1418,6 +1464,20 @@ func (a *App) runMCP(args []string) int {
 
 	debugRec := a.openDebugRecorder(ModeMCP, common, common.PrimaryWorkDir(a.workDir()))
 	defer debugRec.Close()
+
+	mcpScrubber := a.buildSecretScrubberForFlags(common)
+	mcpApproval := a.approvalEngineForFlags(common, nil)
+	var npmBridgeFactory func(context.Context, host.VMSpec) (*npmpkg.Bridge, *mode.PackageContext, error)
+	if common.NPM.Enabled() {
+		npmCfgCopy := common.NPM.Clone()
+		npmBridgeFactory = func(vmCtx context.Context, _ host.VMSpec) (*npmpkg.Bridge, *mode.PackageContext, error) {
+			return BuildNPMBridge(vmCtx, npmCfgCopy, NPMBridgeBuildOptions{
+				Getenv:   a.getenv,
+				Approval: mcpApproval,
+				Scrubber: mcpScrubber,
+			})
+		}
+	}
 
 	boundary := scope.Boundary
 	srv, err := mcpserver.New(mcpserver.Config{
@@ -1451,7 +1511,11 @@ func (a *App) runMCP(args []string) int {
 		MaxLogBytes:             common.MaxLogBytes,
 		MaxSummaryBytes:         common.MaxSummaryBytes,
 		InputLimits:             mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
-		Secrets:                 a.buildSecretScrubberForFlags(common),
+		Secrets:                 mcpScrubber,
+		Approval:                mcpApproval,
+		NPMBridgeFactory:        npmBridgeFactory,
+		NPMBoundaryDigest:       NPMBoundaryDigest(common.NPM, a.getenv),
+		CompatLegacyFS:          common.CompatLegacyFS,
 		DebugRecorder:           debugRec,
 	})
 	if err != nil {
@@ -1471,19 +1535,32 @@ func (a *App) buildModules(ctx context.Context, common CommonFlags, secretValues
 	return res, err
 }
 
+type npmBuildAttachment struct {
+	bridge *npmpkg.Bridge
+	pkgCtx *mode.PackageContext
+}
+
 // The build owns the startup mount. ACP borrows it to rebuild workspace rules
 // for each VM without resolving --modules-dir again.
 func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook func(*hostcap.ApplyOptions), secretValues ...string) (build *hostcap.BuildResult, shared *mcpserver.ModuleMount, err error) {
+	build, shared, _, err = a.buildModulesWithNPM(ctx, common, hook, secretValues...)
+	return build, shared, err
+}
+
+func (a *App) buildModulesWithNPM(ctx context.Context, common CommonFlags, hook func(*hostcap.ApplyOptions), secretValues ...string) (build *hostcap.BuildResult, shared *mcpserver.ModuleMount, npmAtt npmBuildAttachment, err error) {
 	mcpSpecs, err := mcpbridge.ParseMCPServerSpecs(common.MCPServers)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, npmBuildAttachment{}, err
 	}
 	if len(mcpSpecs) > 0 && !common.TrustMode {
-		return nil, nil, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+		return nil, nil, npmBuildAttachment{}, fmt.Errorf("%w: --mcp-server requires --trust-mode because downstream MCP tools run without isolation or approval (#17)", ErrTrustModeRequired)
+	}
+	if common.NPM.Enabled() && !common.NPM.Offline && !common.TrustMode {
+		return nil, nil, npmBuildAttachment{}, fmt.Errorf("%w: online npm acquisition requires --trust-mode (or pass --npm-offline with --npm-lockfile for offline replay)", ErrTrustModeRequired)
 	}
 
 	if err := common.HostCaps.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, npmBuildAttachment{}, err
 	}
 	caps := common.HostCaps.Normalize()
 
@@ -1491,7 +1568,7 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	if strings.TrimSpace(common.ModulesDir) != "" {
 		mount, err = mcpserver.NewModuleMount(common.ModulesDir)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, npmBuildAttachment{}, err
 		}
 		defer func() {
 			if build == nil {
@@ -1508,22 +1585,50 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 	}
 	loader, err := mount.Loader(applyOpts.WorkDirs, applyOpts.PathGuard)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, npmBuildAttachment{}, err
 	}
-	res, err := hostcap.Build(ctx, caps, applyOpts, loader)
+
+	var npmBridge *npmpkg.Bridge
+	var npmPkgCtx *mode.PackageContext
+	if common.NPM.Enabled() {
+		npmScrubber := a.buildSecretScrubberForFlags(common, secretValues...)
+		if applyOpts.WindowState != nil && applyOpts.WindowState.Vault() != nil && applyOpts.WindowState.Vault().Scrubber() != nil {
+			npmScrubber = applyOpts.WindowState.Vault().Scrubber()
+		}
+		npmBridge, npmPkgCtx, err = BuildNPMBridge(ctx, common.NPM, NPMBridgeBuildOptions{
+			Getenv:   a.getenv,
+			Approval: applyOpts.Approval,
+			Scrubber: npmScrubber,
+		})
+		if err != nil {
+			return nil, nil, npmBuildAttachment{}, err
+		}
+	}
+
+	composedLoader := ComposeSourceLoader(loader, npmBridge)
+	res, err := hostcap.Build(ctx, caps, applyOpts, composedLoader)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, npmBuildAttachment{}, err
+	}
+
+	if npmBridge != nil {
+		reg := res.EnsureRegistry(composedLoader)
+		if err := npmpkg.RegisterNPMModule(reg, npmBridge); err != nil {
+			_ = res.Close()
+			return nil, nil, npmBuildAttachment{}, err
+		}
+		res.RefreshModules()
 	}
 
 	if len(common.CLI) > 0 {
 		if err := addCLIMetadata(res.Static, common, a.buildSecretScrubberForFlags(common, secretValues...)); err != nil {
 			_ = res.Close()
-			return nil, nil, err
+			return nil, nil, npmBuildAttachment{}, err
 		}
 	}
 	if len(mcpSpecs) > 0 {
 		scrubber := a.buildSecretScrubberForFlags(common, secretValues...)
-		extraSecretVars := append([]string(nil), common.ExtraSecretEnvVars...)
+		extraSecretVars := effectiveSecretEnvVars(common)
 		mcpChildEnv := func(base []string) []string {
 			return ChildEnv(secrets.CleanSubprocessEnv(base, scrubber, extraSecretVars))
 		}
@@ -1534,38 +1639,38 @@ func (a *App) buildModulesAndMount(ctx context.Context, common CommonFlags, hook
 		})
 		if err != nil {
 			_ = res.Close()
-			return nil, nil, err
+			return nil, nil, npmBuildAttachment{}, err
 		}
-		reg := res.EnsureRegistry(loader)
+		reg := res.EnsureRegistry(composedLoader)
 		if err := bridge.Register(reg); err != nil {
 			_ = bridge.Close()
 			_ = res.Close()
-			return nil, nil, err
+			return nil, nil, npmBuildAttachment{}, err
 		}
 		res.AddCleanup(bridge.Close)
 		if err := applyMCPHints(reg, common.MCPHints, scrubber); err != nil {
 			_ = res.Close()
-			return nil, nil, err
+			return nil, nil, npmBuildAttachment{}, err
 		}
 		res.RefreshModules()
 	}
 
 	if len(a.ExtraNativeModules) > 0 {
-		reg := res.EnsureRegistry(loader)
+		reg := res.EnsureRegistry(composedLoader)
 		for _, mod := range a.ExtraNativeModules {
 			if hostcap.IsReservedInternalModule(mod.Name) {
 				_ = res.Close()
-				return nil, nil, fmt.Errorf("%w: %q is reserved for internal host bindings", mode.ErrInvalidModuleName, strings.TrimSpace(mod.Name))
+				return nil, nil, npmBuildAttachment{}, fmt.Errorf("%w: %q is reserved for internal host bindings", mode.ErrInvalidModuleName, strings.TrimSpace(mod.Name))
 			}
 			if err := reg.RegisterModule(mod); err != nil {
 				_ = res.Close()
-				return nil, nil, err
+				return nil, nil, npmBuildAttachment{}, err
 			}
 		}
 		res.RefreshModules()
 	}
 
-	return res, mount, nil
+	return res, mount, npmBuildAttachment{bridge: npmBridge, pkgCtx: npmPkgCtx}, nil
 }
 
 func forwardInterrupts(override <-chan struct{}, bufSize int) (<-chan struct{}, func()) {
@@ -1675,21 +1780,23 @@ func (a *App) buildSecretScrubber(secretValues ...string) *secrets.SecretScrubbe
 }
 
 // buildSecretScrubberForFlags builds a scrubber populated with reserved model
-// keys, explicit secretValues, detected developer secrets, and --secret-env
-// variables (without mutating any shared global scrubber).
+// keys, explicit secretValues, detected developer secrets, --secret-env
+// variables, and configured private npm registry auth_token_env variables
+// (without mutating any shared global scrubber).
 func (a *App) buildSecretScrubberForFlags(common CommonFlags, secretValues ...string) *secrets.SecretScrubber {
 	scrubber := a.buildSecretScrubber(secretValues...)
+	extraVars := effectiveSecretEnvVars(common)
 	for _, entry := range os.Environ() {
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok || v == "" {
 			continue
 		}
-		if secrets.ClassifyEnvVar(k, v, common.ExtraSecretEnvVars) != secrets.ClassNone {
+		if secrets.ClassifyEnvVar(k, v, extraVars) != secrets.ClassNone {
 			scrubber.RegisterValue(v)
 		}
 	}
 	if a != nil && a.Getenv != nil {
-		for _, k := range common.ExtraSecretEnvVars {
+		for _, k := range extraVars {
 			if name := strings.TrimSpace(k); name != "" {
 				if v := a.Getenv(name); v != "" {
 					scrubber.RegisterValue(v)
@@ -1701,6 +1808,10 @@ func (a *App) buildSecretScrubberForFlags(common CommonFlags, secretValues ...st
 }
 
 func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult, secretValues ...string) mode.Options {
+	return a.buildModeOptionsWithNPM(common, buildRes, nil, secretValues...)
+}
+
+func (a *App) buildModeOptionsWithNPM(common CommonFlags, buildRes *hostcap.BuildResult, pkgCtx *mode.PackageContext, secretValues ...string) mode.Options {
 	baseScrubber := a.buildSecretScrubberForFlags(common, secretValues...)
 	scrubber := baseScrubber
 	if buildRes != nil && buildRes.WindowState != nil {
@@ -1711,6 +1822,7 @@ func (a *App) buildModeOptions(common CommonFlags, buildRes *hostcap.BuildResult
 		}
 	}
 	opts := mode.Options{
+		PackageContext:        pkgCtx,
 		InputLimits:           mode.InputLimits{MaxBytes: defaultCLIInputMaxBytes, MaxDepth: defaultCLIInputMaxDepth},
 		MaxResultBytes:        common.MaxResultBytes,
 		MaxLogBytes:           common.MaxLogBytes,

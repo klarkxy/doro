@@ -254,7 +254,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 			t.Fatalf("expected MCP turn 2 TurnSeq=2, got %+v", out2)
 		}
 		m2, ok := out2.Result.(map[string]any)
-		if !ok || m2["u1Tag"] != "MCP_TURN_ONE" || m2["dollar"] != "function" || m2["cd"] != "function" || m2["pwd"] != "function" || m2["glob"] != "function" || m2["proc"] != "object" || m2["histTurn"] != float64(1) {
+		if !ok || m2["u1Tag"] != "MCP_TURN_ONE" || m2["dollar"] != "function" || m2["cd"] != "function" || m2["pwd"] != "function" || m2["glob"] != "undefined" || m2["proc"] != "object" || m2["histTurn"] != float64(1) {
 			t.Fatalf("expected MCP _1 and coding globals + histTurn=1, got %#v", out2.Result)
 		}
 	})
@@ -288,7 +288,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 					process: typeof process,
 					user: typeof user,
 					userAsk: typeof user.ask,
-					files: await glob("*.txt"),
+					files: require("node:fs").globSync("*.txt"),
 					cwd: pwd(),
 				})`
 				args, _ := json.Marshal(map[string]any{"code": code})
@@ -334,7 +334,7 @@ func TestSilentBootstrapZeroOffsetAcrossAllFrontends(t *testing.T) {
 			`"dollar":"function"`,
 			`"cd":"function"`,
 			`"pwd":"function"`,
-			`"glob":"function"`,
+			`"glob":"undefined"`,
 			`"process":"object"`,
 			`"user":"object"`,
 			`"userAsk":"function"`,

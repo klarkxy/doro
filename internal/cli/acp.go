@@ -22,6 +22,7 @@ import (
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/npmpkg"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/projectctx"
 	"github.com/klarkxy/doro/mode"
@@ -314,7 +315,7 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 
 	// Build unified module registry once for validation / shared MCP bridge, and
 	// materialize per-session CWD into preset registries when --workdir/workdirs are not pinned.
-	buildRes, mount, err := a.buildModulesAndMount(ctx, common, nil, secretValues...)
+	buildRes, mount, npmRes, err := a.buildModulesWithNPM(ctx, common, nil, secretValues...)
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return nil, nil, 1
@@ -336,7 +337,7 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		eff.WorkDir = effectiveWD
 	}
 
-	modeOpts := a.buildModeOptions(common, buildRes, secretValues...)
+	modeOpts := a.buildModeOptionsWithNPM(common, buildRes, npmRes.pkgCtx, secretValues...)
 	systemPrompt := a.buildAgentSystemPromptWithConfig(eff, resolvedSystemPrompt, "")
 	bootstrapScripts := slices.Clone(buildRes.BootstrapScripts)
 
@@ -508,15 +509,14 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		}, nil
 	}
 
-	// Build per-VM mode.Options whenever unpinned OR host capabilities are mounted,
+	// Build per-VM mode.Options whenever unpinned, host capabilities, or npm are mounted,
 	// so BOTH dynamic and pinned modes bind each VM generation to its own WindowState
-	// via hostcap.Build (letting host.VMSpec.BindWindow install its windowBinding
-	// CWD/env observer) and reap bgproc/Vault cleanly on reset, archive, and wake.
+	// and isolated npm Bridge, and reap bgproc/Vault cleanly on reset, archive, and wake.
 	var sessionBuilder func(context.Context, host.VMSpec) (mode.Options, func() error, error)
-	if unpinnedWD || !pinnedCaps.IsEmpty() {
+	if unpinnedWD || !pinnedCaps.IsEmpty() || common.NPM.Enabled() {
 		baseOpts := modeOpts
 		sharedRegistry := buildRes.Static
-		rebuildHostModules := dynamicSessionWD || !pinnedCaps.IsEmpty()
+		rebuildHostModules := dynamicSessionWD || !pinnedCaps.IsEmpty() || common.NPM.Enabled()
 		sessionBuilder = func(buildCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
 			var holder *acpSessionHolder
 			if raw, ok := sessionHolders.Load(spec.Key.Name); ok {
@@ -622,9 +622,37 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 				return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace module rules")
 			}
 
-			perSessRes, buildErr := hostcap.Build(buildCtx, pinnedCaps, sessApplyOpts, loader)
+			var (
+				sessNPMBridge *npmpkg.Bridge
+				sessNPMPkgCtx *mode.PackageContext
+			)
+			if sessCommon.NPM.Enabled() {
+				npmScrubber := a.buildSecretScrubberForFlags(sessCommon, baseSecrets...)
+				if vmWS != nil && vmWS.Vault() != nil && vmWS.Vault().Scrubber() != nil {
+					npmScrubber = vmWS.Vault().Scrubber()
+				}
+				sessNPMBridge, sessNPMPkgCtx, err = BuildNPMBridge(buildCtx, sessCommon.NPM, NPMBridgeBuildOptions{
+					Getenv:   a.getenv,
+					Approval: vmApproval,
+					Scrubber: npmScrubber,
+				})
+				if err != nil {
+					return mode.Options{}, nil, acpWorkspaceError(err, "cannot initialize workspace npm runtime")
+				}
+			}
+			composedLoader := ComposeSourceLoader(loader, sessNPMBridge)
+
+			perSessRes, buildErr := hostcap.Build(buildCtx, pinnedCaps, sessApplyOpts, composedLoader)
 			if buildErr != nil {
 				return mode.Options{}, nil, acpWorkspaceError(buildErr, "cannot initialize workspace host capabilities")
+			}
+			if sessNPMBridge != nil {
+				reg := perSessRes.EnsureRegistry(composedLoader)
+				if err := npmpkg.RegisterNPMModule(reg, sessNPMBridge); err != nil {
+					_ = perSessRes.Close()
+					return mode.Options{}, nil, err
+				}
+				perSessRes.RefreshModules()
 			}
 			if len(sessCommon.CLI) > 0 {
 				if err := addCLIMetadata(perSessRes.Static, sessCommon, a.buildSecretScrubber(baseSecrets...)); err != nil {
@@ -633,7 +661,7 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 				}
 			}
 			if sharedRegistry != nil {
-				reg := perSessRes.EnsureRegistry(loader)
+				reg := perSessRes.EnsureRegistry(composedLoader)
 				for _, name := range sharedRegistry.ListNative() {
 					if _, exists := reg.LookupNative(name); exists {
 						continue
@@ -647,6 +675,9 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 				}
 			}
 			opts := perSessRes.ApplyModeOptions(baseOpts)
+			if sessNPMPkgCtx != nil {
+				opts.PackageContext = sessNPMPkgCtx
+			}
 			if vmApproval != nil {
 				opts = bindACPVMContext(opts, vmApproval)
 			}
@@ -718,6 +749,7 @@ func acpWorkspaceError(err error, fallback string) error {
 		ErrWorkspaceAllowlistNotAllowed, ErrWorkspaceConfinementNotAllowed,
 		ErrWorkspaceHostCapsNotAllowed, ErrWorkspaceTrustEscalationNotAllowed,
 		ErrWorkspaceExternalServiceNotAllowed, ErrWorkspaceSecretEnvNotAllowed,
+		ErrWorkspaceNPMConfigNotAllowed,
 		context.Canceled, context.DeadlineExceeded,
 	} {
 		if errors.Is(err, public) {

@@ -399,7 +399,7 @@ func TestFix425_SessionStatusSurfacesLastReconcile(t *testing.T) {
 	// Write a file, archive, externally modify it, then wake.
 	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
-		Code:  `const fs = require("fs"); await fs.write("note.txt", "v1");`,
+		Code:  `const fsp = require("node:fs/promises"); await fsp.writeFile("note.txt", "v1", "utf8");`,
 	}, nil); err != nil {
 		t.Fatalf("write turn: %v", err)
 	}
@@ -582,12 +582,12 @@ func TestFix425_UndoArgValidationSubdirAndBatch(t *testing.T) {
 	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
 		Code: `
-			const fs = require("fs");
+			const fsp = require("node:fs/promises");
 			const ws = require("workspace");
-			await fs.write("a.txt", "root-edited");
+			await fsp.writeFile("a.txt", "root-edited", "utf8");
 			ws.cd("sub");
-			await fs.write("a.txt", "sub-edited");
-			await fs.write("b.txt", "batch-edited");
+			await fsp.writeFile("a.txt", "sub-edited", "utf8");
+			await fsp.writeFile("b.txt", "batch-edited", "utf8");
 		`,
 	}, nil); err != nil {
 		t.Fatalf("edit turn: %v", err)
@@ -732,7 +732,7 @@ func TestFix425_ArchiveResumeCanonicalIdentityInSubdir(t *testing.T) {
 	// cd("sub") and edit sub/a.go (leaving root a.go untouched).
 	if _, err := win.Submit(context.Background(), console.SubmitRequest{
 		Actor: "user",
-		Code:  `const ws = require("workspace"); const fs = require("fs"); ws.cd("sub"); await fs.write("a.go", "package sub\n// edited\n");`,
+		Code:  `const ws = require("workspace"); const fsp = require("node:fs/promises"); ws.cd("sub"); await fsp.writeFile("a.go", "package sub\n// edited\n", "utf8");`,
 	}, nil); err != nil {
 		t.Fatalf("edit sub/a.go: %v", err)
 	}

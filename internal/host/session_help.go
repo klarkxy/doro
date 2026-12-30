@@ -30,6 +30,14 @@ Example: await session.reset()`
 		return "await session.close() -> {action, scheduled, session_id, state, vm_generation}",
 			`Schedule termination after this turn. This discards live state and deletes the stored session archive. Save needed results first.
 Example: await session.close()`
+	case "diff":
+		return "await session.diff(path?) -> FileDiff | FileDiff[]",
+			`Inspect bounded current-task unified diffs (for one file or all tracked files when omitted) with pre_task_git, can_undo, and external_drift metadata.
+Example: await session.diff("src/app.ts")`
+	case "undo":
+		return "await session.undo(path?) -> {path, action, new_version} | {undone, conflicts}",
+			`Revert current-task file edits tracked in this session (one file when path is given, or all tracked files in reverse order when omitted), preserving pre-task Git state and rejecting externally modified files with conflict errors.
+Example: await session.undo("src/app.ts")`
 	}
 	return "", ""
 }

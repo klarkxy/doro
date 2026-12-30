@@ -589,6 +589,9 @@ type WorkspaceConfig struct {
 	Guardrails         pathguard.PathGuardConfig
 	HostCaps           map[string]hostcap.HostCaps
 	ExtraSecretEnvVars []string
+	CompatLegacyFS     bool
+	CompatLegacyFSSet  bool
+	NPM                NPMConfig
 }
 
 // WorkspaceConfigOptions configures resolution of non-secret workspace settings.
@@ -651,6 +654,8 @@ type fileModelConfig struct {
 	CLI                json.RawMessage            `json:"cli"`
 	MCPHints           json.RawMessage            `json:"mcp_hints"`
 	ExtraSecretEnvVars []string                   `json:"extra_secret_env_vars"`
+	CompatLegacyFS     *bool                      `json:"compat_legacy_fs"`
+	NPM                json.RawMessage            `json:"npm"`
 }
 
 type loadedConfigFile struct {
@@ -698,12 +703,15 @@ func displayUserConfigPath(p string) string {
 func homeDirForEnv(getenv func(string) string, customEnv bool) string {
 	if !customEnv {
 		home, _ := os.UserHomeDir()
-		return strings.TrimSpace(home)
+		if h := strings.TrimSpace(home); h != "" && filepath.IsAbs(h) {
+			return h
+		}
+		return ""
 	}
-	if h := strings.TrimSpace(getenv("HOME")); h != "" {
+	if h := strings.TrimSpace(getenv("HOME")); h != "" && filepath.IsAbs(h) {
 		return h
 	}
-	if h := strings.TrimSpace(getenv("USERPROFILE")); h != "" {
+	if h := strings.TrimSpace(getenv("USERPROFILE")); h != "" && filepath.IsAbs(h) {
 		return h
 	}
 	return ""
@@ -796,13 +804,17 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	// ~/.doro/config.json) so setting --config / DORO_CONFIG for model credentials
 	// never silently drops user-level workdirs, confine_workdir, or guardrails.
 	for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
-		if _, err := os.Stat(cand); err == nil {
-			loaded, loadErr := loadConfigFile(cand, false, false, defaultPath, homeDir)
-			if loadErr != nil {
-				return WorkspaceConfig{}, loadErr
+		if _, err := os.Stat(cand); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+			return WorkspaceConfig{}, fmt.Errorf("stat user config %q: %w", cand, err)
 		}
+		loaded, loadErr := loadConfigFile(cand, false, false, defaultPath, homeDir)
+		if loadErr != nil {
+			return WorkspaceConfig{}, loadErr
+		}
+		mergeWorkspaceConfig(&wsCfg, loaded.workspace)
 	}
 
 	if explicitPath != "" {
@@ -832,7 +844,11 @@ func ResolveWorkspaceConfig(opts WorkspaceConfigOptions) (WorkspaceConfig, error
 	// bypassed when --config / DORO_CONFIG is set.
 	if primaryWD != "" {
 		wsFile := filepath.Join(primaryWD, ".doro.json")
-		if _, err := os.Stat(wsFile); err == nil {
+		if _, err := os.Stat(wsFile); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return WorkspaceConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, err)
+			}
+		} else {
 			loaded, loadErr := loadConfigFile(wsFile, true, false, defaultPath, homeDir)
 			if loadErr != nil {
 				return WorkspaceConfig{}, loadErr
@@ -903,7 +919,11 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		}
 		if primaryWD != "" {
 			wsFile := filepath.Join(primaryWD, ".doro.json")
-			if _, statErr := os.Stat(wsFile); statErr == nil {
+			if _, statErr := os.Stat(wsFile); statErr != nil {
+				if !errors.Is(statErr, os.ErrNotExist) {
+					return ModelConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, statErr)
+				}
+			} else {
 				if _, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir); loadErr != nil {
 					return ModelConfig{}, loadErr
 				}
@@ -913,14 +933,18 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		// Pass 1: user-level config files.
 		var wsCfg WorkspaceConfig
 		for _, cand := range userConfigCandidates(defaultPath, getenv, customEnv) {
-			if _, err := os.Stat(cand); err == nil {
-				loaded, loadErr := loadConfigFile(cand, false, true, defaultPath, homeDir)
-				if loadErr != nil {
-					return ModelConfig{}, loadErr
+			if _, err := os.Stat(cand); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
 				}
-				mergeModelConfig(&cfg, loaded.model)
-				mergeWorkspaceConfig(&wsCfg, loaded.workspace)
+				return ModelConfig{}, fmt.Errorf("stat user config %q: %w", cand, err)
 			}
+			loaded, loadErr := loadConfigFile(cand, false, true, defaultPath, homeDir)
+			if loadErr != nil {
+				return ModelConfig{}, loadErr
+			}
+			mergeModelConfig(&cfg, loaded.model)
+			mergeWorkspaceConfig(&wsCfg, loaded.workspace)
 		}
 
 		// Pass 2: workspace <EffectiveWorkDir>/.doro.json (explicit WorkDir > user workdirs[0] > FallbackWorkDir).
@@ -933,7 +957,11 @@ func ResolveModelConfigWithOptions(opts ModelConfigOptions) (ModelConfig, error)
 		}
 		if primaryWD != "" {
 			wsFile := filepath.Join(primaryWD, ".doro.json")
-			if _, err := os.Stat(wsFile); err == nil {
+			if _, err := os.Stat(wsFile); err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return ModelConfig{}, fmt.Errorf("stat workspace config %q: %w", wsFile, err)
+				}
+			} else {
 				loaded, loadErr := loadConfigFile(wsFile, true, true, defaultPath, homeDir)
 				if loadErr != nil {
 					return ModelConfig{}, loadErr
@@ -1251,6 +1279,11 @@ func mergeWorkspaceConfig(dst *WorkspaceConfig, src WorkspaceConfig) {
 		}
 	}
 	dst.ExtraSecretEnvVars = appendUniqueStrings(dst.ExtraSecretEnvVars, src.ExtraSecretEnvVars...)
+	if src.CompatLegacyFSSet {
+		dst.CompatLegacyFS = src.CompatLegacyFS
+		dst.CompatLegacyFSSet = true
+	}
+	mergeNPMConfig(&dst.NPM, src.NPM)
 }
 
 func appendUniqueStrings(dst []string, items ...string) []string {
@@ -1285,16 +1318,85 @@ func jsonKeyRaw(m map[string]json.RawMessage, name string) (json.RawMessage, boo
 	return nil, false
 }
 
+type jsonObjectMember struct {
+	key string
+	raw json.RawMessage
+}
+
+// scanJSONObjectMembers reads every top-level key/value pair of a JSON object
+// in declaration order without collapsing duplicate or case-variant keys.
+func scanJSONObjectMembers(data []byte) ([]jsonObjectMember, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, errors.New("expected JSON object")
+	}
+	var members []jsonObjectMember
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return nil, errors.New("expected JSON object key")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		members = append(members, jsonObjectMember{key: key, raw: val})
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+func countJSONKeyMembers(members []jsonObjectMember, name string) int {
+	n := 0
+	for _, m := range members {
+		if strings.EqualFold(m.key, name) {
+			n++
+		}
+	}
+	return n
+}
+
+func hasGuardrailsAllowedPathsInMembers(topMembers []jsonObjectMember) bool {
+	for _, m := range topMembers {
+		if !strings.EqualFold(m.key, "guardrails") {
+			continue
+		}
+		gMembers, err := scanJSONObjectMembers(m.raw)
+		if err != nil {
+			continue
+		}
+		if countJSONKeyMembers(gMembers, "allowed_paths") > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func hasGuardrailsAllowedPathsKey(topKeys map[string]json.RawMessage) bool {
-	rawG, ok := jsonKeyRaw(topKeys, "guardrails")
-	if !ok {
-		return false
+	for k, rawG := range topKeys {
+		if !strings.EqualFold(k, "guardrails") {
+			continue
+		}
+		var gMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawG, &gMap); err != nil {
+			continue
+		}
+		if hasJSONKey(gMap, "allowed_paths") {
+			return true
+		}
 	}
-	var gMap map[string]json.RawMessage
-	if err := json.Unmarshal(rawG, &gMap); err != nil {
-		return false
-	}
-	return hasJSONKey(gMap, "allowed_paths")
+	return false
 }
 
 func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefaultPath, homeDir string) (loadedConfigFile, error) {
@@ -1305,6 +1407,10 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	var topKeys map[string]json.RawMessage
 	if err := json.Unmarshal(data, &topKeys); err != nil {
+		return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
+	}
+	topMembers, err := scanJSONObjectMembers(data)
+	if err != nil {
 		return loadedConfigFile{}, fmt.Errorf("parse model config %q: invalid JSON syntax", path)
 	}
 	var raw fileModelConfig
@@ -1360,7 +1466,7 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 				ErrWorkspaceExternalServiceNotAllowed, path,
 			)
 		}
-		if (raw.Guardrails != nil && len(raw.Guardrails.AllowedPaths) > 0) || hasGuardrailsAllowedPathsKey(topKeys) {
+		if (raw.Guardrails != nil && len(raw.Guardrails.AllowedPaths) > 0) || hasGuardrailsAllowedPathsInMembers(topMembers) || hasGuardrailsAllowedPathsKey(topKeys) {
 			return loadedConfigFile{}, fmt.Errorf(
 				"%w (%q): configure guardrails.allowed_paths in user-level config (~/.doro/config.json or %s) instead",
 				ErrWorkspaceAllowlistNotAllowed, path, displayDefault,
@@ -1379,6 +1485,22 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 				ErrWorkspaceSecretEnvNotAllowed, path, displayDefault,
 			)
 		}
+		if len(raw.NPM) > 0 || raw.CompatLegacyFS != nil ||
+			hasJSONKey(topKeys, "npm") || hasJSONKey(topKeys, "compat_legacy_fs") {
+			return loadedConfigFile{}, fmt.Errorf(
+				"%w (%q): configure npm registries/auto_fetch/compat_legacy_fs in user-level config (~/.doro/config.json or %s) or via CLI flags instead",
+				ErrWorkspaceNPMConfigNotAllowed, path, displayDefault,
+			)
+		}
+	}
+
+	var parsedNPM NPMConfig
+	if !isWorkspace && len(raw.NPM) > 0 {
+		var npmErr error
+		parsedNPM, npmErr = parseNPMUserConfigJSON(raw.NPM, path, filepath.Dir(path))
+		if npmErr != nil {
+			return loadedConfigFile{}, npmErr
+		}
 	}
 
 	var extraSecretEnv []string
@@ -1393,12 +1515,17 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	}
 
 	var userHostCaps map[string]hostcap.HostCaps
-	if !isWorkspace && len(raw.HostCaps) > 0 {
-		parsedCaps, capsErr := parseUserHostCapsJSON(raw.HostCaps, path)
-		if capsErr != nil {
-			return loadedConfigFile{}, capsErr
+	if !isWorkspace {
+		if countJSONKeyMembers(topMembers, "host_caps") > 1 {
+			return loadedConfigFile{}, fmt.Errorf("parse config %q: duplicate field \"host_caps\" (including case variants) is not allowed", path)
 		}
-		userHostCaps = parsedCaps
+		if len(raw.HostCaps) > 0 {
+			parsedCaps, capsErr := parseUserHostCapsJSON(raw.HostCaps, path)
+			if capsErr != nil {
+				return loadedConfigFile{}, capsErr
+			}
+			userHostCaps = parsedCaps
+		}
 	}
 
 	var (
@@ -1516,6 +1643,11 @@ func loadConfigFile(path string, isWorkspace, validateModelFields bool, userDefa
 	wsCfg.WorkDirs = workDirs
 	wsCfg.HostCaps = userHostCaps
 	wsCfg.ExtraSecretEnvVars = extraSecretEnv
+	wsCfg.NPM = parsedNPM
+	if !isWorkspace && raw.CompatLegacyFS != nil {
+		wsCfg.CompatLegacyFS = *raw.CompatLegacyFS
+		wsCfg.CompatLegacyFSSet = true
+	}
 	if raw.ConfineWorkDir != nil {
 		wsCfg.ConfineWorkDir = *raw.ConfineWorkDir
 		wsCfg.ConfineWorkDirSet = true
@@ -1737,18 +1869,15 @@ func parseUserHostCapsJSON(raw json.RawMessage, path string) (map[string]hostcap
 	if bytes.Equal(trimmed, []byte("null")) {
 		return nil, fmt.Errorf("parse config %q: field \"host_caps\" must be an object, not null", path)
 	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+	members, err := scanJSONObjectMembers(trimmed)
+	if err != nil {
 		return nil, fmt.Errorf("parse config %q: field \"host_caps\" must be an object mapping entrypoints (interactive, repl, run, prompt, acp) to capability arrays", path)
 	}
-	keys := make([]string, 0, len(rawMap))
-	for k := range rawMap {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
 
-	out := make(map[string]hostcap.HostCaps, len(rawMap))
-	for _, entry := range keys {
+	out := make(map[string]hostcap.HostCaps, len(members))
+	seen := make(map[string]bool, len(members))
+	for _, m := range members {
+		entry := m.key
 		switch entry {
 		case "interactive", "repl", "run", "prompt", "acp":
 		case "mcp":
@@ -1756,8 +1885,12 @@ func parseUserHostCapsJSON(raw json.RawMessage, path string) (map[string]hostcap
 		default:
 			return nil, fmt.Errorf("parse config %q: unknown host_caps entry (valid entries: interactive, repl, run, prompt, acp)", path)
 		}
+		if seen[entry] {
+			return nil, fmt.Errorf("parse config %q: duplicate host_caps entry %q", path, entry)
+		}
+		seen[entry] = true
 
-		val := bytes.TrimSpace(rawMap[entry])
+		val := bytes.TrimSpace(m.raw)
 		if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 			return nil, fmt.Errorf("parse config %q: host_caps[%q] must be an array of capability names, not null", path, entry)
 		}

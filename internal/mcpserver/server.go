@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -24,6 +25,7 @@ import (
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/npmpkg"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/projectctx"
 	"github.com/klarkxy/doro/internal/receipts"
@@ -227,6 +229,28 @@ type Config struct {
 	// DebugRecorder optionally records execution telemetry in `-tags debug` builds.
 	// In standard release builds this is always a no-op.
 	DebugRecorder *debuglog.Recorder
+
+	// NPMBridge optionally mounts a single controlled `npm` module and virtual
+	// package loader (#437) into MCP VMs without escalating HostCaps.
+	// For multi-session isolation, prefer NPMBridgeFactory.
+	NPMBridge *npmpkg.Bridge
+
+	// NPMBridgeFactory optionally constructs a fresh isolated *npmpkg.Bridge and
+	// optional *mode.PackageContext for each MCP VM (preventing cross-window
+	// npm.install leakage across named sessions and session.reset() while sharing
+	// only the immutable content-addressed disk cache).
+	NPMBridgeFactory func(ctx context.Context, spec host.VMSpec) (*npmpkg.Bridge, *mode.PackageContext, error)
+
+	// NPMPackageContext optionally supplies a pre-seeded multi-version virtual
+	// PackageContext derived from `--npm-lockfile` for MCP VMs.
+	NPMPackageContext *mode.PackageContext
+
+	// NPMBoundaryDigest carries the secret-free npm registry/lockfile boundary
+	// fingerprint so windows with different npm configs never share archives.
+	NPMBoundaryDigest string
+
+	// CompatLegacyFS records whether `--compat-legacy-fs` rollback mode is active.
+	CompatLegacyFS bool
 }
 
 // RunCodeInput defines the MCP input schema for the run_code tool.
@@ -393,12 +417,22 @@ func (cfg Config) effectiveBoundaryAndGuardrailsWithRuntime(reg mode.ModuleRegis
 			}
 		}
 
-		accountedPkg := make(map[string]struct{}, 4)
+		accountedPkg := make(map[string]struct{}, 24)
 		if caps.Exec {
 			accountedPkg["$"] = struct{}{}
 		}
 		if caps.HasProcess(hasMeta && meta.RunMode) {
 			accountedPkg["process"] = struct{}{}
+		}
+		if hasMeta {
+			// Account for hostcap.Build's built-in nodestdlib and fsbackend packages
+			// so Config.ResolveArchiveScope() matches identically with or without Config.Modules.
+			for _, pkg := range []string{
+				"assert", "child_process", "doro", "events", "fs", "os", "path",
+				"process", "stream", "string_decoder", "timers", "tty", "url", "util",
+			} {
+				accountedPkg[pkg] = struct{}{}
+			}
 		}
 		if hasModulesDir {
 			if sr, ok := reg.(interface{ ListSourcePackages() []string }); ok {
@@ -427,6 +461,16 @@ func (cfg Config) effectiveBoundaryAndGuardrailsWithRuntime(reg mode.ModuleRegis
 		if len(customModules) == 0 && !hasMeta && !hasModulesDir {
 			customModules = append(customModules, "custom:modules-registry")
 		}
+	}
+
+	if cfg.NPMBridgeFactory != nil && !slices.Contains(customModules, "native:npm") {
+		customModules = append(customModules, "native:npm")
+	}
+	if d := strings.TrimSpace(cfg.NPMBoundaryDigest); d != "" {
+		customModules = append(customModules, "npm:"+d)
+	}
+	if cfg.CompatLegacyFS {
+		customModules = append(customModules, "compat:legacy-fs")
 	}
 
 	modReal := cfg.ModulesDir
@@ -761,7 +805,18 @@ func New(cfg Config) (server *Server, err error) {
 			pinnedModConfigured = mi.ConfiguredRoot()
 			pinnedModReal = mi.RealRoot()
 		}
-		reg = mode.NewStaticRegistry(loader)
+		var srcLoader mode.SourceLoader = loader
+		if cfg.NPMBridge != nil {
+			srcLoader = &mcpNPMSourceLoader{local: loader, bridge: cfg.NPMBridge}
+		}
+		staticReg := mode.NewStaticRegistry(srcLoader)
+		if cfg.NPMBridge != nil {
+			if err := npmpkg.RegisterNPMModule(staticReg, cfg.NPMBridge); err != nil {
+				_ = loader.Close()
+				return nil, err
+			}
+		}
+		reg = staticReg
 		closeModules = loader.Close
 		defer func() {
 			if server == nil {
@@ -769,6 +824,12 @@ func New(cfg Config) (server *Server, err error) {
 			}
 		}()
 		hasLocalModules = true
+	} else if reg == nil && cfg.NPMBridge != nil {
+		npmReg := mode.NewStaticRegistry(cfg.NPMBridge)
+		if err := npmpkg.RegisterNPMModule(npmReg, cfg.NPMBridge); err != nil {
+			return nil, err
+		}
+		reg = npmReg
 	}
 
 	factoryToken := ""
@@ -885,9 +946,15 @@ func New(cfg Config) (server *Server, err error) {
 		}
 	}
 
+	npmPkgCtx := cfg.NPMPackageContext
+	if npmPkgCtx == nil && cfg.NPMBridge != nil {
+		npmPkgCtx = npmPackageContextFromLockfile(cfg.NPMBridge.Lockfile())
+	}
+
 	baseModeOpts := mode.Options{
 		InterruptGrace:          cfg.InterruptGrace,
 		Modules:                 reg,
+		PackageContext:          npmPkgCtx,
 		ModuleLimits:            cfg.ModuleLimits,
 		InputLimits:             cfg.InputLimits,
 		MaxResultBytes:          maxResultBytes,
@@ -928,8 +995,29 @@ func New(cfg Config) (server *Server, err error) {
 			baseReg = perVMReg
 			cleanup = perVMCleanup
 		}
+		vmModeOpts := baseModeOpts
+		if cfg.NPMBridgeFactory != nil {
+			vmBridge, vmPkgCtx, npmErr := cfg.NPMBridgeFactory(ctx, spec)
+			if npmErr != nil {
+				if cleanup != nil {
+					_ = cleanup()
+				}
+				return nil, npmErr
+			}
+			if vmBridge != nil {
+				baseReg = &mcpNPMOverlayRegistry{
+					base:   baseReg,
+					bridge: vmBridge,
+					mod:    npmpkg.BuildNPMModule(vmBridge),
+				}
+				if vmPkgCtx == nil {
+					vmPkgCtx = npmPackageContextFromLockfile(vmBridge.Lockfile())
+				}
+				vmModeOpts.PackageContext = vmPkgCtx
+			}
+		}
 		return newMCPSessionVM(ctx, mcpVMBuildConfig{
-			ModeOpts:         baseModeOpts,
+			ModeOpts:         vmModeOpts,
 			BaseRegistry:     baseReg,
 			HostCaps:         cfg.HostCaps,
 			BootstrapScripts: cfg.BootstrapScripts,
@@ -1021,6 +1109,15 @@ func New(cfg Config) (server *Server, err error) {
 			}
 		}
 		toolDesc, serverInstructions = describeMCPCapabilities(native, builtinPackages, hasLocalModules, local, builtinCaps, hasBuiltinCaps)
+		if hasBuiltinCaps {
+			if card := strings.TrimSpace(BuildMCPCapabilityCard(reg, MCPDiscoveryOptions{
+				Redact:       redact,
+				SummaryBytes: cfg.MaxSummaryBytes,
+			})); card != "" {
+				toolDesc = strings.TrimSpace(toolDesc) + "\n" + card
+				serverInstructions = strings.TrimSpace(serverInstructions) + "\n" + card
+			}
+		}
 	}
 	if projectHint != "" {
 		serverInstructions = strings.TrimSpace(serverInstructions) + " " + projectHint
@@ -1103,15 +1200,21 @@ func describeMCPCapabilities(native, builtinPackages []string, hasModulesDir boo
 
 	normCaps := builtinCaps.Normalize()
 	boundaryNote := ""
+	hasBuiltinFS := normCaps.HasFS() && (slices.Contains(native, "fs") || slices.Contains(builtinPackages, "fs"))
 	if hasBuiltinCaps && normCaps.Exec && slices.Contains(native, "exec") {
-		hasBuiltinFS := normCaps.HasFS() && slices.Contains(native, "fs")
 		switch {
 		case hasBuiltinFS && normCaps.FS == hostcap.FSRead:
-			boundaryNote = " Execution boundary: PathGuard restricts fs inspection APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
+			boundaryNote = " Execution boundary: PathGuard restricts filesystem inspection APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
 		case hasBuiltinFS:
-			boundaryNote = " Execution boundary: PathGuard restricts fs APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
+			boundaryNote = " Execution boundary: PathGuard restricts filesystem APIs and exec cwd checks, while launched exec subprocesses have no OS sandbox and may modify host files."
 		default:
 			boundaryNote = " Execution boundary: PathGuard restricts exec cwd checks, while launched exec subprocesses have no OS sandbox and may read or modify host files."
+		}
+	} else if hasBuiltinCaps && hasBuiltinFS {
+		if normCaps.FS == hostcap.FSRead {
+			boundaryNote = " Execution boundary: PathGuard restricts filesystem inspection APIs (read-only interface, not an OS sandbox)."
+		} else {
+			boundaryNote = " Execution boundary: PathGuard restricts filesystem APIs (interface restriction, not an OS sandbox)."
 		}
 	}
 
@@ -1741,4 +1844,274 @@ func buildRunCodeOutput(sessionName, logicalSessionID string, vmGen int, res mod
 		BackgroundSourceWarnings:        res.BackgroundSourceWarnings,
 		BackgroundSourceWarningsDropped: res.BackgroundSourceWarningsDropped,
 	}
+}
+
+type mcpNPMSourceLoader struct {
+	local  mode.SourceLoader
+	bridge *npmpkg.Bridge
+}
+
+func (l *mcpNPMSourceLoader) Load(virtualPath string) ([]byte, error) {
+	if err := validateMCPVirtualPath(virtualPath); err != nil {
+		return nil, err
+	}
+	clean := path.Clean(virtualPath)
+	if strings.HasPrefix(clean, "/pkg/") {
+		return l.bridge.Load(clean)
+	}
+	if l.local != nil {
+		data, err := l.local.Load(virtualPath)
+		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+			return data, err
+		}
+	}
+	return loadNPMBridgeWithNested(l.bridge, clean)
+}
+
+func (l *mcpNPMSourceLoader) ListPackages() []string {
+	var out []string
+	if pl, ok := l.local.(mode.PackageLister); ok {
+		out = append(out, pl.ListPackages()...)
+	}
+	if l.bridge != nil {
+		out = append(out, l.bridge.ListPackages()...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// mcpNPMOverlayRegistry layers a per-VM isolated *npmpkg.Bridge + `npm` module
+// over a shared base registry without mutating the shared base across windows.
+type mcpNPMOverlayRegistry struct {
+	base   mode.ModuleRegistry
+	bridge *npmpkg.Bridge
+	mod    mode.NativeModule
+}
+
+func (r *mcpNPMOverlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
+	if name == "npm" {
+		cp := r.mod
+		return &cp, true
+	}
+	if r.base != nil {
+		return r.base.LookupNative(name)
+	}
+	return nil, false
+}
+
+func (r *mcpNPMOverlayRegistry) ListNative() []string {
+	var out []string
+	if r.base != nil {
+		out = append(out, r.base.ListNative()...)
+	}
+	out = append(out, "npm")
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (r *mcpNPMOverlayRegistry) ListAvailable() []mode.ModuleInfo {
+	var out []mode.ModuleInfo
+	if r.base != nil {
+		out = append(out, mode.ModuleCandidates(r.base)...)
+	}
+	hasNPM := false
+	for _, item := range out {
+		if item.Kind == "native" && item.Name == "npm" {
+			hasNPM = true
+			break
+		}
+	}
+	if !hasNPM {
+		out = append(out, mode.ModuleInfo{
+			Name:        r.mod.Name,
+			Kind:        "native",
+			Description: r.mod.Description,
+		})
+	}
+	for _, pkg := range r.bridge.ListPackages() {
+		out = append(out, mode.ModuleInfo{Name: pkg, Kind: "package"})
+	}
+	return out
+}
+
+// UnwrapInMemoryHelp allows LookupInMemorySourceHelp to inspect built-in
+// in-memory PackageHelp (e.g. doro/edit, doro/grep, node:fs/promises)
+// without exposing UnwrapModuleSources to non-help paths.
+func (r *mcpNPMOverlayRegistry) UnwrapInMemoryHelp() mode.ModuleRegistry {
+	if r == nil {
+		return nil
+	}
+	return r.base
+}
+
+func (r *mcpNPMOverlayRegistry) LookupBuiltinSource(bareName string) ([]byte, bool) {
+	cur := r.base
+	for range 16 {
+		if cur == nil {
+			return nil, false
+		}
+		if bl, ok := cur.(interface {
+			LookupBuiltinSource(string) ([]byte, bool)
+		}); ok {
+			if src, found := bl.LookupBuiltinSource(bareName); found {
+				return src, true
+			}
+		}
+		u, ok := cur.(interface {
+			UnwrapModuleSources() mode.ModuleRegistry
+		})
+		if !ok {
+			return nil, false
+		}
+		next := u.UnwrapModuleSources()
+		if next == cur {
+			return nil, false
+		}
+		cur = next
+	}
+	return nil, false
+}
+
+func (r *mcpNPMOverlayRegistry) LoadSource(virtualPath string) ([]byte, error) {
+	if err := validateMCPVirtualPath(virtualPath); err != nil {
+		return nil, err
+	}
+	clean := path.Clean(virtualPath)
+	if strings.HasPrefix(clean, "/pkg/") {
+		return r.bridge.Load(clean)
+	}
+	if r.base != nil {
+		data, err := r.base.LoadSource(virtualPath)
+		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+			return data, err
+		}
+	}
+	return loadNPMBridgeWithNested(r.bridge, clean)
+}
+
+func (r *mcpNPMOverlayRegistry) LoadSourceWithOrigin(virtualPath string) ([]byte, string, error) {
+	if err := validateMCPVirtualPath(virtualPath); err != nil {
+		return nil, "", err
+	}
+	clean := path.Clean(virtualPath)
+	if strings.HasPrefix(clean, "/pkg/") {
+		data, err := r.bridge.Load(clean)
+		return data, "", err
+	}
+	if r.base != nil {
+		data, origin, err := mode.LoadSourceWithOrigin(r.base, virtualPath)
+		if err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+			return data, origin, err
+		}
+	}
+	data, err := loadNPMBridgeWithNested(r.bridge, clean)
+	return data, "", err
+}
+
+func validateMCPVirtualPath(virtualPath string) error {
+	if strings.ContainsRune(virtualPath, '\x00') || strings.ContainsRune(virtualPath, '\\') {
+		return fmt.Errorf("%w: invalid virtual path", mode.ErrInvalidSpecifier)
+	}
+	for _, seg := range strings.Split(virtualPath, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%w: path traversal forbidden", mode.ErrInvalidSpecifier)
+		}
+	}
+	return nil
+}
+
+func loadNPMBridgeWithNested(bridge *npmpkg.Bridge, clean string) ([]byte, error) {
+	if bridge == nil {
+		return nil, mode.ErrModuleNotFound
+	}
+	if data, err := bridge.Load(clean); err == nil || !errors.Is(err, mode.ErrModuleNotFound) {
+		return data, err
+	}
+	if !strings.HasPrefix(clean, "/node_modules/") {
+		return nil, mode.ErrModuleNotFound
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, "/node_modules/"), "/node_modules/")
+	if len(parts) < 2 {
+		return nil, mode.ErrModuleNotFound
+	}
+	vfs := bridge.VirtualView()
+	if vfs == nil {
+		return nil, mode.ErrModuleNotFound
+	}
+	cur, ok := vfs.RootInstance(parts[0])
+	if !ok {
+		return nil, mode.ErrModuleNotFound
+	}
+	for i := 1; i < len(parts)-1; i++ {
+		next, found := vfs.ResolveDependency(cur.InstanceID, parts[i])
+		if !found {
+			return nil, mode.ErrModuleNotFound
+		}
+		cur = next
+	}
+	lastSeg := parts[len(parts)-1]
+	var depName, relPath string
+	if strings.HasPrefix(lastSeg, "@") {
+		segs := strings.SplitN(lastSeg, "/", 3)
+		if len(segs) < 3 || segs[2] == "" {
+			return nil, mode.ErrModuleNotFound
+		}
+		depName, relPath = segs[0]+"/"+segs[1], segs[2]
+	} else {
+		segs := strings.SplitN(lastSeg, "/", 2)
+		if len(segs) < 2 || segs[1] == "" {
+			return nil, mode.ErrModuleNotFound
+		}
+		depName, relPath = segs[0], segs[1]
+	}
+	target, found := vfs.ResolveDependency(cur.InstanceID, depName)
+	if !found {
+		return nil, mode.ErrModuleNotFound
+	}
+	return bridge.Load(target.VirtualRoot + "/" + relPath)
+}
+
+func npmPackageContextFromLockfile(lock *npmpkg.Lockfile) *mode.PackageContext {
+	if lock == nil || len(lock.Packages) == 0 {
+		return nil
+	}
+	ctx := &mode.PackageContext{
+		RootDependencies: make(map[string]string, len(lock.Roots)),
+		Packages:         make(map[string]*mode.PackageInstance, len(lock.Packages)),
+	}
+	for rootName, instID := range lock.Roots {
+		if pkg, ok := lock.Packages[instID]; ok {
+			ctx.RootDependencies[rootName] = pkg.VirtualRoot
+		}
+	}
+	for _, pkg := range lock.Packages {
+		deps := make(map[string]string, len(pkg.Dependencies)+len(pkg.OptionalDependencies)+len(pkg.PeerDependencies))
+		for depName, childID := range pkg.OptionalDependencies {
+			if child, ok := lock.Packages[childID]; ok {
+				deps[depName] = child.VirtualRoot
+			}
+		}
+		for depName, childID := range pkg.PeerDependencies {
+			if child, ok := lock.Packages[childID]; ok {
+				deps[depName] = child.VirtualRoot
+			}
+		}
+		for depName, childID := range pkg.Dependencies {
+			if child, ok := lock.Packages[childID]; ok {
+				deps[depName] = child.VirtualRoot
+			}
+		}
+		ctx.Packages[pkg.VirtualRoot] = &mode.PackageInstance{
+			Root:         pkg.VirtualRoot,
+			RegistryID:   pkg.RegistryID,
+			Name:         pkg.Name,
+			Version:      pkg.Version,
+			Integrity:    pkg.Integrity,
+			Dependencies: deps,
+		}
+	}
+	return ctx
 }

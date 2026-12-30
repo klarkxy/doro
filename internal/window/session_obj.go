@@ -746,6 +746,10 @@ func (w *Window) buildSessionExports(owner *statusVM) map[string]any {
 	if w.cfg.SaveFileFunc != nil {
 		exports["save"] = newSessionSaveFunc(w.sessionSaveJS)
 	}
+	// Mount `session.diff` when filesystem capability (fs:read or fs) is enabled.
+	if w.hasFSCapability() {
+		exports["diff"] = newSessionDiffFunc(w.captureUndoContext, w.sessionDiffJS)
+	}
 	// Mount `session.undo` ONLY when FSReadWrite ("fs") capability is enabled.
 	if w.canUndo() {
 		exports["undo"] = newSessionUndoFunc(w.captureUndoContext, w.sessionUndoJS)

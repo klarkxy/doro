@@ -43,6 +43,8 @@ type WindowBoundary struct {
 	GuardrailsHash string
 	ModulesDir     string
 	MCPDigest      string
+	NPMDigest      string
+	CompatLegacyFS bool
 }
 
 func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
@@ -75,6 +77,10 @@ func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
 			mcpDigest = hex.EncodeToString(sum[:12])
 		}
 	}
+	var npmDigest string
+	if opts.Effective.NPM != nil {
+		npmDigest = opts.Effective.NPM.BoundaryDigest
+	}
 	return WindowBoundary{
 		PrimaryWorkDir: opts.Effective.WorkDir,
 		WorkDirs:       slices.Clone(opts.Effective.WorkDirs),
@@ -85,6 +91,8 @@ func buildWindowBoundary(opts interactiveWindowOptions) WindowBoundary {
 		GuardrailsHash: guardrailsHash,
 		ModulesDir:     opts.Effective.ModulesDir,
 		MCPDigest:      mcpDigest,
+		NPMDigest:      npmDigest,
+		CompatLegacyFS: opts.Common.CompatLegacyFS,
 	}
 }
 
@@ -493,10 +501,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		}
 	}()
 
+	var initialBootScripts []string
+	initialBuildMu.Lock()
+	if initialBuild != nil {
+		initialBootScripts = slices.Clone(initialBuild.BootstrapScripts)
+	}
+	initialBuildMu.Unlock()
+
 	// When no external MCP servers were pre-connected in initialBuild and host
-	// capabilities are mounted, rebuild generation 1 against winState so hostcap
-	// modules bind directly to winState (`externalState=true`).
-	if len(opts.Common.MCPServers) == 0 && !resolvedCaps.IsEmpty() {
+	// capabilities (or npm) are mounted, rebuild generation 1 against winState so
+	// hostcap & npm modules bind directly to winState + genEng.
+	if len(opts.Common.MCPServers) == 0 && (!resolvedCaps.IsEmpty() || opts.Common.NPM.Enabled()) {
 		initialBuildMu.Lock()
 		if initialBuild != nil {
 			_ = initialBuild.Close()
@@ -573,9 +588,10 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			initialBuild = nil
 			initialBuildMu.Unlock()
 			reusedInitial := buildRes != nil
+			var npmAtt npmBuildAttachment
 			if buildRes == nil {
 				var err error
-				buildRes, _, err = a.buildModulesAndMount(vmCtx, genCommon, func(ao *hostcap.ApplyOptions) {
+				buildRes, _, npmAtt, err = a.buildModulesWithNPM(vmCtx, genCommon, func(ao *hostcap.ApplyOptions) {
 					ao.WindowState = genState
 					ao.Approval = genEng
 					ao.VMGeneration = spec.VMGeneration
@@ -586,8 +602,8 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					}
 					return mode.Options{}, nil, err
 				}
-			} else if !resolvedCaps.IsEmpty() {
-				// Rebuild generation hostcap modules directly against genState + genEng
+			} else if !resolvedCaps.IsEmpty() || genCommon.NPM.Enabled() {
+				// Rebuild generation hostcap & npm modules directly against genState + genEng
 				// so host.VMSpec.BindWindow installs the windowBinding CWD/env observer
 				// (never bypassed by explicit hostcap.WithWindowState), while preserving
 				// pre-connected downstream mcp/* bridge modules from initialBuild without
@@ -595,7 +611,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				noMCPCommon := genCommon
 				noMCPCommon.MCPServers = nil
 				noMCPCommon.MCPHints = nil
-				genRes, _, err := a.buildModulesAndMount(vmCtx, noMCPCommon, func(ao *hostcap.ApplyOptions) {
+				genRes, _, genNPM, err := a.buildModulesWithNPM(vmCtx, noMCPCommon, func(ao *hostcap.ApplyOptions) {
 					ao.WindowState = genState
 					ao.Approval = genEng
 					ao.VMGeneration = spec.VMGeneration
@@ -607,6 +623,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 					}
 					return mode.Options{}, nil, err
 				}
+				npmAtt = genNPM
 				if buildRes.Static != nil {
 					reg := genRes.EnsureRegistry(nil)
 					for _, name := range buildRes.Static.ListNative() {
@@ -629,7 +646,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 				genRes.AddCleanup(buildRes.Close)
 				buildRes = genRes
 			}
-			mOpts := a.buildModeOptions(genCommon, buildRes, secretValues...)
+			mOpts := a.buildModeOptionsWithNPM(genCommon, buildRes, npmAtt.pkgCtx, secretValues...)
 			// When no hostcap modules are mounted, attach this generation's WindowState
 			// so HostBridge tracks the live per-generation Vault across session.reset().
 			// When hostcap modules ARE mounted, never inject explicit WindowState here so
@@ -690,9 +707,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		return ExitRuntimeError
 	}
 
-	var bootScripts []string
-	if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
-		bootScripts = []string{script}
+	bootScripts := initialBootScripts
+	if len(bootScripts) == 0 {
+		if script := hostcap.GlobalsBootstrapJS(resolvedCaps, false); script != "" {
+			bootScripts = []string{script}
+		}
 	}
 	onSessionReady := makeBootstrapSessionHook(bootScripts)
 

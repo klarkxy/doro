@@ -482,7 +482,7 @@ func TestACPSessionWorkspaceErrorsStayPrivate(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "host-only-home")
 	env := mapEnv(map[string]string{"HOME": home, "USERPROFILE": home})
 	client, conn, stop := startCLITestACP(t, []string{"acp", "--modules-dir", dir, "--cap", "fs,exec", "--confine-workdir"},
-		env, t.TempDir(), runSingleTurnCodeClient(`(await fs.read("marker.txt")).content`))
+		env, t.TempDir(), runSingleTurnCodeClient(`await require("node:fs/promises").readFile("marker.txt", "utf8")`))
 	defer func() {
 		if code, stderr := stop(); code != ExitOK {
 			t.Errorf("ACP exit %d: %s", code, stderr)
@@ -614,19 +614,21 @@ func TestACPConfineWorkDirDynamicSessionCWDBlocksOutsideReads(t *testing.T) {
 	// Two-session script: session A tries inside read, outside relative/absolute read,
 	// sibling session B read, and workspace .doro.json custom protected *.vault read.
 	codeA := `
-		const ok = (await fs.read("a.txt")).content;
+		const fsp = require("node:fs/promises");
+		const ok = await fsp.readFile("a.txt", "utf8");
 		let relErr = "", absErr = "", sibErr = "", vaultErr = "";
-		try { await fs.read("../outside/secret.txt"); } catch (e) { relErr = e.message; }
-		try { await fs.read(` + string(outsideJSON) + `); } catch (e) { absErr = e.message; }
-		try { await fs.read(` + string(sessBFileJSON) + `); } catch (e) { sibErr = e.message; }
-		try { await fs.read("db.vault"); } catch (e) { vaultErr = e.message; }
+		try { await fsp.readFile("../outside/secret.txt", "utf8"); } catch (e) { relErr = e.message; }
+		try { await fsp.readFile(` + string(outsideJSON) + `, "utf8"); } catch (e) { absErr = e.message; }
+		try { await fsp.readFile(` + string(sessBFileJSON) + `, "utf8"); } catch (e) { sibErr = e.message; }
+		try { await fsp.readFile("db.vault", "utf8"); } catch (e) { vaultErr = e.message; }
 		({ ok, relErr, absErr, sibErr, vaultErr })
 	`
 	// Session B reads its own b.txt and tries escaping to outside.
 	codeB := `
-		const okB = (await fs.read("b.txt")).content;
+		const fsp = require("node:fs/promises");
+		const okB = await fsp.readFile("b.txt", "utf8");
 		let escB = "";
-		try { await fs.read("../outside/secret.txt"); } catch (e) { escB = e.message; }
+		try { await fsp.readFile("../outside/secret.txt", "utf8"); } catch (e) { escB = e.message; }
 		({ okB, escB })
 	`
 
@@ -781,12 +783,13 @@ func TestACPWorkspaceConfigGuardrailsConfigProtectionAndSecrets(t *testing.T) {
 	cfgJSON, _ := json.Marshal(explicitCfgPath)
 
 	code := `
-		const leaked = (await fs.read("leak.txt")).content.trim();
-		const fromB = (await fs.read(` + string(wsBJSON) + `)).content.trim();
+		const fsp = require("node:fs/promises");
+		const leaked = (await fsp.readFile("leak.txt", "utf8")).trim();
+		const fromB = (await fsp.readFile(` + string(wsBJSON) + `, "utf8")).trim();
 		let outErr = "", vaultErr = "", cfgErr = "";
-		try { await fs.read(` + string(outsideJSON) + `); } catch (e) { outErr = e.message; }
-		try { await fs.read("secret.vault"); } catch (e) { vaultErr = e.message; }
-		try { await fs.read(` + string(cfgJSON) + `); } catch (e) { cfgErr = e.message; }
+		try { await fsp.readFile(` + string(outsideJSON) + `, "utf8"); } catch (e) { outErr = e.message; }
+		try { await fsp.readFile("secret.vault", "utf8"); } catch (e) { vaultErr = e.message; }
+		try { await fsp.readFile(` + string(cfgJSON) + `, "utf8"); } catch (e) { cfgErr = e.message; }
 		({ leaked, fromB, outErr, vaultErr, cfgErr })
 	`
 
@@ -860,6 +863,7 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 	}
 
 	code := `
+		const nodeFS = require("node:fs");
 		const types = {
 			dollar: typeof $,
 			cd: typeof cd,
@@ -867,6 +871,7 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 			glob: typeof glob,
 			process: typeof process,
 			fs: typeof fs,
+			nodeFS: typeof nodeFS,
 			exec: typeof exec,
 			workspaceMod: typeof require("workspace"),
 			coding: typeof coding,
@@ -874,7 +879,7 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 			userAsk: typeof user.ask,
 			userStatus: typeof user.status,
 		};
-		const files = await glob("*.txt");
+		const files = nodeFS.globSync("*.txt");
 		const curDir = pwd();
 		const answer = await user.ask("Proceed with coding?");
 		({ types, files, curDir, answer, userName: user.name, status: user.status() })
@@ -927,9 +932,10 @@ func TestACPCodingPresetGlobalsAndDirectUserAsk(t *testing.T) {
 		`"dollar":"function"`,
 		`"cd":"function"`,
 		`"pwd":"function"`,
-		`"glob":"function"`,
+		`"glob":"undefined"`,
 		`"process":"object"`,
-		`"fs":"object"`,
+		`"fs":"undefined"`,
+		`"nodeFS":"object"`,
 		`"exec":"object"`,
 		`"workspaceMod":"object"`,
 		`"coding":"undefined"`,

@@ -327,6 +327,20 @@ func (b *HostBridge) dynamicWindowModuleExports(owner *statusVM) map[string]any 
 			return cur.sessionSaveJS(ctx, args)
 		})
 	}
+	if w, err := b.activeWindow(); err == nil && w.hasFSCapability() {
+		sessionExports["diff"] = newSessionDiffFunc(func(ctx context.Context) context.Context {
+			if cur, err := b.activeWindow(); err == nil {
+				return cur.captureUndoContext(ctx)
+			}
+			return pathguard.CaptureCWD(ctx)
+		}, func(ctx context.Context, args []any) (any, error) {
+			cur, err := b.activeWindow()
+			if err != nil {
+				return nil, err
+			}
+			return cur.sessionDiffJS(ctx, args)
+		})
+	}
 	if w, err := b.activeWindow(); err == nil && w.canUndo() {
 		sessionExports["undo"] = newSessionUndoFunc(func(ctx context.Context) context.Context {
 			if cur, err := b.activeWindow(); err == nil {

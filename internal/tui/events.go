@@ -66,6 +66,7 @@ type TranscriptSummary struct {
 
 type summaryTracker struct {
 	summary                 TranscriptSummary
+	projector               *console.TranscriptProjector
 	stepTextBuf             strings.Builder
 	callCodeByID            map[string]string
 	lastAnnouncedApprovalID string
@@ -75,6 +76,7 @@ type summaryTracker struct {
 
 func newSummaryTracker() *summaryTracker {
 	return &summaryTracker{
+		projector:    console.NewTranscriptProjector(),
 		callCodeByID: make(map[string]string),
 		latestDiffs:  make(map[string]filediff.FileDiff),
 	}
@@ -123,6 +125,9 @@ func (s *summaryTracker) latestDiffSnapshot() []filediff.FileDiff {
 }
 
 func (s *summaryTracker) record(ev console.WindowEvent) {
+	if s.projector != nil {
+		s.projector.Apply(ev)
+	}
 	switch ev.Type {
 	case console.EventInput:
 		s.summary.Inputs = append(s.summary.Inputs, ev.Code)
@@ -433,6 +438,17 @@ func (c *TUIConsumer) Summary() TranscriptSummary {
 	return c.tracker.snapshot()
 }
 
+// ProjectedTranscript returns an immutable snapshot of the shared transcript
+// projection for append-only trace/failure recall without mutating state.
+func (c *TUIConsumer) ProjectedTranscript() console.ProjectedTranscript {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tracker == nil || c.tracker.projector == nil {
+		return console.ProjectedTranscript{}
+	}
+	return c.tracker.projector.Snapshot()
+}
+
 func (c *TUIConsumer) finishTextLine() error {
 	if c.wroteText && !c.endsNewline {
 		c.endsNewline = true
@@ -610,6 +626,13 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 				})
 				if err != nil {
 					return err
+				}
+				if folded == 0 && (tr.Truncated || tr.Preview) && !tr.IsUndefined && !tr.IsNull {
+					if hint := FormatResultRetrievalHint(ev.TurnIndex, ev.ShowIndex, ev.FloorDepth, c.renderer.Theme()); hint != "" {
+						if err := c.renderer.WriteLine(hint); err != nil {
+							return err
+						}
+					}
 				}
 				if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {
 					c.tracker.recordCommandFailure(*failSummary)
@@ -821,6 +844,13 @@ func (c *TUIConsumer) consumeLocked(ev console.WindowEvent) error {
 		if err := c.renderReceiptsAndDiffsLocked(ev.FloorDepth, ev.Receipts, ev.FileDiffs); err != nil {
 			return err
 		}
+		if c.interactiveHints && te.ToolCalls >= console.DefaultAgentTraceStepThreshold {
+			hint := console.FloorIndent(ev.FloorDepth) + wrapTheme(c.renderer.Theme(), c.renderer.Theme().FoldNotice,
+				"  hint: run .trace [step] / .failures / .receipts to append execution details")
+			if err := c.renderer.WriteLine(hint); err != nil {
+				return err
+			}
+		}
 		return nil
 
 	case console.EventSystemNotice:
@@ -907,6 +937,17 @@ func (p *PlainConsumer) Summary() TranscriptSummary {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.tracker.snapshot()
+}
+
+// ProjectedTranscript returns an immutable snapshot of the shared transcript
+// projection for append-only trace/failure recall without mutating state.
+func (p *PlainConsumer) ProjectedTranscript() console.ProjectedTranscript {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tracker == nil || p.tracker.projector == nil {
+		return console.ProjectedTranscript{}
+	}
+	return p.tracker.projector.Snapshot()
 }
 
 // LastAnnouncedApprovalID returns the most recently rendered action approval RequestID.
@@ -1104,6 +1145,13 @@ func (p *PlainConsumer) Consume(ev console.WindowEvent) error {
 				if resOut != "" {
 					if _, err := io.WriteString(p.stdout, resOut+"\n"); err != nil {
 						return err
+					}
+				}
+				if folded == 0 && (tr.Truncated || tr.Preview) && !tr.IsUndefined && !tr.IsNull {
+					if hint := FormatResultRetrievalHint(ev.TurnIndex, ev.ShowIndex, ev.FloorDepth, console.DefaultTheme(false)); hint != "" {
+						if _, err := io.WriteString(p.stdout, hint+"\n"); err != nil {
+							return err
+						}
 					}
 				}
 				if failSummary := ExtractCommandFailures(tr.Result, folded); failSummary != nil {

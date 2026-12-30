@@ -2,6 +2,7 @@ package console
 
 import (
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -330,22 +331,79 @@ const (
 	ViewItemTraceStep    ViewItemKind = "trace_step"
 )
 
+// Explicit trace-folding display budgets shared by GUI and TUI projections (#451).
+// Single short Agent steps stay inline; contiguous multi-step Agent chains or a
+// single Agent step exceeding these documented line budgets collapse to a
+// lightweight trace summary while keeping failures, cancellations, and side
+// effects visibly indexed.
+const (
+	// DefaultAgentTraceStepThreshold is the minimum number of contiguous
+	// same-actor Agent execution steps that collapse into a trace summary.
+	DefaultAgentTraceStepThreshold = 2
+
+	// DefaultAgentSingleStepCodeFoldLines is the source-code line budget above
+	// which a single Agent execution step collapses into a trace summary.
+	// Reuses DefaultAgentCodeFoldLines (15) from render.go.
+	DefaultAgentSingleStepCodeFoldLines = DefaultAgentCodeFoldLines
+
+	// DefaultAgentSingleStepOutputFoldLines is the log or rendered-result line
+	// budget above which a single Agent execution step collapses into a trace
+	// summary. Reuses DefaultResultFoldLines (20) from render.go.
+	DefaultAgentSingleStepOutputFoldLines = DefaultResultFoldLines
+)
+
+// CountDisplayLines returns the number of logical display lines in text,
+// normalizing CRLF and ignoring a single trailing newline.
+func CountDisplayLines(text string) int {
+	if text == "" {
+		return 0
+	}
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	norm = strings.TrimSuffix(norm, "\n")
+	if norm == "" {
+		return 1
+	}
+	return strings.Count(norm, "\n") + 1
+}
+
+// ExceedsSingleStepDisplayBudget reports whether a single Agent execution step
+// exceeds the configured code or output (log/result) display line budgets.
+// Zero limits fall back to DefaultAgentSingleStepCodeFoldLines /
+// DefaultAgentSingleStepOutputFoldLines; negative limits disable that budget.
+func ExceedsSingleStepDisplayBudget(codeLines, logLines, resultLines, codeLimit, outputLimit int) bool {
+	if codeLimit == 0 {
+		codeLimit = DefaultAgentSingleStepCodeFoldLines
+	}
+	if outputLimit == 0 {
+		outputLimit = DefaultAgentSingleStepOutputFoldLines
+	}
+	if codeLimit > 0 && codeLines > codeLimit {
+		return true
+	}
+	if outputLimit > 0 && (logLines > outputLimit || resultLines > outputLimit) {
+		return true
+	}
+	return false
+}
+
 // ProjectedTraceGroup summarizes a contiguous multi-step Agent execution chain
-// without crossing speaker boundaries, questions, approvals, or Deep Views.
+// (or a single long Agent execution exceeding display budgets) without crossing
+// speaker boundaries, questions, approvals, or Deep Views.
 type ProjectedTraceGroup struct {
-	GroupID       string            `json:"group_id"`
-	Actor         string            `json:"actor,omitempty"`
-	ActorKind     ActorKind         `json:"actor_kind,omitempty"`
-	SessionID     string            `json:"session_id,omitempty"`
-	VMGeneration  int               `json:"vm_generation,omitempty"`
-	FloorDepth    int               `json:"floor_depth"`
-	Status        ExecutionStatus   `json:"status"`
-	DefaultOpen   bool              `json:"default_open"`
-	TotalDuration time.Duration     `json:"total_duration,omitempty"`
-	StepIDs       []string          `json:"step_ids"`
-	FailedStepIDs []string          `json:"failed_step_ids,omitempty"`
-	ResultLabels  []string          `json:"result_labels,omitempty"`
-	SideEffects   SideEffectSummary `json:"side_effects,omitempty"`
+	GroupID         string            `json:"group_id"`
+	Actor           string            `json:"actor,omitempty"`
+	ActorKind       ActorKind         `json:"actor_kind,omitempty"`
+	SessionID       string            `json:"session_id,omitempty"`
+	VMGeneration    int               `json:"vm_generation,omitempty"`
+	FloorDepth      int               `json:"floor_depth"`
+	Status          ExecutionStatus   `json:"status"`
+	DefaultOpen     bool              `json:"default_open"`
+	TotalDuration   time.Duration     `json:"total_duration,omitempty"`
+	StepIDs         []string          `json:"step_ids"`
+	FailedStepIDs   []string          `json:"failed_step_ids,omitempty"`
+	CanceledStepIDs []string          `json:"canceled_step_ids,omitempty"`
+	ResultLabels    []string          `json:"result_labels,omitempty"`
+	SideEffects     SideEffectSummary `json:"side_effects,omitempty"`
 }
 
 // ProjectedViewItem is a single item in a folded/expanded frontend document view.
@@ -360,8 +418,17 @@ type ProjectedViewItem struct {
 // ProjectionViewOptions configures pure, non-mutating view grouping and folding.
 type ProjectionViewOptions struct {
 	// AgentCollapseThreshold is the minimum number of contiguous Agent execution
-	// steps required to form a collapsible trace group (<= 0 defaults to 2).
+	// steps required to form a collapsible trace group (<= 0 defaults to
+	// DefaultAgentTraceStepThreshold = 2).
 	AgentCollapseThreshold int
+	// SingleStepCodeFoldLines is the code line budget above which even a single
+	// Agent execution step collapses (0 -> DefaultAgentSingleStepCodeFoldLines,
+	// negative disables single-step code collapse).
+	SingleStepCodeFoldLines int
+	// SingleStepOutputFoldLines is the log/result line budget above which even a
+	// single Agent execution step collapses (0 -> DefaultAgentSingleStepOutputFoldLines,
+	// negative disables single-step output collapse).
+	SingleStepOutputFoldLines int
 	// Expanded overrides each trace group's default open/closed state by GroupID.
 	// ProjectView never mutates this map.
 	Expanded map[string]bool
@@ -1738,7 +1805,7 @@ func assignSpeakerSegments(entries []ProjectedEntry) {
 func ProjectView(tr ProjectedTranscript, opts ProjectionViewOptions) ProjectedDocument {
 	threshold := opts.AgentCollapseThreshold
 	if threshold <= 0 {
-		threshold = 2
+		threshold = DefaultAgentTraceStepThreshold
 	}
 
 	doc := ProjectedDocument{
@@ -1782,7 +1849,9 @@ func ProjectView(tr ProjectedTranscript, opts ProjectionViewOptions) ProjectedDo
 			i++
 		}
 		run := tr.Entries[start:i]
-		if len(run) < threshold {
+		shouldCollapse := len(run) >= threshold ||
+			(len(run) == 1 && entryExceedsSingleStepBudget(run[0], opts.SingleStepCodeFoldLines, opts.SingleStepOutputFoldLines))
+		if !shouldCollapse {
 			for _, st := range run {
 				cp := cloneProjectedEntry(st)
 				doc.Items = append(doc.Items, ProjectedViewItem{
@@ -1829,6 +1898,51 @@ func ProjectView(tr ProjectedTranscript, opts ProjectionViewOptions) ProjectedDo
 	}
 
 	return doc
+}
+
+func entryExceedsSingleStepBudget(e ProjectedEntry, codeLimit, outputLimit int) bool {
+	if e.Execution == nil || e.Execution.RichView != nil {
+		return false
+	}
+	ex := e.Execution
+	codeLines := CountDisplayLines(ex.Code)
+	logLines := 0
+	for _, lg := range ex.Logs {
+		logLines += CountDisplayLines(lg.Message)
+	}
+	if ex.LogsTruncated && ex.LogsDropped > 0 {
+		logLines += ex.LogsDropped
+	}
+	resultLines := projectedResultLineCount(ex)
+	if ex.Truncated && outputLimit >= 0 {
+		effOut := outputLimit
+		if effOut == 0 {
+			effOut = DefaultAgentSingleStepOutputFoldLines
+		}
+		if resultLines <= effOut {
+			resultLines = effOut + 1
+		}
+	}
+	return ExceedsSingleStepDisplayBudget(codeLines, logLines, resultLines, codeLimit, outputLimit)
+}
+
+func projectedResultLineCount(ex *ProjectedExec) int {
+	if ex == nil || !ex.HasResult || ex.IsUndefined || ex.IsNull || ex.Result == nil {
+		return 0
+	}
+	if s, ok := ex.Result.(string); ok {
+		return CountDisplayLines(s)
+	}
+	if sr, ok := ExtractShellResult(ex.Result); ok {
+		return CountDisplayLines(sr.Stdout) + CountDisplayLines(sr.Stderr)
+	}
+	r := NewRenderer(io.Discard, RenderConfig{Color: false, ResultFoldLines: -1})
+	rendered, _ := r.RenderResult(ex.Result, ResultRenderOptions{
+		Unfolded:  true,
+		Preview:   ex.Preview,
+		Truncated: ex.Truncated,
+	})
+	return CountDisplayLines(rendered)
 }
 
 func isGroupableAgentExec(e ProjectedEntry) bool {
@@ -1878,6 +1992,7 @@ func buildTraceGroup(steps []ProjectedEntry) ProjectedTraceGroup {
 			g.FailedStepIDs = append(g.FailedStepIDs, st.ID)
 		case ExecStatusCanceled:
 			anyCanceled = true
+			g.CanceledStepIDs = append(g.CanceledStepIDs, st.ID)
 		}
 	}
 	switch {

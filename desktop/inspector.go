@@ -72,14 +72,28 @@ func (a *workspace) inspectorView() {
 }
 
 func (a *workspace) historyDetail(p *sheet, r *row) {
+	rows := p.rows.Peek()
 	isInput := r.kind == "input" || r.kind == "tool"
 	pairedInput := r
 	pairedResult := (*row)(nil)
 	if isInput {
-		pairedResult = findPairedResultRow(p.rows.Peek(), r)
+		pairedResult = findPairedResultRow(rows, r)
 	} else {
-		pairedInput = findPairedInputRow(p.rows.Peek(), r)
+		pairedInput = findPairedInputRow(rows, r)
+		if r.kind == "result" {
+			pairedResult = r
+		}
 	}
+	var pairedLogs []*row
+	var pairedError *row
+	if pairedInput != nil {
+		pairedLogs = findPairedLogRows(rows, pairedInput)
+		pairedError = findPairedErrorRow(rows, pairedInput)
+	}
+	if r.kind == "error" && pairedError == nil {
+		pairedError = r
+	}
+
 	refCaption := r.caption
 	refTurn := r.turn
 	if isInput {
@@ -97,6 +111,24 @@ func (a *workspace) historyDetail(p *sheet, r *row) {
 	if dur == 0 && pairedInput != nil {
 		dur = pairedInput.duration
 	}
+	if dur == 0 && pairedResult != nil {
+		dur = pairedResult.duration
+	}
+	status := r.status
+	if status == "" && pairedInput != nil {
+		status = pairedInput.status
+	}
+
+	var combinedLogs string
+	if len(pairedLogs) > 0 {
+		parts := make([]string, 0, len(pairedLogs))
+		for _, lg := range pairedLogs {
+			if text := lg.display(p); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		combinedLogs = strings.Join(parts, "\n")
+	}
 
 	ui.Column().Style(flex, s.Padding(12), s.Gap(9)).Children(func() {
 		action("arrow-left", "返回变量列表", "返回变量列表", func() { p.historical.Set(nil) })
@@ -110,8 +142,13 @@ func (a *workspace) historyDetail(p *sheet, r *row) {
 			ui.Text("历史输出 "+r.caption).Style(s.FontWeight(s.Semibold), s.FontSize(17))
 		}
 		var metaParts []string
-		if isInput && r.status != "" {
-			metaParts = append(metaParts, traceStatusText(r.status))
+		if refCaption != "" && strings.HasPrefix(refCaption, "_") {
+			metaParts = append(metaParts, "编号 "+refCaption)
+		} else if refTurn > 0 {
+			metaParts = append(metaParts, fmt.Sprintf("轮次 #%d", refTurn))
+		}
+		if status != "" {
+			metaParts = append(metaParts, traceStatusText(status))
 		}
 		if d := formatTraceDuration(dur); d != "" {
 			metaParts = append(metaParts, "耗时 "+d)
@@ -119,15 +156,42 @@ func (a *workspace) historyDetail(p *sheet, r *row) {
 		if len(metaParts) > 0 {
 			ui.Text(strings.Join(metaParts, " · ")).Style(muted, s.Font(mono), s.FontSize(12))
 		}
+		if pairedInput != nil {
+			rc := summarizeReceiptTurn(pairedInput.receipts)
+			if !rc.empty() || len(pairedInput.fileDiffs) > 0 {
+				ui.Row().Unselectable().Style(s.Wrap(true), s.Gap(6)).Children(func() {
+					if len(pairedInput.fileDiffs) > 0 {
+						firstPath := pairedInput.fileDiffs[0].Path
+						ui.ButtonBase().KeepFocus().Label("查看变更").Tooltip("打开本次变更与撤销面板").OnClick(func() {
+							a.openTraceDiffPanel(p, pairedInput.fileDiffs, firstPath)
+						}).Style(s.Padding(2, 8), s.Radius(999), s.Background(s.Palette.Success.Alpha(0.12)), s.Hover(s.Background(s.Palette.Success.Alpha(0.20)))).Children(func() {
+							ui.Text(fmt.Sprintf("✓ 修改了 %d 个文件 · 查看变更", len(pairedInput.fileDiffs))).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Success), s.NoWrap(true))
+						})
+					} else {
+						a.renderReceiptBadges(p, rc)
+					}
+				})
+			}
+		}
 		ui.Text("这里保留执行时的输出，变量的当前值可能已经改变。").Style(muted, s.FontSize(12))
 		ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
-			if isInput {
+			if pairedInput != nil {
 				action("copy", "复制代码", "复制代码", func() {
-					a.c.WriteClipboard(strings.ReplaceAll(r.display(p), "\x1b", "\\x1b"))
+					a.c.WriteClipboard(strings.ReplaceAll(pairedInput.display(p), "\x1b", "\\x1b"))
 				}).KeepFocus()
-			} else {
+			}
+			if pairedResult != nil {
+				action("copy", "复制输出", "复制输出", func() {
+					a.c.WriteClipboard(pairedResult.display(p))
+				}).KeepFocus()
+			} else if !isInput {
 				action("copy", "复制输出", "复制输出", func() {
 					a.c.WriteClipboard(r.display(p))
+				}).KeepFocus()
+			}
+			if combinedLogs != "" {
+				action("copy", "复制日志", "复制日志", func() {
+					a.c.WriteClipboard(combinedLogs)
 				}).KeepFocus()
 			}
 			if pairedInput != nil {
@@ -152,17 +216,55 @@ func (a *workspace) historyDetail(p *sheet, r *row) {
 				}
 			})
 		}
-		ui.ScrollView().Style(flex).Children(func() {
-			if isInput {
-				ui.Text("代码").Style(muted, s.FontSize(12))
-				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
-				if pairedResult != nil {
-					ui.Divider()
-					ui.Text("输出").Style(muted, s.FontSize(12))
-					ui.Text(func() string { return strings.ReplaceAll(pairedResult.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+		if pairedResult != nil {
+			if hint := resultRetrievalHintText(p, pairedResult); hint != "" {
+				ui.Text(hint).Style(s.Font(mono), s.FontSize(12), s.TextColor(pink))
+			} else if isLongOrTruncatedResult(pairedResult.display(p)) && !p.ended.Get() {
+				if strings.HasPrefix(refCaption, "_") && !pairedResult.expired(p) {
+					ui.Text(fmt.Sprintf("完整结果可通过 %s 或 session.show(%d) 取回", refCaption, refTurn)).Style(s.Font(mono), s.FontSize(12), s.TextColor(pink))
+				} else if refTurn > 0 {
+					ui.Text(fmt.Sprintf("历史完整记录可通过 session.show(%d) 查看", refTurn)).Style(s.Font(mono), s.FontSize(12), muted)
 				}
-			} else {
+			}
+		}
+		ui.ScrollView().Style(flex).Children(func() {
+			if pairedInput != nil {
+				ui.Text("代码").Style(muted, s.FontSize(12))
+				ui.Text(func() string { return strings.ReplaceAll(pairedInput.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+			}
+			if combinedLogs != "" {
+				if pairedInput != nil {
+					ui.Divider()
+				}
+				boundedLogs, totalLines, truncated, _ := boundLogText(combinedLogs, false)
+				hdr := "日志"
+				if truncated {
+					hdr = fmt.Sprintf("日志（前 %d / 共 %d 行）", traceLogPreviewLines, totalLines)
+				}
+				ui.Text(hdr).Style(muted, s.FontSize(12))
+				ui.Text(boundedLogs).Style(s.Font(mono), s.TextColor(quiet)).Selectable()
+			}
+			if pairedResult != nil {
+				if pairedInput != nil || combinedLogs != "" {
+					ui.Divider()
+				}
+				ui.Text("输出").Style(muted, s.FontSize(12))
+				ui.Text(func() string { return strings.ReplaceAll(pairedResult.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+			} else if !isInput && pairedError == nil {
 				ui.Text(func() string { return strings.ReplaceAll(r.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono)).Selectable()
+			}
+			if pairedError != nil {
+				if pairedInput != nil || combinedLogs != "" || pairedResult != nil {
+					ui.Divider()
+				}
+				title := "错误"
+				errColor := s.Palette.Danger
+				if pairedError.canceled {
+					title = "已取消"
+					errColor = s.Palette.Warning
+				}
+				ui.Text(title).Style(s.FontSize(12), s.TextColor(errColor), s.FontWeight(s.Semibold))
+				ui.Text(func() string { return strings.ReplaceAll(pairedError.display(p), "\x1b", "\\x1b") }).Style(s.Font(mono), s.TextColor(errColor)).Selectable()
 			}
 		})
 	})

@@ -11,7 +11,9 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/llm"
+	"github.com/klarkxy/doro/internal/receipts"
 )
 
 func TestTraceGroupCollapsibleAndStableEventID(t *testing.T) {
@@ -34,9 +36,9 @@ func TestTraceGroupCollapsibleAndStableEventID(t *testing.T) {
 	p.draft.Set("unsaved user draft")
 	tt.Frame()
 
-	// Pure multi-step Agent chain collapses by default to a summary row showing
-	// step count, executor, failure badge, duration, and result indices.
-	if !tt.HasText("执行轨迹 · 3 步") || !tt.HasText("doro ×3") || !tt.HasText("含 1 处失败") || !tt.HasText("_1, _3") {
+	// Pure multi-step Agent chain collapses by default to a lightweight summary row showing
+	// step count, executor, failure indicator + jump, duration, and result indices.
+	if !tt.HasText("执行了 3 步 JavaScript") || !tt.HasText("doro ×3") || !tt.HasText("✗ 1 处失败") || !tt.HasText("查看错误") || !tt.HasText("_1, _3") {
 		t.Fatalf("expected collapsed trace summary metadata, got: %q", tt.Texts())
 	}
 	if tt.HasText("step3 log ok") {
@@ -53,7 +55,7 @@ func TestTraceGroupCollapsibleAndStableEventID(t *testing.T) {
 	}
 
 	// Expand via click on summary button.
-	if err := tt.Click("执行轨迹 3 步 doro ×3"); err != nil {
+	if err := tt.Click("执行了 3 步 JavaScript doro ×3"); err != nil {
 		t.Fatalf("expand trace group: %v", err)
 	}
 	tt.Frame()
@@ -87,7 +89,7 @@ func TestTraceGroupCollapsibleAndStableEventID(t *testing.T) {
 	}
 
 	// Keyboard collapse via Left arrow and re-expand via Right arrow on focused trace header.
-	if err := tt.Focus("执行轨迹 3 步 doro ×3"); err != nil {
+	if err := tt.Focus("执行了 3 步 JavaScript doro ×3"); err != nil {
 		t.Fatalf("focus trace summary: %v", err)
 	}
 	tt.Key(0, ui.KeyLeft)
@@ -888,5 +890,202 @@ func TestLightweightJSMultilineErrorsCancelAndLongLogs(t *testing.T) {
 	// First 4 items must be the 4 human JS raw rows; item 4 is the Agent trace summary; items 5-6 are the Deep View step rows.
 	if len(items) != 7 || items[0].kind != docItemRow || items[3].kind != docItemRow || items[4].kind != docItemTraceSummary || items[5].kind != docItemRow || items[6].kind != docItemRow {
 		t.Fatalf("unexpected mixed projection layout: %+v", items)
+	}
+}
+
+func TestTraceDisplayBudgetsAndStrictNonMergingBoundaries(t *testing.T) {
+	makeLines := func(n int) string {
+		lines := make([]string, n)
+		for i := range n {
+			lines[i] = fmt.Sprintf("const v%d = %d", i, i)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// 1. Single short Agent JS step at exact display budget (15 code lines, 20 log lines, 20 result lines)
+	//    MUST stay inline (zero trace group!).
+	atBudget := []*row{
+		{id: 1, kind: "tool", caption: "doro", text: makeLines(traceSingleStepCodeFoldLines), eventID: "call:ok1", callID: "ok1", status: traceStatusDone},
+		{id: 2, kind: "log", caption: "日志", text: makeLines(traceSingleStepOutFoldLines), callID: "ok1"},
+		{id: 3, kind: "result", caption: "_1", text: makeLines(traceSingleStepOutFoldLines), callID: "ok1", turn: 1},
+	}
+	itemsAt, groupsAt, _ := projectDocumentItems(atBudget, nil)
+	if len(groupsAt) != 0 || len(itemsAt) != 3 {
+		t.Fatalf("single short Agent step at exact budget must render inline: groups=%d items=%d", len(groupsAt), len(itemsAt))
+	}
+
+	// 2. Single long Agent JS step exceeding code budget (16 lines) -> collapses to 1-step summary!
+	overCode := []*row{
+		{id: 1, kind: "tool", caption: "doro", text: makeLines(traceSingleStepCodeFoldLines + 1), eventID: "call:lc1", callID: "lc1", status: traceStatusDone},
+		{id: 2, kind: "result", caption: "_1", text: "ok", callID: "lc1", turn: 1},
+	}
+	itemsLC, groupsLC, _ := projectDocumentItems(overCode, nil)
+	if len(groupsLC) != 1 || len(itemsLC) != 1 || itemsLC[0].kind != docItemTraceSummary {
+		t.Fatalf("single Agent step with %d code lines must collapse: groups=%d items=%+v", traceSingleStepCodeFoldLines+1, len(groupsLC), itemsLC)
+	}
+
+	// 3. Single long Agent JS step exceeding output budget (21 log lines or 21 result lines) -> collapses!
+	overOut := []*row{
+		{id: 1, kind: "tool", caption: "doro", text: "dump()", eventID: "call:lo1", callID: "lo1", status: traceStatusDone},
+		{id: 2, kind: "result", caption: "_1", text: makeLines(traceSingleStepOutFoldLines + 1), callID: "lo1", turn: 1},
+	}
+	itemsLO, groupsLO, _ := projectDocumentItems(overOut, nil)
+	if len(groupsLO) != 1 || len(itemsLO) != 1 || itemsLO[0].kind != docItemTraceSummary {
+		t.Fatalf("single Agent step with %d result lines must collapse: groups=%d items=%+v", traceSingleStepOutFoldLines+1, len(groupsLO), itemsLO)
+	}
+
+	// 4. Strict non-merging boundaries:
+	//    - Different authors (doro vs gemini)
+	//    - Different VM generation
+	//    - User question
+	//    - Approval note ("授权") & approval form ("form")
+	//    - Deep View row ("view")
+	rows := []*row{
+		// doro step 1 followed by gemini step 2 -> different authors MUST NOT merge!
+		{id: 1, kind: "tool", caption: "doro", text: "a()", eventID: "call:b1", callID: "b1", sessionID: "s1", vmGeneration: 1, floorDepth: 1, status: traceStatusDone},
+		{id: 2, kind: "tool", caption: "gemini", text: "b()", eventID: "call:b2", callID: "b2", sessionID: "s1", vmGeneration: 1, floorDepth: 1, status: traceStatusDone},
+		// Approval note separates gemini b2 from gemini b3 -> MUST NOT merge!
+		{id: 3, kind: "note", caption: "授权", text: "已拒绝该宿主操作。", callID: "b2"},
+		{id: 4, kind: "tool", caption: "gemini", text: "c()", eventID: "call:b3", callID: "b3", sessionID: "s1", vmGeneration: 1, floorDepth: 1, status: traceStatusDone},
+		// Approval form separates b3 from b4 -> MUST NOT merge!
+		{id: 5, kind: "form", caption: "表单", text: "确认写入"},
+		{id: 6, kind: "tool", caption: "gemini", text: "d()", eventID: "call:b4", callID: "b4", sessionID: "s1", vmGeneration: 1, floorDepth: 1, status: traceStatusDone},
+		// User question separates b4 from b5 -> MUST NOT merge!
+		{id: 7, kind: "question", caption: "user", text: "继续吗？"},
+		{id: 8, kind: "tool", caption: "gemini", text: "e()", eventID: "call:b5", callID: "b5", sessionID: "s1", vmGeneration: 1, floorDepth: 1, status: traceStatusDone},
+		// Deep View row separates b5 from b6 -> MUST NOT merge!
+		{id: 9, kind: "view", caption: "视图", text: "chart"},
+		{id: 10, kind: "tool", caption: "gemini", text: "f()", eventID: "call:b6", callID: "b6", sessionID: "s1", vmGeneration: 1, floorDepth: 1, status: traceStatusDone},
+		// VM generation bump separates b6 (gen 1) from b7 (gen 2) -> MUST NOT merge!
+		{id: 11, kind: "tool", caption: "gemini", text: "g()", eventID: "call:b7", callID: "b7", sessionID: "s1", vmGeneration: 2, floorDepth: 1, status: traceStatusDone},
+	}
+	itemsBound, groupsBound, _ := projectDocumentItems(rows, nil)
+	if len(groupsBound) != 0 {
+		t.Fatalf("expected 0 merged groups across author/approval/question/view/VM boundaries, got %d: %+v", len(groupsBound), groupsBound)
+	}
+	if len(itemsBound) != len(rows) {
+		t.Fatalf("expected all %d rows to stay standalone, got %d", len(rows), len(itemsBound))
+	}
+}
+
+func TestTraceCollapsedImpactsJumpToDiffAndErrorPreservesFocusAndContext(t *testing.T) {
+	var modelCalls int
+	client := llm.NewMockClient(
+		func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+			modelCalls++
+			_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "ok"})
+			_ = emit(llm.Event{Type: llm.EventDone, StopReason: llm.StopReasonEndTurn})
+			return llm.Response{Content: "ok", StopReason: llm.StopReasonEndTurn}, nil
+		},
+	)
+	a, tt := agentFixture(t, "mock", client)
+	p := a.active()
+	switchMode(t, tt, p, false)
+
+	diffs := []filediff.FileDiff{
+		{ID: "d1", Path: "src/app.go", ChangeType: "modified", Additions: 5, Deletions: 2, Unified: "--- a/src/app.go\n+++ b/src/app.go\n@@ -1 +1 @@\n-old\n+new\n", CanUndo: true},
+		{ID: "d2", Path: "src/old.go", ChangeType: "deleted", Additions: 0, Deletions: 10, Unified: "--- a/src/old.go\n+++ /dev/null\n", CanUndo: true},
+	}
+	step1Receipts := &receipts.TurnSummary{
+		Total:        2,
+		Completed:    2,
+		MutatedPaths: []string{"src/app.go", "src/old.go"},
+		Items: []receipts.Receipt{
+			{ID: "r1", Kind: receipts.KindFSEdit, Status: receipts.StatusCompleted, Mutating: true, Target: "src/app.go", Diff: &receipts.DiffStat{ChangeType: "modified", Additions: 5, Deletions: 2}},
+			{ID: "r2", Kind: receipts.KindFSRemove, Status: receipts.StatusCompleted, Mutating: true, Target: "src/old.go", Diff: &receipts.DiffStat{ChangeType: "deleted", Deletions: 10}},
+		},
+	}
+
+	p.rows.Set([]*row{
+		{id: 1, kind: "tool", caption: "doro", text: "editFiles()", eventID: "call:m1", callID: "m1", status: traceStatusDone, duration: 20 * time.Millisecond, turnLabel: "_1", receipts: step1Receipts, fileDiffs: diffs},
+		{id: 2, kind: "result", caption: "_1", text: "[truncated]\npreview-only-long-output", callID: "m1", turn: 1},
+		{id: 3, kind: "tool", caption: "doro", text: "canceledTask()", eventID: "call:m2", callID: "m2", status: traceStatusCanceled, duration: 5 * time.Millisecond},
+		{id: 4, kind: "error", caption: "错误", text: "执行已取消", callID: "m2", canceled: true},
+		{id: 5, kind: "tool", caption: "doro", text: "runTests()", eventID: "call:m3", callID: "m3", status: traceStatusFailed, duration: 30 * time.Millisecond},
+		{id: 6, kind: "error", caption: "错误", text: "Error: 2 tests failed in calc_test.go", callID: "m3"},
+		{id: 7, kind: "prompt"},
+	})
+	p.number = 7
+	tt.Frame()
+
+	// Focus active prompt editor, set draft text, and place cursor mid-draft (offset 7).
+	a.focus()
+	p.draft.Set("keep my cursor here")
+	st := p.editors[p.draft]
+	if st == nil {
+		t.Fatal("missing active prompt editor state")
+	}
+	st.Select(7, 7)
+	tt.Frame()
+	if !st.Focused() || st.Cursor() != 7 {
+		t.Fatalf("expected active editor focused at cursor 7, got focused=%v cursor=%d", st.Focused(), st.Cursor())
+	}
+
+	// 1. Even while collapsed, file writes/deletes, cancellations, and failures MUST stay visibly surfaced!
+	for _, want := range []string{
+		"执行了 3 步 JavaScript",
+		"✓ 变更了 2 个文件（含 1 删除）",
+		"查看变更",
+		"⊘ 1 步已取消",
+		"✗ 1 处失败",
+		"查看错误",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("collapsed trace summary missing visible impact %q, got: %q", want, tt.Texts())
+		}
+	}
+
+	// 2. Expanding & collapsing trace group MUST preserve active editor focus, cursor position, draft,
+	//    and MUST NOT execute JS or call the model!
+	turnsBefore := p.win.Record().Len()
+	if err := tt.Click("执行了 3 步 JavaScript doro ×3"); err != nil {
+		t.Fatalf("expand trace group: %v", err)
+	}
+	tt.Frame()
+	if !st.Focused() || st.Cursor() != 7 || p.draft.String() != "keep my cursor here" {
+		t.Fatalf("expanding trace lost editor focus/cursor/draft: focused=%v cursor=%d draft=%q", st.Focused(), st.Cursor(), p.draft.String())
+	}
+	// Long truncated result inside expanded step 1 must show clear `_1` retrieval hint!
+	if !tt.HasText("长结果可用 _1 取完整值，或 session.show(1) 回看") {
+		t.Fatalf("expected _1 retrieval hint on truncated result in expanded trace step, got: %q", tt.Texts())
+	}
+
+	// Collapse back -> still preserves focus & cursor & zero execution!
+	if err := tt.Click("执行了 3 步 JavaScript doro ×3"); err != nil {
+		t.Fatalf("collapse trace group: %v", err)
+	}
+	tt.Frame()
+	if !st.Focused() || st.Cursor() != 7 || p.draft.String() != "keep my cursor here" {
+		t.Fatalf("collapsing trace lost editor focus/cursor/draft: focused=%v cursor=%d draft=%q", st.Focused(), st.Cursor(), p.draft.String())
+	}
+	if p.win.Record().Len() != turnsBefore || modelCalls != 0 {
+		t.Fatalf("trace toggle executed code or called model: turns=%d->%d modelCalls=%d", turnsBefore, p.win.Record().Len(), modelCalls)
+	}
+
+	// 3. Clicking "查看错误" expands the group and jumps directly to the failed step!
+	if err := tt.Click("查看错误"); err != nil {
+		t.Fatalf("click 查看错误: %v", err)
+	}
+	tt.Frame()
+	if got := p.focusedFailure.Peek(); got != "call:m3" {
+		t.Fatalf("expected focusedFailure=call:m3 after clicking 查看错误, got %q", got)
+	}
+	if !p.traceExpanded["group:call:m1"] || !tt.HasText("Error: 2 tests failed in calc_test.go") {
+		t.Fatalf("clicking 查看错误 did not expand and reveal failed step: %q", tt.Texts())
+	}
+
+	// 4. Clicking "查看变更" opens the diff panel directly on src/app.go without altering user draft!
+	if err := tt.Click("查看变更 变更了 2 个文件（含 1 删除）"); err != nil {
+		t.Fatalf("click 查看变更: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !a.right.Peek() || a.panel.Peek() != a.preview.panel {
+		t.Fatalf("clicking 查看变更 did not open diff panel: right=%v panel=%v", a.right.Peek(), a.panel.Peek())
+	}
+	if !tt.HasText("src/app.go") || !tt.HasText("本次变更（2 个文件）") {
+		t.Fatalf("diff panel did not display traced file changes: %q", tt.Texts())
+	}
+	if p.draft.String() != "keep my cursor here" || p.win.Record().Len() != turnsBefore || modelCalls != 0 {
+		t.Fatalf("jumping to diff mutated draft or re-ran code: draft=%q turns=%d modelCalls=%d", p.draft.String(), p.win.Record().Len(), modelCalls)
 	}
 }

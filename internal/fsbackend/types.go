@@ -3,6 +3,8 @@ package fsbackend
 import (
 	"context"
 	"io/fs"
+	"os"
+	"sync"
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -52,6 +54,13 @@ func Constants() map[string]any {
 		"COPYFILE_EXCL":          int64(COPYFILE_EXCL),
 		"COPYFILE_FICLONE":       int64(COPYFILE_FICLONE),
 		"COPYFILE_FICLONE_FORCE": int64(COPYFILE_FICLONE_FORCE),
+		"O_RDONLY":               int64(os.O_RDONLY),
+		"O_WRONLY":               int64(os.O_WRONLY),
+		"O_RDWR":                 int64(os.O_RDWR),
+		"O_CREAT":                int64(os.O_CREATE),
+		"O_EXCL":                 int64(os.O_EXCL),
+		"O_TRUNC":                int64(os.O_TRUNC),
+		"O_APPEND":               int64(os.O_APPEND),
 	}
 }
 
@@ -100,6 +109,11 @@ type Config struct {
 	MaxBatchBytes int64
 }
 
+type pathLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Backend is doro's single governed filesystem execution core for #435.
 type Backend struct {
 	fsAccess           capstate.FSAccess
@@ -115,6 +129,9 @@ type Backend struct {
 	maxDirEntries int
 	maxBatchFiles int
 	maxBatchBytes int64
+
+	pathLocksMu sync.Mutex
+	pathLocks   map[string]*pathLockEntry
 }
 
 // Stats mirrors Node.js fs.Stats with all 7 standard file-type predicates.
@@ -253,8 +270,10 @@ type WriteFileOptions struct {
 	// Flag selects write mode: "" / "w" (default overwrite), "wx"/"xw" (exclusive create),
 	// "a" (append), "ax"/"xa" (exclusive append).
 	Flag string
-	// Mode sets file permissions when creating a new file (0 defaults to 0644 / preserves existing).
+	// Mode sets file permissions when creating a new file (0 defaults to 0644 when ModeSet is false).
 	Mode fs.FileMode
+	// ModeSet distinguishes an omitted mode from an explicit permission value (including 0).
+	ModeSet bool
 	// IsText indicates the caller supplied text (string) rather than raw binary bytes.
 	// When true on an existing non-binary text file, existing UTF-8 BOM and CRLF line endings
 	// are preserved; when false (raw bytes/Buffer), exact bytes are written untouched.
@@ -265,8 +284,10 @@ type WriteFileOptions struct {
 type AppendFileOptions struct {
 	// Flag defaults to "a" (also supports "ax"/"xa").
 	Flag string
-	// Mode sets file permissions when creating a new file (0 defaults to 0644 / preserves existing).
+	// Mode sets file permissions when creating a new file (0 defaults to 0644 when ModeSet is false).
 	Mode fs.FileMode
+	// ModeSet distinguishes an omitted mode from an explicit permission value (including 0).
+	ModeSet bool
 }
 
 // ReaddirOptions configures Readdir / ReaddirSync.
@@ -291,6 +312,7 @@ type RmOptions struct {
 type MkdirOptions struct {
 	Recursive bool
 	Mode      fs.FileMode
+	ModeSet   bool
 }
 
 // RmdirOptions configures Rmdir / RmdirSync.

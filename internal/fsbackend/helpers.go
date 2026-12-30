@@ -185,6 +185,10 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		return EditResult{}, conflict
 	}
 
+	// Serialize read-check-git-commit-record mutations per canonical path (#442 0813c338f9a1).
+	unlock := b.lockPaths(absPath)
+	defer unlock()
+
 	info, err := os.Stat(absPath)
 	if err != nil {
 		mapped := mapOSError(err, "edit", safeDisplay, "")
@@ -208,12 +212,18 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 		return EditResult{}, mapped
 	}
+	if int64(len(origRaw)) > b.maxFileBytes {
+		bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("file size %d exceeds maximum allowed %d bytes for edit", len(origRaw), b.maxFileBytes), ErrFileTooLarge)
+		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+		return EditResult{}, bigErr
+	}
 	if filediff.IsBinary(origRaw) {
 		binErr := newFSError(CodeEINVAL, "edit", safeDisplay, "", "cannot edit binary file", nil)
 		rh.MarkFailed("binary_file", binErr.Error(), nil)
 		return EditResult{}, binErr
 	}
 
+	origVer := filediff.VersionOf(origRaw)
 	tracker := b.activeTracker(ctx)
 	if err := tracker.CheckPrecondition(absPath, strings.TrimSpace(opts.ExpectedVersion), origRaw, true); err != nil {
 		mapped := mapOSError(err, "edit", safeDisplay, "")
@@ -221,7 +231,8 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		return EditResult{}, mapped
 	}
 
-	// Validate & apply ALL hunks in memory before touching disk (all-or-nothing).
+	// Validate & apply ALL hunks in memory before touching disk (all-or-nothing),
+	// enforcing MaxFileBytes BEFORE allocating each expansion (#442 f9ae9c36ae6a).
 	normContent, meta := filediff.NormalizeToLF(origRaw)
 	updated := normContent
 	totalReplacements := 0
@@ -239,6 +250,25 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 			rh.MarkFailed("ambiguous_match", ambig.Error(), nil)
 			return EditResult{}, ambig
 		}
+		nRepl := int64(1)
+		if h.ReplaceAll {
+			nRepl = int64(count)
+		}
+		curLen := int64(len(updated))
+		delta := int64(len(normRepl)) - int64(len(normTarget))
+		if delta > 0 {
+			rem := b.maxFileBytes - curLen
+			if rem < 0 || rem/delta < nRepl {
+				bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("edit result exceeds maximum allowed %d bytes", b.maxFileBytes), ErrFileTooLarge)
+				rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+				return EditResult{}, bigErr
+			}
+		}
+		if curLen+delta*nRepl > b.maxFileBytes {
+			bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("edit result exceeds maximum allowed %d bytes", b.maxFileBytes), ErrFileTooLarge)
+			rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+			return EditResult{}, bigErr
+		}
 		if h.ReplaceAll {
 			updated = strings.ReplaceAll(updated, normTarget, normRepl)
 			totalReplacements += count
@@ -248,7 +278,26 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		}
 	}
 
+	// Pre-check final byte size after CRLF/BOM restoration before allocating.
+	finalLen := int64(len(updated))
+	if meta.LineEnding == "\r\n" {
+		finalLen += int64(strings.Count(updated, "\n"))
+	}
+	if meta.HasBOM {
+		finalLen += 3
+	}
+	if finalLen > b.maxFileBytes {
+		bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("edit result size %d exceeds maximum allowed %d bytes", finalLen, b.maxFileBytes), ErrFileTooLarge)
+		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+		return EditResult{}, bigErr
+	}
+
 	finalBytes := filediff.RestoreLineEndings(updated, meta)
+	if int64(len(finalBytes)) > b.maxFileBytes {
+		bigErr := newFSError(CodeEFBIG, "edit", safeDisplay, "", fmt.Sprintf("edit result size %d exceeds maximum allowed %d bytes", len(finalBytes), b.maxFileBytes), ErrFileTooLarge)
+		rh.MarkFailed("file_too_large", bigErr.Error(), nil)
+		return EditResult{}, bigErr
+	}
 	newVer := filediff.VersionOf(finalBytes)
 
 	if opts.DryRun {
@@ -274,16 +323,66 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		}, nil
 	}
 
-	rh.MarkStarted(nil)
+	var gitState filediff.GitState
 	if tracker != nil {
-		gitState := b.detectGitState(ctx, absPath)
-		tracker.CaptureBaselineOnce(absPath, safeDisplay, origRaw, info.Mode().Perm(), true, gitState)
+		gitState = b.detectGitState(ctx, absPath)
 	}
-	if err := filediff.WriteFileAtomic(ctx, absPath, finalBytes, info.Mode().Perm()); err != nil {
+	if ctx != nil && ctx.Err() != nil {
+		rh.MarkFailed("canceled", "context canceled before edit write", nil)
+		return EditResult{}, ctx.Err()
+	}
+
+	// Re-verify path identity, file identity, and disk version right before commit
+	// so external edits occurring during git probing are never silently overwritten.
+	reAbs2, reDisp2, reHops2, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	if err != nil {
+		mapped := mapOSError(err, "edit", safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return EditResult{}, mapped
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpEdit, rawPath, reAbs2, reDisp2, reHops2); err != nil {
+		mapped := mapOSError(err, "edit", safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return EditResult{}, mapped
+	}
+	if !sameResolvedPath(absPath, reAbs2) {
+		conflict := newFSError(CodeConflict, "edit", safeDisplay, "", "target path changed before edit commit", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return EditResult{}, conflict
+	}
+	curInfo, err := os.Stat(absPath)
+	if err != nil {
+		mapped := mapOSError(err, "edit", safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return EditResult{}, mapped
+	}
+	if curInfo.IsDir() || !os.SameFile(info, curInfo) {
+		conflict := newFSError(CodeConflict, "edit", safeDisplay, "", "target file identity changed before edit commit", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return EditResult{}, conflict
+	}
+	curRaw, err := os.ReadFile(absPath)
+	if err != nil {
+		mapped := mapOSError(err, "edit", safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return EditResult{}, mapped
+	}
+	if filediff.VersionOf(curRaw) != origVer {
+		conflict := newFSError(CodeConflict, "edit", safeDisplay, "", "file changed on disk before edit commit", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return EditResult{}, conflict
+	}
+
+	if tracker != nil {
+		tracker.CaptureBaselineOnce(absPath, safeDisplay, origRaw, curInfo.Mode().Perm(), true, gitState)
+	}
+	rh.MarkStarted(nil)
+	if err := filediff.WriteFileAtomic(ctx, absPath, finalBytes, curInfo.Mode().Perm()); err != nil {
 		if tracker != nil {
 			tracker.DiscardPendingBaseline(absPath)
 		}
 		if ctx != nil && ctx.Err() != nil {
+			rh.MarkFailed("canceled", "context canceled during edit write", nil)
 			return EditResult{}, ctx.Err()
 		}
 		mapped := mapOSError(err, "edit", safeDisplay, "")
@@ -485,7 +584,7 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 			}
 			return false
 		}
-		if outputBytes+approxBytes > maxOutputBytes && len(res.Matches) > 0 {
+		if outputBytes+approxBytes > maxOutputBytes {
 			res.Truncated = true
 			if res.TruncatedReason == "" {
 				res.TruncatedReason = "maxOutput"
@@ -545,30 +644,178 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 		}
 
 		dispFile := b.redactText(ctx, b.guard.DisplayPath(fileAbs, cwd))
-		scanner := bufio.NewScanner(io.LimitReader(f, maxFileBytes))
+		// Stream-redact registered secrets (including multi-line secrets across
+		// chunk boundaries) BEFORE line splitting & matching (#442 aff337db0d90).
+		srcReader := newGrepRedactingReader(ctx, io.LimitReader(f, maxFileBytes), b.activeSecrets(ctx))
+		scanner := bufio.NewScanner(srcReader)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
+		useContext := grepMode == "content" && opts.Context > 0
 		type lineRec struct {
 			num  int
 			text string
 		}
 		var (
 			lineNum    int
-			allLines   []lineRec
-			matchIdxes []int
 			matchCount int
+
+			// Bounded streaming context state (only used when grepMode=="content" && Context>0).
+			// beforeRing keeps up to Context preceding lines; gapBuf keeps up to Context
+			// non-matching lines AFTER trailing context so adjacent hunks (end+1 == nextStart)
+			// still merge cleanly while keeping memory strictly O(Context).
+			beforeRing     []lineRec
+			gapBuf         []lineRec
+			inHunk         bool
+			hunkStart      int
+			hunkEnd        int
+			hunkMatches    []any
+			hunkLines      []any
+			hunkBytes      int
+			afterRemaining int
 		)
+		maxHunkLines := max(64, opts.Context*4+16)
+
+		flushHunk := func() bool {
+			if !inHunk || len(hunkLines) == 0 {
+				inHunk = false
+				return true
+			}
+			hunk := map[string]any{
+				"path":       dispFile,
+				"startLine":  int64(hunkStart),
+				"endLine":    int64(hunkEnd),
+				"matchLines": hunkMatches,
+				"lines":      hunkLines,
+			}
+			approx := hunkBytes
+			inHunk = false
+			hunkMatches = nil
+			hunkLines = nil
+			hunkBytes = 0
+			afterRemaining = 0
+			return addResultItem(hunk, approx)
+		}
+
+		appendHunkLine := func(num int, rawText string, isMatch bool) (ok bool, hitOutputCap bool) {
+			clipped, cut := truncateUTF8Bytes(b.redactText(ctx, rawText), DefaultGrepMaxLineChars)
+			if cut {
+				res.TextTruncated = true
+			}
+			lineCost := len(clipped) + 24
+			if !inHunk {
+				baseCost := len(dispFile) + 64
+				if outputBytes+baseCost+lineCost > maxOutputBytes {
+					res.Truncated = true
+					if res.TruncatedReason == "" {
+						res.TruncatedReason = "maxOutput"
+					}
+					return false, true
+				}
+				inHunk = true
+				hunkStart = num
+				hunkEnd = num
+				hunkBytes = baseCost
+			} else if len(hunkLines) >= maxHunkLines || outputBytes+hunkBytes+lineCost > maxOutputBytes {
+				if !flushHunk() {
+					return false, true
+				}
+				baseCost := len(dispFile) + 64
+				if outputBytes+baseCost+lineCost > maxOutputBytes {
+					res.Truncated = true
+					if res.TruncatedReason == "" {
+						res.TruncatedReason = "maxOutput"
+					}
+					return false, true
+				}
+				inHunk = true
+				hunkStart = num
+				hunkEnd = num
+				hunkBytes = baseCost
+			}
+			hunkEnd = num
+			hunkLines = append(hunkLines, map[string]any{
+				"line":  int64(num),
+				"text":  clipped,
+				"match": isMatch,
+			})
+			if isMatch {
+				hunkMatches = append(hunkMatches, int64(num))
+			}
+			hunkBytes += lineCost
+			return true, false
+		}
+
 		for scanner.Scan() {
+			if ctx != nil {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+			}
 			lineNum++
 			line := scanner.Text()
 			isMatch := matcher(line)
-			if opts.Context > 0 {
-				allLines = append(allLines, lineRec{num: lineNum, text: line})
+
+			if useContext {
 				if isMatch {
-					matchIdxes = append(matchIdxes, len(allLines)-1)
+					if !inHunk {
+						for _, prev := range beforeRing {
+							ok, _ := appendHunkLine(prev.num, prev.text, false)
+							if !ok {
+								return stopErr
+							}
+						}
+					} else if len(gapBuf) > 0 {
+						for _, g := range gapBuf {
+							ok, _ := appendHunkLine(g.num, g.text, false)
+							if !ok {
+								return stopErr
+							}
+						}
+						gapBuf = gapBuf[:0]
+					}
+					beforeRing = beforeRing[:0]
+					ok, _ := appendHunkLine(lineNum, line, true)
+					if !ok {
+						return stopErr
+					}
+					afterRemaining = opts.Context
+					continue
+				}
+				if inHunk {
+					if afterRemaining > 0 {
+						ok, _ := appendHunkLine(lineNum, line, false)
+						if !ok {
+							return stopErr
+						}
+						afterRemaining--
+						continue
+					}
+					gapBuf = append(gapBuf, lineRec{num: lineNum, text: line})
+					if len(gapBuf) > opts.Context {
+						if !flushHunk() {
+							return stopErr
+						}
+						// Carry the most recent Context lines from gapBuf into beforeRing.
+						keep := gapBuf
+						if len(keep) > opts.Context {
+							keep = keep[len(keep)-opts.Context:]
+						}
+						beforeRing = append(beforeRing[:0], keep...)
+						gapBuf = gapBuf[:0]
+					}
+					continue
+				}
+				if opts.Context > 0 {
+					if len(beforeRing) >= opts.Context {
+						copy(beforeRing, beforeRing[1:])
+						beforeRing[len(beforeRing)-1] = lineRec{num: lineNum, text: line}
+					} else {
+						beforeRing = append(beforeRing, lineRec{num: lineNum, text: line})
+					}
 				}
 				continue
 			}
+
 			if !isMatch {
 				continue
 			}
@@ -597,7 +844,16 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			res.IOError = true
+		}
+
+		if useContext && inHunk {
+			if !flushHunk() {
+				return stopErr
+			}
 		}
 
 		if grepMode == "count" && matchCount > 0 {
@@ -609,78 +865,6 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 				return stopErr
 			}
 			return nil
-		}
-
-		if opts.Context > 0 && len(matchIdxes) > 0 {
-			if grepMode == "files" {
-				if !addResultItem(dispFile, len(dispFile)+4) {
-					return stopErr
-				}
-				return nil
-			}
-			if grepMode == "count" {
-				entry := map[string]any{
-					"path":  dispFile,
-					"count": int64(len(matchIdxes)),
-				}
-				if !addResultItem(entry, len(dispFile)+24) {
-					return stopErr
-				}
-				return nil
-			}
-			// Merge overlapping context hunks cleanly.
-			type span struct {
-				start, end int
-				matches    []int
-			}
-			var spans []span
-			for _, idx := range matchIdxes {
-				s := max(0, idx-opts.Context)
-				e := min(len(allLines)-1, idx+opts.Context)
-				if len(spans) > 0 && s <= spans[len(spans)-1].end+1 {
-					last := &spans[len(spans)-1]
-					if e > last.end {
-						last.end = e
-					}
-					last.matches = append(last.matches, allLines[idx].num)
-				} else {
-					spans = append(spans, span{start: s, end: e, matches: []int{allLines[idx].num}})
-				}
-			}
-			for _, sp := range spans {
-				matchSet := make(map[int]struct{}, len(sp.matches))
-				mLines := make([]any, len(sp.matches))
-				for i, ln := range sp.matches {
-					matchSet[ln] = struct{}{}
-					mLines[i] = int64(ln)
-				}
-				hunkLines := make([]any, 0, sp.end-sp.start+1)
-				approx := len(dispFile) + 64
-				for idx := sp.start; idx <= sp.end; idx++ {
-					lr := allLines[idx]
-					txt, cut := truncateUTF8Bytes(b.redactText(ctx, lr.text), DefaultGrepMaxLineChars)
-					if cut {
-						res.TextTruncated = true
-					}
-					_, isM := matchSet[lr.num]
-					hunkLines = append(hunkLines, map[string]any{
-						"line":  int64(lr.num),
-						"text":  txt,
-						"match": isM,
-					})
-					approx += len(txt) + 24
-				}
-				hunk := map[string]any{
-					"path":       dispFile,
-					"startLine":  int64(allLines[sp.start].num),
-					"endLine":    int64(allLines[sp.end].num),
-					"matchLines": mLines,
-					"lines":      hunkLines,
-				}
-				if !addResultItem(hunk, approx) {
-					return stopErr
-				}
-			}
 		}
 		return nil
 	}
@@ -768,7 +952,19 @@ func (b *Backend) Grep(ctx context.Context, pattern string, opts GrepOptions) (G
 				relSlash := filepath.ToSlash(rel)
 				matchedGlob := false
 				for _, gp := range globPatterns {
-					if matchGlobPattern(gp, relSlash) || matchGlobPattern(gp, name) {
+					m1, err := matchGlobPatternCtx(ctx, gp, relSlash)
+					if err != nil {
+						return err
+					}
+					if m1 {
+						matchedGlob = true
+						break
+					}
+					m2, err := matchGlobPatternCtx(ctx, gp, name)
+					if err != nil {
+						return err
+					}
+					if m2 {
 						matchedGlob = true
 						break
 					}
@@ -819,32 +1015,84 @@ func BuildDoroEditModule(b *Backend) map[string]any {
 				return nil, encodeWireError(newFSError(CodeInvalidArgType, "edit", "", "", "edit path must be a string; usage: await edit(path, { target, replacement, replaceAll?, edits?, expectedVersion?, dryRun? })", nil))
 			}
 			var opts EditOptions
+			parseOptBool := func(m map[string]any, key string) (bool, error) {
+				raw, exists := m[key]
+				if !exists || raw == nil {
+					return false, nil
+				}
+				v, ok := raw.(bool)
+				if !ok {
+					return false, newFSError(CodeInvalidArgType, "edit", rawPath, "", fmt.Sprintf("edit option %q must be a boolean", key), nil)
+				}
+				return v, nil
+			}
+			parseOptStr := func(m map[string]any, key string) (string, error) {
+				raw, exists := m[key]
+				if !exists || raw == nil {
+					return "", nil
+				}
+				v, ok := raw.(string)
+				if !ok {
+					return "", newFSError(CodeInvalidArgType, "edit", rawPath, "", fmt.Sprintf("edit option %q must be a string", key), nil)
+				}
+				return v, nil
+			}
+			parseReqStr := func(m map[string]any, key, label string) (string, error) {
+				raw, exists := m[key]
+				if !exists || raw == nil {
+					return "", newFSError(CodeInvalidArgType, "edit", rawPath, "", fmt.Sprintf("%s.%s is required and must be a string", label, key), nil)
+				}
+				v, ok := raw.(string)
+				if !ok {
+					return "", newFSError(CodeInvalidArgType, "edit", rawPath, "", fmt.Sprintf("%s.%s must be a string", label, key), nil)
+				}
+				return v, nil
+			}
 			if m, isObj := args[1].(map[string]any); isObj {
-				if v, ok := m["target"].(string); ok {
-					opts.Target = v
+				var err error
+				if opts.ExpectedVersion, err = parseOptStr(m, "expectedVersion"); err != nil {
+					return nil, encodeWireError(err)
 				}
-				if v, ok := m["replacement"].(string); ok {
-					opts.Replacement = v
+				if opts.DryRun, err = parseOptBool(m, "dryRun"); err != nil {
+					return nil, encodeWireError(err)
 				}
-				if v, ok := m["replaceAll"].(bool); ok {
-					opts.ReplaceAll = v
-				}
-				if v, ok := m["expectedVersion"].(string); ok {
-					opts.ExpectedVersion = v
-				}
-				if v, ok := m["dryRun"].(bool); ok {
-					opts.DryRun = v
-				}
-				if rawEdits, ok := m["edits"].([]any); ok {
-					for _, item := range rawEdits {
+				if rawEdits, hasEdits := m["edits"]; hasEdits && rawEdits != nil {
+					editSlice, ok := rawEdits.([]any)
+					if !ok {
+						return nil, encodeWireError(newFSError(CodeInvalidArgType, "edit", rawPath, "", "edit option \"edits\" must be an array", nil))
+					}
+					if len(editSlice) == 0 {
+						return nil, encodeWireError(newFSError(CodeEINVAL, "edit", rawPath, "", "edit option \"edits\" must be a non-empty array", nil))
+					}
+					for i, item := range editSlice {
 						hm, ok := item.(map[string]any)
 						if !ok {
-							return nil, encodeWireError(newFSError(CodeInvalidArgType, "edit", rawPath, "", "edits[] items must be objects", nil))
+							return nil, encodeWireError(newFSError(CodeInvalidArgType, "edit", rawPath, "", fmt.Sprintf("edits[%d] must be an object", i), nil))
 						}
-						tStr, _ := hm["target"].(string)
-						rStr, _ := hm["replacement"].(string)
-						rAll, _ := hm["replaceAll"].(bool)
+						label := fmt.Sprintf("edits[%d]", i)
+						tStr, err := parseReqStr(hm, "target", label)
+						if err != nil {
+							return nil, encodeWireError(err)
+						}
+						rStr, err := parseReqStr(hm, "replacement", label)
+						if err != nil {
+							return nil, encodeWireError(err)
+						}
+						rAll, err := parseOptBool(hm, "replaceAll")
+						if err != nil {
+							return nil, encodeWireError(err)
+						}
 						opts.Edits = append(opts.Edits, EditHunk{Target: tStr, Replacement: rStr, ReplaceAll: rAll})
+					}
+				} else {
+					if opts.Target, err = parseReqStr(m, "target", "edit"); err != nil {
+						return nil, encodeWireError(err)
+					}
+					if opts.Replacement, err = parseReqStr(m, "replacement", "edit"); err != nil {
+						return nil, encodeWireError(err)
+					}
+					if opts.ReplaceAll, err = parseOptBool(m, "replaceAll"); err != nil {
+						return nil, encodeWireError(err)
 					}
 				}
 			} else if len(args) >= 3 {
@@ -856,16 +1104,19 @@ func BuildDoroEditModule(b *Backend) map[string]any {
 				opts.Target = tStr
 				opts.Replacement = rStr
 				if len(args) >= 4 && args[3] != nil {
-					if m, ok := args[3].(map[string]any); ok {
-						if v, ok := m["replaceAll"].(bool); ok {
-							opts.ReplaceAll = v
-						}
-						if v, ok := m["expectedVersion"].(string); ok {
-							opts.ExpectedVersion = v
-						}
-						if v, ok := m["dryRun"].(bool); ok {
-							opts.DryRun = v
-						}
+					m, ok := args[3].(map[string]any)
+					if !ok {
+						return nil, encodeWireError(newFSError(CodeInvalidArgType, "edit", rawPath, "", "edit options must be an object", nil))
+					}
+					var err error
+					if opts.ReplaceAll, err = parseOptBool(m, "replaceAll"); err != nil {
+						return nil, encodeWireError(err)
+					}
+					if opts.ExpectedVersion, err = parseOptStr(m, "expectedVersion"); err != nil {
+						return nil, encodeWireError(err)
+					}
+					if opts.DryRun, err = parseOptBool(m, "dryRun"); err != nil {
+						return nil, encodeWireError(err)
 					}
 				}
 			} else {

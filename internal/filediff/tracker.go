@@ -288,6 +288,44 @@ func (t *Tracker) CaptureBaselineOnce(absPath, displayPath string, raw []byte, p
 	t.pending[key] = pb
 }
 
+// CaptureBaselineWithoutSnapshot stages a pre-task baseline for an existing
+// file whose contents exceed the snapshot cap or batch budget, recording its
+// real version and marking it non-undoable without allocating or passing
+// synthetic placeholder bytes.
+func (t *Tracker) CaptureBaselineWithoutSnapshot(absPath, displayPath, actualVersion string, perm fs.FileMode, gitState GitState) {
+	if t == nil || absPath == "" {
+		return
+	}
+	key := canonicalTrackKey(absPath)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if existing, committed := t.files[key]; committed && existing.baselineCaptured {
+		return
+	}
+	mode := perm.Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	ver := strings.TrimSpace(actualVersion)
+	if ver == "" {
+		ver = "unknown"
+	}
+	if t.pending == nil {
+		t.pending = make(map[string]*pendingBaseline)
+	}
+	t.pending[key] = &pendingBaseline{
+		absPath:          absPath,
+		displayPath:      displayPath,
+		preTaskGit:       gitState,
+		existed:          true,
+		perm:             mode,
+		version:          ver,
+		snapshotTooLarge: true,
+	}
+}
+
 // DiscardPendingBaseline drops any uncommitted staged baseline for absPath
 // without affecting already-committed tracked records.
 func (t *Tracker) DiscardPendingBaseline(absPath string) {
@@ -416,19 +454,25 @@ func (t *Tracker) RecordMutation(absPath, displayPath, changeType string, oldRaw
 	}
 	tf.lastChangeType = netChange
 
-	baseBytes := oldRaw
-	if !tf.snapshotTooLarge {
+	var diffRes UnifiedDiffResult
+	if tf.snapshotTooLarge {
+		diffRes = UnifiedDiffResult{
+			Binary:    changeType != "deleted" && IsBinary(newRaw),
+			Truncated: true,
+		}
+	} else {
+		baseBytes := oldRaw
 		if tf.baselineExisted {
 			baseBytes = tf.baselineRaw
 		} else {
 			baseBytes = nil
 		}
+		diffRes = ComputeUnifiedDiff(tf.displayPath, baseBytes, newRaw, DiffOptions{
+			MaxLines: t.maxDiffLines,
+			MaxBytes: t.maxDiffBytes,
+			Redactor: t.scrubber,
+		})
 	}
-	diffRes := ComputeUnifiedDiff(tf.displayPath, baseBytes, newRaw, DiffOptions{
-		MaxLines: t.maxDiffLines,
-		MaxBytes: t.maxDiffBytes,
-		Redactor: t.scrubber,
-	})
 
 	safePath := tf.displayPath
 	if t.scrubber != nil {

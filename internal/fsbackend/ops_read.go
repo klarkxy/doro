@@ -33,6 +33,23 @@ func (b *Backend) ReadFileSync(ctx context.Context, rawPath string, opts ReadFil
 }
 
 func (b *Backend) readFile(ctx context.Context, syncCall bool, syscallName, rawPath string, opts ReadFileOptions) ([]byte, error) {
+	data, err := b.readFileRaw(ctx, syncCall, syscallName, rawPath, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 0 {
+		if sc := b.activeSecrets(ctx); sc != nil {
+			if raw := string(data); raw != "" {
+				if scrubbed := sc.RedactOverlapping(raw); scrubbed != raw {
+					data = []byte(scrubbed)
+				}
+			}
+		}
+	}
+	return data, nil
+}
+
+func (b *Backend) readFileRaw(ctx context.Context, syncCall bool, syscallName, rawPath string, opts ReadFileOptions) ([]byte, error) {
 	ctx = b.withActiveCWD(ctx)
 	if err := validateRawPath(rawPath, syscallName); err != nil {
 		return nil, err
@@ -136,15 +153,6 @@ func (b *Backend) readFile(ctx context.Context, syncCall bool, syscallName, rawP
 		tr.RecordRead(absPath, safeDisplay, ver)
 	}
 	rh.MarkCompleted(&receipts.DiffStat{Version: ver}, nil)
-	if len(data) > 0 {
-		if sc := b.activeSecrets(ctx); sc != nil {
-			if raw := string(data); raw != "" {
-				if scrubbed := sc.RedactOverlapping(raw); scrubbed != raw {
-					data = []byte(scrubbed)
-				}
-			}
-		}
-	}
 	return data, nil
 }
 
@@ -351,7 +359,7 @@ func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName,
 		err         error
 	)
 	if lstat {
-		absPath, displayPath, hops, err = b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+		absPath, displayPath, hops, err = b.guard.ResolveLeafStatPathWithHopsCtx(ctx, rawPath)
 	} else {
 		absPath, displayPath, hops, err = b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
 	}
@@ -554,6 +562,9 @@ func (b *Backend) accessOp(ctx context.Context, syncCall bool, syscallName, rawP
 	if err := b.checkCapRead(ctx, syscallName, rawPath, receipts.KindFSStat); err != nil {
 		return err
 	}
+	if modeMask & ^(F_OK|R_OK|W_OK|X_OK) != 0 {
+		return newFSError(CodeEINVAL, syscallName, b.redactText(ctx, rawPath), "", fmt.Sprintf("invalid access mode mask %d", modeMask), nil)
+	}
 	wantsWrite := modeMask&W_OK != 0
 	if wantsWrite && b.fsAccess < capstate.FSReadWrite {
 		safe := b.redactText(ctx, rawPath)
@@ -597,8 +608,25 @@ func (b *Backend) accessOp(ctx context.Context, syncCall bool, syscallName, rawP
 		return err
 	}
 
+	reAbs, reDisp, reHops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, true)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return mapped
+	}
+	if err := b.guard.CheckOperationWithHops(op, rawPath, reAbs, reDisp, reHops); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return mapped
+	}
+	if !sameResolvedPath(absPath, reAbs) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during access", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return conflict
+	}
+
 	rh.MarkStarted(nil)
-	if _, err := os.Stat(absPath); err != nil {
+	if err := checkOSAccess(absPath, modeMask); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 		return mapped
@@ -644,7 +672,8 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 
 	windowCWD := b.activeCWD(ctx)
 	activeCWD := windowCWD
-	if strings.TrimSpace(opts.CWD) != "" {
+	hasCustomCWD := opts.CWD != ""
+	if hasCustomCWD {
 		if err := validateRawPath(opts.CWD, syscallName); err != nil {
 			return nil, err
 		}
@@ -673,9 +702,10 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 	}
 
 	type globPlan struct {
-		walkRoot string
-		pattern  string
-		prefix   string
+		origPrefix string
+		walkRoot   string
+		pattern    string
+		prefix     string
 	}
 	type approvalTarget struct {
 		root           string
@@ -737,9 +767,10 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 			}
 			addTarget(walkRoot)
 			plans = append(plans, globPlan{
-				walkRoot: walkRoot,
-				pattern:  remainder,
-				prefix:   strings.TrimRight(filepath.ToSlash(staticPrefix), "/"),
+				origPrefix: staticPrefix,
+				walkRoot:   walkRoot,
+				pattern:    remainder,
+				prefix:     strings.TrimRight(filepath.ToSlash(staticPrefix), "/"),
 			})
 		}
 	}
@@ -764,6 +795,34 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 		handles = append(handles, rh)
 	}
 
+	// Post-approval TOCTOU re-verification of base cwd and every static walk root
+	// so swapping an ancestor directory to a symlink during approval cannot
+	// redirect glob traversal outside the workspace (#442 bc0c6b5508fc).
+	failGlobHandles := func(err error, safePath string) error {
+		for _, rh := range handles {
+			rh.MarkFailed(receiptErrorCategory(err, "path_guard"), err.Error(), nil)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return mapOSError(err, syscallName, safePath, "")
+	}
+	reBaseTarget := "."
+	if hasCustomCWD {
+		reBaseTarget = opts.CWD
+	}
+	reBase, reBaseDisp, reBaseHops, err := b.guard.ResolvePathFrom(windowCWD, reBaseTarget, true)
+	if err != nil {
+		return nil, failGlobHandles(err, b.redactText(ctx, reBaseTarget))
+	}
+	if err := b.guard.CheckOperationWithHops(pathguard.PathOpList, reBaseTarget, reBase, reBaseDisp, reBaseHops); err != nil {
+		return nil, failGlobHandles(err, b.redactText(ctx, reBaseDisp))
+	}
+	if !sameResolvedPath(activeCWD, reBase) {
+		conflict := newFSError(CodeConflict, syscallName, b.redactText(ctx, reBaseDisp), "", "glob base directory changed during approval", filediff.ErrConcurrentModification)
+		return nil, failGlobHandles(conflict, b.redactText(ctx, reBaseDisp))
+	}
+
 	maxEntries := opts.MaxEntries
 	if maxEntries <= 0 || maxEntries > b.maxDirEntries {
 		maxEntries = b.maxDirEntries
@@ -774,6 +833,24 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 	var walkFail error
 
 	for _, plan := range plans {
+		checkRaw := plan.origPrefix
+		if checkRaw == "" {
+			checkRaw = "."
+		}
+		reRoot, reRootDisp, reRootHops, err := b.guard.ResolvePathFrom(activeCWD, checkRaw, true)
+		if err != nil {
+			walkFail = mapOSError(err, syscallName, b.redactText(ctx, checkRaw), "")
+			break
+		}
+		if err := b.guard.CheckOperationWithHops(pathguard.PathOpList, checkRaw, reRoot, reRootDisp, reRootHops); err != nil {
+			walkFail = mapOSError(err, syscallName, b.redactText(ctx, reRootDisp), "")
+			break
+		}
+		if !sameResolvedPath(plan.walkRoot, reRoot) {
+			walkFail = newFSError(CodeConflict, syscallName, b.redactText(ctx, reRootDisp), "", "glob search root changed during approval", filediff.ErrConcurrentModification)
+			break
+		}
+
 		if plan.pattern == "" {
 			// Exact static path match (no wildcards).
 			if b.guard.IsSensitiveForTraversal(plan.walkRoot) {
@@ -789,7 +866,12 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 				rel = plan.prefix
 			}
 			relSlash := filepath.ToSlash(rel)
-			if isExcludedGlob(relSlash, opts.Exclude) {
+			excluded, exErr := isExcludedGlobCtx(ctx, relSlash, opts.Exclude)
+			if exErr != nil {
+				walkFail = exErr
+				break
+			}
+			if excluded {
 				continue
 			}
 			if _, dup := seenMatches[relSlash]; !dup {
@@ -826,7 +908,11 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 				return nil
 			}
 			relFromRootSlash := filepath.ToSlash(relFromRoot)
-			if !matchGlobPattern(plan.pattern, relFromRootSlash) {
+			matched, mErr := matchGlobPatternCtx(ctx, plan.pattern, relFromRootSlash)
+			if mErr != nil {
+				return mErr
+			}
+			if !matched {
 				return nil
 			}
 			relFromCWD, err := filepath.Rel(activeCWD, cur)
@@ -834,7 +920,11 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 				relFromCWD = relFromRootSlash
 			}
 			relSlash := filepath.ToSlash(relFromCWD)
-			if isExcludedGlob(relSlash, opts.Exclude) {
+			excluded, exErr := isExcludedGlobCtx(ctx, relSlash, opts.Exclude)
+			if exErr != nil {
+				return exErr
+			}
+			if excluded {
 				return nil
 			}
 			if _, dup := seenMatches[relSlash]; dup {
@@ -954,45 +1044,78 @@ func splitGlobStaticPrefix(pat string) (prefix, remainder string) {
 	return prefix, remainder
 }
 
-func isExcludedGlob(rel string, excludes []string) bool {
+func isExcludedGlobCtx(ctx context.Context, rel string, excludes []string) (bool, error) {
 	for _, ex := range excludes {
 		if ex == "" {
 			continue
 		}
-		if matchGlobPattern(strings.ReplaceAll(ex, "\\", "/"), rel) {
-			return true
+		ok, err := matchGlobPatternCtx(ctx, strings.ReplaceAll(ex, "\\", "/"), rel)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-// matchGlobPattern matches slash-separated relative path against *, ?, and **.
-func matchGlobPattern(pattern, target string) bool {
-	patSegs := strings.Split(strings.Trim(pattern, "/"), "/")
-	tgtSegs := strings.Split(strings.Trim(target, "/"), "/")
-	return matchGlobSegments(patSegs, tgtSegs)
-}
+// matchGlobPatternCtx matches a slash-separated relative path against *, ?, and **
+// using O(P*T) dynamic programming with collapsed consecutive ** segments and
+// per-segment context cancellation checks (preventing exponential backtracking).
+func matchGlobPatternCtx(ctx context.Context, pattern, target string) (bool, error) {
+	rawPat := strings.Split(strings.Trim(pattern, "/"), "/")
+	patSegs := make([]string, 0, len(rawPat))
+	for _, seg := range rawPat {
+		if seg == "" {
+			continue
+		}
+		if seg == "**" && len(patSegs) > 0 && patSegs[len(patSegs)-1] == "**" {
+			continue
+		}
+		patSegs = append(patSegs, seg)
+	}
+	rawTgt := strings.Split(strings.Trim(target, "/"), "/")
+	tgtSegs := make([]string, 0, len(rawTgt))
+	for _, seg := range rawTgt {
+		if seg == "" {
+			continue
+		}
+		tgtSegs = append(tgtSegs, seg)
+	}
 
-func matchGlobSegments(pat, tgt []string) bool {
-	if len(pat) == 0 {
-		return len(tgt) == 0
-	}
-	if pat[0] == "**" {
-		// Match 0 or more segments.
-		if matchGlobSegments(pat[1:], tgt) {
-			return true
+	n := len(tgtSegs)
+	prev := make([]bool, n+1)
+	curr := make([]bool, n+1)
+	prev[0] = true
+
+	for _, pSeg := range patSegs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
-		if len(tgt) > 0 {
-			return matchGlobSegments(pat, tgt[1:])
+		clear(curr)
+		if pSeg == "**" {
+			matched := false
+			for j := 0; j <= n; j++ {
+				if prev[j] {
+					matched = true
+				}
+				curr[j] = matched
+			}
+		} else {
+			for j := 1; j <= n; j++ {
+				if !prev[j-1] {
+					continue
+				}
+				ok, err := path.Match(pSeg, tgtSegs[j-1])
+				if err == nil && ok {
+					curr[j] = true
+				}
+			}
 		}
-		return false
+		prev, curr = curr, prev
 	}
-	if len(tgt) == 0 {
-		return false
-	}
-	ok, err := path.Match(pat[0], tgt[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchGlobSegments(pat[1:], tgt[1:])
+	return prev[n], nil
 }

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -35,8 +38,9 @@ func (b *Backend) AppendFile(ctx context.Context, rawPath string, data []byte, o
 		flag = "a"
 	}
 	return b.writeFile(ctx, false, "appendFile", rawPath, data, WriteFileOptions{
-		Flag: flag,
-		Mode: opts.Mode,
+		Flag:    flag,
+		Mode:    opts.Mode,
+		ModeSet: opts.ModeSet,
 	})
 }
 
@@ -47,8 +51,9 @@ func (b *Backend) AppendFileSync(ctx context.Context, rawPath string, data []byt
 		flag = "a"
 	}
 	return b.writeFile(ctx, true, "appendFileSync", rawPath, data, WriteFileOptions{
-		Flag: flag,
-		Mode: opts.Mode,
+		Flag:    flag,
+		Mode:    opts.Mode,
+		ModeSet: opts.ModeSet,
 	})
 }
 
@@ -79,7 +84,16 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 		return newFSError(CodeEFBIG, syscallName, b.redactText(ctx, rawPath), "", fmt.Sprintf("write payload %d exceeds maximum allowed %d bytes", len(data), b.maxFileBytes), ErrFileTooLarge)
 	}
 
-	absPath, displayPath, hops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	resolveTarget := func() (string, string, []string, error) {
+		if exclusive {
+			// Exclusive create (wx/ax) MUST preserve leaf symlinks so a dangling
+			// symlink fails closed with EEXIST instead of creating its target (#442 abdcbc089923).
+			return b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+		}
+		return b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	}
+
+	absPath, displayPath, hops, err := resolveTarget()
 	if err != nil {
 		safe := b.redactText(ctx, rawPath)
 		mapped := mapOSError(err, syscallName, safe, "")
@@ -108,7 +122,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 
 	// Post-approval TOCTOU re-verification: reject canonical target changes.
 	approvedAbs := absPath
-	reAbs, reDisp, reHops, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	reAbs, reDisp, reHops, err := resolveTarget()
 	if err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
@@ -124,6 +138,10 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 		rh.MarkFailed("conflict", conflict.Error(), nil)
 		return conflict
 	}
+
+	// Serialize read-check-git-commit-record mutations per canonical path (#442 bde726eaa133 / #443 44d3e9e0f93a).
+	unlock := b.lockPaths(approvedAbs)
+	defer unlock()
 
 	parentDir := filepath.Dir(approvedAbs)
 	if b.guard.Confined() {
@@ -145,26 +163,32 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 
 	var (
 		existingRaw       []byte
+		existingInfo      fs.FileInfo
 		existed           bool
 		existingOversized bool
-		existingStreamVer string
+		existingVer       string
 		perm              = opts.Mode.Perm()
 	)
-	if perm == 0 {
+	if !opts.ModeSet && perm == 0 {
 		perm = 0o644
 	}
-	if info, statErr := os.Stat(approvedAbs); statErr == nil {
-		if info.IsDir() {
-			dirErr := newFSError(CodeEISDIR, syscallName, safeDisplay, "", "cannot overwrite directory with a file", nil)
-			rh.MarkFailed("is_dir", dirErr.Error(), nil)
-			return dirErr
-		}
+	statTarget := os.Stat
+	if exclusive {
+		statTarget = os.Lstat
+	}
+	if info, statErr := statTarget(approvedAbs); statErr == nil {
 		if exclusive {
 			existErr := newFSError(CodeEEXIST, syscallName, safeDisplay, "", "file already exists", fs.ErrExist)
 			rh.MarkFailed("already_exists", existErr.Error(), nil)
 			return existErr
 		}
+		if info.IsDir() {
+			dirErr := newFSError(CodeEISDIR, syscallName, safeDisplay, "", "cannot overwrite directory with a file", nil)
+			rh.MarkFailed("is_dir", dirErr.Error(), nil)
+			return dirErr
+		}
 		existed = true
+		existingInfo = info
 		perm = info.Mode().Perm()
 		if info.Size() <= b.maxFileBytes {
 			raw, rErr := os.ReadFile(approvedAbs)
@@ -174,6 +198,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 				return mapped
 			}
 			existingRaw = raw
+			existingVer = filediff.VersionOf(raw)
 		} else {
 			if appendMode {
 				bigErr := newFSError(CodeEFBIG, syscallName, safeDisplay, "", fmt.Sprintf("existing file size %d exceeds maximum allowed %d bytes for governed append", info.Size(), b.maxFileBytes), ErrFileTooLarge)
@@ -187,7 +212,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 				return mapped
 			}
-			existingStreamVer = ver
+			existingVer = ver
 		}
 	} else if !os.IsNotExist(statErr) {
 		mapped := mapOSError(statErr, syscallName, safeDisplay, "")
@@ -199,7 +224,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 	// the file and an external actor modified it on disk, refuse to silently overwrite!
 	tracker := b.activeTracker(ctx)
 	if existingOversized {
-		if err := tracker.CheckPreconditionVersion(approvedAbs, "", existingStreamVer); err != nil {
+		if err := tracker.CheckPreconditionVersion(approvedAbs, "", existingVer); err != nil {
 			mapped := mapOSError(err, syscallName, safeDisplay, "")
 			rh.MarkFailed("conflict", mapped.Error(), nil)
 			return mapped
@@ -238,10 +263,18 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 	}
 	newVer := filediff.VersionOf(finalBytes)
 
-	rh.MarkStarted(nil)
+	var gitState filediff.GitState
+	if tracker != nil {
+		gitState = b.detectGitState(ctx, approvedAbs)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		rh.MarkFailed("canceled", "context canceled before write", nil)
+		return ctx.Err()
+	}
 
-	// Re-verify parent & target before mutating disk.
-	reAbs2, reDisp2, reHops2, err := b.guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+	// Re-verify parent, target, existence, identity, and disk version AFTER git
+	// detection and right before mutating disk so external edits cannot be clobbered.
+	reAbs2, reDisp2, reHops2, err := resolveTarget()
 	if err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
@@ -257,19 +290,70 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 		rh.MarkFailed("conflict", conflict.Error(), nil)
 		return conflict
 	}
-
-	baselineRaw := existingRaw
-	if existingOversized {
-		baselineRaw = oversizedBaselineSentinel()
+	if curInfo, curErr := statTarget(approvedAbs); curErr == nil {
+		if !existed {
+			if exclusive {
+				existErr := newFSError(CodeEEXIST, syscallName, safeDisplay, "", "file already exists", fs.ErrExist)
+				rh.MarkFailed("already_exists", existErr.Error(), nil)
+				return existErr
+			}
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file created externally before write", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+		if curInfo.IsDir() || !os.SameFile(existingInfo, curInfo) {
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file changed before write", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+		var curVer string
+		if existingOversized {
+			v, vErr := computeStreamedFileVersion(approvedAbs)
+			if vErr != nil {
+				mapped := mapOSError(vErr, syscallName, safeDisplay, "")
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return mapped
+			}
+			curVer = v
+		} else {
+			curRaw, rErr := os.ReadFile(approvedAbs)
+			if rErr != nil {
+				mapped := mapOSError(rErr, syscallName, safeDisplay, "")
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return mapped
+			}
+			curVer = filediff.VersionOf(curRaw)
+		}
+		if curVer != existingVer {
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file changed on disk before write", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+		perm = curInfo.Mode().Perm()
+	} else if os.IsNotExist(curErr) {
+		if existed {
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file deleted externally before write", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+	} else {
+		mapped := mapOSError(curErr, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return mapped
 	}
+
 	if tracker != nil {
-		gitState := b.detectGitState(ctx, approvedAbs)
-		tracker.CaptureBaselineOnce(approvedAbs, safeDisplay, baselineRaw, perm, existed, gitState)
+		if existingOversized {
+			tracker.CaptureBaselineWithoutSnapshot(approvedAbs, safeDisplay, existingVer, perm, gitState)
+		} else {
+			tracker.CaptureBaselineOnce(approvedAbs, safeDisplay, existingRaw, perm, existed, gitState)
+		}
 	}
 
+	rh.MarkStarted(nil)
 	var writeErr error
 	if exclusive {
-		writeErr = writeFileExclusive(approvedAbs, finalBytes, perm)
+		writeErr = writeFileExclusive(ctx, approvedAbs, finalBytes, perm)
 	} else {
 		writeErr = filediff.WriteFileAtomic(ctx, approvedAbs, finalBytes, perm)
 	}
@@ -278,6 +362,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			tracker.DiscardPendingBaseline(approvedAbs)
 		}
 		if ctx != nil && ctx.Err() != nil {
+			rh.MarkFailed("canceled", "context canceled during write", nil)
 			return ctx.Err()
 		}
 		mapped := mapOSError(writeErr, syscallName, safeDisplay, "")
@@ -287,7 +372,11 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 
 	var diffStat *receipts.DiffStat
 	if tracker != nil {
-		fd := tracker.RecordMutation(approvedAbs, safeDisplay, changeType, baselineRaw, finalBytes, newVer)
+		var oldForMutation []byte
+		if !existingOversized {
+			oldForMutation = existingRaw
+		}
+		fd := tracker.RecordMutation(approvedAbs, safeDisplay, changeType, oldForMutation, finalBytes, newVer)
 		diffStat = &receipts.DiffStat{
 			ChangeType: fd.ChangeType,
 			Additions:  fd.Additions,
@@ -303,7 +392,12 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 	return nil
 }
 
-func writeFileExclusive(absPath string, data []byte, perm fs.FileMode) error {
+func writeFileExclusive(ctx context.Context, absPath string, data []byte, perm fs.FileMode) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
@@ -394,6 +488,9 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 		return conflict
 	}
 
+	unlock := b.lockPaths(absPath)
+	defer unlock()
+
 	info, lstatErr := os.Lstat(absPath)
 	if lstatErr != nil {
 		mapped := mapOSError(lstatErr, syscallName, safeDisplay, "")
@@ -407,7 +504,12 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 	}
 
 	tracker := b.activeTracker(ctx)
-	var oldRaw []byte
+	var (
+		oldRaw       []byte
+		oldOversized bool
+		oldVer       string
+		gitState     filediff.GitState
+	)
 	isRegular := info.Mode().IsRegular()
 	if isRegular && tracker != nil {
 		if info.Size() <= b.maxFileBytes {
@@ -418,6 +520,7 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 				return mapped
 			}
 			oldRaw = raw
+			oldVer = filediff.VersionOf(raw)
 			if err := tracker.CheckPrecondition(absPath, "", oldRaw, true); err != nil {
 				mapped := mapOSError(err, syscallName, safeDisplay, "")
 				rh.MarkFailed("conflict", mapped.Error(), nil)
@@ -435,10 +538,58 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 				rh.MarkFailed("conflict", mapped.Error(), nil)
 				return mapped
 			}
-			oldRaw = oversizedBaselineSentinel()
+			oldOversized = true
+			oldVer = ver
 		}
-		gitState := b.detectGitState(ctx, absPath)
-		tracker.CaptureBaselineOnce(absPath, safeDisplay, oldRaw, info.Mode().Perm(), true, gitState)
+		gitState = b.detectGitState(ctx, absPath)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		rh.MarkFailed("canceled", "context canceled before unlink", nil)
+		return ctx.Err()
+	}
+
+	// Re-verify identity & version right before removing so external modifications
+	// occurring during git state detection are never silently deleted.
+	curInfo, curErr := os.Lstat(absPath)
+	if curErr != nil {
+		mapped := mapOSError(curErr, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return mapped
+	}
+	if curInfo.IsDir() || !os.SameFile(info, curInfo) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file identity changed before unlink", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return conflict
+	}
+	if isRegular && tracker != nil {
+		var curVer string
+		if oldOversized {
+			v, vErr := computeStreamedFileVersion(absPath)
+			if vErr != nil {
+				mapped := mapOSError(vErr, syscallName, safeDisplay, "")
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return mapped
+			}
+			curVer = v
+		} else {
+			curRaw, rErr := os.ReadFile(absPath)
+			if rErr != nil {
+				mapped := mapOSError(rErr, syscallName, safeDisplay, "")
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return mapped
+			}
+			curVer = filediff.VersionOf(curRaw)
+		}
+		if curVer != oldVer {
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file changed on disk before unlink", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+		if oldOversized {
+			tracker.CaptureBaselineWithoutSnapshot(absPath, safeDisplay, oldVer, curInfo.Mode().Perm(), gitState)
+		} else {
+			tracker.CaptureBaselineOnce(absPath, safeDisplay, oldRaw, curInfo.Mode().Perm(), true, gitState)
+		}
 	}
 
 	rh.MarkStarted(nil)
@@ -470,15 +621,15 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 // Recursive removal never follows symlinks, validates every entry under
 // PathGuard, and captures regular-file baselines up to MaxBatchFiles/MaxBatchBytes.
 func (b *Backend) Rm(ctx context.Context, rawPath string, opts RmOptions) error {
-	return b.rmOp(ctx, false, "rm", rawPath, opts)
+	return b.rmOp(ctx, false, "rm", rawPath, opts, false)
 }
 
 // RmSync is the synchronous counterpart of Rm.
 func (b *Backend) RmSync(ctx context.Context, rawPath string, opts RmOptions) error {
-	return b.rmOp(ctx, true, "rmSync", rawPath, opts)
+	return b.rmOp(ctx, true, "rmSync", rawPath, opts, false)
 }
 
-func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath string, opts RmOptions) error {
+func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath string, opts RmOptions, dirsOnly bool) error {
 	ctx = b.withActiveCWD(ctx)
 	if err := validateRawPath(rawPath, syscallName); err != nil {
 		return err
@@ -553,6 +704,9 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		return conflict
 	}
 
+	unlock := b.lockPaths(absPath)
+	defer unlock()
+
 	info, lstatErr := os.Lstat(absPath)
 	if lstatErr != nil {
 		if os.IsNotExist(lstatErr) && opts.Force {
@@ -565,8 +719,19 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	}
 
 	if !info.IsDir() {
+		if dirsOnly {
+			// rmdir({recursive: true}) MUST refuse deleting non-directory targets (#442 ae4d780925ab).
+			notDir := newFSError(CodeENOTDIR, syscallName, safeDisplay, "", "not a directory", nil)
+			rh.MarkFailed("not_dir", notDir.Error(), nil)
+			return notDir
+		}
 		tracker := b.activeTracker(ctx)
-		var oldRaw []byte
+		var (
+			oldRaw       []byte
+			oldOversized bool
+			oldVer       string
+			gitState     filediff.GitState
+		)
 		isRegular := info.Mode().IsRegular()
 		if isRegular && tracker != nil {
 			if info.Size() <= b.maxFileBytes {
@@ -577,6 +742,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 					return mapped
 				}
 				oldRaw = raw
+				oldVer = filediff.VersionOf(raw)
 				if err := tracker.CheckPrecondition(absPath, "", oldRaw, true); err != nil {
 					mapped := mapOSError(err, syscallName, safeDisplay, "")
 					rh.MarkFailed("conflict", mapped.Error(), nil)
@@ -594,9 +760,55 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 					rh.MarkFailed("conflict", mapped.Error(), nil)
 					return mapped
 				}
-				oldRaw = oversizedBaselineSentinel()
+				oldOversized = true
+				oldVer = ver
 			}
-			tracker.CaptureBaselineOnce(absPath, safeDisplay, oldRaw, info.Mode().Perm(), true, b.detectGitState(ctx, absPath))
+			gitState = b.detectGitState(ctx, absPath)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			rh.MarkFailed("canceled", "context canceled before rm", nil)
+			return ctx.Err()
+		}
+		curInfo, curErr := os.Lstat(absPath)
+		if curErr != nil {
+			mapped := mapOSError(curErr, syscallName, safeDisplay, "")
+			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+			return mapped
+		}
+		if curInfo.IsDir() || !os.SameFile(info, curInfo) {
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file changed before rm", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+		if isRegular && tracker != nil {
+			var curVer string
+			if oldOversized {
+				v, vErr := computeStreamedFileVersion(absPath)
+				if vErr != nil {
+					mapped := mapOSError(vErr, syscallName, safeDisplay, "")
+					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+					return mapped
+				}
+				curVer = v
+			} else {
+				curRaw, rErr := os.ReadFile(absPath)
+				if rErr != nil {
+					mapped := mapOSError(rErr, syscallName, safeDisplay, "")
+					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+					return mapped
+				}
+				curVer = filediff.VersionOf(curRaw)
+			}
+			if curVer != oldVer {
+				conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file changed on disk before rm", filediff.ErrConcurrentModification)
+				rh.MarkFailed("conflict", conflict.Error(), nil)
+				return conflict
+			}
+			if oldOversized {
+				tracker.CaptureBaselineWithoutSnapshot(absPath, safeDisplay, oldVer, curInfo.Mode().Perm(), gitState)
+			} else {
+				tracker.CaptureBaselineOnce(absPath, safeDisplay, oldRaw, curInfo.Mode().Perm(), true, gitState)
+			}
 		}
 		rh.MarkStarted(nil)
 		if err := os.Remove(absPath); err != nil {
@@ -634,79 +846,165 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		return mapped
 	}
 
-	// Enumerate tree without following symlinks so we can snapshot files up to
-	// budget and enforce preconditions BEFORE removing anything.
+	// Open an OS-confined directory handle (*os.Root) so parent symlink swaps
+	// during enumeration or deletion can NEVER escape absPath (#442 5ca3519ee55e).
+	root, err := os.OpenRoot(absPath)
+	if err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return mapped
+	}
+	rootClosed := false
+	closeRoot := func() {
+		if !rootClosed {
+			rootClosed = true
+			_ = root.Close()
+		}
+	}
+	defer closeRoot()
+
+	// Verify the opened root handle matches the approved directory identity.
+	if rootStat, sErr := root.Stat("."); sErr != nil || !rootStat.IsDir() || !os.SameFile(info, rootStat) {
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory changed before recursive rm", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return conflict
+	}
+
+	// Enumerate tree strictly through *os.Root without following symlinks so we
+	// capture verified file versions & identities BEFORE removing anything.
 	type rmFile struct {
-		abs  string
+		rel       string
+		abs       string
+		disp      string
+		linfo     fs.FileInfo
+		raw       []byte
+		ver       string
+		oversized bool
+		perm      fs.FileMode
+	}
+	type rmNonFile struct {
+		rel  string
 		disp string
-		raw  []byte
-		perm fs.FileMode
 	}
 	var (
 		files            []rmFile
-		nonFileEntries   []string // symlinks, sockets, etc.
-		dirs             []string
+		nonFileEntries   []rmNonFile
+		subDirs          []string // relative paths inside root (excluding ".")
 		snapBytes        int64
 		snapshotOverflow bool
 		cwd              = b.activeCWD(ctx)
 		tracker          = b.activeTracker(ctx)
 	)
-	walkErr := filepath.WalkDir(absPath, func(cur string, d fs.DirEntry, wErr error) error {
+	var walkRoot func(relDir string) error
+	walkRoot = func(relDir string) error {
 		if ctx != nil {
 			if cErr := ctx.Err(); cErr != nil {
 				return cErr
 			}
 		}
-		if wErr != nil {
-			return wErr
-		}
-		dispCur := b.redactText(ctx, b.guard.DisplayPath(cur, cwd))
-		if err := b.guard.CheckOperation(pathguard.PathOpRemove, dispCur, cur, dispCur); err != nil {
-			return err
-		}
-		if d.IsDir() {
-			dirs = append(dirs, cur)
-			return nil
-		}
-		linfo, err := os.Lstat(cur)
+		dirF, err := root.Open(relDir)
 		if err != nil {
 			return err
 		}
-		if !linfo.Mode().IsRegular() {
-			nonFileEntries = append(nonFileEntries, cur)
-			return nil
+		entries, err := dirF.ReadDir(-1)
+		_ = dirF.Close()
+		if err != nil {
+			return err
 		}
-		rf := rmFile{abs: cur, disp: dispCur, perm: linfo.Mode().Perm()}
-		if tracker != nil {
+		slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+			return strings.Compare(a.Name(), b.Name())
+		})
+		for _, ent := range entries {
+			if ctx != nil {
+				if cErr := ctx.Err(); cErr != nil {
+					return cErr
+				}
+			}
+			childRel := ent.Name()
+			if relDir != "." {
+				childRel = path.Join(relDir, ent.Name())
+			}
+			childAbs := filepath.Join(absPath, filepath.FromSlash(childRel))
+			dispCur := b.redactText(ctx, b.guard.DisplayPath(childAbs, cwd))
+			if err := b.guard.CheckOperation(pathguard.PathOpRemove, dispCur, childAbs, dispCur); err != nil {
+				return err
+			}
+			linfo, err := root.Lstat(childRel)
+			if err != nil {
+				return err
+			}
+			if linfo.IsDir() {
+				subDirs = append(subDirs, childRel)
+				if err := walkRoot(childRel); err != nil {
+					return err
+				}
+				continue
+			}
+			if !linfo.Mode().IsRegular() {
+				nonFileEntries = append(nonFileEntries, rmNonFile{rel: childRel, disp: dispCur})
+				continue
+			}
+			rf := rmFile{rel: childRel, abs: childAbs, disp: dispCur, linfo: linfo, perm: linfo.Mode().Perm()}
+			f, err := root.Open(childRel)
+			if err != nil {
+				return err
+			}
 			if linfo.Size() <= b.maxFileBytes && len(files) < b.maxBatchFiles && snapBytes+linfo.Size() <= b.maxBatchBytes {
-				raw, rErr := os.ReadFile(cur)
+				raw, rErr := io.ReadAll(io.LimitReader(f, b.maxFileBytes+1))
+				_ = f.Close()
 				if rErr != nil {
 					return rErr
 				}
-				if err := tracker.CheckPrecondition(cur, "", raw, true); err != nil {
-					return err
-				}
-				rf.raw = raw
-				snapBytes += int64(len(raw))
-			} else {
-				snapshotOverflow = true
-				if tracker.HasKnownVersion(cur) {
-					ver, vErr := computeStreamedFileVersion(cur)
+				if int64(len(raw)) > b.maxFileBytes {
+					snapshotOverflow = true
+					rf.oversized = true
+					f2, oErr := root.Open(childRel)
+					if oErr != nil {
+						return oErr
+					}
+					ver, vErr := computeStreamedFileVersionReader(f2)
+					_ = f2.Close()
 					if vErr != nil {
 						return vErr
 					}
-					if err := tracker.CheckPreconditionVersion(cur, "", ver); err != nil {
+					rf.ver = ver
+					if tracker != nil {
+						if err := tracker.CheckPreconditionVersion(childAbs, "", ver); err != nil {
+							return err
+						}
+					}
+				} else {
+					rf.ver = filediff.VersionOf(raw)
+					if tracker != nil {
+						if err := tracker.CheckPrecondition(childAbs, "", raw, true); err != nil {
+							return err
+						}
+						rf.raw = raw
+						snapBytes += int64(len(raw))
+					}
+				}
+			} else {
+				snapshotOverflow = true
+				rf.oversized = true
+				ver, vErr := computeStreamedFileVersionReader(f)
+				_ = f.Close()
+				if vErr != nil {
+					return vErr
+				}
+				rf.ver = ver
+				if tracker != nil {
+					if err := tracker.CheckPreconditionVersion(childAbs, "", ver); err != nil {
 						return err
 					}
 				}
-				rf.raw = oversizedBaselineSentinel()
 			}
+			files = append(files, rf)
 		}
-		files = append(files, rf)
 		return nil
-	})
-	if walkErr != nil {
+	}
+	if walkErr := walkRoot("."); walkErr != nil {
 		if ctx != nil && ctx.Err() != nil {
+			rh.MarkFailed("canceled", "context canceled during recursive rm walk", nil)
 			return ctx.Err()
 		}
 		mapped := mapOSError(walkErr, syscallName, safeDisplay, "")
@@ -715,37 +1013,137 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	}
 
 	rh.MarkStarted(nil)
-	for _, rf := range files {
-		if tracker != nil {
-			gitState := b.detectGitState(ctx, rf.abs)
-			tracker.CaptureBaselineOnce(rf.abs, rf.disp, rf.raw, rf.perm, true, gitState)
+	type deletedRec struct {
+		disp   string
+		diffID string
+	}
+	var deletedRecords []deletedRec
+	recordPartialDeletedReceipts := func() {
+		rc := receipts.FromContext(ctx)
+		if rc == nil || len(deletedRecords) == 0 {
+			return
 		}
-		if err := os.Remove(rf.abs); err != nil {
+		for _, dr := range deletedRecords {
+			sub := rc.Attempt(receipts.KindFSRemove, true, dr.disp)
+			sub.MarkStarted(nil)
+			sub.MarkCompleted(&receipts.DiffStat{
+				ChangeType: "deleted",
+				DiffID:     dr.diffID,
+			}, nil)
+		}
+	}
+	failPartial := func(err error, targetDisp string) error {
+		mapped := mapOSError(err, syscallName, targetDisp, "")
+		recordPartialDeletedReceipts()
+		brief := mapped.Error()
+		if len(deletedRecords) > 0 {
+			brief = fmt.Sprintf("%s (partial deletion: %d entry(s) already removed)", brief, len(deletedRecords))
+		}
+		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), brief, nil)
+		return mapped
+	}
+
+	for _, rf := range files {
+		if ctx != nil && ctx.Err() != nil {
+			recordPartialDeletedReceipts()
+			brief := "context canceled during recursive rm"
+			if len(deletedRecords) > 0 {
+				brief = fmt.Sprintf("%s (partial deletion: %d entry(s) already removed)", brief, len(deletedRecords))
+			}
+			rh.MarkFailed("canceled", brief, nil)
+			return ctx.Err()
+		}
+		var gitState filediff.GitState
+		if tracker != nil {
+			gitState = b.detectGitState(ctx, rf.abs)
+		}
+
+		// Re-verify identity & content version strictly through *os.Root right
+		// before removing so mid-removal external edits are never lost (#442 cacf3c104d75).
+		curInfo, lErr := root.Lstat(rf.rel)
+		if lErr != nil {
+			return failPartial(lErr, rf.disp)
+		}
+		if !curInfo.Mode().IsRegular() || !os.SameFile(rf.linfo, curInfo) {
+			return failPartial(newFSError(CodeConflict, syscallName, rf.disp, "", "file changed or replaced during recursive rm", filediff.ErrConcurrentModification), rf.disp)
+		}
+		curF, oErr := root.Open(rf.rel)
+		if oErr != nil {
+			return failPartial(oErr, rf.disp)
+		}
+		var curVer string
+		var vErr error
+		if rf.oversized {
+			curVer, vErr = computeStreamedFileVersionReader(curF)
+		} else {
+			curRaw, rErr := io.ReadAll(io.LimitReader(curF, b.maxFileBytes+1))
+			if rErr != nil {
+				vErr = rErr
+			} else if int64(len(curRaw)) > b.maxFileBytes {
+				curVer = "oversized_changed"
+			} else {
+				curVer = filediff.VersionOf(curRaw)
+			}
+		}
+		_ = curF.Close()
+		if vErr != nil {
+			return failPartial(vErr, rf.disp)
+		}
+		if curVer != rf.ver {
+			return failPartial(newFSError(CodeConflict, syscallName, rf.disp, "", "file modified externally during recursive rm", filediff.ErrConcurrentModification), rf.disp)
+		}
+
+		if tracker != nil {
+			if rf.oversized {
+				tracker.CaptureBaselineWithoutSnapshot(rf.abs, rf.disp, rf.ver, curInfo.Mode().Perm(), gitState)
+			} else {
+				tracker.CaptureBaselineOnce(rf.abs, rf.disp, rf.raw, curInfo.Mode().Perm(), true, gitState)
+			}
+		}
+		if err := root.Remove(rf.rel); err != nil {
 			if tracker != nil {
 				tracker.DiscardPendingBaseline(rf.abs)
 			}
-			mapped := mapOSError(err, syscallName, rf.disp, "")
-			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-			return mapped
+			return failPartial(err, rf.disp)
 		}
+		var diffID string
 		if tracker != nil {
-			tracker.RecordMutation(rf.abs, rf.disp, "deleted", rf.raw, nil, "")
+			var oldForMutation []byte
+			if !rf.oversized {
+				oldForMutation = rf.raw
+			}
+			fd := tracker.RecordMutation(rf.abs, rf.disp, "deleted", oldForMutation, nil, "")
+			diffID = fd.ID
 		}
+		deletedRecords = append(deletedRecords, deletedRec{disp: rf.disp, diffID: diffID})
 	}
 	for _, nf := range nonFileEntries {
-		if err := os.Remove(nf); err != nil && !os.IsNotExist(err) {
-			mapped := mapOSError(err, syscallName, safeDisplay, "")
-			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-			return mapped
+		if linfo, lErr := root.Lstat(nf.rel); lErr == nil && linfo.IsDir() {
+			return failPartial(newFSError(CodeConflict, syscallName, nf.disp, "", "non-file entry replaced by directory during recursive rm", filediff.ErrConcurrentModification), nf.disp)
+		}
+		if err := root.Remove(nf.rel); err != nil && !os.IsNotExist(err) {
+			return failPartial(err, nf.disp)
+		}
+		deletedRecords = append(deletedRecords, deletedRec{disp: nf.disp})
+	}
+	// Remove subdirectories bottom-up strictly through *os.Root.
+	for i := len(subDirs) - 1; i >= 0; i-- {
+		if err := root.Remove(subDirs[i]); err != nil && !os.IsNotExist(err) {
+			return failPartial(err, safeDisplay)
 		}
 	}
-	// Remove directories bottom-up.
-	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := os.Remove(dirs[i]); err != nil && !os.IsNotExist(err) {
-			mapped := mapOSError(err, syscallName, safeDisplay, "")
-			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-			return mapped
-		}
+	// Close root handle before removing absPath itself (required on Windows),
+	// re-verifying leaf identity before os.Remove(absPath).
+	closeRoot()
+	reAbsFinal, _, _, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	if err != nil || !sameResolvedPath(absPath, reAbsFinal) {
+		return failPartial(newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory changed before final removal", filediff.ErrConcurrentModification), safeDisplay)
+	}
+	if curRootInfo, lErr := os.Lstat(absPath); lErr != nil || !curRootInfo.IsDir() || !os.SameFile(info, curRootInfo) {
+		return failPartial(newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory identity changed before final removal", filediff.ErrConcurrentModification), safeDisplay)
+	}
+	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		return failPartial(err, safeDisplay)
 	}
 
 	diffStat := &receipts.DiffStat{ChangeType: "deleted"}
@@ -822,7 +1220,7 @@ func (b *Backend) mkdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 	}
 
 	perm := opts.Mode.Perm()
-	if perm == 0 {
+	if !opts.ModeSet && perm == 0 {
 		perm = 0o755
 	}
 
@@ -901,7 +1299,7 @@ func (b *Backend) RmdirSync(ctx context.Context, rawPath string, opts RmdirOptio
 
 func (b *Backend) rmdirOp(ctx context.Context, syncCall bool, syscallName, rawPath string, opts RmdirOptions) error {
 	if opts.Recursive {
-		return b.rmOp(ctx, syncCall, syscallName, rawPath, RmOptions{Recursive: true})
+		return b.rmOp(ctx, syncCall, syscallName, rawPath, RmOptions{Recursive: true}, true)
 	}
 	ctx = b.withActiveCWD(ctx)
 	if err := validateRawPath(rawPath, syscallName); err != nil {
@@ -1020,7 +1418,9 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		}
 		return mapped
 	}
-	newAbs, newDisp, newHops, err := b.guard.ResolvePathWithHopsCtx(ctx, newRaw, false)
+	// Preserve leaf directory entry on destination so renaming onto a symlink never
+	// follows the link and overwrites its target file (#442 954de03e01f6).
+	newAbs, newDisp, newHops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, newRaw)
 	if err != nil {
 		safeOld := b.redactText(ctx, oldDisp)
 		safeNew := b.redactText(ctx, newRaw)
@@ -1049,8 +1449,14 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		rh.MarkDenied("path_guard", mapped.Error())
 		return mapped
 	}
+	cwd := b.activeCWD(ctx)
 	if preInfo, lErr := os.Lstat(oldAbs); lErr == nil && preInfo.IsDir() {
 		if err := b.guard.CheckRemoveTree(ctx, oldAbs); err != nil {
+			mapped := mapOSError(err, syscallName, safeOld, safeNew)
+			rh.MarkDenied("path_guard", mapped.Error())
+			return mapped
+		}
+		if err := b.checkRenameDirDestinations(ctx, oldAbs, newAbs, cwd); err != nil {
 			mapped := mapOSError(err, syscallName, safeOld, safeNew)
 			rh.MarkDenied("path_guard", mapped.Error())
 			return mapped
@@ -1090,7 +1496,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		rh.MarkFailed("conflict", conflict.Error(), nil)
 		return conflict
 	}
-	reNew, reNewDisp, reNewHops, err := b.guard.ResolvePathWithHopsCtx(ctx, newRaw, false)
+	reNew, reNewDisp, reNewHops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, newRaw)
 	if err != nil {
 		mapped := mapOSError(err, syscallName, safeOld, safeNew)
 		rh.MarkFailed("path_guard", mapped.Error(), nil)
@@ -1107,6 +1513,9 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		return conflict
 	}
 
+	unlock := b.lockPaths(oldAbs, newAbs)
+	defer unlock()
+
 	oldInfo, err := os.Lstat(oldAbs)
 	if err != nil {
 		mapped := mapOSError(err, syscallName, safeOld, safeNew)
@@ -1114,8 +1523,19 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		return mapped
 	}
 	if oldInfo.IsDir() {
-		// Prevent renaming a directory containing protected/sensitive files out of its rule.
+		if !sameResolvedPath(oldAbs, newAbs) && isPathSubtree(oldAbs, newAbs) {
+			selfErr := newFSError(CodeEINVAL, syscallName, safeOld, safeNew, "cannot rename directory into itself", nil)
+			rh.MarkFailed("invalid_argument", selfErr.Error(), nil)
+			return selfErr
+		}
+		// Prevent renaming a directory containing protected/sensitive files out of
+		// its rule OR moving descendants into ProtectedWritePaths (#442 fd72d2db7ff6).
 		if err := b.guard.CheckRemoveTree(ctx, oldAbs); err != nil {
+			mapped := mapOSError(err, syscallName, safeOld, safeNew)
+			rh.MarkDenied("path_guard", mapped.Error())
+			return mapped
+		}
+		if err := b.checkRenameDirDestinations(ctx, oldAbs, newAbs, cwd); err != nil {
 			mapped := mapOSError(err, syscallName, safeOld, safeNew)
 			rh.MarkDenied("path_guard", mapped.Error())
 			return mapped
@@ -1127,10 +1547,13 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		srcRaw       []byte
 		srcTracked   bool
 		srcOversized bool
-		srcStreamVer string
+		srcVer       string
 		dstRaw       []byte
+		dstInfo      fs.FileInfo
 		dstExisted   bool
 		dstTracked   bool
+		dstOversized bool
+		dstVer       string
 		dstPerm      fs.FileMode = 0o644
 	)
 	if oldInfo.Mode().IsRegular() && tracker != nil {
@@ -1147,6 +1570,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 				return mapped
 			}
 			srcRaw = raw
+			srcVer = filediff.VersionOf(raw)
 		} else {
 			ver, vErr := computeStreamedFileVersion(oldAbs)
 			if vErr != nil {
@@ -1160,15 +1584,27 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 				return mapped
 			}
 			srcOversized = true
-			srcStreamVer = ver
-			srcRaw = oversizedBaselineSentinel()
+			srcVer = ver
 		}
 		srcTracked = true
 	}
 
-	if dstInfo, sErr := os.Lstat(newAbs); sErr == nil {
-		if dstInfo.Mode().IsRegular() && tracker != nil {
-			if dstInfo.Size() <= b.maxFileBytes {
+	if dInfo, sErr := os.Lstat(newAbs); sErr == nil {
+		// Refuse overwriting a symbolic link destination so neither the symlink
+		// target nor an untrackable link entry is silently destroyed (#442 954de03e01f6).
+		if dInfo.Mode()&fs.ModeSymlink != 0 && !sameResolvedPath(oldAbs, newAbs) {
+			if err := b.guard.CheckUnlinkTarget(newAbs, newRaw); err != nil {
+				mapped := mapOSError(err, syscallName, safeOld, safeNew)
+				rh.MarkDenied("path_guard", mapped.Error())
+				return mapped
+			}
+			symErr := newFSError(CodeEPERM, syscallName, safeOld, safeNew, "cannot overwrite symbolic link destination with rename", pathguard.ErrPathGuardDenied)
+			rh.MarkFailed("path_guard", symErr.Error(), nil)
+			return symErr
+		}
+		dstInfo = dInfo
+		if dInfo.Mode().IsRegular() && tracker != nil {
+			if dInfo.Size() <= b.maxFileBytes {
 				raw, rErr := os.ReadFile(newAbs)
 				if rErr != nil {
 					mapped := mapOSError(rErr, syscallName, safeOld, safeNew)
@@ -1181,6 +1617,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 					return mapped
 				}
 				dstRaw = raw
+				dstVer = filediff.VersionOf(raw)
 			} else {
 				ver, vErr := computeStreamedFileVersion(newAbs)
 				if vErr != nil {
@@ -1193,10 +1630,11 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 					rh.MarkFailed("conflict", mapped.Error(), nil)
 					return mapped
 				}
-				dstRaw = oversizedBaselineSentinel()
+				dstOversized = true
+				dstVer = ver
 			}
 			dstExisted = true
-			dstPerm = dstInfo.Mode().Perm()
+			dstPerm = dInfo.Mode().Perm()
 			dstTracked = true
 		}
 	} else if !os.IsNotExist(sErr) {
@@ -1208,11 +1646,112 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		dstPerm = oldInfo.Mode().Perm()
 	}
 
+	var srcGitState, dstGitState filediff.GitState
 	if srcTracked {
-		tracker.CaptureBaselineOnce(oldAbs, safeOld, srcRaw, oldInfo.Mode().Perm(), true, b.detectGitState(ctx, oldAbs))
+		srcGitState = b.detectGitState(ctx, oldAbs)
 	}
 	if dstTracked && !sameResolvedPath(oldAbs, newAbs) {
-		tracker.CaptureBaselineOnce(newAbs, safeNew, dstRaw, dstPerm, dstExisted, b.detectGitState(ctx, newAbs))
+		dstGitState = b.detectGitState(ctx, newAbs)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		rh.MarkFailed("canceled", "context canceled before rename", nil)
+		return ctx.Err()
+	}
+
+	// Re-verify source/destination identity & versions right before os.Rename.
+	if curOldInfo, err := os.Lstat(oldAbs); err != nil || !os.SameFile(oldInfo, curOldInfo) {
+		conflict := newFSError(CodeConflict, syscallName, safeOld, safeNew, "source changed before rename", filediff.ErrConcurrentModification)
+		rh.MarkFailed("conflict", conflict.Error(), nil)
+		return conflict
+	}
+	if srcTracked {
+		var curSrcVer string
+		if srcOversized {
+			v, vErr := computeStreamedFileVersion(oldAbs)
+			if vErr != nil {
+				mapped := mapOSError(vErr, syscallName, safeOld, safeNew)
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return mapped
+			}
+			curSrcVer = v
+		} else {
+			curRaw, rErr := os.ReadFile(oldAbs)
+			if rErr != nil {
+				mapped := mapOSError(rErr, syscallName, safeOld, safeNew)
+				rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+				return mapped
+			}
+			curSrcVer = filediff.VersionOf(curRaw)
+		}
+		if curSrcVer != srcVer {
+			conflict := newFSError(CodeConflict, syscallName, safeOld, safeNew, "source file changed before rename", filediff.ErrConcurrentModification)
+			rh.MarkFailed("conflict", conflict.Error(), nil)
+			return conflict
+		}
+	}
+	if !sameResolvedPath(oldAbs, newAbs) {
+		if curDstInfo, dErr := os.Lstat(newAbs); dErr == nil {
+			if curDstInfo.Mode()&fs.ModeSymlink != 0 {
+				symErr := newFSError(CodeEPERM, syscallName, safeOld, safeNew, "cannot overwrite symbolic link destination with rename", pathguard.ErrPathGuardDenied)
+				rh.MarkFailed("path_guard", symErr.Error(), nil)
+				return symErr
+			}
+			if dstInfo == nil || !os.SameFile(dstInfo, curDstInfo) {
+				conflict := newFSError(CodeConflict, syscallName, safeOld, safeNew, "destination changed before rename", filediff.ErrConcurrentModification)
+				rh.MarkFailed("conflict", conflict.Error(), nil)
+				return conflict
+			}
+			if dstTracked && dstExisted {
+				var curDstVer string
+				if dstOversized {
+					v, vErr := computeStreamedFileVersion(newAbs)
+					if vErr != nil {
+						mapped := mapOSError(vErr, syscallName, safeOld, safeNew)
+						rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+						return mapped
+					}
+					curDstVer = v
+				} else {
+					curRaw, rErr := os.ReadFile(newAbs)
+					if rErr != nil {
+						mapped := mapOSError(rErr, syscallName, safeOld, safeNew)
+						rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+						return mapped
+					}
+					curDstVer = filediff.VersionOf(curRaw)
+				}
+				if curDstVer != dstVer {
+					conflict := newFSError(CodeConflict, syscallName, safeOld, safeNew, "destination file changed before rename", filediff.ErrConcurrentModification)
+					rh.MarkFailed("conflict", conflict.Error(), nil)
+					return conflict
+				}
+			}
+		} else if os.IsNotExist(dErr) {
+			if dstInfo != nil {
+				conflict := newFSError(CodeConflict, syscallName, safeOld, safeNew, "destination disappeared before rename", filediff.ErrConcurrentModification)
+				rh.MarkFailed("conflict", conflict.Error(), nil)
+				return conflict
+			}
+		} else {
+			mapped := mapOSError(dErr, syscallName, safeOld, safeNew)
+			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+			return mapped
+		}
+	}
+
+	if srcTracked {
+		if srcOversized {
+			tracker.CaptureBaselineWithoutSnapshot(oldAbs, safeOld, srcVer, oldInfo.Mode().Perm(), srcGitState)
+		} else {
+			tracker.CaptureBaselineOnce(oldAbs, safeOld, srcRaw, oldInfo.Mode().Perm(), true, srcGitState)
+		}
+	}
+	if dstTracked && !sameResolvedPath(oldAbs, newAbs) {
+		if dstOversized {
+			tracker.CaptureBaselineWithoutSnapshot(newAbs, safeNew, dstVer, dstPerm, dstGitState)
+		} else {
+			tracker.CaptureBaselineOnce(newAbs, safeNew, dstRaw, dstPerm, dstExisted, dstGitState)
+		}
 	}
 
 	rh.MarkStarted(nil)
@@ -1235,11 +1774,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		if dstExisted {
 			changeType = "modified"
 		}
-		newVer := srcStreamVer
-		if !srcOversized {
-			newVer = filediff.VersionOf(srcRaw)
-		}
-		fd := tracker.RecordMutation(newAbs, safeNew, changeType, dstRaw, srcRaw, newVer)
+		fd := tracker.RecordMutation(newAbs, safeNew, changeType, dstRaw, srcRaw, srcVer)
 		diffStat = &receipts.DiffStat{
 			ChangeType: fd.ChangeType,
 			Additions:  fd.Additions,
@@ -1253,6 +1788,32 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 	}
 	rh.MarkCompleted(diffStat, nil)
 	return nil
+}
+
+// checkRenameDirDestinations walks oldAbs (without following symlinks) and
+// verifies every descendant's projected destination path under newAbs against
+// PathGuard's PathOpWrite rules (blocking ProtectedWritePaths bypasses via dir rename).
+func (b *Backend) checkRenameDirDestinations(ctx context.Context, oldAbs, newAbs, cwd string) error {
+	return filepath.WalkDir(oldAbs, func(cur string, d fs.DirEntry, walkErr error) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if walkErr != nil {
+			return fmt.Errorf("%w: cannot inspect directory tree before rename: %v", pathguard.ErrPathGuardDenied, walkErr)
+		}
+		if cur == oldAbs {
+			return nil
+		}
+		rel, err := filepath.Rel(oldAbs, cur)
+		if err != nil {
+			return err
+		}
+		dstChild := filepath.Join(newAbs, rel)
+		dstDisp := b.guard.DisplayPath(dstChild, cwd)
+		return b.guard.CheckOperation(pathguard.PathOpWrite, dstDisp, dstChild, dstDisp)
+	})
 }
 
 // CopyFile copies src to dest through governed read and atomic write pipelines.
@@ -1272,7 +1833,9 @@ func (b *Backend) copyFileOp(ctx context.Context, syncCall bool, syscallName, sr
 		readName = "readFileSync"
 		writeName = "writeFileSync"
 	}
-	data, err := b.readFile(ctx, syncCall, readName, src, ReadFileOptions{})
+	// Use governed raw byte read so internal disk-to-disk copy preserves exact
+	// bytes without substituting secret redaction placeholders (#442 dccc5baf764a).
+	data, err := b.readFileRaw(ctx, syncCall, readName, src, ReadFileOptions{})
 	if err != nil {
 		return err
 	}

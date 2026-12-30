@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/klarkxy/doro/internal/approval"
@@ -107,12 +106,18 @@ func (b *Backend) activeTracker(ctx context.Context) *filediff.Tracker {
 }
 
 func (b *Backend) activeSecrets(ctx context.Context) *secrets.SecretScrubber {
+	var wsScrubber *secrets.SecretScrubber
 	if ws := b.activeWindowState(ctx); ws != nil && ws.Vault() != nil {
-		if sc := ws.Vault().Scrubber(); sc != nil {
-			return sc
-		}
+		wsScrubber = ws.Vault().Scrubber()
 	}
-	return b.secrets
+	switch {
+	case wsScrubber == nil:
+		return b.secrets
+	case b.secrets == nil || b.secrets == wsScrubber:
+		return wsScrubber
+	default:
+		return b.secrets.Merge(wsScrubber)
+	}
 }
 
 func (b *Backend) activeApproval(ctx context.Context) *approval.Engine {
@@ -135,12 +140,12 @@ func (b *Backend) withActiveCWD(ctx context.Context) context.Context {
 		return ctx
 	}
 	if ws := b.activeWindowState(ctx); ws != nil {
-		if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+		if dir := ws.EffectiveCWD(ctx); dir != "" {
 			return pathguard.WithCWD(ctx, dir)
 		}
 	}
 	if b.guard != nil {
-		if dir := strings.TrimSpace(b.guard.EffectiveCWD(ctx)); dir != "" {
+		if dir := b.guard.EffectiveCWD(ctx); dir != "" {
 			return pathguard.WithCWD(ctx, dir)
 		}
 	}
@@ -149,7 +154,7 @@ func (b *Backend) withActiveCWD(ctx context.Context) context.Context {
 
 func (b *Backend) activeCWD(ctx context.Context) string {
 	ctx = b.withActiveCWD(ctx)
-	if dir := strings.TrimSpace(pathguard.CWDFromContext(ctx)); dir != "" {
+	if dir := pathguard.CWDFromContext(ctx); dir != "" {
 		return dir
 	}
 	if b.guard != nil {
@@ -324,6 +329,67 @@ func validateRawPath(rawPath, syscallName string) error {
 	return nil
 }
 
+func canonicalLockKey(absPath string) string {
+	c := filepath.Clean(absPath)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(c)
+	}
+	return c
+}
+
+// lockPaths acquires per-canonical-path mutexes in deterministic sorted order
+// (preventing deadlocks on multi-path ops such as rename) to serialize
+// read-check-git-commit-record mutations on the same file.
+func (b *Backend) lockPaths(paths ...string) func() {
+	keys := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		keys = append(keys, canonicalLockKey(p))
+	}
+	if len(keys) == 0 {
+		return func() {}
+	}
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+
+	entries := make([]*pathLockEntry, len(keys))
+	b.pathLocksMu.Lock()
+	if b.pathLocks == nil {
+		b.pathLocks = make(map[string]*pathLockEntry)
+	}
+	for i, k := range keys {
+		ent := b.pathLocks[k]
+		if ent == nil {
+			ent = &pathLockEntry{}
+			b.pathLocks[k] = ent
+		}
+		ent.refs++
+		entries[i] = ent
+	}
+	b.pathLocksMu.Unlock()
+
+	for _, ent := range entries {
+		ent.mu.Lock()
+	}
+
+	return func() {
+		for i := len(entries) - 1; i >= 0; i-- {
+			entries[i].mu.Unlock()
+		}
+		b.pathLocksMu.Lock()
+		for i, k := range keys {
+			ent := entries[i]
+			ent.refs--
+			if ent.refs == 0 && b.pathLocks[k] == ent {
+				delete(b.pathLocks, k)
+			}
+		}
+		b.pathLocksMu.Unlock()
+	}
+}
+
 func computeStreamedFileVersion(absPath string) (string, error) {
 	f, err := os.Open(absPath)
 	if err != nil {
@@ -337,21 +403,12 @@ func computeStreamedFileVersion(absPath string) (string, error) {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)[:12]), nil
 }
 
-var (
-	oversizedSentinelOnce sync.Once
-	oversizedSentinelBuf  []byte
-)
-
-// oversizedBaselineSentinel returns a shared, read-only byte slice strictly
-// larger than filediff.DefaultMaxSnapshotBytes. CaptureBaselineOnce checks
-// len(raw) > t.maxSnapBytes BEFORE cloning, marking snapshotTooLarge=true and
-// CanUndo=false without copying or retaining the slice, so Undo refuses with
-// filediff.ErrUndoSnapshotTooLarge instead of truncating the file to 0 bytes.
-func oversizedBaselineSentinel() []byte {
-	oversizedSentinelOnce.Do(func() {
-		oversizedSentinelBuf = make([]byte, filediff.DefaultMaxSnapshotBytes+1)
-	})
-	return oversizedSentinelBuf
+func computeStreamedFileVersionReader(r io.Reader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)[:12]), nil
 }
 
 func isPathSubtree(parent, candidate string) bool {

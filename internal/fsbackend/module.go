@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"math"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -251,7 +254,11 @@ func (b *Backend) jsReadFile(sync bool) mode.HostFuncHandler {
 				if enc, ok := v["encoding"].(string); ok {
 					encoding = strings.ToLower(strings.TrimSpace(enc))
 				}
-				if fl, ok := v["flag"].(string); ok {
+				if rawFlag, exists := v["flag"]; exists && rawFlag != nil {
+					fl, err := parseJSFileFlag(rawFlag, "r", true, "readFile")
+					if err != nil {
+						return nil, err
+					}
 					opts.Flag = fl
 				}
 			}
@@ -314,11 +321,20 @@ func (b *Backend) jsWriteFile(sync bool) mode.HostFuncHandler {
 		opts := WriteFileOptions{IsText: isText}
 		if len(args) >= 3 && args[2] != nil {
 			if m, ok := args[2].(map[string]any); ok {
-				if fl, ok := m["flag"].(string); ok {
+				if rawFlag, exists := m["flag"]; exists && rawFlag != nil {
+					fl, err := parseJSFileFlag(rawFlag, "w", false, "writeFile")
+					if err != nil {
+						return nil, err
+					}
 					opts.Flag = fl
 				}
-				if modeVal, ok := toInt64Arg(m["mode"]); ok && modeVal >= 0 {
-					opts.Mode = fs.FileMode(modeVal)
+				if rawMode, exists := m["mode"]; exists && rawMode != nil {
+					modeVal, modeSet, err := parseJSFileMode(rawMode, "writeFile")
+					if err != nil {
+						return nil, err
+					}
+					opts.Mode = modeVal
+					opts.ModeSet = modeSet
 				}
 			}
 		}
@@ -345,11 +361,20 @@ func (b *Backend) jsAppendFile(sync bool) mode.HostFuncHandler {
 		opts := AppendFileOptions{Flag: "a"}
 		if len(args) >= 3 && args[2] != nil {
 			if m, ok := args[2].(map[string]any); ok {
-				if fl, ok := m["flag"].(string); ok && fl != "" {
+				if rawFlag, exists := m["flag"]; exists && rawFlag != nil {
+					fl, err := parseJSFileFlag(rawFlag, "a", false, "appendFile")
+					if err != nil {
+						return nil, err
+					}
 					opts.Flag = fl
 				}
-				if modeVal, ok := toInt64Arg(m["mode"]); ok && modeVal >= 0 {
-					opts.Mode = fs.FileMode(modeVal)
+				if rawMode, exists := m["mode"]; exists && rawMode != nil {
+					modeVal, modeSet, err := parseJSFileMode(rawMode, "appendFile")
+					if err != nil {
+						return nil, err
+					}
+					opts.Mode = modeVal
+					opts.ModeSet = modeSet
 				}
 			}
 		}
@@ -678,13 +703,21 @@ func (b *Backend) jsMkdir(sync bool) mode.HostFuncHandler {
 				if rec, ok := v["recursive"].(bool); ok {
 					opts.Recursive = rec
 				}
-				if modeVal, ok := toInt64Arg(v["mode"]); ok && modeVal >= 0 {
-					opts.Mode = fs.FileMode(modeVal)
+				if rawMode, exists := v["mode"]; exists && rawMode != nil {
+					modeVal, modeSet, err := parseJSFileMode(rawMode, "mkdir")
+					if err != nil {
+						return nil, err
+					}
+					opts.Mode = modeVal
+					opts.ModeSet = modeSet
 				}
 			default:
-				if modeVal, ok := toInt64Arg(v); ok && modeVal >= 0 {
-					opts.Mode = fs.FileMode(modeVal)
+				modeVal, modeSet, err := parseJSFileMode(v, "mkdir")
+				if err != nil {
+					return nil, err
 				}
+				opts.Mode = modeVal
+				opts.ModeSet = modeSet
 			}
 		}
 		var (
@@ -811,9 +844,92 @@ func toInt64Arg(v any) (int64, bool) {
 	case int:
 		return int64(n), true
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < math.MinInt64 || n > float64(math.MaxInt64) {
+			return 0, false
+		}
 		return int64(n), true
 	default:
 		return 0, false
+	}
+}
+
+func parseJSFileFlag(val any, defaultFlag string, forRead bool, syscallName string) (string, error) {
+	if val == nil {
+		return defaultFlag, nil
+	}
+	if s, ok := val.(string); ok {
+		if s == "" {
+			return defaultFlag, nil
+		}
+		return s, nil
+	}
+	n, ok := toInt64Arg(val)
+	if !ok {
+		return "", newFSError(CodeInvalidArgType, syscallName, "", "", "flag must be a string or integer", nil)
+	}
+	if n < 0 {
+		return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("invalid numeric flag %d", n), nil)
+	}
+	flags := int(n)
+	known := os.O_RDONLY | os.O_WRONLY | os.O_RDWR | os.O_CREATE | os.O_EXCL | os.O_TRUNC | os.O_APPEND
+	if flags & ^known != 0 {
+		return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("unsupported numeric flag bits 0x%x", flags), nil)
+	}
+	acc := flags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	if forRead {
+		if acc != os.O_RDONLY || flags&(os.O_CREATE|os.O_EXCL|os.O_TRUNC|os.O_APPEND) != 0 {
+			return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("unsupported numeric read flag 0x%x", flags), nil)
+		}
+		return "r", nil
+	}
+	if acc != os.O_WRONLY && acc != os.O_RDWR {
+		return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("numeric write flag 0x%x requires O_WRONLY or O_RDWR", flags), nil)
+	}
+	if flags&os.O_APPEND != 0 {
+		if flags&os.O_TRUNC != 0 {
+			return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("unsupported numeric flag combination O_APPEND|O_TRUNC (0x%x)", flags), nil)
+		}
+		if flags&os.O_EXCL != 0 {
+			return "ax", nil
+		}
+		return "a", nil
+	}
+	if flags&os.O_EXCL != 0 {
+		return "wx", nil
+	}
+	if flags&os.O_TRUNC != 0 || flags&os.O_CREATE != 0 {
+		return "w", nil
+	}
+	return "", newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("numeric write flag 0x%x without O_TRUNC, O_CREAT, or O_APPEND is not supported", flags), nil)
+}
+
+func parseJSFileMode(val any, syscallName string) (fs.FileMode, bool, error) {
+	if val == nil {
+		return 0, false, nil
+	}
+	switch v := val.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if strings.HasPrefix(s, "0o") || strings.HasPrefix(s, "0O") {
+			s = s[2:]
+		}
+		if s == "" || s[0] == '+' || s[0] == '-' {
+			return 0, false, newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("invalid file mode %q", v), nil)
+		}
+		u, err := strconv.ParseUint(s, 8, 32)
+		if err != nil || u > 0o7777 {
+			return 0, false, newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("invalid file mode %q", v), err)
+		}
+		return fs.FileMode(u), true, nil
+	default:
+		n, ok := toInt64Arg(val)
+		if !ok {
+			return 0, false, newFSError(CodeInvalidArgType, syscallName, "", "", "mode must be an integer or octal string", nil)
+		}
+		if n < 0 || n > 0o7777 {
+			return 0, false, newFSError(CodeEINVAL, syscallName, "", "", fmt.Sprintf("file mode %d out of range", n), nil)
+		}
+		return fs.FileMode(n), true, nil
 	}
 }
 

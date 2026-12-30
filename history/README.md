@@ -120,3 +120,14 @@
 **中性 JS 模块与运行时解耦。** 模块固定为 `fs`（含 `fs.glob`）、`workspace`（仅 `{ cd, pwd }`，移除 `workdir`）、`exec`、`$` 与 `process`（仅在 `run` 或启用 `env`/`exec` 时挂载，未启用成员遵循标准 `undefined` 语义并由 `help()` 说明启用方式），全局快捷方式从实际导出直接生成。流式 `console` 下沉至 `mode.Options` 使 `doro run --cap none` 同样具备实时输出；`exec.run` 与 `$` 新增单次命令临时环境覆盖（`{ env }` / `.env(...)`）；`session.save()` 改按 `FSReadWrite` 判定，原 `internal/preset/` 按职责拆分为 `hostcap`、`pathguard`、`secrets`、`mcpbridge`、`catalog`。
 
 **归档作用域绑定能力与资源边界。** 无论默认工作区 namespace 还是显式 `--namespace`，物理归档作用域一律由逻辑 namespace 与 `ArchiveBoundary`（工作区集合、`PrimaryWorkDir`、规范化 `host_caps`、`confine_workdir`、`guardrails`、`modules_dir`、下游 MCP 完整目标不透明摘要、作用域版本）共同派生，并由 `mcpserver`、`doctor`、`--show-config` 与 `session_id` 查找路径共用同一函数；恢复时按当前宿主配置重建能力并重新校验 `CWD` 与环境。
+
+
+## 讨论补录 · 2026-12-26 至 2026-12-29
+
+艾薇娜 × Astra
+
+- [2026-12-26　模型使用 doro 的意愿与实际障碍](2026-12-26-doro-mode-usage.md)
+- [2026-12-26　doro mode 更名、能力发现与首版规划](2026-12-26-doro-mode-and-discovery.md)
+- [2026-12-28　TUI 与桌面端设计，原地输入、插件和图表](2026-12-28-tui-and-gui-design.md)
+- [2026-12-29　首版范围与 MCP、ACP、TUI、GUI 四端使用体验](2026-12-29-v01-product-scope.md)
+- [2026-12-29　从文件编辑到 npm、ESM 与 Node.js 兼容](2026-12-29-npm-esm-and-nodejs.md)（末尾从“挂个新的总issue，然后拆单吧”起为分叉会话，对应 [#428](https://github.com/klarkxy/doro/issues/428)）

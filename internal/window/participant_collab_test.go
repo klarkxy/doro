@@ -614,7 +614,7 @@ func TestSafeHumanTakeoverRevokesApprovalsPreservesVMAndNeverForceUnlocks(t *tes
 	case <-time.After(2 * time.Second):
 		t.Fatal("pending approval was not revoked immediately by Takeover")
 	}
-	<-submitDone
+	_ = <-submitDone
 
 	if !res.WasBusy || !res.Released || res.StillBusy || !res.PreservedVM {
 		t.Fatalf("unexpected TakeoverResult: %+v", res)
@@ -700,7 +700,7 @@ func TestSafeHumanTakeoverRevokesApprovalsPreservesVMAndNeverForceUnlocks(t *tes
 
 	// Release holder -> VM finishes safely and variables survive!
 	close(releaseHold)
-	<-busyDone
+	_ = <-busyDone
 	afterCheck, err := wBusy.Session().Submit(t.Context(), mode.Request{Actor: "user", Code: "keepVal"})
 	if err != nil || afterCheck.Value != int64(456) {
 		t.Fatalf("keepVal after safe release = (%+v, %v), want 456", afterCheck, err)

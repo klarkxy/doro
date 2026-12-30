@@ -829,26 +829,12 @@ func (w *Window) consumePendingAction(sess *mode.Session, subID uint64) string {
 	return ""
 }
 
-func (w *Window) setLastDirectDoroReply(text string) {
-	actor := "doro"
-	if w.doro != nil {
-		actor = w.doro.Name()
-	}
-	w.setLastDirectReply(actor, text)
-}
-
 func (w *Window) setLastDirectReply(actor, text string) {
 	w.activeMu.Lock()
 	w.lastDoroReply = text
 	w.lastReplyActor = actor
 	w.hasLastDoroReply = true
 	w.activeMu.Unlock()
-}
-
-func (w *Window) lastDirectDoroReply() (string, bool) {
-	w.activeMu.RLock()
-	defer w.activeMu.RUnlock()
-	return w.lastDoroReply, w.hasLastDoroReply
 }
 
 func (w *Window) lastDirectReplyFor(actor string) (string, bool) {
@@ -982,14 +968,6 @@ func (w *Window) currentExecOrigin(ctx context.Context) execOrigin {
 		return orig
 	}
 	return execOrigin{}
-}
-
-func (w *Window) markActiveTurnUsedDoroAsk() {
-	actor := "doro"
-	if w.doro != nil {
-		actor = w.doro.Name()
-	}
-	w.markActiveTurnParticipant(actor)
 }
 
 func (w *Window) markActiveTurnParticipant(name string) {

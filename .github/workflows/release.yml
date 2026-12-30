@@ -142,6 +142,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       full_commit: ${{ steps.meta.outputs.full_commit }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -185,11 +186,13 @@ jobs:
             exit 1
           fi
 
+          artifact_name="doro-cli-artifacts-${GITHUB_RUN_ATTEMPT}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "full_commit=${full_commit}" >> "$GITHUB_OUTPUT"
           echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release metadata: version=${version} commit=${commit} (${full_commit}) build_date=${build_date}"
+          echo "artifact_name=${artifact_name}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: version=${version} commit=${commit} (${full_commit}) build_date=${build_date} artifact_name=${artifact_name}"
 
       - name: Cross-compile static single-file binaries (CGO_ENABLED=0)
         env:
@@ -252,7 +255,7 @@ jobs:
       - name: Upload CLI release binaries
         uses: actions/upload-artifact@v4
         with:
-          name: doro-cli-artifacts-${{ github.run_attempt }}
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -262,6 +265,8 @@ jobs:
     needs: [verify, build]
     runs-on: windows-latest
     timeout-minutes: 25
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -290,6 +295,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package and verify Windows x64 Desktop portable ZIP
+        id: package
         shell: pwsh
         env:
           VERSION: ${{ needs.build.outputs.version }}
@@ -363,26 +369,51 @@ jobs:
           $zipHash = (Get-FileHash -LiteralPath $releaseZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText($releaseSumPath, "$zipHash  $releaseZipName`n", [System.Text.UTF8Encoding]::new($false))
 
-          # Verify the copied ZIP can be extracted cleanly and contains the executable and notices.
+          # Verify the copied ZIP can be extracted cleanly, contains required executable/licenses,
+          # and every extracted file matches the bundled SHA256SUMS.
           $verifyDir = Join-Path $env:RUNNER_TEMP 'doro-desktop-unzip-verify'
           if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
           Expand-Archive -LiteralPath $releaseZipPath -DestinationPath $verifyDir -Force
-          $extractedExe = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'doro Desktop.exe' | Select-Object -First 1
-          if ($null -eq $extractedExe) {
-            throw "Extracted ZIP does not contain doro Desktop.exe"
+          $extractedSumsFile = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'SHA256SUMS' | Select-Object -First 1
+          if ($null -eq $extractedSumsFile) {
+            throw "Extracted ZIP does not contain SHA256SUMS"
           }
-          $extractedNotices = Get-ChildItem -LiteralPath $verifyDir -Recurse -File -Filter 'NOTICES.md' | Select-Object -First 1
-          if ($null -eq $extractedNotices) {
-            throw "Extracted ZIP does not contain desktop/NOTICES.md"
+          $extractedRoot = $extractedSumsFile.DirectoryName
+          foreach ($rel in @('doro Desktop.exe', 'desktop/NOTICES.md', 'LICENSE')) {
+            $p = Join-Path $extractedRoot $rel
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              throw "Extracted ZIP missing required file: $rel"
+            }
+          }
+          $extractedSumLines = Get-Content -LiteralPath $extractedSumsFile.FullName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($extractedSumLines.Count -lt ($requiredFiles.Count - 1)) {
+            throw "Unexpectedly few entries in extracted SHA256SUMS: $($extractedSumLines.Count)"
+          }
+          foreach ($line in $extractedSumLines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed extracted SHA256SUMS line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $relPath = $Matches[2]
+            $targetPath = Join-Path $extractedRoot $relPath
+            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+              throw "Extracted SHA256SUMS references missing file: $relPath"
+            }
+            $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "Extracted ZIP checksum mismatch for ${relPath}: got $actualHash, want $expectedHash"
+            }
           }
 
+          $desktopArtifactName = "doro-desktop-windows-artifacts-$($env:GITHUB_RUN_ATTEMPT)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "artifact_name=$desktopArtifactName"
           Get-ChildItem -LiteralPath $outDir | Format-Table Name, Length
           Get-Content -LiteralPath $releaseSumPath
 
       - name: Upload Windows Desktop portable ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: doro-desktop-windows-artifacts-${{ github.run_attempt }}
+          name: ${{ steps.package.outputs.artifact_name }}
           path: dist-desktop/*
           if-no-files-found: error
           retention-days: 14
@@ -392,6 +423,8 @@ jobs:
     needs: [build, build-desktop-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      artifact_name: ${{ steps.bundle.outputs.artifact_name }}
     steps:
       - name: Checkout (for release license files)
         uses: actions/checkout@v4
@@ -401,16 +434,17 @@ jobs:
       - name: Download CLI release binaries
         uses: actions/download-artifact@v4
         with:
-          name: doro-cli-artifacts-${{ github.run_attempt }}
+          name: ${{ needs.build.outputs.artifact_name }}
           path: dist
 
       - name: Download Windows Desktop portable ZIP
         uses: actions/download-artifact@v4
         with:
-          name: doro-desktop-windows-artifacts-${{ github.run_attempt }}
+          name: ${{ needs.build-desktop-windows.outputs.artifact_name }}
           path: dist
 
       - name: Copy license files and generate unified SHA256SUMS.txt
+        id: bundle
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
@@ -436,13 +470,14 @@ jobs:
             sha256sum -c SHA256SUMS.txt
           )
 
+          echo "artifact_name=doro-release-artifacts-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
       - name: Upload unified release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: doro-release-artifacts-${{ github.run_attempt }}
+          name: ${{ steps.bundle.outputs.artifact_name }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -461,7 +496,7 @@ jobs:
       - name: Download unified release bundle
         uses: actions/download-artifact@v4
         with:
-          name: doro-release-artifacts-${{ github.run_attempt }}
+          name: ${{ needs.assemble.outputs.artifact_name }}
           path: dist
 
       - name: Re-verify checksums and license files

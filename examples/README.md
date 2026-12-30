@@ -171,9 +171,11 @@ go test -count=1 -v ./verify -run '^TestExamplesMCPOffline$'
 
 ```sh
 go test -count=1 -v ./verify -run '^TestExamples'
+# 12/12 真实无修改 npm 包兼容性 + 无 Node.js 多窗口验收套件（#429 / #440）：
+DORO_NPMCOMPAT_OFFLINE=1 go test -count=1 -v ./verify/npmcompat/...
 ```
 
-此命令覆盖基础脚本、目录统计、批量命令和命名 MCP 窗口。其他宿主示例见上表。
+此命令覆盖基础脚本、目录统计、批量命令、命名 MCP 窗口以及无本机 Node.js 环境下的真实 npm ESM/CJS 兼容验收（完整支持矩阵见 [docs/node-npm-compatibility.md](../docs/node-npm-compatibility.md)，从旧版 `fs.*` 迁移与 `--compat-legacy-fs` 回滚说明见 [docs/upgrade-and-rollback.md](../docs/upgrade-and-rollback.md)）。其他宿主示例见上表。
 回归入口会构建本地二进制，把示例复制到空的临时工作区，隔离用户目录与 doro 环境变量，
 示例进程的 `PATH` 只指向空目录或仅含 `shopctl` 的临时目录。测试检查实际输出和失败分支，结束后自动清理。
 要强制 Go 离线解析依赖，可在当前进程设置 `GOPROXY=off`。

@@ -68,7 +68,7 @@ func withServer(ctx context.Context, bin *measuredBinary, dir string, profile bo
 	if err := bin.check(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	work := filepath.Join(dir, "work")
 	cmd := exec.CommandContext(ctx, bin.path, "mcp", "--cap", "fs,exec", "--confine-workdir",

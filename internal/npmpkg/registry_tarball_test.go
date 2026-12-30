@@ -63,7 +63,7 @@ func buildRawTarball(t *testing.T, entries []rawTarEntry) ([]byte, string) {
 		if err := tw.WriteHeader(hdr); err != nil {
 			t.Fatalf("tar WriteHeader(%q): %v", e.Name, err)
 		}
-		if len(e.Body) > 0 && (tf == tar.TypeReg || tf == tar.TypeRegA) {
+		if len(e.Body) > 0 && tf == tar.TypeReg {
 			if _, err := tw.Write(e.Body); err != nil {
 				t.Fatalf("tar Write(%q): %v", e.Name, err)
 			}

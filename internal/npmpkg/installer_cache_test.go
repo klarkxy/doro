@@ -76,14 +76,6 @@ func (mr *mockRegistry) addVersion(t *testing.T, name, ver string, mv *mockPkgVe
 	}
 }
 
-func (mr *mockRegistry) setDistTag(name, tag, ver string) {
-	mr.mu.Lock()
-	defer mr.mu.Unlock()
-	if pd, ok := mr.pkgs[name]; ok {
-		pd.DistTags[tag] = ver
-	}
-}
-
 func (mr *mockRegistry) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if mr.requireAuth != "" && r.Header.Get("Authorization") != "Bearer "+mr.requireAuth {
 		w.WriteHeader(http.StatusUnauthorized)

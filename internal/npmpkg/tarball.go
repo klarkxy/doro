@@ -397,7 +397,7 @@ func VerifyAndExtractTarball(ctx context.Context, r io.Reader, expectedSRI, pkgN
 				return nil, err
 			}
 			continue
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			// Allowed regular file; validated below.
 		case tar.TypeSymlink, tar.TypeLink:
 			return nil, newPkgErr(CodeTarballUnsafe, ErrTarballUnsafe, pkgName, ver, "", fmt.Sprintf("tarball contains forbidden link entry %q", hdr.Name))

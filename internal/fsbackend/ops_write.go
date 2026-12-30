@@ -579,7 +579,7 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 		}
 		gitState = b.detectGitState(ctx, absPath)
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		rh.MarkFailed("canceled", "context canceled before unlink", nil)
 		return ctx.Err()
 	}
@@ -801,7 +801,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 			}
 			gitState = b.detectGitState(ctx, absPath)
 		}
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			rh.MarkFailed("canceled", "context canceled before rm", nil)
 			return ctx.Err()
 		}
@@ -1728,7 +1728,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 	if dstTracked && !isSameTarget {
 		dstGitState = b.detectGitState(ctx, newAbs)
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		rh.MarkFailed("canceled", "context canceled before rename", nil)
 		return ctx.Err()
 	}

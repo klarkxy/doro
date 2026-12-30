@@ -322,7 +322,7 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 	if tracker != nil {
 		gitState = b.detectGitState(ctx, absPath)
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		rh.MarkFailed("canceled", "context canceled before edit write", nil)
 		return EditResult{}, ctx.Err()
 	}
@@ -376,7 +376,7 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		if tracker != nil {
 			tracker.DiscardPendingBaseline(absPath)
 		}
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			rh.MarkFailed("canceled", "context canceled during edit write", nil)
 			return EditResult{}, ctx.Err()
 		}

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -18,10 +19,16 @@ var widthCondition = &runewidth.Condition{
 }
 
 const (
-	// PromptGlyph is the prompt chevron displayed after the actor name.
+	// PromptGlyph is the prompt chevron displayed after the actor or mode label.
 	PromptGlyph = "›"
+	// QuestionGlyph is the lightweight historical marker displayed for submitted AI prompts.
+	QuestionGlyph = "?"
 	// ContinuationGlyph is the aligned marker displayed on multiline continuation lines.
 	ContinuationGlyph = "·"
+	// SpeakerMarker prefixes per-segment Agent attribution headers.
+	SpeakerMarker = "◉"
+	// DefaultAgentRecipient is the default AI recipient name when none is specified.
+	DefaultAgentRecipient = "doro"
 	// DefaultTabWidth is the visual tab stop width used when expanding tabs in source excerpts.
 	DefaultTabWidth = 4
 )
@@ -230,6 +237,195 @@ func FormatContPrompt(actor string, floorDepth int, theme Theme) string {
 	indent := FloorIndent(floorDepth)
 	pad := strings.Repeat(" ", DisplayWidth(actor))
 	return indent + pad + " " + theme.wrap(theme.PromptCont, ContinuationGlyph) + " "
+}
+
+// NormalizeRecipient returns recipient trimmed of surrounding whitespace, or
+// DefaultAgentRecipient ("doro") when empty.
+func NormalizeRecipient(recipient string) string {
+	name := strings.TrimSpace(recipient)
+	if name == "" {
+		return DefaultAgentRecipient
+	}
+	return name
+}
+
+// ActivePromptLabel returns the explicit, monochrome-readable mode and
+// recipient text displayed on the active input prompt:
+//   - JS mode: "JS"
+//   - AI mode: "问 <recipient>" (e.g. "问 doro", "问 Gemini")
+func ActivePromptLabel(isAI bool, recipient string) string {
+	if !isAI {
+		return "JS"
+	}
+	return "问 " + NormalizeRecipient(recipient)
+}
+
+// FormatActivePrompt formats the explicit active input prompt (`JS › `,
+// `问 doro › `, `问 Gemini › `) with FloorDepth indentation and optional color.
+// The plain text (or StripANSI output) always distinguishes mode and recipient
+// without relying solely on color or ambiguous symbols.
+func FormatActivePrompt(isAI bool, recipient string, floorDepth int, theme Theme) string {
+	indent := FloorIndent(floorDepth)
+	label := ActivePromptLabel(isAI, recipient)
+	labelColor := theme.Dim
+	if isAI {
+		labelColor = theme.CommentUser
+	}
+	return indent + theme.wrap(labelColor, label) + " " + theme.wrap(theme.PromptUser, PromptGlyph) + " "
+}
+
+// FormatActiveContPrompt formats the multiline continuation prompt aligned
+// directly under the active prompt's `›` glyph, accounting for CJK display width.
+func FormatActiveContPrompt(isAI bool, recipient string, floorDepth int, theme Theme) string {
+	indent := FloorIndent(floorDepth)
+	pad := strings.Repeat(" ", DisplayWidth(ActivePromptLabel(isAI, recipient)))
+	return indent + pad + " " + theme.wrap(theme.PromptCont, ContinuationGlyph) + " "
+}
+
+// FormatHistoryPrompt formats the lightweight historical prompt glyph for
+// submitted records: `? ` for AI questions and `› ` for JS inputs.
+func FormatHistoryPrompt(isQuestion bool, floorDepth int, isHuman bool, theme Theme) string {
+	indent := FloorIndent(floorDepth)
+	if isQuestion {
+		return indent + theme.wrap(theme.CommentUser, QuestionGlyph) + " "
+	}
+	glyphColor := theme.PromptAgent
+	if isHuman {
+		glyphColor = theme.PromptUser
+	}
+	return indent + theme.wrap(glyphColor, PromptGlyph) + " "
+}
+
+// FormatHistoryContPrompt formats the lightweight multiline continuation marker
+// (`· `) aligned directly under `? ` or `› `.
+func FormatHistoryContPrompt(floorDepth int, theme Theme) string {
+	return FloorIndent(floorDepth) + theme.wrap(theme.PromptCont, ContinuationGlyph) + " "
+}
+
+// FormatSpeakerHeader formats a per-segment speaker attribution header
+// (e.g. `◉ doro`, `  ◉ Gemini`, `  ◉ doro (延迟)`). Returns "" for empty actor
+// so legacy records missing attribution degrade neutrally without fabrication.
+func FormatSpeakerHeader(actor string, floorDepth int, late bool, theme Theme) string {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return ""
+	}
+	indent := FloorIndent(floorDepth)
+	header := indent + theme.wrap(theme.PromptAgent, SpeakerMarker) + " " + theme.wrap(theme.Dim, actor)
+	if late {
+		header += " " + theme.wrap(theme.SystemNotice, "(延迟)")
+	}
+	return header
+}
+
+// SpeakerSegmentInput describes one rendered event or row fed into
+// SpeakerSegmentTracker to compute per-segment speaker attribution matching
+// TranscriptProjector's assignSpeakerSegments rules.
+type SpeakerSegmentInput struct {
+	Actor        string
+	ActorKind    ActorKind
+	SessionID    string
+	VMGeneration int
+	FloorDepth   int
+	Detached     bool
+	Late         bool
+	// BreakOnly breaks prior speaker continuity without claiming a speaker
+	// header (used for turn summaries and system notices).
+	BreakOnly bool
+}
+
+// SpeakerSegmentDecision reports the deterministic SegmentID and ShowSpeaker
+// flag for a single rendered item.
+type SpeakerSegmentDecision struct {
+	SegmentID   string
+	ShowSpeaker bool
+	Actor       string
+	Late        bool
+	Detached    bool
+}
+
+// SpeakerSegmentTracker computes streaming O(1) per-segment speaker attribution
+// with identical transition semantics to TranscriptProjector.Snapshot()'s
+// assignSpeakerSegments:
+//   - Consecutive utterances by the same actor/kind/session/VM/floor-depth
+//     display their speaker header once (ShowSpeaker=true only on the first).
+//   - Speaker changes, nested ask floor-depth transitions, session/VM switches,
+//     turn summaries, system notices, detached background outputs, and late
+//     async packets re-display attribution cleanly.
+//   - Legacy entries missing Actor degrade neutrally (ShowSpeaker=false).
+type SpeakerSegmentTracker struct {
+	valid        bool
+	segNum       int
+	id           string
+	actor        string
+	actorKind    ActorKind
+	sessionID    string
+	vmGeneration int
+	floorDepth   int
+}
+
+// Reset clears active speaker continuity (e.g. on session reset or new segment).
+func (t *SpeakerSegmentTracker) Reset() {
+	t.valid = false
+}
+
+// Observe advances segment state for in and returns whether a speaker header
+// should be shown for this item.
+func (t *SpeakerSegmentTracker) Observe(in SpeakerSegmentInput) SpeakerSegmentDecision {
+	if in.BreakOnly {
+		t.valid = false
+		return SpeakerSegmentDecision{}
+	}
+
+	actor := strings.TrimSpace(in.Actor)
+	if actor == "" {
+		t.valid = false
+		return SpeakerSegmentDecision{}
+	}
+
+	if in.Detached || in.Late {
+		t.segNum++
+		t.valid = false
+		return SpeakerSegmentDecision{
+			SegmentID:   fmt.Sprintf("seg:%d", t.segNum),
+			ShowSpeaker: true,
+			Actor:       actor,
+			Late:        in.Late,
+			Detached:    in.Detached,
+		}
+	}
+
+	sameRun := t.valid &&
+		t.actor == actor &&
+		t.actorKind == in.ActorKind &&
+		t.sessionID == in.SessionID &&
+		t.vmGeneration == in.VMGeneration &&
+		t.floorDepth == in.FloorDepth
+
+	if sameRun {
+		return SpeakerSegmentDecision{
+			SegmentID:   t.id,
+			ShowSpeaker: false,
+			Actor:       actor,
+		}
+	}
+
+	t.segNum++
+	segID := fmt.Sprintf("seg:%d", t.segNum)
+	showSpeaker := in.ActorKind != ActorHuman || in.FloorDepth > 0
+	t.valid = true
+	t.id = segID
+	t.actor = actor
+	t.actorKind = in.ActorKind
+	t.sessionID = in.SessionID
+	t.vmGeneration = in.VMGeneration
+	t.floorDepth = in.FloorDepth
+
+	return SpeakerSegmentDecision{
+		SegmentID:   segID,
+		ShowSpeaker: showSpeaker,
+		Actor:       actor,
+	}
 }
 
 // HighlightJS applies lightweight single-pass JavaScript syntax highlighting

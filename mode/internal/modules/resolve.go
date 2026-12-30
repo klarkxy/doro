@@ -28,6 +28,16 @@ type ResolvedModule struct {
 	Origin       string
 	Native       *NativeModule
 	registration *registeredSource
+
+	// Unified #430 resolution metadata (populated by ResolveUnified and when
+	// applicable by Resolve).
+	CanonicalURL   string
+	VirtualPath    string
+	Format         ModuleFormat
+	PackageName    string
+	PackageVersion string
+	Subpath        string
+	BuiltinName    string
 }
 
 type packageJSON struct {
@@ -181,10 +191,13 @@ func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error
 
 	// Host-registered native modules take precedence for exact registered names.
 	if mod, ok := reg.LookupNative(spec); ok {
+		canonical := "native:" + mod.Name
 		return &ResolvedModule{
-			Kind:   KindNative,
-			ID:     "native:" + mod.Name,
-			Native: mod,
+			Kind:         KindNative,
+			ID:           canonical,
+			CanonicalURL: canonical,
+			Format:       FormatNative,
+			Native:       mod,
 		}, nil
 	}
 
@@ -373,6 +386,11 @@ func parsePackageJSON(pkgPath string, raw []byte) (*packageJSON, error) {
 	return &pkg, nil
 }
 
+var (
+	cjsProbeExts  = []string{".js", ".cjs", ".json"}
+	cjsIndexFiles = []string{"index.js", "index.cjs", "index.json"}
+)
+
 func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModule, error) {
 	if extErr := checkUnsupportedExt(targetPath); extErr != nil {
 		return nil, extErr
@@ -383,7 +401,7 @@ func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModul
 	case ".js", ".cjs", ".json":
 		candidates = append(candidates, targetPath)
 	}
-	for _, ext := range []string{".js", ".cjs", ".json"} {
+	for _, ext := range cjsProbeExts {
 		candidates = append(candidates, targetPath+ext)
 	}
 
@@ -409,7 +427,7 @@ func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModul
 }
 
 func resolveDirIndex(reg Registry, targetPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
-	for _, idx := range []string{"index.js", "index.cjs", "index.json"} {
+	for _, idx := range cjsIndexFiles {
 		mod, err := loadExactFile(reg, path.Join(targetPath, idx), pkgRoot, isESMDefault)
 		if err == nil || !errors.Is(err, ErrModuleNotFound) {
 			return mod, err
@@ -434,7 +452,7 @@ func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault boo
 		}
 
 		// 2. Append extensions: .js, .cjs, .json.
-		for _, ext := range []string{".js", ".cjs", ".json"} {
+		for _, ext := range cjsProbeExts {
 			mod, err := loadExactFile(reg, targetPath+ext, pkgRoot, isESMDefault)
 			if err == nil || !errors.Is(err, ErrModuleNotFound) {
 				return mod, err
@@ -489,14 +507,12 @@ func checkUnsupportedExt(p string) error {
 func moduleSourceRegistry(reg Registry) Registry {
 	// Only overlays that explicitly delegate all virtual files can preserve
 	// a registration. Embedding StaticRegistry can override LoadSource.
-	for {
-		overlay, ok := reg.(interface{ UnwrapModuleSources() Registry })
-		if !ok {
-			break
-		}
-		reg = overlay.UnwrapModuleSources()
-	}
-	return reg
+	last := reg
+	walkRegistryOverlays(reg, false, func(cur Registry) bool {
+		last = cur
+		return false
+	})
+	return last
 }
 
 func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
@@ -505,7 +521,12 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 	}
 
 	reg = moduleSourceRegistry(reg)
-	mod := &ResolvedModule{ID: virtualPath, PackageRoot: pkgRoot}
+	mod := &ResolvedModule{
+		ID:           virtualPath,
+		VirtualPath:  virtualPath,
+		CanonicalURL: CanonicalVirtualURL(virtualPath),
+		PackageRoot:  pkgRoot,
+	}
 	var err error
 	if sr, ok := reg.(*StaticRegistry); ok {
 		mod.Source, mod.Origin, err = sr.loadSourceWithOrigin(virtualPath, mod)
@@ -520,145 +541,36 @@ func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool)
 	switch ext {
 	case ".json":
 		mod.Kind = KindJSON
+		mod.Format = FormatJSON
 	case ".cjs":
 		mod.Kind = KindJS
+		mod.Format = FormatCJS
 	case ".js", "":
 		if isESMDefault {
 			return nil, fmt.Errorf("%w: %q is treated as ESM by package.json \"type\":\"module\" (CommonJS only)", ErrUnsupportedFormat, virtualPath)
 		}
 		mod.Kind = KindJS
+		mod.Format = FormatCJS
 	default:
 		return nil, fmt.Errorf("%w: unsupported extension %q on %q", ErrUnsupportedFormat, ext, virtualPath)
 	}
 	return mod, nil
 }
 
-// resolvePackageExports resolves Node.js package.json "exports" for CommonJS ("require", "node", "default").
+// resolvePackageExports resolves Node.js package.json "exports" for CommonJS
+// using exact JSON key declaration order over active conditions ["node", "require", "default"].
 func resolvePackageExports(raw json.RawMessage, subpathKey string) (string, error) {
-	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	parsed, err := parseOrderedJSON(raw)
+	if err != nil {
 		return "", fmt.Errorf("malformed exports field: %w", err)
 	}
-
-	switch exp := parsed.(type) {
-	case string:
-		if subpathKey == "." {
-			return exp, nil
-		}
-		return "", errors.New("shorthand exports only exposes root '.'")
-
-	case []any:
-		if subpathKey != "." {
-			return "", errors.New("array exports only exposes root '.'")
-		}
-		return resolveExportTarget(exp)
-
-	case map[string]any:
-		if len(exp) == 0 {
-			return "", errors.New("empty exports map")
-		}
-		// Distinguish subpath map (keys start with ".") from root condition map.
-		isSubpathMap := false
-		for k := range exp {
-			if strings.HasPrefix(k, ".") {
-				isSubpathMap = true
-				break
-			}
-		}
-		if !isSubpathMap {
-			if subpathKey != "." {
-				return "", errors.New("conditional exports only exposes root '.'")
-			}
-			return resolveExportTarget(exp)
-		}
-
-		// 1. Exact subpath match.
-		if val, ok := exp[subpathKey]; ok {
-			return resolveExportTarget(val)
-		}
-
-		// 2. Pattern match (keys containing a single '*'), choosing longest prefix, then longest suffix.
-		bestPrefixLen := -1
-		bestSuffixLen := -1
-		var bestTarget any
-		var bestMatch string
-		for pattern, val := range exp {
-			star := strings.IndexByte(pattern, '*')
-			if star == -1 || strings.IndexByte(pattern[star+1:], '*') != -1 {
-				continue
-			}
-			prefix := pattern[:star]
-			suffix := pattern[star+1:]
-			if len(subpathKey) >= len(prefix)+len(suffix) &&
-				strings.HasPrefix(subpathKey, prefix) &&
-				strings.HasSuffix(subpathKey, suffix) {
-				if len(prefix) > bestPrefixLen || (len(prefix) == bestPrefixLen && len(suffix) > bestSuffixLen) {
-					bestPrefixLen = len(prefix)
-					bestSuffixLen = len(suffix)
-					bestTarget = val
-					bestMatch = subpathKey[len(prefix) : len(subpathKey)-len(suffix)]
-				}
-			}
-		}
-		if bestPrefixLen >= 0 {
-			resolved, err := resolveExportTarget(bestTarget)
-			if err != nil {
-				return "", err
-			}
-			return strings.ReplaceAll(resolved, "*", bestMatch), nil
-		}
-
-		return "", errors.New("no matching subpath entry")
-
-	default:
-		return "", errors.New("exports value is null or unsupported type")
+	r := &unifiedResolver{
+		mode: ModeRequire,
+		condSet: map[string]bool{
+			"node":    true,
+			"require": true,
+			"default": true,
+		},
 	}
-}
-
-var errExportBlocked = errors.New("explicitly blocked by null export target")
-
-func resolveExportTarget(target any) (string, error) {
-	switch t := target.(type) {
-	case nil:
-		return "", errExportBlocked
-	case string:
-		return t, nil
-	case []any:
-		var lastErr error
-		for _, item := range t {
-			res, err := resolveExportTarget(item)
-			if err == nil {
-				return res, nil
-			}
-			lastErr = err
-		}
-		if lastErr != nil {
-			return "", lastErr
-		}
-		return "", errors.New("empty fallback array in exports")
-	case map[string]any:
-		// CommonJS condition precedence: "require" > "node" > "default".
-		// "import" and "module" are intentionally skipped because this runtime is CommonJS-only.
-		var lastErr error
-		for _, cond := range []string{"require", "node", "default"} {
-			val, ok := t[cond]
-			if !ok {
-				continue
-			}
-			res, err := resolveExportTarget(val)
-			if err == nil {
-				return res, nil
-			}
-			if errors.Is(err, errExportBlocked) {
-				return "", err
-			}
-			lastErr = err
-		}
-		if lastErr != nil {
-			return "", lastErr
-		}
-		return "", errors.New("no CommonJS condition ('require', 'node', or 'default') matched")
-	default:
-		return "", errors.New("unsupported exports target type")
-	}
+	return r.resolvePackageExportsOrdered(parsed, subpathKey, "", subpathKey, "")
 }

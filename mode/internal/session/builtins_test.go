@@ -598,8 +598,8 @@ func TestBuiltins_ActionableMisuseHints(t *testing.T) {
 			wantErr: session.ErrCapabilityNotFound,
 		},
 		{
-			name:    "ESMImportSyntaxHint",
-			code:    `import fs from "fs";`,
+			name:    "ESMExportSyntaxHint",
+			code:    `export default 123;`,
 			wantSub: `use CommonJS require("...")`,
 			wantErr: session.ErrSyntax,
 		},
@@ -1422,8 +1422,8 @@ func TestBuiltins_MargoRound2Fixes(t *testing.T) {
 			t.Fatalf("post-New native module missing in help():\n%s", helpText)
 		}
 
-		// ASI-preceded ESM import must produce ESM hint; api.import(x) and regex must NOT.
-		resASI, err := sess.Submit(context.Background(), session.Request{Code: "const a = 1\nimport fs from 'fs'"})
+		// ASI-preceded unsupported ESM export must produce ESM hint; api.import(x) and regex must NOT.
+		resASI, err := sess.Submit(context.Background(), session.Request{Code: "const a = 1\nexport const b = 2"})
 		if !errors.Is(err, session.ErrSyntax) || !strings.Contains(resASI.Error.Message, "ESM import/export") {
 			t.Fatalf("ASI-preceded ESM missing hint: %+v", resASI.Error)
 		}
@@ -1571,15 +1571,17 @@ func TestBuiltins_MargoRound3Fixes(t *testing.T) {
 		}
 	})
 
-	t.Run("SpreadDynamicImportESMHint", func(t *testing.T) {
+	t.Run("SpreadDynamicImportSupported", func(t *testing.T) {
 		sess, err := session.New(session.Options{})
 		if err != nil {
 			t.Fatalf("session.New: %v", err)
 		}
 		defer sess.Close()
+		// Dynamic import() is now valid syntax and returns a Promise; spreading
+		// a Promise throws a runtime TypeError (not a syntax error).
 		res, err := sess.Submit(context.Background(), session.Request{Code: `const a = [...import("x")];`})
-		if !errors.Is(err, session.ErrSyntax) || !strings.Contains(res.Error.Message, "ESM import/export") {
-			t.Fatalf("spread dynamic import missing ESM hint: %+v", res.Error)
+		if !errors.Is(err, session.ErrRuntime) || res.Error == nil {
+			t.Fatalf("spread dynamic import expected runtime TypeError, got: (%+v, %v)", res.Error, err)
 		}
 	})
 }

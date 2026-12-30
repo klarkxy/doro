@@ -2,8 +2,10 @@ package engine
 
 import (
 	"cmp"
+	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"weak"
 
 	"github.com/MoeForge/moejs"
@@ -414,7 +416,7 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 		failFn = failVal.AsObject()
 	}
 
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 	tracked := false
 	l.mu.Lock()
 	if origin.hosts != nil && !l.isScopeCanceledLocked(origin.id) {
@@ -510,7 +512,7 @@ func (r *Runtime) subscribeTracked(rlm *moejs.Realm, _ moejs.Value, args []moejs
 // queued callbacks when another turn interrupts and triggers dropJobs.
 func (r *Runtime) wrapNativeReactionPair(rlm *moejs.Realm, okVal, failVal, sourceVal moejs.Value) moejs.Value {
 	l := r.loop
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 	source := nativePromise(sourceVal)
 
 	tracked := false
@@ -646,7 +648,7 @@ func (r *Runtime) subscribeTrackedWithBridge(
 ) (moejs.Value, error) {
 	l := r.loop
 	source := nativePromise(pVal)
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 
 	tracked := false
 	l.mu.Lock()
@@ -780,7 +782,7 @@ func (r *Runtime) wrapScopedResolver(rlm *moejs.Realm, fnVal moejs.Value) moejs.
 	}
 	l := r.loop
 	target := fnVal.AsObject()
-	origin := asyncScope{id: l.CurrentExecScope(), hosts: l.execScope.hosts, reload: l.execScope.reload}
+	origin := l.effectiveOrigin(rlm)
 
 	wrapped := makeHostFunc(rlm, "scopedResolver", 1, func(rm *moejs.Realm, _ moejs.Value, rArgs []moejs.Value) (moejs.Value, error) {
 		if l.IsScopeCanceled(origin.id) {
@@ -1211,21 +1213,86 @@ func (r *Runtime) makeAwaitRetFunc(vm *moejs.Runtime) *moejs.Object {
 	})
 }
 
+func (r *Runtime) detectCallerModuleReferrer(rm *moejs.Realm) string {
+	if rm == nil {
+		return ""
+	}
+	for _, f := range captureLiveStackFrames(rm) {
+		code := f.Code()
+		if code == nil || code.Source == nil {
+			continue
+		}
+		name := code.Source.Name
+		if name == "" || name == bootstrapFilename || name == "<eval>" {
+			continue
+		}
+		if r.esmLoader != nil {
+			if _, ok := r.esmLoader.compiled[name]; ok {
+				return name
+			}
+		}
+		if r.modLoader != nil {
+			if _, ok := r.modLoader.cache[name]; ok {
+				return name
+			}
+		}
+		if strings.HasPrefix(name, "/") || strings.HasPrefix(name, "doro-pkg://") || strings.HasPrefix(name, "node:") {
+			return name
+		}
+		return ""
+	}
+	return ""
+}
+
 func (r *Runtime) makeRewriteEvalFunc(vm *moejs.Runtime) *moejs.Object {
 	rlm := vm.Realm()
-	return makeHostFunc(rlm, "rewriteEval", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+	return makeHostFunc(rlm, "rewriteEval", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		callee := moejs.Arg(args, 0)
 		arg := moejs.Arg(args, 1)
 		if r.origEvalFn == nil || !callee.IsObject() || callee.AsObject() != r.origEvalFn || !arg.IsString() {
 			return arg, nil
 		}
+		referrerID := ""
+		if refArg := moejs.Arg(args, 2); refArg.IsString() {
+			referrerID = refArg.AsString().GoString()
+		}
+		if referrerID == "" {
+			referrerID = r.detectCallerModuleReferrer(rm)
+		}
 		src := arg.AsString().GoString()
-		rewritten := rewriteEvalSource(src)
+		rewritten := rewriteEvalSourceWithReferrer(src, referrerID)
 		if rewritten == src {
 			return arg, nil
 		}
 		return strVal(rewritten), nil
 	})
+}
+
+func (r *Runtime) formatStaticMissingExportMessage(spec, exportName string) string {
+	base := fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", spec, exportName)
+	if r.esmLoader == nil || spec == "" {
+		return base
+	}
+	isCJS := false
+	if mod := r.esmLoader.resolvedCache[esmResolveCacheKey{spec: spec, dynamic: false}]; mod != nil {
+		if rec := r.esmLoader.byModule[mod]; rec != nil {
+			isCJS = rec.format == ESMFormatCJS
+		}
+	} else if res, err := r.esmLoader.resolveWithFallback(ESMResolveRequest{
+		Specifier: spec,
+		Dynamic:   false,
+	}); err == nil && res != nil && res.Format == ESMFormatCJS {
+		isCJS = true
+	} else if rec := r.esmLoader.compiled[spec]; rec != nil && rec.format == ESMFormatCJS {
+		isCJS = true
+	}
+	if !isCJS {
+		return base
+	}
+	return fmt.Sprintf(
+		"Named export '%s' not found. The requested module '%s' is a CommonJS module, which may not support all module.exports as named exports. CommonJS modules can always be imported via the default export, for example using: import pkg from '%s'; const { %s } = pkg;",
+		exportName, spec, spec, exportName,
+	)
 }
 
 func (r *Runtime) makeAwaitUnwrapFunc(vm *moejs.Runtime) *moejs.Object {
@@ -1290,6 +1357,7 @@ func (r *Runtime) makePublicAwaitGuard(vm *moejs.Runtime) moejs.Value {
 	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
 	_ = defineDataProp(rlm, guard, "u", objVal(r.makeAwaitUnwrapFunc(vm)), false, false, false)
 	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	_ = defineDataProp(rlm, guard, "imp", objVal(r.makeDynamicImportFunc(vm)), false, false, false)
 	return objVal(guard)
 }
 
@@ -1364,12 +1432,121 @@ func (r *Runtime) makeAwaitGuard(vm *moejs.Runtime) moejs.Value {
 		}
 		return rm.CallObject(r.wrapAsyncIterFn, moejs.Undefined(), []moejs.Value{src, objVal(guard), moejs.Arg(args, 1)})
 	})
+	impStatic := makeHostFunc(rlm, "impStatic", 2, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		return r.handleDynamicImportCall(vm, rm, moejs.Arg(args, 0), moejs.Undefined(), moejs.Arg(args, 1), true)
+	})
+	isRejected := makeHostFunc(rlm, "isRejected", 1, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		if p := nativePromise(moejs.Arg(args, 0)); p != nil {
+			if st, _, ok := p.PromiseResult(); ok && st == moejs.PromiseRejected {
+				return moejs.Bool(true), nil
+			}
+		}
+		return moejs.Bool(false), nil
+	})
+	silence := makeHostFunc(rlm, "silence", 0, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		noop := makeHostFunc(rm, "noop", 1, func(_ *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			return moejs.Undefined(), nil
+		})
+		for _, a := range args {
+			if p := nativePromise(a); p != nil {
+				delete(r.rejectionTracker, p)
+				_, _ = r.subscribeTracked(rm, moejs.Undefined(), []moejs.Value{a, moejs.Undefined(), objVal(noop)})
+			}
+		}
+		return moejs.Undefined(), nil
+	})
+	commitLiveImports := makeHostFunc(rlm, "commitLiveImports", 1, func(rm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+		itemsVal := moejs.Arg(args, 0)
+		if !itemsVal.IsObject() {
+			return moejs.Undefined(), throwTypeError(rm, "invalid live import batch")
+		}
+		itemsObj := itemsVal.AsObject()
+		itemLenVal, ok := itemsObj.GetOwnDataValue(rm.KeyFromGoString("length"))
+		if !ok {
+			return moejs.Undefined(), throwTypeError(rm, "invalid live import batch")
+		}
+		itemLen := int(itemLenVal.AsNumber())
+		var flatEntries []moejs.Value
+		for i := 0; i < itemLen; i++ {
+			itemVal, ok := itemsObj.GetOwnDataValue(moejsengine.IndexKey(uint32(i)))
+			if !ok || !itemVal.IsObject() {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import entry")
+			}
+			itemObj := itemVal.AsObject()
+			specVal, ok0 := itemObj.GetOwnDataValue(moejsengine.IndexKey(0))
+			nsVal, ok1 := itemObj.GetOwnDataValue(moejsengine.IndexKey(1))
+			bindingsVal, ok2 := itemObj.GetOwnDataValue(moejsengine.IndexKey(2))
+			if !ok0 || !specVal.IsString() || !ok2 || !bindingsVal.IsObject() {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import entry")
+			}
+			bindingsObj := bindingsVal.AsObject()
+			bLenVal, ok := bindingsObj.GetOwnDataValue(rm.KeyFromGoString("length"))
+			if !ok {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import bindings")
+			}
+			bLen := int(bLenVal.AsNumber())
+			if bLen == 0 {
+				// Side-effect-only import (which may export a callable `then`
+				// that assimilates dynamic import() to a non-namespace value).
+				continue
+			}
+			if !ok1 || !nsVal.IsObject() {
+				return moejs.Undefined(), throwTypeError(rm, "invalid live import entry")
+			}
+			spec := specVal.AsString().GoString()
+			nsObj := nsVal.AsObject()
+			if !nsObj.IsModuleNamespace() || (r.esmLoader != nil && !r.esmLoader.isVerifiedNamespace(nsObj)) {
+				return moejs.Undefined(), throwTypeError(rm, "invalid module namespace")
+			}
+			nsKeys, err := rm.OwnKeys(nsObj)
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			for j := 0; j < bLen; j++ {
+				bVal, ok := bindingsObj.GetOwnDataValue(moejsengine.IndexKey(uint32(j)))
+				if !ok || !bVal.IsObject() {
+					return moejs.Undefined(), throwTypeError(rm, "invalid live import binding")
+				}
+				bObj := bVal.AsObject()
+				localVal, okL := bObj.GetOwnDataValue(moejsengine.IndexKey(0))
+				expVal, okE := bObj.GetOwnDataValue(moejsengine.IndexKey(1))
+				isNSVal, okN := bObj.GetOwnDataValue(moejsengine.IndexKey(2))
+				if !okL || !localVal.IsString() || !okE || !expVal.IsString() || !okN {
+					return moejs.Undefined(), throwTypeError(rm, "invalid live import binding")
+				}
+				isNS := toBoolean(isNSVal)
+				exportName := expVal.AsString().GoString()
+				if !isNS {
+					wantKey := rm.KeyFromGoString(exportName)
+					if !slices.Contains(nsKeys, wantKey) {
+						msg := r.formatStaticMissingExportMessage(spec, exportName)
+						return moejs.Undefined(), rm.SyntaxError("%s", msg)
+					}
+				}
+				flatEntries = append(flatEntries, objVal(rm.NewArrayFromSlice([]moejs.Value{
+					localVal,
+					nsVal,
+					expVal,
+					moejs.Bool(isNS),
+				})))
+			}
+		}
+		if len(flatEntries) == 0 || r.commitLiveImportsFn == nil {
+			return moejs.Undefined(), nil
+		}
+		return rm.CallObject(r.commitLiveImportsFn, moejs.Undefined(), []moejs.Value{objVal(rm.NewArrayFromSlice(flatEntries))})
+	})
 	_ = defineDataProp(rlm, guard, "enter", objVal(enter), false, false, false)
 	_ = defineDataProp(rlm, guard, "exit", objVal(exit), false, false, false)
 	_ = defineDataProp(rlm, guard, "resume", objVal(resume), false, false, false)
 	_ = defineDataProp(rlm, guard, "ret", objVal(ret), false, false, false)
 	_ = defineDataProp(rlm, guard, "iter", objVal(iter), false, false, false)
 	_ = defineDataProp(rlm, guard, "rewriteEval", objVal(r.makeRewriteEvalFunc(vm)), false, false, false)
+	_ = defineDataProp(rlm, guard, "impStatic", objVal(impStatic), false, false, false)
+	_ = defineDataProp(rlm, guard, "isRejected", objVal(isRejected), false, false, false)
+	_ = defineDataProp(rlm, guard, "silence", objVal(silence), false, false, false)
+	_ = defineDataProp(rlm, guard, "commitLiveImports", objVal(commitLiveImports), false, false, false)
+	_ = defineDataProp(rlm, guard, "imp", objVal(r.makeDynamicImportFunc(vm)), false, false, false)
 	return objVal(guard)
 }
 
@@ -1380,7 +1557,7 @@ func (r *Runtime) gateAwait(vm *moejs.Runtime, arg moejs.Value, checksResume boo
 		_, pendingVal := r.newPrivateAwaitPromise(vm)
 		return pendingVal, nil
 	}
-	origin := r.loop.execScope
+	origin := r.loop.effectiveOrigin(rlm)
 	if origin.id == 0 && origin.hosts == nil {
 		r.loop.exitSliceFrame(frame)
 		return arg, nil

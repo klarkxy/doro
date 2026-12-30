@@ -13,7 +13,6 @@ import (
 	"github.com/MoeForge/moejs/bytecode"
 	"github.com/MoeForge/moejs/compiler"
 	"github.com/MoeForge/moejs/syntax"
-	"github.com/klarkxy/doro/mode/internal/modules"
 )
 
 // TypeScript erasure evaluation (#347):
@@ -34,7 +33,7 @@ const (
 	awaitGuardName = "<doro:await>"
 
 	turnDiscoverHint = `use help.search("") to browse this window or require.available() for module names`
-	turnESMHint      = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + turnDiscoverHint + `)`
+	turnESMHint      = ` (hint: unsupported ESM import/export syntax in interactive turns. Use top-level import, await import("..."), or use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + turnDiscoverHint + `)`
 )
 
 // RewrittenProgram holds the compiled MoeJS bytecode and metadata for line mapping.
@@ -83,14 +82,28 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 
 	userLineCount := countUserLines(userCode)
 	wrapped := wrapperHeader + userCode + wrapperFooter
+	var hoistedImports []extractedImport
 
 	parsed, err := syntax.ParseScript(filename, wrapped, syntax.Options{})
 	if err != nil {
-		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
-		if looksLikeESM(userCode) {
-			ev.Message += turnESMHint
+		if looksLikeESM(userCode) || strings.Contains(userCode, "import") {
+			blanked, extracted, impErr := extractTopLevelImports(filename, userCode)
+			if impErr != nil {
+				return nil, impErr
+			}
+			if len(extracted) > 0 {
+				hoistedImports = extracted
+				wrapped = wrapperHeader + blanked + wrapperFooter
+				parsed, err = syntax.ParseScript(filename, wrapped, syntax.Options{})
+			}
 		}
-		return nil, ev
+		if err != nil {
+			ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
+			if looksLikeESM(userCode) {
+				ev.Message += turnESMHint
+			}
+			return nil, ev
+		}
 	}
 
 	// Guard against unbalanced braces escaping the async wrapper,
@@ -127,19 +140,13 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	if ic := findImportCall(fnLit.Body); ic != nil {
-		line, col := byteOffsetLineCol(wrapped, ic.Pos)
-		return nil, &EvalError{
-			Kind:     ErrKindSyntax,
-			Message:  "dynamic import() is not supported" + turnESMHint,
-			Filename: filename,
-			Line:     mapWrapperLine(line, userLineCount),
-			Column:   col,
-			Cause:    modules.ErrUnsupportedFormat,
+	if len(hoistedImports) > 0 {
+		if valErr := validateTopLevelImports(filename, userCode, fnLit.Body.Body, hoistedImports); valErr != nil {
+			return nil, valErr
 		}
 	}
 
-	rewritten := rewriteTopLevel(wrapped, fnLit)
+	rewritten, impGuardIdent, impSpan := rewriteTopLevel(wrapped, userCode, fnLit, hoistedImports)
 
 	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
 	if err != nil {
@@ -178,7 +185,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 			Column:   1,
 		}
 	}
-	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit)
+	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit, impGuardIdent, impSpan, "")
 
 	compiled, err := compiler.CompileScript(rewrittenParsed)
 	if err != nil {
@@ -244,6 +251,9 @@ type turnRewriter struct {
 	src            string
 	defIdent       string
 	varIdent       string
+	impGuardIdent  string
+	impArgIdent    string
+	impPrefix      string
 	noResIdent     string
 	rhsIdent       string
 	hoistPrefix    string
@@ -258,16 +268,80 @@ type turnRewriter struct {
 	hoistDefs      []string
 }
 
-func newTurnRewriter(src string) *turnRewriter {
-	noResIdent := freshIdent(src, "__doro_nr")
+func collectASTIdentNames(node syntax.Node) map[string]struct{} {
+	avoid := make(map[string]struct{})
+	if node == nil {
+		return avoid
+	}
+	syntax.Inspect(node, func(n syntax.Node) bool {
+		if id, ok := n.(*syntax.Ident); ok && id != nil && id.Name != "" {
+			avoid[id.Name] = struct{}{}
+		}
+		return true
+	})
+	return avoid
+}
+
+func identConflicts(cand, src string, avoid map[string]struct{}) bool {
+	if strings.Contains(src, cand) {
+		return true
+	}
+	prefix := cand + "_"
+	for name := range avoid {
+		if name == cand || strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func freshIdentAvoiding(src string, avoid map[string]struct{}, base string) string {
+	if !identConflicts(base, src, avoid) {
+		return base
+	}
+	for i := 0; ; i++ {
+		cand := fmt.Sprintf("%s_%d", base, i)
+		if !identConflicts(cand, src, avoid) {
+			return cand
+		}
+	}
+}
+
+func newTurnRewriter(wrapped, origUserCode string, fnLit *syntax.Function, hoistedImports []extractedImport) *turnRewriter {
+	avoid := collectASTIdentNames(fnLit)
+	for _, imp := range hoistedImports {
+		d := imp.decl
+		if d == nil {
+			continue
+		}
+		if d.Default != nil && d.Default.Name != "" {
+			avoid[d.Default.Name] = struct{}{}
+		}
+		if d.Namespace != nil && d.Namespace.Name != "" {
+			avoid[d.Namespace.Name] = struct{}{}
+		}
+		for _, sp := range d.Specs {
+			if sp != nil && sp.Local != nil && sp.Local.Name != "" {
+				avoid[sp.Local.Name] = struct{}{}
+			}
+		}
+	}
+	checkSrc := wrapped
+	if origUserCode != "" && origUserCode != wrapped {
+		checkSrc = wrapped + "\n" + origUserCode
+	}
+	noResIdent := freshIdentAvoiding(checkSrc, avoid, "__doro_nr")
 	return &turnRewriter{
-		src:            src,
-		defIdent:       freshIdent(src, "__doro_df"),
-		varIdent:       freshIdent(src, "__doro_vr"),
+		src:            wrapped,
+		defIdent:       freshIdentAvoiding(checkSrc, avoid, "__doro_df"),
+		varIdent:       freshIdentAvoiding(checkSrc, avoid, "__doro_vr"),
+		impGuardIdent:  freshIdentAvoiding(checkSrc, avoid, "__doro_ig"),
+		impArgIdent:    freshIdentAvoiding(checkSrc, avoid, "__doro_ia"),
+		impPrefix:      freshIdentAvoiding(checkSrc, avoid, "__doro_im"),
 		noResIdent:     noResIdent,
-		rhsIdent:       freshIdent(src, "__doro_rhs"),
-		hoistPrefix:    freshIdent(src, "__doro_hf"),
-		withRetPrefix:  freshIdent(src, "__doro_wr"),
+		rhsIdent:       freshIdentAvoiding(checkSrc, avoid, "__doro_rhs"),
+		hoistPrefix:    freshIdentAvoiding(checkSrc, avoid, "__doro_hf"),
+		withRetPrefix:  freshIdentAvoiding(checkSrc, avoid, "__doro_wr"),
 		bareReturnStmt: fmt.Sprintf("return %s;", noResIdent),
 		varSeen:        make(map[string]struct{}),
 	}
@@ -309,8 +383,8 @@ func (rw *turnRewriter) addVar(name string) {
 	}
 }
 
-func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
-	rw := newTurnRewriter(wrapped)
+func rewriteTopLevel(wrapped, origUserCode string, fnLit *syntax.Function, hoistedImports []extractedImport) (string, string, syntax.Span) {
+	rw := newTurnRewriter(wrapped, origUserCode, fnLit, hoistedImports)
 	body := fnLit.Body.Body
 
 	// Determine the last meaningful (non-empty) statement index in the original body.
@@ -522,14 +596,19 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
 	// Build turn prologue (inserted BEFORE any lifted prefixes via seq=0):
 	// 1. Capture wrapper helpers into lexical consts before user code can mutate
 	//    arguments[1..3] in sloppy mode.
-	// 2. __doro_var("name") for every hoisted top-level and block-nested var.
-	// 3. __doro_def("fn", __hN(), false) for every hoisted top-level function.
+	// 2. Hoisted top-level static imports (awaited, verified, and committed atomically
+	//    as live read-only bindings before any hoisted vars/functions or turn body).
+	// 3. __doro_var("name") for every hoisted top-level and block-nested var.
+	// 4. __doro_def("fn", __hN(), false) for every hoisted top-level function.
 	var prologue strings.Builder
 	if startIdx > 0 {
 		prologue.WriteByte(';')
 	}
 	fmt.Fprintf(&prologue, "const %s=__doro_def,%s=__doro_var,%s=__doro_no_result;",
 		rw.defIdent, rw.varIdent, rw.noResIdent)
+	impRelStart := prologue.Len()
+	appendHoistedImports(&prologue, rw, hoistedImports)
+	impRelEnd := prologue.Len()
 	for _, name := range rw.varNames {
 		prologue.WriteString(rw.varIdent)
 		prologue.WriteByte('(')
@@ -557,7 +636,13 @@ func rewriteTopLevel(wrapped string, fnLit *syntax.Function) string {
 		seq:  rw.nextSeq(),
 	})
 
-	return applyEdits(wrapped, 0, len(wrapped), edits)
+	impGuardIdent := ""
+	var impSpan syntax.Span
+	if len(hoistedImports) > 0 {
+		impGuardIdent = rw.impGuardIdent
+		impSpan = syntax.Span{Pos: prologuePos + impRelStart, End: prologuePos + impRelEnd}
+	}
+	return applyEdits(wrapped, 0, len(wrapped), edits), impGuardIdent, impSpan
 }
 
 func (rw *turnRewriter) rewriteDeclaratorToDef(d *syntax.Declarator, isConst, isVar bool) string {
@@ -692,6 +777,7 @@ type astEditHooks interface {
 	collectAwaitExprEdits(expr *syntax.AwaitExpr, edits *[]textEdit)
 	collectFunctionEdits(fn *syntax.Function, edits *[]textEdit)
 	collectCallExprEdits(call *syntax.CallExpr, edits *[]textEdit)
+	collectImportCallEdits(imp *syntax.ImportCall, edits *[]textEdit)
 }
 
 func walkClassEdits(h astEditHooks, cls *syntax.Class, edits *[]textEdit) {
@@ -812,8 +898,12 @@ func walkExprEdits(h astEditHooks, expr syntax.Expr, edits *[]textEdit) {
 			walkExprEdits(h, e.Quasi, edits)
 		}
 	case *syntax.ImportCall:
-		walkExprEdits(h, e.Source, edits)
+		h.collectImportCallEdits(e, edits)
 	}
+}
+
+func (rw *turnRewriter) collectImportCallEdits(imp *syntax.ImportCall, edits *[]textEdit) {
+	walkExprEdits(rw, imp.Source, edits)
 }
 
 func (rw *turnRewriter) collectClassEdits(cls *syntax.Class, edits *[]textEdit) {

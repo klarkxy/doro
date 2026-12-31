@@ -85,6 +85,9 @@ func (a *workspace) panelButtons() {
 	if a.preview != nil && a.preview.panel != nil {
 		action(a.preview.panel.glyph, a.preview.panel.title, "", a.openPreview)
 	}
+	if sp := a.subagentPanel(); sp != nil {
+		action(sp.glyph, sp.title, "", a.openSubagentsPanel).Tooltip("独立子任务视图")
+	}
 	if a.plugins != nil && a.plugins.panel != nil {
 		action(a.plugins.panel.glyph, a.plugins.panel.title, "", a.openPlugins).Tooltip("APP（Ctrl + Shift + X）")
 	}

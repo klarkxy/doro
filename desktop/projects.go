@@ -626,9 +626,12 @@ func (a *workspace) removeProject(projectID string) error {
 			kept = append(kept, s)
 			continue
 		}
+		a.revokePendingSubagentApprovals(s, "project removed")
 		if s.state.Peek() == stateHot {
+			snapshotSubagentsForArchive(s)
 			s.archiveForShutdown()
 		}
+		cleanupSubagentsOnClose(s.id)
 		clearArchivedReplayRows(s.id)
 		s.releaseDraftCitations()
 		a.removedWindows[s.id] = true

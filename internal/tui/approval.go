@@ -9,6 +9,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
+	"github.com/klarkxy/doro/internal/subagent"
 )
 
 // errConfirmationEscaped signals that the user pressed standalone Esc at a
@@ -51,8 +52,34 @@ func FormatActionApprovalRequest(act approval.Action, floorDepth int, theme cons
 	indent := console.FloorIndent(floorDepth)
 	var lines []string
 
-	title := fmt.Sprintf("[confirm action] %s -> %s", act.Kind, act.Target)
-	lines = append(lines, indent+wrapTheme(theme, theme.SystemNotice, title))
+	if strings.TrimSpace(act.TaskID) != "" {
+		title := fmt.Sprintf("[confirm subagent action] %s -> %s", act.Kind, act.Target)
+		lines = append(lines, indent+wrapTheme(theme, theme.SystemNotice, title))
+		dispatcher := strings.TrimSpace(act.Dispatcher)
+		if dispatcher == "" {
+			dispatcher = "user"
+		}
+		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "dispatcher: ")+dispatcher)
+		taskLabel := act.TaskID
+		if strings.TrimSpace(act.TaskTitle) != "" {
+			taskLabel += " (" + act.TaskTitle + ")"
+		}
+		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "task: ")+taskLabel)
+		if strings.TrimSpace(act.Target) != "" {
+			lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "target: ")+act.Target)
+		}
+		scopeText := strings.TrimSpace(act.ImpactScope)
+		if scopeText == "" {
+			scopeText = "scoped subagent write"
+		}
+		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "impact scope: ")+scopeText)
+		if strings.TrimSpace(act.Precondition) != "" {
+			lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "precondition: ")+act.Precondition)
+		}
+	} else {
+		title := fmt.Sprintf("[confirm action] %s -> %s", act.Kind, act.Target)
+		lines = append(lines, indent+wrapTheme(theme, theme.SystemNotice, title))
+	}
 	if strings.TrimSpace(act.Detail) != "" {
 		lines = append(lines, indent+"  "+wrapTheme(theme, theme.Dim, "detail: ")+act.Detail)
 	}
@@ -92,8 +119,100 @@ func (t *TUI) ActionApprovalHandler() console.ActionApprovalHandler {
 	}
 }
 
+// SubagentApprovalBridge adapts this TUI into a host-independent
+// subagent.ApprovalBridge (#457) so child subagents can request and receive
+// dispatch-time approvals even while the parent turn is blocked in
+// `await subagent.wait(id)`.
+func (t *TUI) SubagentApprovalBridge() subagent.ApprovalBridge {
+	return subagent.ApprovalBridgeFunc(func(ctx context.Context, req subagent.TaskApprovalRequest) (approval.Reply, error) {
+		return t.PromptTaskApproval(ctx, req)
+	})
+}
+
+func (t *TUI) acquireApprovalPromptLock(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.approvalPromptMu.Lock()
+	if t.approvalPromptSem == nil {
+		t.approvalPromptSem = make(chan struct{}, 1)
+	}
+	sem := t.approvalPromptSem
+	t.approvalPromptMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	default:
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// PromptTaskApproval presents a host-independent cross-task approval prompt on
+// the terminal, serializing concurrent subagent prompts cleanly and explicitly
+// displaying dispatcher, child task ID/title, target path, impact scope, and
+// precondition digest. Fails closed when no interactive terminal is available.
+func (t *TUI) PromptTaskApproval(ctx context.Context, req subagent.TaskApprovalRequest) (approval.Reply, error) {
+	if t == nil || (t.plain && t.cfg.Editor == nil) {
+		return approval.Reply{
+			Decision: approval.DenyOnce,
+			Reason:   approval.ErrNoChannel.Error(),
+		}, approval.ErrNoChannel
+	}
+	if err := ctx.Err(); err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+
+	release, err := t.acquireApprovalPromptLock(ctx)
+	if err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+	defer release()
+
+	if err := ctx.Err(); err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+
+	act := req.Action
+	if act.RequestID == "" {
+		act.RequestID = req.RequestID
+	}
+	if act.TaskID == "" {
+		act.TaskID = req.TaskID
+	}
+	if act.TaskTitle == "" {
+		act.TaskTitle = req.TaskTitle
+	}
+	if act.Dispatcher == "" {
+		act.Dispatcher = req.Dispatcher
+	}
+	if act.Target == "" {
+		act.Target = req.TargetPath
+	}
+	if act.ImpactScope == "" {
+		act.ImpactScope = req.ImpactScope
+	}
+	if act.Precondition == "" {
+		act.Precondition = req.Precondition
+	}
+	if act.VMGeneration == 0 {
+		act.VMGeneration = req.VMGeneration
+	}
+	if act.ArgsHash == "" {
+		act.ArgsHash = req.ArgsHash
+	}
+
+	return t.promptActionApprovalLocked(ctx, act)
+}
+
 // PromptActionApproval presents an IME-safe dispatch-time per-action
-// confirmation prompt (#411).
+// confirmation prompt (#411), serialized with cross-task subagent approvals so
+// parent and subagent prompts queue cleanly without superseding each other (#464).
 //
 // Security & UX invariants:
 //   - Accepts ONLY explicit typed `y`/`yes` (AllowOnce) or `n`/`no`/`Esc`/`Ctrl+C` (DenyOnce).
@@ -103,6 +222,18 @@ func (t *TUI) ActionApprovalHandler() console.ActionApprovalHandler {
 //   - Never writes confirmation input to JS or AI history.
 //   - Fails closed with DenyOnce on EOF, context cancellation, or Ctrl+C.
 func (t *TUI) PromptActionApproval(ctx context.Context, act approval.Action) (approval.Reply, error) {
+	if err := ctx.Err(); err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+	release, err := t.acquireApprovalPromptLock(ctx)
+	if err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+	defer release()
+	return t.promptActionApprovalLocked(ctx, act)
+}
+
+func (t *TUI) promptActionApprovalLocked(ctx context.Context, act approval.Action) (approval.Reply, error) {
 	if err := ctx.Err(); err != nil {
 		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
 	}
@@ -148,7 +279,33 @@ func (t *TUI) PromptActionApproval(ctx context.Context, act approval.Action) (ap
 			first:   true,
 		}
 		readCtx := context.WithValue(ctx, lineInputKey{}, input)
-		raw, readErr := t.editor.ReadLine(readCtx, prompt)
+		type readResult struct {
+			raw string
+			err error
+		}
+		resCh := make(chan readResult, 1)
+		go func() {
+			r, e := t.editor.ReadLine(readCtx, prompt)
+			resCh <- readResult{raw: r, err: e}
+		}()
+
+		var raw string
+		var readErr error
+		select {
+		case res := <-resCh:
+			raw, readErr = res.raw, res.err
+		case <-ctx.Done():
+			// Immediately unblock and release the approval prompt lock when a
+			// pending approval is revoked/timed out while ReadLine is blocked (#463).
+			// Replace promptGeneration with a non-nil sentinel prompt (NEVER nil!)
+			// so any lingering readline goroutine cannot dereference a nil prompt.
+			t.inputMu.Lock()
+			if t.promptGeneration.Load() == p {
+				t.promptGeneration.Store(&inputPrompt{owner: t})
+			}
+			t.inputMu.Unlock()
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, ctx.Err()
+		}
 
 		if errors.Is(readErr, errConfirmationEscaped) {
 			t.inputMu.Lock()

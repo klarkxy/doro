@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/mode"
@@ -81,15 +82,38 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 		defer events.Detach()
 		wrappedEmit = events.Emit
 	}
+	submitDone := make(chan struct{})
+	startSeq := w.record.LatestAppendedSeq()
+	var startWriteSeq uint64
+	if wg := w.WriteGuard(); wg != nil {
+		startWriteSeq = wg.CurrentSeq()
+	}
+	var startDiffs map[string]string
+	if tr := w.activeTracker(runCtx); tr != nil {
+		if existing := tr.ListChanges(); len(existing) > 0 {
+			startDiffs = make(map[string]string, len(existing))
+			for _, ch := range existing {
+				startDiffs[ch.Path] = ch.NewVersion + "|" + ch.ChangeType
+			}
+		}
+	}
 	w.activeMu.Lock()
 	w.activeEmit = wrappedEmit
 	w.activeCancel = cancel
 	w.activeTurnUsedDoro = false
+	w.activeTurnParticipants = make(map[string]bool)
+	w.activeTakeover = false
+	w.activeSubmitDone = submitDone
+	w.activeStartTurnSeq = startSeq
+	w.activeStartWriteSeq = startWriteSeq
+	w.activeStartDiffVersions = startDiffs
+	w.activeApprovalCancels = make(map[string]context.CancelFunc)
 	w.activeExitRequested = false
 	w.activeExitCode = 0
 	w.activeSubmitID = subID
 	w.inTopLevelSubmit = true
 	w.lastDoroReply = ""
+	w.lastReplyActor = ""
 	w.hasLastDoroReply = false
 	w.activeMu.Unlock()
 	defer func() {
@@ -97,20 +121,26 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 		w.activeEmit = nil
 		w.activeCancel = nil
 		w.activeTurnUsedDoro = false
+		w.activeTurnParticipants = nil
+		w.activeTakeover = false
+		w.activeSubmitDone = nil
+		w.activeApprovalCancels = nil
 		w.activeExitRequested = false
 		w.activeExitCode = 0
 		w.activeSubmitID = 0
 		w.inTopLevelSubmit = false
 		w.activeMu.Unlock()
+		close(submitDone)
 	}()
 
-	// Comment-only input: syntax sugar for `await doro.ask("...")`.
+	// Comment-only input: syntax sugar for asking either a single-turn `@<name>`
+	// participant (without changing defaultRecipient) or the current defaultRecipient.
 	if classification.Kind == console.InputCommentOnly {
 		// Empty-body comments like `//` or `/**/` are silent no-ops like blank input.
 		if strings.TrimSpace(classification.CommentText) == "" {
 			return console.SubmitOutcome{}, nil
 		}
-		if w.doro == nil {
+		if w.doro == nil && !w.HasInvitedParticipants() {
 			w.mu.Lock()
 			firstNotice := !w.noModelNoticed
 			w.noModelNoticed = true
@@ -125,15 +155,94 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 			return console.SubmitOutcome{}, nil
 		}
 
-		quoted, err := json.Marshal(classification.CommentText)
-		if err != nil {
-			return console.SubmitOutcome{}, err
+		target, promptText, resolveErr := w.resolveCommentTarget(classification.CommentText)
+		if resolveErr != nil {
+			if wrappedEmit != nil {
+				_ = wrappedEmit(console.WindowEvent{
+					Type:       console.EventSystemNotice,
+					FloorDepth: req.FloorDepth,
+					Notice:     resolveErr.Error(),
+				})
+			}
+			return console.SubmitOutcome{}, resolveErr
 		}
-		execCode := fmt.Sprintf("await doro.ask(%s)", string(quoted))
-		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, classification.CommentText, true, req.AlreadyEchoed, wrappedEmit, &streamedText)
+
+		if target == w.doro {
+			quoted, err := json.Marshal(promptText)
+			if err != nil {
+				return console.SubmitOutcome{}, err
+			}
+			execCode := fmt.Sprintf("await doro.ask(%s)", string(quoted))
+			return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, execCode, nil, promptText, "", true, req.AlreadyEchoed, wrappedEmit, &streamedText)
+		}
+
+		targetParticipant := target
+		execInputs := map[string]any{
+			"__doro_ask": mode.NewFunc(targetParticipant.Name()+".ask", func(callCtx context.Context, args []any) (any, error) {
+				if len(args) < 1 {
+					return nil, fmt.Errorf("%w: %s.ask(msg) requires a prompt string", mode.ErrInvalidArgument, targetParticipant.Name())
+				}
+				msg, ok := args[0].(string)
+				if !ok {
+					return nil, fmt.Errorf("%w: %s.ask(msg) prompt must be a string", mode.ErrInvalidArgument, targetParticipant.Name())
+				}
+				return targetParticipant.Ask(callCtx, msg)
+			}),
+			"__doro_msg": promptText,
+		}
+		return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, "await inputs.__doro_ask(inputs.__doro_msg)", execInputs, promptText, targetParticipant.Name(), true, req.AlreadyEchoed, wrappedEmit, &streamedText)
 	}
 
-	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, "", false, req.AlreadyEchoed, wrappedEmit, &streamedText)
+	return w.executeHumanTurn(runCtx, actor, req.FloorDepth, req.Code, req.Code, nil, "", "", false, req.AlreadyEchoed, wrappedEmit, &streamedText)
+}
+
+func (w *Window) resolveCommentTarget(commentText string) (*DoroParticipant, string, error) {
+	targetName, body, hasMention := "", "", false
+	if cand, candBody, ok := parseAtMentionCandidate(commentText); ok {
+		// Check active/departed participants BEFORE applying JSDoc ignore list
+		// so an invited participant named e.g. "note" or "type" is never silently
+		// rerouted to the default recipient (#463).
+		_, isActive := w.Participant(cand)
+		if isActive || w.WasInvitedParticipant(cand) {
+			targetName, body, hasMention = cand, candBody, true
+		} else if !ignoredAtMentionTags[strings.ToLower(cand)] && w.HasInvitedParticipants() {
+			// In multi-participant windows, unknown @name fails clearly without misrouting.
+			// In single-Agent windows (no invited/departed participants), forward as ordinary comment.
+			targetName, body, hasMention = cand, candBody, true
+		}
+	}
+	if hasMention {
+		if strings.TrimSpace(body) == "" {
+			return nil, "", fmt.Errorf("%w: @%s 需要附带提问内容，未转发给其他参与者", mode.ErrInvalidArgument, targetName)
+		}
+		if ok, reason := w.ValidateRecipient(targetName); !ok {
+			if w.WasInvitedParticipant(targetName) {
+				return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantNotFound, targetName, reason)
+			}
+			if _, exists := w.Participant(targetName); exists {
+				return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantUnavailable, targetName, reason)
+			}
+			return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantNotFound, targetName, reason)
+		}
+		p, ok := w.Participant(targetName)
+		if !ok {
+			return nil, "", fmt.Errorf("%w: 参与者 %q 不存在，未自动改投其他参与者", ErrParticipantNotFound, targetName)
+		}
+		return p, body, nil
+	}
+
+	defName := w.DefaultRecipient()
+	if ok, reason := w.ValidateRecipient(defName); !ok {
+		if _, exists := w.Participant(defName); exists {
+			return nil, "", fmt.Errorf("%w: 默认收件人 %q %s，未自动改投其他参与者", ErrParticipantUnavailable, defName, reason)
+		}
+		return nil, "", fmt.Errorf("%w: 默认收件人 %q %s，未自动改投其他参与者", ErrParticipantNotFound, defName, reason)
+	}
+	p, ok := w.Participant(defName)
+	if !ok {
+		return nil, "", fmt.Errorf("%w: 默认收件人 %q 不存在，未自动改投其他参与者", ErrParticipantNotFound, defName)
+	}
+	return p, commentText, nil
 }
 
 func (w *Window) executeHumanTurn(
@@ -142,7 +251,9 @@ func (w *Window) executeHumanTurn(
 	floorDepth int,
 	displayCode string,
 	execCode string,
+	execInputs map[string]any,
 	commentText string,
+	targetActor string,
 	isCommentOnly bool,
 	alreadyEchoed bool,
 	emit func(console.WindowEvent) error,
@@ -200,6 +311,9 @@ func (w *Window) executeHumanTurn(
 		actorKind: console.ActorHuman,
 	})
 	runCtx := w.withTurnActionApproval(ctxWithOrigin, actor, floorDepth, emit)
+	if wg := w.WriteGuard(); wg != nil {
+		runCtx = approval.WithWriteGuard(runCtx, wg, actor)
+	}
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	beforeDiffs := w.snapshotDiffVersions(runCtx)
 	execCtx := withTurnDiffSnapshot(runCtx, beforeDiffs)
@@ -207,6 +321,7 @@ func (w *Window) executeHumanTurn(
 		MinTurnSeq: seq,
 		Actor:      actor,
 		Code:       execCode,
+		Inputs:     execInputs,
 	})
 	if res.ExitRequested {
 		w.recordExitRequest(res.ExitCode)
@@ -253,6 +368,7 @@ func (w *Window) executeHumanTurn(
 		VMSeq:          res.TurnSeq,
 		Actor:          actor,
 		ActorKind:      console.ActorHuman,
+		TargetActor:    targetActor,
 		FloorDepth:     floorDepth,
 		Code:           displayCode,
 		CommentText:    commentText,
@@ -280,9 +396,27 @@ func (w *Window) executeHumanTurn(
 
 	w.activeMu.RLock()
 	usedDoro := w.activeTurnUsedDoro
+	participated := make([]string, 0, len(w.activeTurnParticipants))
+	for name := range w.activeTurnParticipants {
+		participated = append(participated, name)
+	}
 	w.activeMu.RUnlock()
-	if (isCommentOnly || usedDoro) && w.doro != nil && toolErr == nil {
-		w.doro.markSeen(seq, turn.HasBackgroundWarnings())
+	if toolErr == nil {
+		if len(participated) > 0 {
+			for _, name := range participated {
+				if p, ok := w.Participant(name); ok {
+					p.markSeen(seq, turn.HasBackgroundWarnings())
+				}
+			}
+		} else if isCommentOnly || usedDoro {
+			markName := targetActor
+			if markName == "" && w.doro != nil {
+				markName = w.doro.Name()
+			}
+			if p, ok := w.Participant(markName); ok {
+				p.markSeen(seq, turn.HasBackgroundWarnings())
+			}
+		}
 	}
 
 	if emit != nil {

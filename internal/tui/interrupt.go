@@ -57,6 +57,7 @@ type InterruptController struct {
 	hardSent    bool
 	hardReason  string
 	turnCancel  context.CancelFunc
+	onSoft      func()
 	onHard      func()
 	graceTimer  *time.Timer
 	graceStopCh chan struct{}
@@ -72,6 +73,12 @@ func NewInterruptController(grace time.Duration) *InterruptController {
 // context along with a finish callback that MUST be called when execution ends.
 // onHard is invoked at most once if execution escalates to hard destroy.
 func (c *InterruptController) BeginExecution(parent context.Context, onHard func()) (context.Context, func() InterruptOutcome) {
+	return c.BeginExecutionWithHooks(parent, nil, onHard)
+}
+
+// BeginExecutionWithHooks enters the executing state with optional soft-interrupt
+// (1st Ctrl+C) and hard-destroy (2nd Ctrl+C / grace expiry) hooks.
+func (c *InterruptController) BeginExecutionWithHooks(parent context.Context, onSoft, onHard func()) (context.Context, func() InterruptOutcome) {
 	turnCtx, cancel := context.WithCancel(parent)
 
 	c.mu.Lock()
@@ -80,6 +87,7 @@ func (c *InterruptController) BeginExecution(parent context.Context, onHard func
 	c.hardSent = false
 	c.hardReason = ""
 	c.turnCancel = cancel
+	c.onSoft = onSoft
 	c.onHard = onHard
 	c.graceTimer = nil
 	c.graceStopCh = make(chan struct{})
@@ -105,6 +113,7 @@ func (c *InterruptController) BeginExecution(parent context.Context, onHard func
 			}
 			c.executing = false
 			c.turnCancel = nil
+			c.onSoft = nil
 			c.onHard = nil
 			c.mu.Unlock()
 			cancel()
@@ -126,6 +135,7 @@ func (c *InterruptController) HandleCtrlC() InterruptAction {
 	if !c.softSent {
 		c.softSent = true
 		cancel := c.turnCancel
+		onSoft := c.onSoft
 		grace := c.grace
 		stopCh := c.graceStopCh
 		if grace > 0 && stopCh != nil {
@@ -134,6 +144,9 @@ func (c *InterruptController) HandleCtrlC() InterruptAction {
 			})
 		}
 		c.mu.Unlock()
+		if onSoft != nil {
+			onSoft()
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -189,7 +202,11 @@ func (c *InterruptController) softInterruptTurn(expected <-chan struct{}) Interr
 	if !c.softSent {
 		c.softSent = true
 		cancel := c.turnCancel
+		onSoft := c.onSoft
 		c.mu.Unlock()
+		if onSoft != nil {
+			onSoft()
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -227,8 +244,20 @@ func (c *InterruptController) RunWithInterrupt(
 	fn func(ctx context.Context) error,
 	onHard func(),
 ) (InterruptOutcome, error) {
+	return c.RunWithInterruptHooks(rootCtx, interruptCh, fn, nil, onHard)
+}
+
+// RunWithInterruptHooks executes fn under the two-stage Ctrl+C controller with
+// optional onSoft (1st Ctrl+C) and onHard (2nd Ctrl+C / grace expiry) hooks.
+func (c *InterruptController) RunWithInterruptHooks(
+	rootCtx context.Context,
+	interruptCh <-chan struct{},
+	fn func(ctx context.Context) error,
+	onSoft func(),
+	onHard func(),
+) (InterruptOutcome, error) {
 	drainSignal(interruptCh)
-	turnCtx, finish := c.BeginExecution(rootCtx, onHard)
+	turnCtx, finish := c.BeginExecutionWithHooks(rootCtx, onSoft, onHard)
 
 	errCh := make(chan error, 1)
 	go func() {

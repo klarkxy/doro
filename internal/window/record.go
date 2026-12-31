@@ -30,6 +30,7 @@ type PublicTurn struct {
 	FloorFrameID   uint64                `json:"floor_frame_id,omitempty"`
 	Actor          string                `json:"actor"`
 	ActorKind      console.ActorKind     `json:"actor_kind,omitempty"`
+	TargetActor    string                `json:"target_actor,omitempty"`
 	FloorDepth     int                   `json:"floor_depth"`
 	Timestamp      time.Time             `json:"timestamp"`
 	Code           string                `json:"code"`
@@ -509,7 +510,17 @@ func (p *PublicRecord) ExportJS() string {
 				b.WriteByte('\n')
 			}
 			if quoted, err := json.Marshal(t.CommentText); err == nil {
-				fmt.Fprintf(&b, "await doro.ask(%s);\n", string(quoted))
+				switch {
+				case t.TargetActor == "":
+					fmt.Fprintf(&b, "await doro.ask(%s);\n", string(quoted))
+				case isJSIdentString(t.TargetActor):
+					fmt.Fprintf(&b, "await %s.ask(%s);\n", t.TargetActor, string(quoted))
+				default:
+					// Non-JS-identifier participant name (e.g. "my-agent"): NEVER
+					// silently fall back to doro.ask(); preserve true target as an audit comment (#463).
+					fmt.Fprintf(&b, "// target participant %q (non-JS identifier; not rerouted to doro): ask(%s)\n",
+						sanitizeJSLineComment(t.TargetActor), sanitizeJSLineComment(string(quoted)))
+				}
 			}
 		} else if code != "" {
 			b.WriteString(code)

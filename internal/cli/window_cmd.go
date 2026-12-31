@@ -17,6 +17,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/agent"
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/debuglog"
 	"github.com/klarkxy/doro/internal/filediff"
@@ -26,6 +27,7 @@ import (
 	"github.com/klarkxy/doro/internal/mcpbridge"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/internal/tui"
 	"github.com/klarkxy/doro/internal/window"
 	"github.com/klarkxy/doro/mode"
@@ -226,17 +228,20 @@ func buildWindowModelInfo(mc ModelConfig, client llm.Client, clientInjected bool
 // window. The callback must not use the window after returning. As with the
 // terminal, host policy and credentials are resolved before invoking Run.
 type WindowFrontend struct {
-	Ask               window.UserAsker
-	SecretAsker       func(context.Context, window.UserAskRequest) (string, error)
-	SupportsSecretAsk bool
-	View              window.ViewHost
-	Run               func(context.Context, *window.Window, console.WindowBackend) error
-	SessionKey        host.SessionKey
-	ArchiveStore      host.ArchiveStore
-	PrimaryWorkDir    string
-	ResolveSessionKey func(WindowBoundary) (host.SessionKey, error)
-	OnAcquire         func(host.AcquireResult, *host.Manager, *host.SessionControl)
-	OnModelInfo       func(WindowModelInfo)
+	Ask                    window.UserAsker
+	SecretAsker            func(context.Context, window.UserAskRequest) (string, error)
+	SupportsSecretAsk      bool
+	View                   window.ViewHost
+	Run                    func(context.Context, *window.Window, console.WindowBackend) error
+	SessionKey             host.SessionKey
+	ArchiveStore           host.ArchiveStore
+	PrimaryWorkDir         string
+	ResolveSessionKey      func(WindowBoundary) (host.SessionKey, error)
+	OnAcquire              func(host.AcquireResult, *host.Manager, *host.SessionControl)
+	OnModelInfo            func(WindowModelInfo)
+	SubagentApprovalBridge subagent.ApprovalBridge
+	OnSubagentEvent        func(subagent.TaskEvent)
+	OnSubagentManager      func(*subagent.Manager)
 }
 
 type interactiveWindowOptions struct {
@@ -564,7 +569,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			archiveStore = opts.ArchiveStore
 		}
 	}
-	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
+	hbCfg := window.HostBridgeConfig{
 		Key:        sessionKey,
 		HumanActor: "user",
 		BuildModeOptions: func(vmCtx context.Context, spec host.VMSpec) (mode.Options, func() error, error) {
@@ -703,7 +708,87 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			}
 			return mOpts, closeFn, nil
 		},
+	}
+
+	var subagentApproval subagent.ApprovalBridge
+	if a.Frontend != nil && a.Frontend.SubagentApprovalBridge != nil {
+		subagentApproval = a.Frontend.SubagentApprovalBridge
+	} else if a.Frontend == nil {
+		subagentApproval = subagent.ApprovalBridgeFunc(func(dCtx context.Context, req subagent.TaskApprovalRequest) (approval.Reply, error) {
+			if ui == nil || (!interactive && !opts.ForcePrompt) {
+				return approval.Reply{
+					Decision: approval.DenyOnce,
+					Reason:   approval.ErrNoChannel.Error(),
+				}, approval.ErrNoChannel
+			}
+			return ui.PromptTaskApproval(dCtx, req)
+		})
+	}
+	var onSubagentEv func(subagent.TaskEvent)
+	if a.Frontend != nil {
+		onSubagentEv = a.Frontend.OnSubagentEvent
+	}
+	var subModelResolver subagent.ModelResolver
+	if opts.HasModel && client != nil {
+		defaultSubModel := modelName
+		allowedSubModels := slices.Clone(allowedModels)
+		baseSubSys := strings.TrimSpace(a.buildAgentSystemPromptWithConfig(opts.Effective, opts.SystemPrompt, opts.SystemExtra))
+		subModelResolver = func(requestedModel string) (llm.Client, string, string, error) {
+			target := strings.TrimSpace(requestedModel)
+			if target == "" {
+				target = defaultSubModel
+			}
+			if len(allowedSubModels) > 0 && !slices.Contains(allowedSubModels, target) {
+				return nil, "", "", fmt.Errorf("%w: model %q is not in window allowlist %v", subagent.ErrEscalationDenied, target, allowedSubModels)
+			}
+			sys := "You are an isolated subagent running in an independent JavaScript VM. Complete the assigned task concisely using only run_code."
+			if baseSubSys != "" {
+				sys = baseSubSys + "\n\n" + sys
+			}
+			return client, target, sys, nil
+		}
+	}
+	var parentApprovalMode approval.Mode
+	winStateMu.Lock()
+	if activeApproval != nil {
+		parentApprovalMode = activeApproval.Mode
+	}
+	winStateMu.Unlock()
+	subBridge, subErr := window.AttachSubagentToHostBridge(&hbCfg, window.SubagentBridgeConfig{
+		ParentSessionID:    sessionKey.String(),
+		Dispatcher:         "user",
+		WorkDir:            opts.Effective.WorkDir,
+		WorkDirs:           dirs,
+		ConfineWorkDir:     opts.Common.ConfineWorkDir,
+		ParentHostCaps:     resolvedCaps,
+		ParentApprovalMode: parentApprovalMode,
+		PathGuard:          opts.Common.Guardrails,
+		Scrubber:           scrubber,
+		ScrubberFunc: func() *secrets.SecretScrubber {
+			winStateMu.Lock()
+			st := activeWinState
+			winStateMu.Unlock()
+			if st != nil {
+				if sc := st.Secrets(); sc != nil {
+					return sc
+				}
+			}
+			return scrubber
+		},
+		EnableScopedWrites: true,
+		ApprovalBridge:     subagentApproval,
+		AllowNested:        opts.Common.AllowNested,
+		Getenv:             a.getenv,
+		ModelResolver:      subModelResolver,
+		OnTaskEvent:        onSubagentEv,
 	})
+	if subErr != nil {
+		fmt.Fprintf(a.stderr(), "doro: init subagent bridge: %v\n", subErr)
+		return ExitRuntimeError
+	}
+	defer func() { _ = subBridge.Close() }()
+
+	bridge := window.NewHostBridgeWithConfig(hbCfg)
 
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
@@ -910,6 +995,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		HostSessionControl: ctrl,
 		SaveFileFunc:       saveFunc,
 		OnSessionReady:     onSessionReady,
+		SubagentBridge:     subBridge,
 	})
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "doro: init window: %v\n", err)
@@ -934,6 +1020,9 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 
 	var runErr error
 	if a.Frontend != nil {
+		if a.Frontend.OnSubagentManager != nil {
+			a.Frontend.OnSubagentManager(subBridge.Manager())
+		}
 		if a.Frontend.OnAcquire != nil {
 			a.Frontend.OnAcquire(acqRes, mgr, ctrl)
 		}
@@ -987,7 +1076,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			StartupNotices: startupNotices,
 		}
 		ui = tui.New(tuiCfg)
-		defer func() { _ = ui.Close() }()
+		ui.SetSubagentManager(subBridge.Manager())
+		defer func() {
+			ui.SetSubagentManager(nil)
+			_ = ui.Close()
+		}()
 
 		runErr = ui.Run(ctx)
 	}
@@ -1292,6 +1385,56 @@ func performTUIUndo(ctx context.Context, ws *hostcap.WindowState, eng *approval.
 
 func (b *cliWindowBackend) HardInterrupt() error {
 	return b.win.HardInterrupt()
+}
+
+func (b *cliWindowBackend) SubagentManager() *subagent.Manager {
+	if b == nil || b.win == nil || b.win.SubagentBridge() == nil {
+		return nil
+	}
+	return b.win.SubagentBridge().Manager()
+}
+
+func (b *cliWindowBackend) DiscoverySnapshot() *catalog.DiscoverySnapshot {
+	if b == nil || b.win == nil {
+		return nil
+	}
+	return b.win.DiscoverySnapshot()
+}
+
+func (b *cliWindowBackend) InviteParticipantSummary(name, model, provider, scope string, recentTurns int) (string, error) {
+	return b.win.InviteParticipantSummary(name, model, provider, scope, recentTurns)
+}
+
+func (b *cliWindowBackend) LeaveParticipant(name string) error {
+	return b.win.LeaveParticipant(name)
+}
+
+func (b *cliWindowBackend) ParticipantsSummary() string {
+	return b.win.ParticipantsSummary()
+}
+
+func (b *cliWindowBackend) SetDefaultRecipient(name string) error {
+	return b.win.SetDefaultRecipient(name)
+}
+
+func (b *cliWindowBackend) AvailableRecipients() []string {
+	return b.win.AvailableRecipients()
+}
+
+func (b *cliWindowBackend) ValidateRecipient(name string) (bool, string) {
+	return b.win.ValidateRecipient(name)
+}
+
+func (b *cliWindowBackend) TakeoverStatus(ctx context.Context) (wasBusy, released, stillBusy, preservedVM bool, revoked int, holders, sideEffects []string) {
+	return b.win.TakeoverStatus(ctx)
+}
+
+func (b *cliWindowBackend) RequestTakeover() (bool, int) {
+	return b.win.RequestTakeover()
+}
+
+func (b *cliWindowBackend) RunningSubagentSummaries() []string {
+	return b.win.RunningSubagentSummaries()
 }
 
 // buildPrintModeWindowRunner creates a *window.Window wired for unattended

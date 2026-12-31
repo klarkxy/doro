@@ -163,6 +163,8 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
 		Detail:         fmt.Sprintf("edit hunks=%d dryRun=%t", len(hunks), opts.DryRun),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSEdit, absPath, fmt.Sprintf("hunks=%d dryRun=%t expected=%s", len(hunks), opts.DryRun, strings.TrimSpace(opts.ExpectedVersion))),
 	}, rh); err != nil {
 		return EditResult{}, err
 	}
@@ -188,6 +190,21 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 	// Serialize read-check-git-commit-record mutations per canonical path (#442 0813c338f9a1).
 	unlock := b.lockPaths(absPath)
 	defer unlock()
+
+	// Coordinate cross-task / parent-vs-subagent same-file edits (#457).
+	var writeLease *approval.WriteLease
+	if !opts.DryRun {
+		if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+			var wgErr error
+			writeLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, strings.TrimSpace(opts.ExpectedVersion))
+			if wgErr != nil {
+				mapped := mapOSError(wgErr, "edit", safeDisplay, "")
+				rh.MarkFailed("conflict", mapped.Error(), nil)
+				return EditResult{}, mapped
+			}
+			defer writeLease.Release()
+		}
+	}
 
 	origRaw, info, err := readRegularFileBounded(absPath, b.maxFileBytes)
 	if err != nil {
@@ -410,6 +427,9 @@ func (b *Backend) Edit(ctx context.Context, rawPath string, opts EditOptions) (E
 		deletions = u.Deletions
 		diffUnified = u.Unified
 		diffTrunc = u.Truncated
+	}
+	if writeLease != nil {
+		writeLease.Commit(newVer, changeType)
 	}
 	rh.MarkCompleted(&receipts.DiffStat{
 		ChangeType: changeType,

@@ -922,7 +922,7 @@ func (p *TranscriptProjector) isStaleLocked(attr Attribution) bool {
 	if p.activeSessionID != "" && attr.SessionID != "" && attr.SessionID != p.activeSessionID {
 		// Allow clean forward transition when VMGeneration strictly advances
 		// (session.reset() / HardInterrupt VM rebuild allocates a fresh mode.Session).
-		if !(p.activeVMGeneration > 0 && attr.VMGeneration > p.activeVMGeneration) {
+		if p.activeVMGeneration <= 0 || attr.VMGeneration <= p.activeVMGeneration {
 			return true
 		}
 	}

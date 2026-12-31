@@ -629,6 +629,8 @@ func (a *workspace) removeProject(projectID string) error {
 		if s.state.Peek() == stateHot {
 			s.archiveForShutdown()
 		}
+		clearArchivedReplayRows(s.id)
+		s.releaseDraftCitations()
 		a.removedWindows[s.id] = true
 	}
 	a.removedProjects[projectID] = true

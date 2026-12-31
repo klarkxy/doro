@@ -280,6 +280,9 @@ type ScopeKey struct {
 	CallID       string
 	TurnSeq      int64
 	EventID      string
+	FloorDepth   int
+	FloorFrameID uint64
+	Actor        string
 }
 
 // LegacyTurnInput adapts an archived or persisted turn record (such as
@@ -485,6 +488,7 @@ type TranscriptProjector struct {
 	nextOrder          int64
 	activeSessionID    string
 	activeVMGeneration int
+	retiredSessions    map[string]int
 
 	entries       []*ProjectedEntry
 	byID          map[string]*ProjectedEntry
@@ -507,19 +511,20 @@ type TranscriptProjector struct {
 // NewTranscriptProjector creates a new empty TranscriptProjector.
 func NewTranscriptProjector() *TranscriptProjector {
 	return &TranscriptProjector{
-		byID:          make(map[string]*ProjectedEntry),
-		byEventID:     make(map[string]*ProjectedEntry),
-		byCallKey:     make(map[callLookupKey]*ProjectedEntry),
-		byCallID:      make(map[string][]*ProjectedEntry),
-		byTurnKey:     make(map[turnLookupKey]*ProjectedEntry),
-		byViewReqID:   make(map[string]*ProjectedEntry),
-		byApprovalReq: make(map[string]*ProjectedEntry),
-		activeStreams: make(map[streamKey]*ProjectedEntry),
-		seenEventIDs:  make(map[string]struct{}),
-		seenSeqEvents: make(map[seqEventKey]struct{}),
-		settledExecs:  make(map[string]struct{}),
-		settledViews:  make(map[string]struct{}),
-		settledApprs:  make(map[string]struct{}),
+		retiredSessions: make(map[string]int),
+		byID:            make(map[string]*ProjectedEntry),
+		byEventID:       make(map[string]*ProjectedEntry),
+		byCallKey:       make(map[callLookupKey]*ProjectedEntry),
+		byCallID:        make(map[string][]*ProjectedEntry),
+		byTurnKey:       make(map[turnLookupKey]*ProjectedEntry),
+		byViewReqID:     make(map[string]*ProjectedEntry),
+		byApprovalReq:   make(map[string]*ProjectedEntry),
+		activeStreams:   make(map[streamKey]*ProjectedEntry),
+		seenEventIDs:    make(map[string]struct{}),
+		seenSeqEvents:   make(map[seqEventKey]struct{}),
+		settledExecs:    make(map[string]struct{}),
+		settledViews:    make(map[string]struct{}),
+		settledApprs:    make(map[string]struct{}),
 	}
 }
 
@@ -529,6 +534,14 @@ func NewTranscriptProjector() *TranscriptProjector {
 func (p *TranscriptProjector) SetActiveVM(sessionID string, generation int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if sessionID != "" && p.activeSessionID != "" && sessionID != p.activeSessionID {
+		if p.retiredSessions == nil {
+			p.retiredSessions = make(map[string]int)
+		}
+		if prev := p.retiredSessions[p.activeSessionID]; p.activeVMGeneration > prev {
+			p.retiredSessions[p.activeSessionID] = p.activeVMGeneration
+		}
+	}
 	if sessionID != "" {
 		p.activeSessionID = sessionID
 	}
@@ -572,7 +585,10 @@ func (s ScopeKey) isZero() bool {
 		s.VMGeneration == 0 &&
 		s.CallID == "" &&
 		s.TurnSeq == 0 &&
-		s.EventID == ""
+		s.EventID == "" &&
+		s.FloorDepth == 0 &&
+		s.FloorFrameID == 0 &&
+		s.Actor == ""
 }
 
 func entryMatchesScope(e *ProjectedEntry, scope ScopeKey) bool {
@@ -598,6 +614,15 @@ func entryMatchesScope(e *ProjectedEntry, scope ScopeKey) bool {
 	if scope.EventID != "" && a.EventID != scope.EventID && e.ID != scope.EventID {
 		return false
 	}
+	if scope.FloorFrameID > 0 && a.FloorFrameID != scope.FloorFrameID {
+		return false
+	}
+	if scope.FloorDepth > 0 && a.FloorDepth < scope.FloorDepth {
+		return false
+	}
+	if scope.Actor != "" && a.Actor != scope.Actor {
+		return false
+	}
 	return true
 }
 
@@ -619,6 +644,18 @@ func (p *TranscriptProjector) eventMatchesCanceledLocked(attr Attribution) bool 
 			continue
 		}
 		if sc.EventID != "" && attr.EventID != sc.EventID && attr.ParentEventID != sc.EventID {
+			continue
+		}
+		if sc.FloorFrameID > 0 && attr.FloorFrameID > 0 && attr.FloorFrameID != sc.FloorFrameID {
+			continue
+		}
+		if sc.FloorFrameID > 0 && attr.FloorFrameID == 0 && sc.Actor == "" && sc.FloorDepth == 0 && sc.CallID == "" && sc.TurnSeq == 0 && sc.EventID == "" {
+			continue
+		}
+		if sc.FloorDepth > 0 && attr.FloorDepth < sc.FloorDepth {
+			continue
+		}
+		if sc.Actor != "" && attr.Actor != sc.Actor {
 			continue
 		}
 		return true
@@ -661,15 +698,28 @@ func (p *TranscriptProjector) Apply(ev WindowEvent) ApplyResult {
 	}
 
 	// 2. Detect staleness relative to the active VM (never rewrite original attribution).
+	// When VMGeneration cleanly advances above activeVMGeneration (VM rebuild /
+	// session.reset()), promote the new VM generation (and new SessionID if allocated
+	// by the rebuild) as active while retiring the previous session ID so older
+	// packets remain Late=true.
 	if p.isStaleLocked(attr) {
 		attr.Late = true
 		attr.Detached = true
 	} else if !attr.Late && !attr.Detached {
+		if attr.VMGeneration > p.activeVMGeneration {
+			if p.activeSessionID != "" && attr.SessionID != "" && attr.SessionID != p.activeSessionID {
+				if p.retiredSessions == nil {
+					p.retiredSessions = make(map[string]int)
+				}
+				if prev := p.retiredSessions[p.activeSessionID]; p.activeVMGeneration > prev {
+					p.retiredSessions[p.activeSessionID] = p.activeVMGeneration
+				}
+				p.activeSessionID = attr.SessionID
+			}
+			p.activeVMGeneration = attr.VMGeneration
+		}
 		if attr.SessionID != "" && p.activeSessionID == "" {
 			p.activeSessionID = attr.SessionID
-		}
-		if attr.VMGeneration > p.activeVMGeneration && (p.activeSessionID == "" || attr.SessionID == "" || attr.SessionID == p.activeSessionID) {
-			p.activeVMGeneration = attr.VMGeneration
 		}
 	}
 
@@ -833,6 +883,17 @@ func (p *TranscriptProjector) ApplyLegacyTurn(in LegacyTurnInput) ApplyResult {
 			Message: in.ErrorMessage,
 		}
 	}
+	if exec.HasResult && status != ExecStatusCanceled {
+		if title, payload, ok := ExtractDeepView(in.Result); ok {
+			exec.RichView = &ViewEvent{
+				Kind:     "result_card",
+				Title:    title,
+				View:     payload,
+				CallID:   attr.CallID,
+				Blocking: false,
+			}
+		}
+	}
 	if in.Notice != "" {
 		exec.Notices = []string{in.Notice}
 	}
@@ -848,11 +909,20 @@ func (p *TranscriptProjector) ApplyLegacyTurn(in LegacyTurnInput) ApplyResult {
 }
 
 func (p *TranscriptProjector) isStaleLocked(attr Attribution) bool {
-	if p.activeSessionID != "" && attr.SessionID != "" && attr.SessionID != p.activeSessionID {
+	if p.activeVMGeneration > 0 && attr.VMGeneration > 0 && attr.VMGeneration < p.activeVMGeneration {
 		return true
 	}
-	if p.activeVMGeneration > 0 && attr.VMGeneration > 0 && attr.VMGeneration < p.activeVMGeneration {
-		if p.activeSessionID == "" || attr.SessionID == "" || attr.SessionID == p.activeSessionID {
+	if attr.SessionID != "" && p.retiredSessions != nil {
+		if retiredGen, wasRetired := p.retiredSessions[attr.SessionID]; wasRetired {
+			if attr.VMGeneration == 0 || attr.VMGeneration <= retiredGen || attr.VMGeneration <= p.activeVMGeneration {
+				return true
+			}
+		}
+	}
+	if p.activeSessionID != "" && attr.SessionID != "" && attr.SessionID != p.activeSessionID {
+		// Allow clean forward transition when VMGeneration strictly advances
+		// (session.reset() / HardInterrupt VM rebuild allocates a fresh mode.Session).
+		if !(p.activeVMGeneration > 0 && attr.VMGeneration > p.activeVMGeneration) {
 			return true
 		}
 	}
@@ -1152,6 +1222,16 @@ func applyResultToExec(e *ProjectedEntry, ev WindowEvent, attr Attribution, canc
 	}
 	if ev.View != nil {
 		ex.RichView = cloneViewEvent(ev.View)
+	} else if ex.HasResult && !isCanceled {
+		if title, payload, ok := ExtractDeepView(tr.Result); ok {
+			ex.RichView = &ViewEvent{
+				Kind:     "result_card",
+				Title:    title,
+				View:     payload,
+				CallID:   attr.CallID,
+				Blocking: false,
+			}
+		}
 	}
 	if notice := tr.DisplayNotice(); notice != "" {
 		ex.Notices = append(ex.Notices, notice)
@@ -1441,14 +1521,23 @@ func (p *TranscriptProjector) applyTurnEndLocked(ev WindowEvent, attr Attributio
 	}
 
 	if te.StopReason == agent.StopCanceled {
-		// Record canceled scope for this turn so late follow-ups cannot restart it.
-		if attr.Submission != (SubmissionID{}) || attr.SessionID != "" || attr.TurnSeq > 0 {
-			p.canceledScopes = append(p.canceledScopes, ScopeKey{
-				Submission:   attr.Submission,
-				SessionID:    attr.SessionID,
-				VMGeneration: attr.VMGeneration,
-				TurnSeq:      attr.TurnSeq,
-			})
+		// Record a tightly scoped cancellation for this turn (scoped by
+		// CallID/TurnSeq/FloorFrameID/FloorDepth/Actor) so late follow-ups for
+		// the canceled turn cannot restart it, while an outer surviving turn
+		// in the same Submission (e.g. human JS catching an inner doro.ask cancel)
+		// still records its normal result and `_n` binding.
+		sc := ScopeKey{
+			Submission:   attr.Submission,
+			SessionID:    attr.SessionID,
+			VMGeneration: attr.VMGeneration,
+			CallID:       attr.CallID,
+			TurnSeq:      attr.TurnSeq,
+			FloorDepth:   attr.FloorDepth,
+			FloorFrameID: attr.FloorFrameID,
+			Actor:        attr.Actor,
+		}
+		if sc.CallID != "" || sc.TurnSeq > 0 || sc.FloorFrameID > 0 || sc.FloorDepth > 0 || sc.Actor != "" {
+			p.canceledScopes = append(p.canceledScopes, sc)
 		}
 	}
 

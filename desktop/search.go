@@ -20,25 +20,31 @@ type appSearchHit struct {
 }
 
 func matchManagedApp(m *plugins.ManagedPlugin, needle string) bool {
+	matched, _ := matchManagedAppView(m, needle)
+	return matched
+}
+
+func matchManagedAppView(m *plugins.ManagedPlugin, needle string) (bool, *plugins.ViewSpec) {
 	if m == nil || m.Plugin == nil || needle == "" {
-		return false
+		return false, nil
 	}
 	pl := m.Plugin
+	if pl.Manifest.Doro != nil {
+		for i := range pl.Manifest.Doro.SidebarViews {
+			v := pl.Manifest.Doro.SidebarViews[i]
+			if strings.Contains(strings.ToLower(v.Title), needle) ||
+				strings.Contains(strings.ToLower(v.Summary), needle) {
+				return true, &v
+			}
+		}
+	}
 	if strings.Contains(strings.ToLower(pl.ID), needle) ||
 		strings.Contains(strings.ToLower(pl.Manifest.Name), needle) ||
 		strings.Contains(strings.ToLower(pl.Manifest.Title()), needle) ||
 		strings.Contains(strings.ToLower(pl.Manifest.Description), needle) {
-		return true
+		return true, nil
 	}
-	if pl.Manifest.Doro != nil {
-		for _, v := range pl.Manifest.Doro.SidebarViews {
-			if strings.Contains(strings.ToLower(v.Title), needle) ||
-				strings.Contains(strings.ToLower(v.Summary), needle) {
-				return true
-			}
-		}
-	}
-	return false
+	return false, nil
 }
 
 func isAppManagerQuery(needle string) bool {
@@ -69,17 +75,26 @@ func (a *workspace) searchApps(query string) []appSearchHit {
 		})
 	}
 	for _, m := range a.plugins.manager.Managed() {
-		if m == nil || m.Plugin == nil || !matchManagedApp(m, needle) {
+		if m == nil || m.Plugin == nil {
+			continue
+		}
+		matched, matchedView := matchManagedAppView(m, needle)
+		if !matched {
 			continue
 		}
 		pl := m.Plugin
 		glyph := "blocks"
 		var view *plugins.ViewSpec
 		if m.Enabled && !m.Unloaded && pl.HasSidebarViews() {
-			v := pl.Manifest.Doro.SidebarViews[0]
-			view = &v
-			if v.Icon != "" && plugins.AllowedIcons[v.Icon] {
-				glyph = v.Icon
+			if matchedView != nil {
+				v := *matchedView
+				view = &v
+			} else {
+				v := pl.Manifest.Doro.SidebarViews[0]
+				view = &v
+			}
+			if view.Icon != "" && plugins.AllowedIcons[view.Icon] {
+				glyph = view.Icon
 			}
 		}
 		subtitle := "已启用"

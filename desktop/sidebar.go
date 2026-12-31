@@ -168,6 +168,9 @@ func (a *workspace) searchResultList() {
 				if h.OpenManager {
 					return "manager:" + h.PluginID
 				}
+				if h.View != nil {
+					return "app:" + h.PluginID + ":" + h.View.ID
+				}
 				return "app:" + h.PluginID
 			}, func(h appSearchHit) {
 				row := kit.Press(ui.ButtonBase().

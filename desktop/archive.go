@@ -55,23 +55,24 @@ func cloneRowReadOnlyForArchive(r *row, fallbackGen int, redact func(string) str
 	}
 
 	cp := &row{
-		kind:         r.kind,
-		caption:      r.caption,
-		text:         safeText(r.text),
-		actor:        r.actor,
-		actorKind:    r.actorKind,
-		floorDepth:   r.floorDepth,
-		sessionID:    r.sessionID,
-		vmGeneration: gen,
-		generation:   gen,
-		turn:         r.turn,
-		archived:     safeText(r.archived),
-		turnLabel:    r.turnLabel,
-		status:       r.status,
-		duration:     r.duration,
-		detached:     r.detached || r.kind == "tool",
-		canceled:     r.canceled,
-		filter:       redact,
+		kind:           r.kind,
+		caption:        r.caption,
+		text:           safeText(r.text),
+		actor:          r.actor,
+		actorKind:      r.actorKind,
+		floorDepth:     r.floorDepth,
+		sessionID:      r.sessionID,
+		vmGeneration:   gen,
+		generation:     gen,
+		archivedReplay: true,
+		turn:           r.turn,
+		archived:       safeText(r.archived),
+		turnLabel:      r.turnLabel,
+		status:         r.status,
+		duration:       r.duration,
+		detached:       r.detached || r.kind == "tool",
+		canceled:       r.canceled,
+		filter:         redact,
 	}
 
 	switch {
@@ -201,14 +202,8 @@ func buildReadOnlyRowsFromHistory(history []host.TurnRecord, redact func(string)
 		}
 		return txt
 	}
-	start := 0
-	omitted := 0
-	if len(history) > maxArchivedReplayRows {
-		start = len(history) - maxArchivedReplayRows
-		omitted = start
-	}
 	var out []*row
-	for _, h := range history[start:] {
+	for _, h := range history {
 		gen := max(1, h.VMGeneration)
 		actor := strings.TrimSpace(h.Participant)
 		if actor == "" {
@@ -223,15 +218,16 @@ func buildReadOnlyRowsFromHistory(history []host.TurnRecord, redact func(string)
 		code := strings.TrimSpace(h.Code)
 		if code != "" {
 			out = append(out, &row{
-				kind:         rowKind,
-				caption:      actor,
-				text:         safeText(code),
-				actor:        actor,
-				actorKind:    actorKind,
-				vmGeneration: gen,
-				generation:   gen,
-				detached:     rowKind == "tool",
-				filter:       redact,
+				kind:           rowKind,
+				caption:        actor,
+				text:           safeText(code),
+				actor:          actor,
+				actorKind:      actorKind,
+				vmGeneration:   gen,
+				generation:     gen,
+				archivedReplay: true,
+				detached:       rowKind == "tool",
+				filter:         redact,
 			})
 		}
 
@@ -264,14 +260,15 @@ func buildReadOnlyRowsFromHistory(history []host.TurnRecord, redact func(string)
 			if err == nil {
 				roState := newReadOnlyFormState(fmt.Sprintf("archive-turn-%d", h.Turn), roCard, status, summary, redact)
 				out = append(out, &row{
-					kind:         "form",
-					caption:      "表单",
-					text:         roState.safe(roCard.AccessibleText()),
-					form:         roState,
-					vmGeneration: gen,
-					generation:   gen,
-					detached:     true,
-					filter:       redact,
+					kind:           "form",
+					caption:        "表单",
+					text:           roState.safe(roCard.AccessibleText()),
+					form:           roState,
+					vmGeneration:   gen,
+					generation:     gen,
+					archivedReplay: true,
+					detached:       true,
+					filter:         redact,
 				})
 			}
 		}
@@ -292,28 +289,35 @@ func buildReadOnlyRowsFromHistory(history []host.TurnRecord, redact func(string)
 				}
 			}
 			out = append(out, &row{
-				kind:         "result",
-				caption:      fmt.Sprintf("历史 #%d", h.Turn),
-				text:         safeText(resSummary),
-				card:         card,
-				vmGeneration: gen,
-				generation:   gen,
-				detached:     true,
-				filter:       redact,
+				kind:           "result",
+				caption:        fmt.Sprintf("历史 #%d", h.Turn),
+				text:           safeText(resSummary),
+				card:           card,
+				vmGeneration:   gen,
+				generation:     gen,
+				archivedReplay: true,
+				detached:       true,
+				filter:         redact,
 			})
 		}
 		if strings.TrimSpace(h.ErrorMessage) != "" {
 			out = append(out, &row{
-				kind:         "error",
-				caption:      "错误",
-				text:         safeText(h.ErrorMessage),
-				vmGeneration: gen,
-				generation:   gen,
-				detached:     true,
-				canceled:     h.Status == mode.StatusCanceled || h.Status == mode.StatusInterrupted,
-				filter:       redact,
+				kind:           "error",
+				caption:        "错误",
+				text:           safeText(h.ErrorMessage),
+				vmGeneration:   gen,
+				generation:     gen,
+				archivedReplay: true,
+				detached:       true,
+				canceled:       h.Status == mode.StatusCanceled || h.Status == mode.StatusInterrupted,
+				filter:         redact,
 			})
 		}
+	}
+	omitted := 0
+	if len(out) > maxArchivedReplayRows {
+		omitted = len(out) - maxArchivedReplayRows
+		out = out[omitted:]
 	}
 	return out, omitted
 }
@@ -834,9 +838,9 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 		} else if len(rec.history) > 0 {
 			histRows, omitted := buildReadOnlyRowsFromHistory(rec.history, p.redact)
 			if omitted > 0 {
-				p.append("note", "历史", fmt.Sprintf("已按上限展示最近 %d 条历史轮次（省略更早 %d 条；全部只读，不执行代码或网络请求，可通过 session.history() 查看）。", len(rec.history)-omitted, omitted))
+				p.append("note", "历史", fmt.Sprintf("已按上限展示最近 %d 条历史记录（省略更早 %d 条；全部只读，不执行代码或网络请求，可通过 session.history() 查看）。", len(histRows), omitted))
 			} else {
-				p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(rec.history)))
+				p.append("note", "历史", fmt.Sprintf("已保留 %d 条只读历史记录（可通过 session.history() 查看，不会自动执行）。", len(histRows)))
 			}
 			for _, hr := range histRows {
 				p.number++

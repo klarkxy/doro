@@ -200,7 +200,14 @@ func (a *workspace) historyDetail(p *sheet, r *row) {
 				}).KeepFocus().Disabled(func() bool { return p.run.Get() != nil || p.ended.Get() })
 			}
 		})
-		if refTurn > 0 || !isInput {
+		isArchived := r.archivedReplay ||
+			(pairedInput != nil && pairedInput.archivedReplay) ||
+			(pairedResult != nil && pairedResult.archivedReplay) ||
+			(r.card != nil && r.card.snapshotOnly) ||
+			(pairedResult != nil && pairedResult.card != nil && pairedResult.card.snapshotOnly)
+		if isArchived {
+			ui.Text("归档历史快照（只读，不可引用当前活 VM 变量）").Style(muted)
+		} else if refTurn > 0 || !isInput {
 			ui.DynamicOn(p.snapshot.Get, func(view *snapshot) {
 				if view != nil {
 					for _, ref := range view.Results {

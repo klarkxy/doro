@@ -557,6 +557,7 @@ type row struct {
 	sessionID           string
 	vmGeneration        int
 	late                bool
+	archivedReplay      bool
 	segmentID           string
 	showSpeaker         bool
 	generation          int
@@ -1748,6 +1749,9 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 }
 
 func (r *row) expired(p *sheet) bool {
+	if r != nil && (r.archivedReplay || (r.card != nil && r.card.snapshotOnly)) {
+		return true
+	}
 	return r.generation != 0 && (!p.live.Get() || p.generation.Get() != r.generation)
 }
 

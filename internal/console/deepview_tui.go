@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	deepViewFallbackMaxDepth = 8
-	deepViewFallbackMaxNodes = 64
-	deepViewFallbackMaxRows  = 50
-	deepViewFallbackMaxBar   = 18
+	deepViewFallbackMaxDepth    = 8
+	deepViewFallbackMaxNodes    = 64
+	deepViewFallbackMaxChildren = 64
+	deepViewFallbackMaxRows     = 50
+	deepViewFallbackMaxBar      = 18
 )
 
 // DeepViewFallbackResult holds the formatted terminal representation of a
@@ -133,6 +134,9 @@ func RenderDeepViewFallback(title string, payload any, theme Theme) DeepViewFall
 		lines = append(lines, theme.wrap(theme.Keyword, fmt.Sprintf("[Deep View · %s]", title)))
 	}
 	st.renderNode(node, 0, title != "", &lines)
+	if st.omittedNodes > 0 {
+		lines = append(lines, theme.wrap(theme.FoldNotice, fmt.Sprintf("  …已省略其余 %d 个视图节点", st.omittedNodes)))
+	}
 	if len(lines) == 0 {
 		lines = append(lines, theme.wrap(theme.FoldNotice, "[Deep View] 终端无法渲染该视图，请在桌面端查看。"))
 	}
@@ -219,6 +223,7 @@ func formatViewStatusBadge(status string) string {
 type deepViewFallbackState struct {
 	theme          Theme
 	nodesLeft      int
+	omittedNodes   int
 	unsupported    []string
 	seenUnsupp     map[string]bool
 	hasInteractive bool
@@ -240,7 +245,7 @@ func (st *deepViewFallbackState) renderNode(n map[string]any, depth int, hasOute
 		return
 	}
 	if depth > deepViewFallbackMaxDepth || st.nodesLeft <= 0 {
-		*lines = append(*lines, st.theme.wrap(st.theme.FoldNotice, "  …已省略更深层的视图节点"))
+		st.omittedNodes++
 		return
 	}
 	st.nodesLeft--
@@ -250,12 +255,22 @@ func (st *deepViewFallbackState) renderNode(n map[string]any, depth int, hasOute
 
 	switch nodeType {
 	case "stack", "row":
-		for _, child := range dvSliceOfMaps(n["children"]) {
+		children := dvSliceOfMaps(n["children"])
+		for i, child := range children {
+			if st.nodesLeft <= 0 || i >= deepViewFallbackMaxChildren {
+				st.omittedNodes += len(children) - i
+				break
+			}
 			st.renderNode(child, depth+1, true, lines)
 		}
 
 	case "tabs":
-		for i, child := range dvSliceOfMaps(n["children"]) {
+		children := dvSliceOfMaps(n["children"])
+		for i, child := range children {
+			if st.nodesLeft <= 0 || i >= deepViewFallbackMaxChildren {
+				st.omittedNodes += len(children) - i
+				break
+			}
 			lbl := strings.TrimSpace(dvString(child["label"]))
 			if lbl == "" {
 				lbl = fmt.Sprintf("标签 %d", i+1)

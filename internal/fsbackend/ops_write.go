@@ -1636,6 +1636,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		Target:         safeNew,
 		Detail:         fmt.Sprintf("%s %s -> %s", syscallName, safeOld, safeNew),
 		ResolvedPath:   newAbs,
+		ResolvedPaths:  []string{oldAbs, newAbs},
 		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSWrite, newAbs, syscallName, oldAbs),
 	}, rh); err != nil {
 		return err

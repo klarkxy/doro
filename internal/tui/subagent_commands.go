@@ -69,8 +69,12 @@ func (t *TUI) tryHandleSubagentCommand(trimmed string) (bool, error) {
 		return true, t.RecallSubagents(0)
 	case trimmed == ".approvals":
 		return true, t.RecallPendingApprovals(0)
+	case trimmed == ".approve":
+		return true, t.handleCrossTaskApprovalDecision("", true, 0)
 	case strings.HasPrefix(trimmed, ".approve "), strings.HasPrefix(trimmed, ".approve\t"):
 		return true, t.handleCrossTaskApprovalDecision(strings.TrimSpace(trimmed[len(".approve"):]), true, 0)
+	case trimmed == ".deny":
+		return true, t.handleCrossTaskApprovalDecision("", false, 0)
 	case strings.HasPrefix(trimmed, ".deny "), strings.HasPrefix(trimmed, ".deny\t"):
 		return true, t.handleCrossTaskApprovalDecision(strings.TrimSpace(trimmed[len(".deny"):]), false, 0)
 	default:

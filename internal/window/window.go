@@ -387,8 +387,9 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   const _pStatus = inputs.__doro_p_status;
   const _pCompact = inputs.__doro_p_compact;
   const _pForget = inputs.__doro_p_forget;
-  const makeParticipantHandle = (n) => Object.freeze({
+  const makeParticipantHandle = (n, mounted) => Object.freeze({
     name: n,
+    js_global: mounted === true,
     ask: (msg) => _pAsk(n, msg),
     set: (opts) => _pSet(n, opts),
     status: () => _pStatus(n),
@@ -396,14 +397,17 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
     forget: () => _pForget(n),
   });
   const mountParticipantGlobal = (n, asGlobal) => {
-    const h = makeParticipantHandle(n);
-    if (asGlobal && !Object.prototype.hasOwnProperty.call(globalThis, n)) {
+    const canMount = asGlobal === true && !Object.prototype.hasOwnProperty.call(globalThis, n);
+    const h = makeParticipantHandle(n, canMount);
+    if (canMount) {
       Object.defineProperty(globalThis, n, {
         value: h,
         writable: false,
         enumerable: true,
         configurable: true,
       });
+    } else if (asGlobal === true && typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn("participant " + n + " invited without global binding (globalThis." + n + " already exists; use returned handle or @" + n + ")");
     }
     return h;
   };

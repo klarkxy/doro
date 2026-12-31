@@ -642,11 +642,7 @@ func isJSIdentString(name string) bool {
 	return true
 }
 
-// ParseAtMention inspects a user prompt for a leading single-turn `@<name> <msg>`
-// participant address (without modifying the default recipient).
-// Standard JSDoc/linter tags (such as `@param`, `@returns`, `@ts-ignore`) are
-// ignored so ordinary comments remain untouched.
-func ParseAtMention(text string) (target, body string, hasMention bool) {
+func parseAtMentionCandidate(text string) (target, body string, ok bool) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "@") || len(trimmed) < 2 {
 		return "", text, false
@@ -668,9 +664,6 @@ func ParseAtMention(text string) (target, body string, hasMention bool) {
 	if candidate == "" {
 		return "", text, false
 	}
-	if ignoredAtMentionTags[strings.ToLower(candidate)] {
-		return "", text, false
-	}
 	// Only treat tokens shaped like a participant name as mentions (avoids emails or decorators).
 	for i, r := range candidate {
 		if i == 0 && !unicode.IsLetter(r) {
@@ -681,6 +674,18 @@ func ParseAtMention(text string) (target, body string, hasMention bool) {
 		}
 	}
 	msg := strings.TrimSpace(rest[end:])
+	return candidate, msg, true
+}
+
+// ParseAtMention inspects a user prompt for a leading single-turn `@<name> <msg>`
+// participant address (without modifying the default recipient).
+// Standard JSDoc/linter tags (such as `@param`, `@returns`, `@ts-ignore`) are
+// ignored so ordinary comments remain untouched.
+func ParseAtMention(text string) (target, body string, hasMention bool) {
+	candidate, msg, ok := parseAtMentionCandidate(text)
+	if !ok || ignoredAtMentionTags[strings.ToLower(candidate)] {
+		return "", text, false
+	}
 	return candidate, msg, true
 }
 
@@ -998,6 +1003,9 @@ func (w *Window) InviteParticipant(opts InviteParticipantOptions) (*DoroParticip
 		mounted := false
 		if sess := w.currentSession(); sess != nil && !sess.Closed() && sess.FloorDepth() == 0 {
 			if err := w.mountParticipantGlobal(sess, name); err == nil {
+				mounted = true
+			} else if errors.Is(err, errGlobalNameOccupied) {
+				// Global name already belongs to a user/host variable; do not retry forever.
 				mounted = true
 			}
 		}
@@ -1501,7 +1509,7 @@ func (w *Window) syncPendingParticipantGlobals(sess *mode.Session) {
 	for name, shouldMount := range pending {
 		_, active := w.Participant(name)
 		if shouldMount && active {
-			if err := w.mountParticipantGlobal(sess, name); err != nil {
+			if err := w.mountParticipantGlobal(sess, name); err != nil && !errors.Is(err, errGlobalNameOccupied) {
 				w.queueParticipantGlobalSync(name, true)
 			}
 		} else if !shouldMount && !active {
@@ -1511,6 +1519,8 @@ func (w *Window) syncPendingParticipantGlobals(sess *mode.Session) {
 		}
 	}
 }
+
+var errGlobalNameOccupied = errors.New("window: globalThis property already exists")
 
 func (w *Window) mountParticipantGlobal(sess *mode.Session, name string) error {
 	if sess == nil || sess.Closed() || !isJSIdentString(name) {
@@ -1528,29 +1538,42 @@ func (w *Window) mountParticipantGlobal(sess *mode.Session, name string) error {
   const _pStatus = inputs.__doro_p_status;
   const _pCompact = inputs.__doro_p_compact;
   const _pForget = inputs.__doro_p_forget;
+  if (Object.prototype.hasOwnProperty.call(globalThis, n)) {
+    const cur = globalThis[n];
+    if (cur && typeof cur === "object" && cur.name === n && typeof cur.ask === "function") {
+      return true;
+    }
+    return false;
+  }
   const handle = Object.freeze({
     name: n,
+    js_global: true,
     ask: (msg) => _pAsk(n, msg),
     set: (opts) => _pSet(n, opts),
     status: () => _pStatus(n),
     compact: () => _pCompact(n),
     forget: () => _pForget(n),
   });
-  if (!Object.prototype.hasOwnProperty.call(globalThis, n)) {
-    Object.defineProperty(globalThis, n, {
-      value: handle,
-      writable: false,
-      enumerable: true,
-      configurable: true,
-    });
-  }
+  Object.defineProperty(globalThis, n, {
+    value: handle,
+    writable: false,
+    enumerable: true,
+    configurable: true,
+  });
+  return true;
 })();`, string(quoted))
-	_, err = sess.Submit(context.Background(), mode.Request{
+	res, err := sess.Submit(context.Background(), mode.Request{
 		Internal: true,
 		Code:     code,
 		Inputs:   inputs,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if mounted, ok := res.Value.(bool); ok && !mounted {
+		return fmt.Errorf("%w: %q", errGlobalNameOccupied, name)
+	}
+	return nil
 }
 
 // InviteParticipantSummary invites a participant using primitive arguments

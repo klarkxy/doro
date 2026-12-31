@@ -202,10 +202,10 @@ func (f WritePolicyFunc) EvaluateWrite(ctx context.Context, req WritePolicyReque
 // until #457 wires cross-task approval and file-write conflict protection.
 type ReadOnlyWritePolicy struct{}
 
-// EvaluateWrite rejects any non-readonly mode, write paths, or mutating caps.
+// EvaluateWrite rejects any non-readonly mode, write paths, isolated workspace, or mutating caps.
 func (ReadOnlyWritePolicy) EvaluateWrite(_ context.Context, req WritePolicyRequest) (WritePolicyDecision, error) {
 	if req.RequestedMode == "" || req.RequestedMode == CapabilityReadOnly {
-		if len(req.WritePaths) == 0 && len(req.RequestedCaps) == 0 {
+		if len(req.WritePaths) == 0 && len(req.RequestedCaps) == 0 && !req.IsolatedWorkspace {
 			return WritePolicyDecision{Allowed: true, Reason: "read-only mode"}, nil
 		}
 		for _, capName := range req.RequestedCaps {
@@ -220,6 +220,12 @@ func (ReadOnlyWritePolicy) EvaluateWrite(_ context.Context, req WritePolicyReque
 			return WritePolicyDecision{
 				Allowed: false,
 				Reason:  "writePaths cannot be granted in read-only subagent mode (requires #457 write policy)",
+			}, nil
+		}
+		if req.IsolatedWorkspace {
+			return WritePolicyDecision{
+				Allowed: false,
+				Reason:  "isolatedWorkspace cannot be granted in read-only subagent mode (requires #457 write policy)",
 			}, nil
 		}
 		return WritePolicyDecision{Allowed: true, Reason: "read-only mode"}, nil

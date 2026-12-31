@@ -88,4 +88,15 @@ func TestFix463DeleteAndRenameParticipateInWriteGuardAndSetResolvedPath(t *testi
 	if len(muts) < 4 {
 		t.Fatalf("expected WriteGuard mutations for unlink + rm + rename (src+dst), got %d: %+v", len(muts), muts)
 	}
+
+	// R2 #2: Same-owner concurrent BeginWrite on the same path MUST fail with conflict.
+	l1, err := wg.BeginWrite("same-owner", f1, "one.txt", "")
+	if err != nil {
+		t.Fatalf("first BeginWrite: %v", err)
+	}
+	if _, err := wg.BeginWrite("same-owner", f1, "one.txt", ""); err == nil {
+		l1.Release()
+		t.Fatal("expected same-owner concurrent BeginWrite to return *WriteConflictError")
+	}
+	l1.Release()
 }

@@ -192,4 +192,42 @@ func TestFix463JSDocCommentsPendingMountUTF8AutoNameAndExportJS(t *testing.T) {
 	if !strings.Contains(exported, `"my-agent"`) {
 		t.Fatalf("ExportJS lost true target participant my-agent:\n%s", exported)
 	}
+
+	// R2 #11: Invited participant whose name matches a JSDoc tag (e.g. "note")
+	// MUST receive @note prompts instead of being silently rerouted to doro!
+	if _, _, err := w.InviteParticipant(InviteParticipantOptions{
+		Name:  "note",
+		Model: "other-model",
+	}); err != nil {
+		t.Fatalf("InviteParticipant note: %v", err)
+	}
+	var noteEvs []console.WindowEvent
+	if _, err := w.Submit(t.Context(), console.SubmitRequest{
+		Code: `// @note check this`,
+	}, func(ev console.WindowEvent) error {
+		noteEvs = append(noteEvs, ev)
+		return nil
+	}); err != nil {
+		t.Fatalf("@note submit failed: %v", err)
+	}
+	rawNote, _ := json.Marshal(noteEvs)
+	if !strings.Contains(string(rawNote), "reply:other-model") {
+		t.Fatalf("expected @note to route to invited participant 'note' (other-model), got %s", string(rawNote))
+	}
+
+	// R2 #12: doro.new({name}) colliding with an existing globalThis variable
+	// MUST preserve globalThis[name] AND report js_global === false!
+	var collisionEvs []console.WindowEvent
+	if _, err := w.Submit(t.Context(), console.SubmitRequest{
+		Code: `globalThis.existingData = 42; const h = doro.new({ name: "existingData", model: "other-model" }); JSON.stringify({ jsGlobal: h.js_global, kept: globalThis.existingData })`,
+	}, func(ev console.WindowEvent) error {
+		collisionEvs = append(collisionEvs, ev)
+		return nil
+	}); err != nil {
+		t.Fatalf("collision doro.new failed: %v", err)
+	}
+	rawColl, _ := json.Marshal(collisionEvs)
+	if !strings.Contains(string(rawColl), `\"jsGlobal\":false`) || !strings.Contains(string(rawColl), `\"kept\":42`) {
+		t.Fatalf("expected js_global=false and existingData=42 preserved, got %s", string(rawColl))
+	}
 }

@@ -64,26 +64,27 @@ type TaskError struct {
 
 // TaskSnapshot is an immutable, serializable view of a subagent task's state.
 type TaskSnapshot struct {
-	ID              string         `json:"id"`
-	Title           string         `json:"title"`
-	Dispatcher      string         `json:"dispatcher,omitempty"`
-	ParentSessionID string         `json:"parent_session_id,omitempty"`
-	ChildSessionID  string         `json:"child_session_id,omitempty"`
-	Mode            CapabilityMode `json:"mode"`
-	ReadOnly        bool           `json:"readonly"`
-	Status          TaskStatus     `json:"status"`
-	Model           string         `json:"model,omitempty"`
-	CreatedAt       time.Time      `json:"created_at"`
-	StartedAt       time.Time      `json:"started_at,omitempty"`
-	EndedAt         time.Time      `json:"ended_at,omitempty"`
-	DurationMs      int64          `json:"duration_ms"`
-	Steps           int            `json:"steps"`
-	ToolCalls       int            `json:"tool_calls"`
-	TranscriptCount int            `json:"transcript_count"`
-	HasResult       bool           `json:"has_result"`
-	ResultPreview   string         `json:"result_preview,omitempty"`
-	Error           *TaskError     `json:"error,omitempty"`
-	Archived        bool           `json:"archived,omitempty"`
+	ID                string         `json:"id"`
+	Title             string         `json:"title"`
+	Dispatcher        string         `json:"dispatcher,omitempty"`
+	ParentSessionID   string         `json:"parent_session_id,omitempty"`
+	ChildSessionID    string         `json:"child_session_id,omitempty"`
+	Mode              CapabilityMode `json:"mode"`
+	ReadOnly          bool           `json:"readonly"`
+	Status            TaskStatus     `json:"status"`
+	Model             string         `json:"model,omitempty"`
+	CreatedAt         time.Time      `json:"created_at"`
+	StartedAt         time.Time      `json:"started_at,omitempty"`
+	EndedAt           time.Time      `json:"ended_at,omitempty"`
+	DurationMs        int64          `json:"duration_ms"`
+	Steps             int            `json:"steps"`
+	ToolCalls         int            `json:"tool_calls"`
+	TranscriptCount   int            `json:"transcript_count"`
+	TranscriptDropped int64          `json:"transcript_dropped,omitempty"`
+	HasResult         bool           `json:"has_result"`
+	ResultPreview     string         `json:"result_preview,omitempty"`
+	Error             *TaskError     `json:"error,omitempty"`
+	Archived          bool           `json:"archived,omitempty"`
 }
 
 // TaskResult is the explicit bounded retrieval payload returned by Wait/Result.
@@ -114,9 +115,11 @@ type TaskEvent struct {
 // when a window is archived. Reopening an archived window displays this record
 // as static metadata and NEVER re-dispatches execution.
 type ArchivedTaskRecord struct {
-	Snapshot   TaskSnapshot      `json:"snapshot"`
-	Transcript []TranscriptEntry `json:"transcript,omitempty"`
-	ArchivedAt time.Time         `json:"archived_at"`
+	Snapshot    TaskSnapshot      `json:"snapshot"`
+	Transcript  []TranscriptEntry `json:"transcript,omitempty"`
+	HasResult   bool              `json:"has_result,omitempty"`
+	ResultValue any               `json:"result_value,omitempty"`
+	ArchivedAt  time.Time         `json:"archived_at"`
 }
 
 // SpawnRequest specifies explicit serializable parameters for a subagent task.
@@ -158,8 +161,10 @@ type ChildSessionParams struct {
 
 // ChildSessionFactory constructs an isolated *mode.Session (and optional
 // cleanup callback) for a single subagent task. The returned session MUST NOT
-// share VM state with the parent and Manager always strips any "subagent"
-// module from its registry before execution.
+// share VM state with the parent, and custom factories MUST wrap their module
+// registry with DenySubagentRegistry so "subagent" can never be required
+// recursively (Manager enforces DenySubagentRegistry automatically on the
+// default factory path).
 type ChildSessionFactory func(ctx context.Context, params ChildSessionParams) (*mode.Session, func() error, error)
 
 // ModelResolver resolves an LLM client + model profile for prompt-based
@@ -195,6 +200,10 @@ type ManagerConfig struct {
 
 	// Scrubber redacts outputs and rejects secret literals crossing VM boundaries.
 	Scrubber *secrets.SecretScrubber
+	// ScrubberFunc optionally returns the live per-generation SecretScrubber
+	// (e.g. from the active WindowState vault so runtime user.ask({secret:true})
+	// values are immediately rejected and redacted across subagent boundaries).
+	ScrubberFunc func() *secrets.SecretScrubber
 
 	// Nesting protection: IsSubagent=true unconditionally forbids spawning.
 	// AllowNested mirrors host --allow-nested; Getenv defaults to os.Getenv.
@@ -253,8 +262,10 @@ type taskEntry struct {
 	truncated     bool
 	taskErr       *TaskError
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel         context.CancelFunc
+	done           chan struct{}
+	doneOnce       sync.Once
+	activeReleased atomic.Bool
 }
 
 func (t *taskEntry) appendTranscriptLocked(kind, actor, text, status string, durMs int64, scrubber *secrets.SecretScrubber) {
@@ -301,26 +312,31 @@ func (t *taskEntry) snapshotLocked() TaskSnapshot {
 		cp := *t.taskErr
 		errCopy = &cp
 	}
+	var dropped int64
+	if t.nextEntrySeq > int64(len(t.transcript)) {
+		dropped = t.nextEntrySeq - int64(len(t.transcript))
+	}
 	return TaskSnapshot{
-		ID:              t.id,
-		Title:           t.title,
-		Dispatcher:      t.dispatcher,
-		ParentSessionID: t.parentSessionID,
-		ChildSessionID:  t.childSessionID,
-		Mode:            t.mode,
-		ReadOnly:        t.readOnly,
-		Status:          t.status,
-		Model:           t.model,
-		CreatedAt:       t.createdAt,
-		StartedAt:       t.startedAt,
-		EndedAt:         t.endedAt,
-		DurationMs:      durMs,
-		Steps:           t.steps,
-		ToolCalls:       t.toolCalls,
-		TranscriptCount: len(t.transcript),
-		HasResult:       t.hasResult,
-		ResultPreview:   t.resultPreview,
-		Error:           errCopy,
+		ID:                t.id,
+		Title:             t.title,
+		Dispatcher:        t.dispatcher,
+		ParentSessionID:   t.parentSessionID,
+		ChildSessionID:    t.childSessionID,
+		Mode:              t.mode,
+		ReadOnly:          t.readOnly,
+		Status:            t.status,
+		Model:             t.model,
+		CreatedAt:         t.createdAt,
+		StartedAt:         t.startedAt,
+		EndedAt:           t.endedAt,
+		DurationMs:        durMs,
+		Steps:             t.steps,
+		ToolCalls:         t.toolCalls,
+		TranscriptCount:   len(t.transcript),
+		TranscriptDropped: dropped,
+		HasResult:         t.hasResult,
+		ResultPreview:     t.resultPreview,
+		Error:             errCopy,
 	}
 }
 
@@ -422,6 +438,34 @@ func (m *Manager) RunningTasks() []TaskSnapshot {
 		}
 	}
 	return out
+}
+
+func (m *Manager) activeScrubber() *secrets.SecretScrubber {
+	if m == nil {
+		return nil
+	}
+	if m.cfg.ScrubberFunc != nil {
+		if sc := m.cfg.ScrubberFunc(); sc != nil {
+			return sc
+		}
+	}
+	return m.cfg.Scrubber
+}
+
+func (m *Manager) releaseTaskSlot(task *taskEntry) {
+	if m == nil || task == nil {
+		return
+	}
+	if task.activeReleased.CompareAndSwap(false, true) {
+		m.mu.Lock()
+		if m.active > 0 {
+			m.active--
+		}
+		m.mu.Unlock()
+	}
+	task.doneOnce.Do(func() {
+		close(task.done)
+	})
 }
 
 func (m *Manager) currentVMGeneration() int {
@@ -532,15 +576,16 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 	}
 
 	// Validate and deeply clone explicit inputs (pure JSON only, no secrets/handles).
+	scrubber := m.activeScrubber()
 	var sanitizedInputs map[string]any
 	if len(req.Inputs) > 0 {
-		v, _, err := SanitizeTransferValue(req.Inputs, m.budget.MaxInputDepth, m.budget.MaxInputBytes, m.cfg.Scrubber, "inputs")
+		v, _, err := SanitizeTransferValue(req.Inputs, m.budget.MaxInputDepth, m.budget.MaxInputBytes, scrubber, "inputs")
 		if err != nil {
 			return TaskSnapshot{}, err
 		}
 		sanitizedInputs, _ = v.(map[string]any)
 	}
-	if containsRegisteredSecret(code, m.cfg.Scrubber) || containsRegisteredSecret(prompt, m.cfg.Scrubber) {
+	if containsRegisteredSecret(code, scrubber) || containsRegisteredSecret(prompt, scrubber) {
 		return TaskSnapshot{}, newError(CodeSecretRejected, ErrSecretRejected, "", "task code or prompt contains a registered secret value")
 	}
 
@@ -631,8 +676,8 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 	if title == "" {
 		title = deriveTaskTitle(code, prompt, taskID)
 	}
-	if m.cfg.Scrubber != nil {
-		title = m.cfg.Scrubber.Redact(title)
+	if scrubber != nil {
+		title = scrubber.Redact(title)
 	}
 
 	// Reserve concurrency slot atomically.
@@ -667,7 +712,7 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 		cancel:          taskCancel,
 		done:            make(chan struct{}),
 	}
-	task.appendTranscriptLocked("start", dispatcher, fmt.Sprintf("task %s started (%s)", taskID, modeReq), string(StatusRunning), 0, m.cfg.Scrubber)
+	task.appendTranscriptLocked("start", dispatcher, fmt.Sprintf("task %s started (%s)", taskID, modeReq), string(StatusRunning), 0, scrubber)
 	snap := task.snapshotLocked()
 
 	m.tasks[taskID] = task
@@ -723,13 +768,7 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 		}
 		task.mu.Unlock()
 
-		m.mu.Lock()
-		if m.active > 0 {
-			m.active--
-		}
-		m.mu.Unlock()
-
-		close(task.done)
+		m.releaseTaskSlot(task)
 		m.wg.Done()
 	}()
 
@@ -739,7 +778,7 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 
 	onLog := func(entry mode.LogEntry) {
 		task.mu.Lock()
-		task.appendTranscriptLocked("log", "console", fmt.Sprintf("[%s] %s", entry.Level, entry.Message), "", 0, m.cfg.Scrubber)
+		task.appendTranscriptLocked("log", "console", fmt.Sprintf("[%s] %s", entry.Level, entry.Message), "", 0, m.activeScrubber())
 		task.mu.Unlock()
 	}
 
@@ -858,19 +897,40 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 			return approval.Reply{Decision: approval.DenyOnce, Reason: "task already finished"}, newError(CodeApprovalRevoked, errors.Join(ErrApprovalRevoked, approval.ErrApprovalRevoked), taskID, fmt.Sprintf("late tool call rejected: task %s is already %s", taskID, st))
 		}
 
-		// Resolve canonical target path & enforce allowed write scope BEFORE prompting.
-		// For mutating actions, fail closed if canonical ResolvedPath is missing
-		// rather than guessing from an ambiguous/redacted display target (#463).
-		resolvedPath := strings.TrimSpace(act.ResolvedPath)
+		// Resolve ALL canonical target paths & enforce allowed write scope BEFORE prompting.
+		// For mutating actions (including multi-path actions like rename), EVERY affected
+		// canonical path must be present and inside normAllowed (#463).
+		var allPaths []string
+		addPath := func(raw string) {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				return
+			}
+			p = filepath.Clean(p)
+			if !slices.Contains(allPaths, p) {
+				allPaths = append(allPaths, p)
+			}
+		}
+		addPath(act.ResolvedPath)
+		for _, extra := range act.ResolvedPaths {
+			addPath(extra)
+		}
+		resolvedPath := ""
+		if len(allPaths) > 0 {
+			resolvedPath = allPaths[0]
+		}
 		if act.Mutating {
-			if resolvedPath == "" {
+			if len(allPaths) == 0 {
 				msg := fmt.Sprintf("mutating action %s on %q is missing canonical ResolvedPath", act.Kind, act.Target)
 				return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
 			}
-			resolvedPath = filepath.Clean(resolvedPath)
-			if len(normAllowed) > 0 && !IsPathWithinAllowedScope(resolvedPath, normAllowed) {
-				msg := fmt.Sprintf("target %q is outside subagent allowed write scope", act.Target)
-				return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
+			if len(normAllowed) > 0 {
+				for _, cp := range allPaths {
+					if !IsPathWithinAllowedScope(cp, normAllowed) {
+						msg := fmt.Sprintf("target %q is outside subagent allowed write scope", act.Target)
+						return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
+					}
+				}
 			}
 		} else if resolvedPath == "" && strings.TrimSpace(act.Target) != "" {
 			if filepath.IsAbs(act.Target) {
@@ -882,16 +942,23 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 			}
 		}
 
-		// Capture immutable FilePrecondition on disk BEFORE prompting.
+		// Capture immutable FilePrecondition on disk for EVERY affected path BEFORE prompting.
 		var precond *FilePrecondition
+		var preconds []FilePrecondition
 		precondDigest := ""
-		if resolvedPath != "" && act.Mutating {
-			captured, pErr := CaptureFilePrecondition(resolvedPath, normAllowed)
-			if pErr != nil {
-				return approval.Reply{Decision: approval.DenyOnce, Reason: pErr.Error()}, newError(CodeStaleApproval, errors.Join(ErrStaleApproval, pErr), taskID, fmt.Sprintf("failed to capture file precondition: %v", pErr))
+		if len(allPaths) > 0 && act.Mutating {
+			var digests []string
+			for _, cp := range allPaths {
+				captured, pErr := CaptureFilePrecondition(cp, normAllowed)
+				if pErr != nil {
+					return approval.Reply{Decision: approval.DenyOnce, Reason: pErr.Error()}, newError(CodeStaleApproval, errors.Join(ErrStaleApproval, pErr), taskID, fmt.Sprintf("failed to capture file precondition: %v", pErr))
+				}
+				preconds = append(preconds, captured)
+				digests = append(digests, captured.Digest())
 			}
-			precond = &captured
-			precondDigest = captured.Digest()
+			first := preconds[0]
+			precond = &first
+			precondDigest = strings.Join(digests, "|")
 		}
 
 		vmGen := m.currentVMGeneration()
@@ -1019,11 +1086,12 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 			ticket.MarkStale(reason)
 			return approval.Reply{Decision: approval.DenyOnce, Reason: reason}, newError(CodeStaleApproval, errors.Join(ErrStaleApproval, approval.ErrStaleApproval), taskID, reason)
 		}
-		if precond != nil {
-			if vErr := precond.Verify(resolvedPath, normAllowed); vErr != nil {
+		for i := range preconds {
+			pc := &preconds[i]
+			if vErr := pc.Verify(allPaths[i], normAllowed); vErr != nil {
 				ticket.MarkStale(vErr.Error())
 				task.mu.Lock()
-				task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s rejected stale: %s", reqID, vErr.Error()), string(ApprovalRejectedStale), 0, m.cfg.Scrubber)
+				task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s rejected stale: %s", reqID, vErr.Error()), string(ApprovalRejectedStale), 0, m.activeScrubber())
 				task.mu.Unlock()
 				return approval.Reply{Decision: approval.DenyOnce, Reason: vErr.Error()}, vErr
 			}
@@ -1031,10 +1099,10 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 			// and atomically record the approved version as this task's read baseline so any
 			// concurrent write committing before BeginWrite triggers *WriteConflictError (#463).
 			if m.writeGuard != nil && act.Mutating {
-				if cErr := m.writeGuard.RecordApprovedBaseline(taskID, precond.CanonicalPath, act.Target, precond.VersionToken); cErr != nil {
+				if cErr := m.writeGuard.RecordApprovedBaseline(taskID, pc.CanonicalPath, act.Target, pc.VersionToken); cErr != nil {
 					ticket.MarkStale(cErr.Error())
 					task.mu.Lock()
-					task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s write conflict: %s", reqID, cErr.Error()), "conflict", 0, m.cfg.Scrubber)
+					task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s write conflict: %s", reqID, cErr.Error()), "conflict", 0, m.activeScrubber())
 					task.mu.Unlock()
 					return approval.Reply{Decision: approval.DenyOnce, Reason: cErr.Error()}, newError(CodeWriteConflict, errors.Join(ErrWriteConflict, cErr), taskID, cErr.Error())
 				}
@@ -1093,8 +1161,13 @@ func (m *Manager) openChildSession(ctx context.Context, params ChildSessionParam
 			return hCtx
 		},
 	}
-	if m.cfg.Scrubber != nil {
-		opts.Redact = m.cfg.Scrubber.Redact
+	if m.cfg.Scrubber != nil || m.cfg.ScrubberFunc != nil {
+		opts.Redact = func(s string) string {
+			if sc := m.activeScrubber(); sc != nil {
+				return sc.Redact(s)
+			}
+			return s
+		}
 	}
 	sess, err := mode.New(opts)
 	if err != nil {
@@ -1124,7 +1197,7 @@ func (m *Manager) executeCodeTask(ctx context.Context, task *taskEntry, sess *mo
 	}
 
 	if res.HasResult && !res.IsUndefined {
-		sanitized, sizeBytes, sErr := SanitizeTransferValue(res.Value, m.budget.MaxResultDepth, p.maxResultBytes, m.cfg.Scrubber, "result")
+		sanitized, sizeBytes, sErr := SanitizeTransferValue(res.Value, m.budget.MaxResultDepth, p.maxResultBytes, m.activeScrubber(), "result")
 		if sErr != nil {
 			m.finishTaskWithError(ctx, task, sErr)
 			return
@@ -1264,7 +1337,7 @@ func (m *Manager) executePromptTask(ctx context.Context, task *taskEntry, sess *
 		"steps":      turnRes.Steps,
 		"tool_calls": turnRes.ToolCalls,
 	}
-	sanitized, sizeBytes, sErr := SanitizeTransferValue(payload, m.budget.MaxResultDepth, p.maxResultBytes, m.cfg.Scrubber, "result")
+	sanitized, sizeBytes, sErr := SanitizeTransferValue(payload, m.budget.MaxResultDepth, p.maxResultBytes, m.activeScrubber(), "result")
 	if sErr != nil {
 		m.finishTaskWithError(ctx, task, sErr)
 		return
@@ -1311,7 +1384,8 @@ func (m *Manager) finishTaskWithError(ctx context.Context, task *taskEntry, err 
 }
 
 func (m *Manager) finishTaskSuccess(task *taskEntry, hasResult bool, val any, sizeBytes int, truncated bool, durMs int64) {
-	preview := formatResultPreview(val, m.cfg.Scrubber)
+	sc := m.activeScrubber()
+	preview := formatResultPreview(val, sc)
 	task.mu.Lock()
 	if task.status.IsTerminal() {
 		task.mu.Unlock()
@@ -1324,7 +1398,7 @@ func (m *Manager) finishTaskSuccess(task *taskEntry, hasResult bool, val any, si
 	task.resultBytes = sizeBytes
 	task.resultPreview = preview
 	task.truncated = truncated
-	task.appendTranscriptLocked("end", "subagent", preview, string(StatusCompleted), durMs, m.cfg.Scrubber)
+	task.appendTranscriptLocked("end", "subagent", preview, string(StatusCompleted), durMs, sc)
 	snap := task.snapshotLocked()
 	task.mu.Unlock()
 
@@ -1332,8 +1406,9 @@ func (m *Manager) finishTaskSuccess(task *taskEntry, hasResult bool, val any, si
 }
 
 func (m *Manager) finishTaskTerminal(task *taskEntry, st TaskStatus, code ErrorCode, msg string, durMs int64) {
-	if m.cfg.Scrubber != nil {
-		msg = m.cfg.Scrubber.Redact(msg)
+	sc := m.activeScrubber()
+	if sc != nil {
+		msg = sc.Redact(msg)
 	}
 	task.mu.Lock()
 	if task.status.IsTerminal() {
@@ -1352,7 +1427,7 @@ func (m *Manager) finishTaskTerminal(task *taskEntry, st TaskStatus, code ErrorC
 	case StatusTimeout:
 		evKind = "timeout"
 	}
-	task.appendTranscriptLocked(kind, "subagent", msg, string(st), durMs, m.cfg.Scrubber)
+	task.appendTranscriptLocked(kind, "subagent", msg, string(st), durMs, sc)
 	snap := task.snapshotLocked()
 	task.mu.Unlock()
 
@@ -1430,24 +1505,30 @@ func (m *Manager) Transcript(id string, offset, limit int) (entries []Transcript
 	}
 
 	var all []TranscriptEntry
+	var trueTotal int
 	if t, ok := m.lookupTask(id); ok {
 		t.mu.RLock()
 		snap = t.snapshotLocked()
 		all = slices.Clone(t.transcript)
+		trueTotal = int(max(int64(len(all)), t.nextEntrySeq))
 		t.mu.RUnlock()
 	} else if ar, ok := m.lookupArchived(id); ok {
 		snap = ar.Snapshot
 		snap.Archived = true
 		all = slices.Clone(ar.Transcript)
+		trueTotal = len(all)
+		if ar.Snapshot.TranscriptDropped > 0 {
+			trueTotal = len(all) + int(ar.Snapshot.TranscriptDropped)
+		}
 	} else {
 		return nil, 0, TaskSnapshot{}, newError(CodeTaskNotFound, ErrTaskNotFound, id, fmt.Sprintf("unknown subagent task %q", id))
 	}
 
-	total = len(all)
-	if offset >= total {
+	total = trueTotal
+	if offset >= len(all) {
 		return []TranscriptEntry{}, total, snap, nil
 	}
-	end := min(total, offset+limit)
+	end := min(len(all), offset+limit)
 	return all[offset:end], total, snap, nil
 }
 
@@ -1484,19 +1565,7 @@ func (m *Manager) Wait(ctx context.Context, id string, timeout time.Duration) (T
 	t, ok := m.lookupTask(id)
 	if !ok {
 		if ar, okAr := m.lookupArchived(id); okAr {
-			return TaskResult{
-				ID:         ar.Snapshot.ID,
-				Title:      ar.Snapshot.Title,
-				Status:     ar.Snapshot.Status,
-				OK:         ar.Snapshot.Status == StatusCompleted,
-				ReadOnly:   ar.Snapshot.ReadOnly,
-				HasResult:  ar.Snapshot.HasResult,
-				Value:      ar.Snapshot.ResultPreview,
-				Error:      ar.Snapshot.Error,
-				DurationMs: ar.Snapshot.DurationMs,
-				Steps:      ar.Snapshot.Steps,
-				ToolCalls:  ar.Snapshot.ToolCalls,
-			}, nil
+			return m.archivedTaskResult(ar), nil
 		}
 		return TaskResult{}, newError(CodeTaskNotFound, ErrTaskNotFound, id, fmt.Sprintf("unknown subagent task %q", id))
 	}
@@ -1531,19 +1600,7 @@ func (m *Manager) Result(id string) (TaskResult, error) {
 	t, ok := m.lookupTask(id)
 	if !ok {
 		if ar, okAr := m.lookupArchived(id); okAr {
-			return TaskResult{
-				ID:         ar.Snapshot.ID,
-				Title:      ar.Snapshot.Title,
-				Status:     ar.Snapshot.Status,
-				OK:         ar.Snapshot.Status == StatusCompleted,
-				ReadOnly:   ar.Snapshot.ReadOnly,
-				HasResult:  ar.Snapshot.HasResult,
-				Value:      ar.Snapshot.ResultPreview,
-				Error:      ar.Snapshot.Error,
-				DurationMs: ar.Snapshot.DurationMs,
-				Steps:      ar.Snapshot.Steps,
-				ToolCalls:  ar.Snapshot.ToolCalls,
-			}, nil
+			return m.archivedTaskResult(ar), nil
 		}
 		return TaskResult{}, newError(CodeTaskNotFound, ErrTaskNotFound, id, fmt.Sprintf("unknown subagent task %q", id))
 	}
@@ -1554,6 +1611,31 @@ func (m *Manager) Result(id string) (TaskResult, error) {
 		return TaskResult{}, newError(CodeTaskNotReady, ErrTaskNotReady, id, fmt.Sprintf("task %q is still %s; await subagent.wait(%q) first", id, st, id))
 	}
 	return m.buildTaskResult(t)
+}
+
+func (m *Manager) archivedTaskResult(ar ArchivedTaskRecord) TaskResult {
+	var val any
+	hasRes := ar.HasResult
+	if hasRes && ar.ResultValue != nil {
+		if cloned, _, err := SanitizeTransferValue(ar.ResultValue, m.budget.MaxResultDepth, m.budget.MaxResultBytes, m.activeScrubber(), "result"); err == nil {
+			val = cloned
+		} else {
+			hasRes = false
+		}
+	}
+	return TaskResult{
+		ID:         ar.Snapshot.ID,
+		Title:      ar.Snapshot.Title,
+		Status:     ar.Snapshot.Status,
+		OK:         ar.Snapshot.Status == StatusCompleted,
+		ReadOnly:   ar.Snapshot.ReadOnly,
+		HasResult:  hasRes,
+		Value:      val,
+		Error:      ar.Snapshot.Error,
+		DurationMs: ar.Snapshot.DurationMs,
+		Steps:      ar.Snapshot.Steps,
+		ToolCalls:  ar.Snapshot.ToolCalls,
+	}
 }
 
 func (m *Manager) buildTaskResult(t *taskEntry) (TaskResult, error) {
@@ -1567,7 +1649,7 @@ func (m *Manager) buildTaskResult(t *taskEntry) (TaskResult, error) {
 
 	var clonedVal any
 	if hasResult && rawVal != nil {
-		c, _, err := SanitizeTransferValue(rawVal, m.budget.MaxResultDepth, m.budget.MaxResultBytes, m.cfg.Scrubber, "result")
+		c, _, err := SanitizeTransferValue(rawVal, m.budget.MaxResultDepth, m.budget.MaxResultBytes, m.activeScrubber(), "result")
 		if err != nil {
 			return TaskResult{}, err
 		}
@@ -1637,6 +1719,8 @@ func (m *Manager) Cancel(id, reason string) (previous TaskStatus, current TaskSt
 	if cancelFn != nil {
 		cancelFn()
 	}
+	// Immediately unblock Wait callers and release the concurrency slot on terminal Cancel (#463).
+	m.releaseTaskSlot(t)
 	m.emitEvent(TaskEvent{Kind: "canceled", Snapshot: snap})
 	return previous, StatusCanceled, true, nil
 }
@@ -1665,6 +1749,7 @@ func (m *Manager) ExportArchivedTasks() []ArchivedTaskRecord {
 		ar.Snapshot.Archived = true
 		out = append(out, ar)
 	}
+	sc := m.activeScrubber()
 	for _, t := range tasks {
 		t.mu.RLock()
 		snap := t.snapshotLocked()
@@ -1677,11 +1762,24 @@ func (m *Manager) ExportArchivedTasks() []ArchivedTaskRecord {
 		if len(tr) > 32 {
 			tr = tr[len(tr)-32:]
 		}
+		hasRes := t.hasResult && snap.Status == StatusCompleted
+		rawVal := t.resultValue
 		t.mu.RUnlock()
+
+		var archivedVal any
+		if hasRes && rawVal != nil {
+			if cloned, _, err := SanitizeTransferValue(rawVal, m.budget.MaxResultDepth, m.budget.MaxResultBytes, sc, "result"); err == nil {
+				archivedVal = cloned
+			} else {
+				hasRes = false
+			}
+		}
 		out = append(out, ArchivedTaskRecord{
-			Snapshot:   snap,
-			Transcript: tr,
-			ArchivedAt: now,
+			Snapshot:    snap,
+			Transcript:  tr,
+			HasResult:   hasRes,
+			ResultValue: archivedVal,
+			ArchivedAt:  now,
 		})
 	}
 	if len(out) > m.budget.MaxTasksRetained {

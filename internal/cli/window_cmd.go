@@ -759,6 +759,17 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		ParentApprovalMode: parentApprovalMode,
 		PathGuard:          opts.Common.Guardrails,
 		Scrubber:           scrubber,
+		ScrubberFunc: func() *secrets.SecretScrubber {
+			winStateMu.Lock()
+			st := activeWinState
+			winStateMu.Unlock()
+			if st != nil {
+				if sc := st.Secrets(); sc != nil {
+					return sc
+				}
+			}
+			return scrubber
+		},
 		EnableScopedWrites: true,
 		ApprovalBridge:     subagentApproval,
 		AllowNested:        opts.Common.AllowNested,
@@ -1411,6 +1422,10 @@ func (b *cliWindowBackend) ValidateRecipient(name string) (bool, string) {
 
 func (b *cliWindowBackend) TakeoverStatus(ctx context.Context) (wasBusy, released, stillBusy, preservedVM bool, revoked int, holders, sideEffects []string) {
 	return b.win.TakeoverStatus(ctx)
+}
+
+func (b *cliWindowBackend) RequestTakeover() (bool, int) {
+	return b.win.RequestTakeover()
 }
 
 func (b *cliWindowBackend) RunningSubagentSummaries() []string {

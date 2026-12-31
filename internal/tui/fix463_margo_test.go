@@ -170,3 +170,55 @@ func TestFix463CtrlCProductionPathTriggersTakeover(t *testing.T) {
 		t.Fatalf("expected Ctrl+C notice to surface revoked approvals and side effects, got:\n%s", rendered)
 	}
 }
+
+// TestFix463R2LateKeyAfterCanceledApprovalNeverPanicsAndBareApproveUsage verifies R2 #1, #9, and #18.
+func TestFix463R2LateKeyAfterCanceledApprovalNeverPanicsAndBareApproveUsage(t *testing.T) {
+	var out bytes.Buffer
+	ui := New(Config{
+		HasModel: true,
+		Stdout:   &out,
+		Stderr:   &out,
+		Editor:   &scriptLinesEditor{},
+	})
+
+	// R2 #1: promptGeneration is NEVER nil after cancel, and promptKeys.readKey
+	// handles even a nil next prompt safely without panicking on late keystrokes.
+	turnCh := make(chan struct{})
+	p := &inputPrompt{owner: ui, turn: turnCh}
+	ui.promptGeneration.Store(p)
+
+	// Simulate canceled approval setting non-nil sentinel and late key arriving.
+	ctxCanceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &out})
+	t.Cleanup(func() { _ = ed.Close() })
+	ed.unread = []string{"a"}
+	pk := &promptKeys{
+		ctx: ctxCanceled,
+		input: &lineInput{
+			prompt:   p,
+			readline: ed,
+		},
+		started: true,
+	}
+	// Explicitly force nil promptGeneration to prove editor.go guard prevents nil-deref panic too.
+	ui.promptGeneration.Store(nil)
+	if _, err := pk.readKey(); err != nil {
+		t.Fatalf("readKey returned unexpected error: %v", err)
+	}
+
+	// R2 #18: bare `.approve` and `.deny` print usage notice instead of silent drop.
+	mgr := subagent.NewManager(subagent.ManagerConfig{ParentSessionID: "bare-cmd"})
+	t.Cleanup(func() { _ = mgr.Close() })
+	ui.SetSubagentManager(mgr)
+	out.Reset()
+	if handled, err := ui.tryHandleSubagentCommand(".approve"); !handled || err != nil {
+		t.Fatalf("bare .approve handled=%v err=%v", handled, err)
+	}
+	if handled, err := ui.tryHandleSubagentCommand(".deny"); !handled || err != nil {
+		t.Fatalf("bare .deny handled=%v err=%v", handled, err)
+	}
+	if !strings.Contains(out.String(), "usage: .approve") || !strings.Contains(out.String(), "usage: .deny") {
+		t.Fatalf("expected usage hints for bare .approve/.deny, got:\n%s", out.String())
+	}
+}

@@ -162,7 +162,7 @@ var ignoredTUIAtMentionTags = map[string]bool{
 	"jsximportsource":          true,
 }
 
-func parseTUIAtMention(text string) (target, body string, hasMention bool) {
+func parseTUIAtMentionRaw(text string) (target, body string, ok bool) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "@") || len(trimmed) < 2 {
 		return "", text, false
@@ -179,7 +179,7 @@ func parseTUIAtMention(text string) (target, body string, hasMention bool) {
 		return "", text, false
 	}
 	candidate := strings.TrimRight(rest[:end], ":：,，")
-	if candidate == "" || ignoredTUIAtMentionTags[strings.ToLower(candidate)] {
+	if candidate == "" {
 		return "", text, false
 	}
 	for i, r := range candidate {
@@ -191,6 +191,30 @@ func parseTUIAtMention(text string) (target, body string, hasMention bool) {
 		}
 	}
 	return candidate, strings.TrimSpace(rest[end:]), true
+}
+
+func parseTUIAtMention(text string) (target, body string, hasMention bool) {
+	candidate, body, ok := parseTUIAtMentionRaw(text)
+	if !ok || ignoredTUIAtMentionTags[strings.ToLower(candidate)] {
+		return "", text, false
+	}
+	return candidate, body, true
+}
+
+func (t *TUI) hasInvitedSecondParticipantLocked() bool {
+	if pc := t.participantController(); pc != nil {
+		if len(pc.AvailableRecipients()) > 1 {
+			return true
+		}
+		if summary := pc.ParticipantsSummary(); strings.Contains(summary, "[agent/invited]") {
+			return true
+		}
+		return false
+	}
+	if t.cfg.AvailableRecipients != nil && len(t.cfg.AvailableRecipients()) > 1 {
+		return true
+	}
+	return false
 }
 
 func parseInviteCommandArgs(raw string) (name, model, provider, scope string, recentTurns int, err error) {

@@ -1413,6 +1413,18 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, rmErr
 	}
 
+	// Coordinate cross-task / parent-vs-subagent remove conflicts & side effects (#463).
+	var removeLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		removeLease, wgErr = wg.BeginWrite(owner, targetPath, displayPath, "")
+		if wgErr != nil {
+			rh.MarkFailed("conflict", wgErr.Error(), nil)
+			return nil, wgErr
+		}
+		defer removeLease.Release()
+	}
+
 	// For symlinks and irregular reparse points (such as Windows junctions),
 	// verify confinement and unlink only the link itself rather than deleting its target.
 	if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
@@ -1425,6 +1437,9 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 			rmErr := fmt.Errorf("remove %q failed", displayPath)
 			rh.MarkFailed("io_error", rmErr.Error(), nil)
 			return nil, rmErr
+		}
+		if removeLease != nil {
+			removeLease.Commit("missing", "deleted")
 		}
 		rh.MarkCompleted(&receipts.DiffStat{ChangeType: "deleted"}, nil)
 		return map[string]any{
@@ -1445,6 +1460,9 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 			rmErr := fmt.Errorf("remove %q failed", displayPath)
 			rh.MarkFailed("io_error", rmErr.Error(), nil)
 			return nil, rmErr
+		}
+		if removeLease != nil {
+			removeLease.Commit("missing", "deleted")
 		}
 		rh.MarkCompleted(&receipts.DiffStat{ChangeType: "deleted"}, nil)
 		return map[string]any{
@@ -1525,6 +1543,9 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		}
 	} else {
 		diffStat = &receipts.DiffStat{ChangeType: "deleted"}
+	}
+	if removeLease != nil {
+		removeLease.Commit("missing", "deleted")
 	}
 	rh.MarkCompleted(diffStat, nil)
 	return map[string]any{

@@ -284,9 +284,11 @@ func (t *TUI) PromptActionApproval(ctx context.Context, act approval.Action) (ap
 		case <-ctx.Done():
 			// Immediately unblock and release the approval prompt lock when a
 			// pending approval is revoked/timed out while ReadLine is blocked (#463).
+			// Replace promptGeneration with a non-nil sentinel prompt (NEVER nil!)
+			// so any lingering readline goroutine cannot dereference a nil prompt.
 			t.inputMu.Lock()
 			if t.promptGeneration.Load() == p {
-				t.promptGeneration.Store(nil)
+				t.promptGeneration.Store(&inputPrompt{owner: t})
 			}
 			t.inputMu.Unlock()
 			return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, ctx.Err()

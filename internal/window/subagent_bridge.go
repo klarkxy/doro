@@ -34,6 +34,7 @@ type SubagentBridgeConfig struct {
 	ParentApprovalMode approval.Mode
 	PathGuard          pathguard.PathGuardConfig
 	Scrubber           *secrets.SecretScrubber
+	ScrubberFunc       func() *secrets.SecretScrubber
 	Budget             subagent.Budget
 
 	// Extension hooks for #457 (cross-task approval & write-conflict policy).
@@ -297,6 +298,20 @@ func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
 		}
 	}
 
+	scrubberFn := cfg.ScrubberFunc
+	if scrubberFn == nil {
+		staticSc := cfg.Scrubber
+		scrubberFn = func() *secrets.SecretScrubber {
+			if w := b.winRef.Load(); w != nil && w.cfg.WindowState != nil {
+				if sc := w.cfg.WindowState.Secrets(); sc != nil {
+					return sc
+				}
+			}
+			return staticSc
+		}
+	}
+	cfg.ScrubberFunc = scrubberFn
+
 	factory := cfg.ChildSessionFactory
 	if factory == nil {
 		factory = buildDefaultChildSessionFactory(cfg)
@@ -315,6 +330,7 @@ func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
 		WorkDir:             cfg.WorkDir,
 		OnApprovalEvent:     cfg.OnApprovalEvent,
 		Scrubber:            cfg.Scrubber,
+		ScrubberFunc:        scrubberFn,
 		AllowNested:         cfg.AllowNested,
 		NestingDepth:        cfg.NestingDepth,
 		Getenv:              cfg.Getenv,
@@ -498,8 +514,20 @@ func buildDefaultChildSessionFactory(cfg SubagentBridgeConfig) subagent.ChildSes
 				return hCtx
 			},
 		}
-		if cfg.Scrubber != nil {
-			opts.Redact = cfg.Scrubber.Redact
+		if cfg.Scrubber != nil || cfg.ScrubberFunc != nil {
+			staticSc := cfg.Scrubber
+			scFn := cfg.ScrubberFunc
+			opts.Redact = func(s string) string {
+				if scFn != nil {
+					if sc := scFn(); sc != nil {
+						return sc.Redact(s)
+					}
+				}
+				if staticSc != nil {
+					return staticSc.Redact(s)
+				}
+				return s
+			}
 		}
 
 		sess, err := mode.New(opts)

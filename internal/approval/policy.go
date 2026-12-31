@@ -142,6 +142,9 @@ type Action struct {
 	// precondition verification; omitted from JSON so confined hosts never leak
 	// absolute filesystem paths into transcripts or event streams.
 	ResolvedPath string `json:"-"`
+	// ResolvedPaths optionally holds all affected canonical host paths for
+	// multi-path mutating operations (such as rename source + destination).
+	ResolvedPaths []string `json:"-"`
 }
 
 // CanonicalArgsHash computes a deterministic SHA-256 hex digest over an action's

@@ -266,7 +266,7 @@ func (g *WriteGuard) BeginWrite(owner, absPath, displayPath, expectedVersion str
 }
 
 func (g *WriteGuard) checkConflictLocked(owner, key, disp, expectedVersion string) error {
-	if cur, busy := g.active[key]; busy && cur.owner != owner {
+	if cur, busy := g.active[key]; busy {
 		return &WriteConflictError{
 			Path:             disp,
 			RequestingOwner:  owner,

@@ -12,6 +12,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -457,5 +458,157 @@ func TestFix463ParentApprovalModeAndMissingResolvedPathFailClosed(t *testing.T) 
 	}
 	if resM.Error == nil || !strings.Contains(resM.Error.Message, "ResolvedPath") {
 		t.Fatalf("expected ResolvedPath error message, got %+v", resM.Error)
+	}
+}
+
+// TestFix463R2RenameScopeDynamicScrubberCancelUnblockArchiveValueAndIsolatedRO verifies R2 #3, #5, #6, #7, #8.
+func TestFix463R2RenameScopeDynamicScrubberCancelUnblockArchiveValueAndIsolatedRO(t *testing.T) {
+	dir := t.TempDir()
+
+	// R2 #8: ReadOnlyWritePolicy MUST explicitly reject isolatedWorkspace: true.
+	roMgr := NewManager(ManagerConfig{ParentSessionID: "ro-iso"})
+	t.Cleanup(func() { _ = roMgr.Close() })
+	if _, err := roMgr.Spawn(t.Context(), SpawnRequest{
+		Title:             "iso-blocked",
+		IsolatedWorkspace: true,
+		Code:              "1+1",
+	}); !errors.Is(err, ErrReadOnlyViolation) {
+		t.Fatalf("expected ErrReadOnlyViolation for isolatedWorkspace under ReadOnlyWritePolicy, got %v", err)
+	}
+
+	// R2 #3: Dynamic ScrubberFunc catches runtime-registered secrets.
+	liveScrubber := secrets.NewSecretScrubber()
+	secMgr := NewManager(ManagerConfig{
+		ParentSessionID: "live-sec",
+		ScrubberFunc:    func() *secrets.SecretScrubber { return liveScrubber },
+	})
+	t.Cleanup(func() { _ = secMgr.Close() })
+	liveScrubber.AddValue("super-secret-runtime-token-999")
+	if _, err := secMgr.Spawn(t.Context(), SpawnRequest{
+		Title: "leak-secret",
+		Code:  `"super-secret-runtime-token-999"`,
+	}); !errors.Is(err, ErrSecretRejected) {
+		t.Fatalf("expected ErrSecretRejected from dynamic ScrubberFunc, got %v", err)
+	}
+
+	// R2 #5: Multi-path rename with out-of-scope source MUST be rejected by scope gate.
+	allowedPath := filepath.Join(dir, "allowed.txt")
+	outsidePath := filepath.Join(dir, "secret.txt")
+	if err := os.WriteFile(outsidePath, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := NewScopedWritePolicy(ScopedWritePolicyConfig{
+		ParentHostCaps: hostcap.HostCaps{FS: hostcap.FSReadWrite},
+		WorkDirs:       []string{dir},
+		ConfineWorkDir: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renameMgr := NewManager(ManagerConfig{
+		ParentSessionID: "rename-scope",
+		ParentHostCaps:  hostcap.HostCaps{FS: hostcap.FSReadWrite},
+		WritePolicy:     policy,
+		WorkDir:         dir,
+		ApprovalBridge: ApprovalBridgeFunc(func(_ context.Context, _ TaskApprovalRequest) (approval.Reply, error) {
+			return approval.Reply{Decision: approval.AllowOnce}, nil
+		}),
+		ChildSessionFactory: func(_ context.Context, params ChildSessionParams) (*mode.Session, func() error, error) {
+			reg := mode.NewStaticRegistry(nil)
+			_ = reg.RegisterModule(mode.NativeModule{
+				Name: "renamer",
+				Exports: map[string]any{
+					"mv": mode.NewFunc("renamer.mv", func(ctx context.Context, _ []any) (any, error) {
+						return nil, params.Approval.Check(ctx, approval.Action{
+							Kind:          approval.ActionFSWrite,
+							Mutating:      true,
+							Target:        "allowed.txt",
+							ResolvedPath:  allowedPath,
+							ResolvedPaths: []string{outsidePath, allowedPath},
+						}, nil)
+					}),
+				},
+			})
+			s, err := mode.New(mode.Options{Modules: DenySubagentRegistry(reg)})
+			return s, nil, err
+		},
+	})
+	t.Cleanup(func() { _ = renameMgr.Close() })
+	rSnap, err := renameMgr.Spawn(t.Context(), SpawnRequest{
+		Title:      "rename-escape",
+		Mode:       CapabilityWrite,
+		WritePaths: []string{allowedPath},
+		Code:       `await require("renamer").mv()`,
+	})
+	if err != nil {
+		t.Fatalf("spawn rename-escape: %v", err)
+	}
+	rRes, err := renameMgr.Wait(t.Context(), rSnap.ID, 5*time.Second)
+	if err != nil || rRes.OK {
+		t.Fatalf("expected out-of-scope rename source to fail, got res=%+v err=%v", rRes, err)
+	}
+
+	// R2 #6: ArchivedTaskRecord preserves structured result value (not truncated preview string).
+	archMgr := NewManager(ManagerConfig{ParentSessionID: "arch-val"})
+	t.Cleanup(func() { _ = archMgr.Close() })
+	aSnap, err := archMgr.Spawn(t.Context(), SpawnRequest{
+		Title: "structured-res",
+		Code:  `({ count: 7, tag: "ok" })`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archMgr.Wait(t.Context(), aSnap.ID, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	exported := archMgr.ExportArchivedTasks()
+	archMgr2 := NewManager(ManagerConfig{ParentSessionID: "arch-val-2"})
+	t.Cleanup(func() { _ = archMgr2.Close() })
+	archMgr2.LoadArchivedTasks(exported)
+	arRes, err := archMgr2.Result(aSnap.ID)
+	if err != nil || !arRes.HasResult {
+		t.Fatalf("archived Result failed: res=%+v err=%v", arRes, err)
+	}
+	valMap, ok := arRes.Value.(map[string]any)
+	if !ok || valMap["tag"] != "ok" {
+		t.Fatalf("expected structured map result from archive, got %#v", arRes.Value)
+	}
+
+	// R2 #7: Cancel immediately unblocks Wait and frees concurrency slot even if child is slow to exit.
+	stuckCh := make(chan struct{})
+	t.Cleanup(func() { close(stuckCh) })
+	concMgr := NewManager(ManagerConfig{
+		ParentSessionID: "cancel-slot",
+		Budget:          Budget{MaxConcurrent: 1},
+		ChildSessionFactory: func(_ context.Context, _ ChildSessionParams) (*mode.Session, func() error, error) {
+			reg := mode.NewStaticRegistry(nil)
+			_ = reg.RegisterModule(mode.NativeModule{
+				Name: "blocker",
+				Exports: map[string]any{
+					"hang": mode.NewFunc("blocker.hang", func(_ context.Context, _ []any) (any, error) {
+						<-stuckCh
+						return nil, nil
+					}),
+				},
+			})
+			s, err := mode.New(mode.Options{Modules: DenySubagentRegistry(reg)})
+			return s, nil, err
+		},
+	})
+	t.Cleanup(func() { _ = concMgr.Close() })
+	s1, err := concMgr.Spawn(t.Context(), SpawnRequest{Title: "hang", Code: `await require("blocker").hang()`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, canceled, err := concMgr.Cancel(s1.ID, "cancel-now"); err != nil || !canceled {
+		t.Fatalf("Cancel failed: canceled=%v err=%v", canceled, err)
+	}
+	wRes, err := concMgr.Wait(t.Context(), s1.ID, 500*time.Millisecond)
+	if err != nil || wRes.Status != StatusCanceled {
+		t.Fatalf("Wait did not immediately unblock after Cancel: res=%+v err=%v", wRes, err)
+	}
+	// Concurrency slot must be available immediately for a second task!
+	if _, err := concMgr.Spawn(t.Context(), SpawnRequest{Title: "slot-freed", Code: "1+1"}); err != nil {
+		t.Fatalf("expected concurrency slot to be freed immediately after Cancel, got %v", err)
 	}
 }

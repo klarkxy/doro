@@ -81,3 +81,30 @@ If you also need to revert an Antigravity plugin, Codex Skill bundle, or offline
 1. Move the updated bundle/Skill completely outside all discovery roots (never overlay old and new bundles).
 2. Restore your backed-up pre-upgrade binary, Skill/plugin bundle, MCP registration, and (if using `--npm-lockfile` / `--npm-offline`) the matching pre-upgrade `doro-lock.json` and `--npm-cache-dir` directory.
 3. Verify zero duplicate registrations (`codex mcp list --json` or `agy plugin list --json` + `agy mcp list`), rerun the two-turn sanity check in [integrations/MIGRATION.md](../integrations/MIGRATION.md), and (when rolling back to a release that already supports `--npm-offline` / `--npm-lockfile`) start with `--npm-offline --npm-lockfile <restored-lock> --npm-cache-dir <restored-cache>` and import a locked package to confirm offline replay succeeds.
+
+---
+
+## 4. Phase 1 Window, Archive & `APP` Compatibility / Rollback (`#447`–`#454`)
+
+The Phase 1 continuous-interaction window update (lightweight JS rows, explicit `JS ›` / `问 doro ›` prompts, on-demand trace folding, inline Deep View, and uppercase `APP` UI copy) preserves existing user configs, archives, and extension identifiers without destructive migration.
+
+### What Is Preserved
+
+- **User configuration & unknown fields**: Saving provider/model settings from Desktop onboarding updates `~/.doro/config.json` (or platform `<UserConfigDir>/doro/config.json`) atomically while preserving existing providers, `model_options`, and **all unknown fields**. Corrupted JSON is never silently overwritten without an explicit backup-and-rewrite choice. Workspace `.doro.json` still cannot weaken `PathGuard` or enable `host_caps`, `npm`, or `compat_legacy_fs`.
+- **Legacy archives & read-only replay**:
+  - Archived records missing explicit source/actor metadata degrade neutrally (`ActorUnknown`) without fabricating speakers or executing code.
+  - Reopening an archived Desktop window replays up to the **40** most recent records strictly read-only (`归档快照 · VM 代次 N（只读）`): Deep View cards stay detached from the live VM, historical forms are read-only, and historical approvals render as `历史审批` with zero action buttons. No JS executes, no network requests fire, and no forms or approvals re-submit.
+  - Capability/resource-boundary fingerprinting continues to prevent cross-loading archives created under different `--cap`, workspace, or lockfile boundaries.
+- **Legacy `APP` / plugin compatibility**: Renaming the user-facing entry to uppercase **`APP`** (`Ctrl+Shift+X`) does **not** rename any persistent ID or path. Desktop keeps:
+  - Panel ID: `doro.plugins` (and view prefix `plugin:<id>:<view>`)
+  - Persisted state file: `plugins.json` alongside `layout.json` and `workspace.json`
+  - Discovery roots: `<workspace>/.doro/plugins` and `<UserConfigDir>/doro/plugins/`
+  - Manifest & namespace: `plugin.json` (Agent Plugins 1.1.0 / 1.0.0) and `extensions["io.github.klarkxy.doro"]` (`apiVersion: "doro.desktop/v0.1"`)
+  - Sidebar search matches both `APP` and the legacy term `插件`; a single malformed plugin stays isolated without blocking other APPs or the REPL.
+
+### Rolling Back the Desktop Window Update
+
+1. Close all running `doro Desktop.exe` instances (do not delete `layout.json`, `workspace.json`, `plugins.json`, or `~/.doro/config.json`).
+2. Launch the previous release's `doro Desktop.exe` from its original directory (portable installations never overwrite another version's folder).
+3. Your user config (including unknown fields), saved project index, layout preferences, and `plugins.json` pinned/unloaded state remain intact. If rolling back CLI/TUI scripts that still rely on legacy `fs.*` globals, pass `--compat-legacy-fs` as described in Section 3.
+

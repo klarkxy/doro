@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
 )
@@ -25,6 +28,17 @@ type Config struct {
 	Backend console.WindowBackend
 	// HasModel enables AI input in the interactive editor. Pipes always read JS.
 	HasModel bool
+	// Recipient optionally sets the initial active AI recipient (defaults to "doro").
+	Recipient string
+	// AvailableRecipients optionally returns the currently valid AI recipient names.
+	// When nil and HasModel is true, only DefaultAgentRecipient ("doro") is valid.
+	AvailableRecipients func() []string
+	// RecipientValidator optionally validates whether an AI recipient is currently
+	// available. When nil, AvailableRecipients / HasModel determines availability.
+	RecipientValidator func(recipient string) (ok bool, reason string)
+	// InitialMode optionally sets the startup interactive mode ("js" or "ai").
+	// Defaults to JS when empty or when AI is unavailable.
+	InitialMode string
 	// Actor is the prompt name for the human user (defaults to "user").
 	Actor string
 	// Stdin, Stdout, Stderr default to os.Stdin, os.Stdout, os.Stderr.
@@ -79,6 +93,11 @@ type Config struct {
 	CompleterProvider func() *Completer
 }
 
+type tuiDraftState struct {
+	text   string
+	cursor int
+}
+
 // TUI manages an IPython-style scrolling terminal session (no alt-screen, no
 // fixed bottom input bar or status bar).
 type TUI struct {
@@ -89,6 +108,8 @@ type TUI struct {
 	stderr            io.Writer
 	interactive       bool
 	inputMode         inputMode
+	recipient         string
+	modeDrafts        map[string]tuiDraftState
 	inputMu           sync.Mutex
 	ttyReadSemMu      sync.Mutex
 	ttyReadSem        chan struct{}
@@ -206,18 +227,24 @@ func New(cfg Config) *TUI {
 		grace = 0
 	}
 
+	recipient := console.NormalizeRecipient(cfg.Recipient)
 	var initialMode inputMode
 	if !plain {
 		initialMode = jsInput
+		if strings.EqualFold(strings.TrimSpace(cfg.InitialMode), "ai") && cfg.HasModel {
+			initialMode = aiInput
+		}
 	}
 	if tc, ok := consumer.(*TUIConsumer); ok {
 		tc.SetInteractiveHints(!plain)
 		tc.SetDraftPreserver(ed)
 	}
 
-	return &TUI{
+	ui := &TUI{
 		cfg:               cfg,
 		inputMode:         initialMode,
+		recipient:         recipient,
+		modeDrafts:        make(map[string]tuiDraftState),
 		ttyReadSem:        make(chan struct{}, 1),
 		queuedDraftCursor: -1,
 		actor:             actor,
@@ -233,6 +260,115 @@ func New(cfg Config) *TUI {
 		consumer:          consumer,
 		interrupts:        NewInterruptController(grace),
 	}
+	if ui.inputMode == aiInput {
+		if ok, _ := ui.validateRecipientLocked(ui.recipient); !ok {
+			ui.inputMode = jsInput
+		}
+	}
+	return ui
+}
+
+// InputMode returns the active interactive input mode ("JS", "AI", or "" in plain mode).
+func (t *TUI) InputMode() string {
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	return string(t.inputMode)
+}
+
+// ActiveRecipient returns the active AI recipient name (defaults to "doro").
+func (t *TUI) ActiveRecipient() string {
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	return console.NormalizeRecipient(t.recipient)
+}
+
+// SetRecipient switches the active AI recipient after validating availability.
+// Invalid/unavailable recipients return an error without rerouting or touching drafts.
+func (t *TUI) SetRecipient(name string) error {
+	target := strings.TrimSpace(name)
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	if ok, reason := t.validateRecipientLocked(target); !ok {
+		return fmt.Errorf("recipient %q unavailable: %s", target, reason)
+	}
+	t.recipient = target
+	return nil
+}
+
+// ModeDraft returns the preserved draft text and cursor for the given mode ("JS"/"AI")
+// and recipient (ignored for JS).
+func (t *TUI) ModeDraft(mode, recipient string) (string, int) {
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	m := inputMode(strings.ToUpper(strings.TrimSpace(mode)))
+	st, ok := t.modeDrafts[draftSlotKey(m, recipient)]
+	if !ok {
+		return "", -1
+	}
+	return st.text, st.cursor
+}
+
+func draftSlotKey(mode inputMode, recipient string) string {
+	if mode == aiInput {
+		return "AI:" + console.NormalizeRecipient(recipient)
+	}
+	return "JS"
+}
+
+func (t *TUI) saveDraftLocked(mode inputMode, recipient, text string, cursor int) {
+	if mode == "" {
+		return
+	}
+	if t.modeDrafts == nil {
+		t.modeDrafts = make(map[string]tuiDraftState)
+	}
+	key := draftSlotKey(mode, recipient)
+	if text == "" {
+		delete(t.modeDrafts, key)
+		return
+	}
+	t.modeDrafts[key] = tuiDraftState{text: text, cursor: cursor}
+}
+
+func (t *TUI) takeDraftLocked(mode inputMode, recipient string) (string, int) {
+	if mode == "" || t.modeDrafts == nil {
+		return "", -1
+	}
+	key := draftSlotKey(mode, recipient)
+	st, ok := t.modeDrafts[key]
+	if !ok {
+		return "", -1
+	}
+	delete(t.modeDrafts, key)
+	return st.text, st.cursor
+}
+
+func (t *TUI) validateRecipientLocked(recipient string) (bool, string) {
+	name := strings.TrimSpace(recipient)
+	if name == "" {
+		return false, "未指定收件人"
+	}
+	if !t.cfg.HasModel {
+		return false, "未配置模型"
+	}
+	if t.cfg.RecipientValidator != nil {
+		ok, reason := t.cfg.RecipientValidator(name)
+		if !ok && strings.TrimSpace(reason) == "" {
+			reason = "收件人不可用"
+		}
+		return ok, reason
+	}
+	if t.cfg.AvailableRecipients != nil {
+		avail := t.cfg.AvailableRecipients()
+		if !slices.Contains(avail, name) {
+			return false, "不在当前可用收件人列表中"
+		}
+		return true, ""
+	}
+	if name != console.DefaultAgentRecipient {
+		return false, "未找到该收件人"
+	}
+	return true, ""
 }
 
 // PlainMode reports whether the TUI resolved to plain line-mode fallback.
@@ -477,6 +613,24 @@ func (t *TUI) PromptConfirmation(ctx context.Context, question string) (string, 
 	return raw, nil
 }
 
+// PromptViewLine reads a single line for terminal Deep View ask_view form
+// prompts without mutating JS/AI history or interpreting dot commands.
+func (t *TUI) PromptViewLine(ctx context.Context, prompt string) (string, error) {
+	p, err := t.beginPrompt(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	input := lineInput{prompt: p, first: true, noHistory: true}
+	readCtx := context.WithValue(ctx, lineInputKey{}, &input)
+	raw, err := t.editor.ReadLine(readCtx, prompt)
+	t.inputMu.Lock()
+	defer t.inputMu.Unlock()
+	if err := t.promptErrorLocked(ctx, p, err); err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
 func (t *TUI) announceAsk(fromActor string, floorDepth int, question string, secret bool) error {
 	if strings.TrimSpace(question) == "" {
 		return nil
@@ -588,6 +742,21 @@ func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
 		theme = console.DefaultTheme(false)
 	}
 	rendered := FormatUnifiedDiffView(diffs, filterPath, floorDepth, theme)
+	return t.writeAppendOnlyBlock(rendered)
+}
+
+// ProjectedTranscript returns an immutable snapshot of the consumed event
+// stream for read-only inspection or append-only recall.
+func (t *TUI) ProjectedTranscript() console.ProjectedTranscript {
+	if prov, ok := t.consumer.(interface {
+		ProjectedTranscript() console.ProjectedTranscript
+	}); ok {
+		return prov.ProjectedTranscript()
+	}
+	return console.ProjectedTranscript{}
+}
+
+func (t *TUI) writeAppendOnlyBlock(rendered string) error {
 	if rendered == "" {
 		return nil
 	}
@@ -596,6 +765,70 @@ func (t *TUI) renderDiffCommand(floorDepth int, filterPath string) error {
 		return err
 	}
 	return t.renderer.WriteLine(rendered)
+}
+
+func (t *TUI) recallTheme() console.Theme {
+	if t.plain {
+		return console.DefaultTheme(false)
+	}
+	return t.renderer.Theme()
+}
+
+// RecallTrace appends either the full execution trace overview (target == "")
+// or a specific step's read-only detail (target == "<1-based step>" / "_<n>" / "<call_id>")
+// at the bottom of scrollback without rewriting prior output or re-running code.
+func (t *TUI) RecallTrace(target string, floorDepth int) error {
+	tr := t.ProjectedTranscript()
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return t.writeAppendOnlyBlock(FormatTraceSummary(tr, floorDepth, t.recallTheme()))
+	}
+	var execEntries []console.ProjectedEntry
+	for _, e := range tr.Entries {
+		if e.Kind == console.EntryExecution && e.Execution != nil {
+			execEntries = append(execEntries, e)
+		}
+	}
+	matchedIdx := -1
+	if n, err := strconv.Atoi(target); err == nil && n >= 1 && n <= len(execEntries) {
+		matchedIdx = n - 1
+	} else {
+		for i, e := range execEntries {
+			if e.Attribution.CallID == target || e.ID == target ||
+				(e.Execution.VMResultIndex > 0 && fmt.Sprintf("_%d", e.Execution.VMResultIndex) == target) {
+				matchedIdx = i
+				break
+			}
+		}
+	}
+	if matchedIdx < 0 {
+		msg := console.FloorIndent(floorDepth) + wrapTheme(t.recallTheme(), t.recallTheme().SystemNotice,
+			fmt.Sprintf("no trace step matching %q (recorded steps: %d)", target, len(execEntries)))
+		return t.writeAppendOnlyBlock(msg)
+	}
+	return t.writeAppendOnlyBlock(FormatTraceStepDetail(execEntries[matchedIdx], matchedIdx+1, t.renderer, floorDepth))
+}
+
+// RecallFailures appends all recorded JS execution errors and command/test
+// failure summaries cleanly at the bottom of scrollback.
+func (t *TUI) RecallFailures(floorDepth int) error {
+	tr := t.ProjectedTranscript()
+	var cmdFailures []CommandFailureSummary
+	if t.consumer != nil {
+		cmdFailures = t.consumer.Summary().CommandFailures
+	}
+	return t.writeAppendOnlyBlock(FormatFailureRecall(tr.Failures, cmdFailures, tr.Entries, floorDepth, t.recallTheme()))
+}
+
+// RecallReceipts appends cumulative action receipts and file changes cleanly
+// at the bottom of scrollback.
+func (t *TUI) RecallReceipts(floorDepth int) error {
+	var sums []receipts.TurnSummary
+	if t.consumer != nil {
+		sums = t.consumer.Summary().Receipts
+	}
+	diffs := t.currentDiffs()
+	return t.writeAppendOnlyBlock(FormatReceiptsOverview(sums, diffs, floorDepth, t.recallTheme()))
 }
 
 func (t *TUI) acquireTTYReadLock(ctx context.Context) (func(), error) {

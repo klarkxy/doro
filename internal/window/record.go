@@ -19,9 +19,17 @@ import (
 // private Agent reasoning/thinking never enters PublicRecord.
 type PublicTurn struct {
 	agent.BackgroundWarnings
+	SessionID      string                `json:"session_id,omitempty"`
+	VMGeneration   int                   `json:"vm_generation,omitempty"`
+	EventID        string                `json:"event_id,omitempty"`
+	ParentEventID  string                `json:"parent_event_id,omitempty"`
+	CallID         string                `json:"call_id,omitempty"`
 	TurnSeq        int64                 `json:"turn_seq"`
 	VMSeq          int64                 `json:"vm_seq,omitempty"`
+	ParentTurnSeq  int64                 `json:"parent_turn_seq,omitempty"`
+	FloorFrameID   uint64                `json:"floor_frame_id,omitempty"`
 	Actor          string                `json:"actor"`
+	ActorKind      console.ActorKind     `json:"actor_kind,omitempty"`
 	FloorDepth     int                   `json:"floor_depth"`
 	Timestamp      time.Time             `json:"timestamp"`
 	Code           string                `json:"code"`
@@ -281,6 +289,58 @@ func (p *PublicRecord) Since(afterSeq int64) []PublicTurn {
 		}
 	}
 	return out
+}
+
+// ToLegacyTurnInput converts a PublicTurn into a console.LegacyTurnInput for
+// shared frontend projection without mutating the underlying record or result value.
+func (t PublicTurn) ToLegacyTurnInput() console.LegacyTurnInput {
+	return console.LegacyTurnInput{
+		SessionID:          t.SessionID,
+		VMGeneration:       t.VMGeneration,
+		TurnSeq:            t.TurnSeq,
+		VMSeq:              t.VMSeq,
+		ParentTurnSeq:      t.ParentTurnSeq,
+		EventID:            t.EventID,
+		ParentEventID:      t.ParentEventID,
+		CallID:             t.CallID,
+		FloorDepth:         t.FloorDepth,
+		FloorFrameID:       t.FloorFrameID,
+		Actor:              t.Actor,
+		ActorKind:          t.ActorKind,
+		IsHuman:            t.IsHuman,
+		IsCommentOnly:      t.IsCommentOnly,
+		CommentText:        t.CommentText,
+		Code:               t.Code,
+		Status:             t.Status,
+		HasResult:          t.HasResult,
+		Result:             t.Result,
+		ValueAvailable:     t.ValueAvailable,
+		IsNull:             t.IsNull,
+		IsUndefined:        t.IsUndefined,
+		Preview:            t.Preview,
+		Truncated:          t.Truncated,
+		Logs:               slices.Clone(t.Logs),
+		LogsTruncated:      t.LogsTruncated,
+		LogsDropped:        t.LogsDropped,
+		BackgroundLogs:     t.BackgroundLogs,
+		Notice:             t.Notice,
+		ErrorMessage:       t.ErrorMessage,
+		Error:              t.Error,
+		Receipts:           cloneTurnSummary(t.Receipts),
+		BackgroundWarnings: t.BackgroundWarnings,
+		Timestamp:          t.Timestamp,
+	}
+}
+
+// ProjectTranscript projects all recorded public turns into an immutable
+// console.ProjectedTranscript without mutating stored turns, results, or context.
+func (p *PublicRecord) ProjectTranscript() console.ProjectedTranscript {
+	turns := p.History(0)
+	proj := console.NewTranscriptProjector()
+	for _, t := range turns {
+		proj.ApplyLegacyTurn(t.ToLegacyTurnInput())
+	}
+	return proj.Snapshot()
 }
 
 // History returns public turns (all when limit <= 0, or the last limit turns).

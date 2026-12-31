@@ -12,6 +12,7 @@ import (
 
 	"github.com/klarkxy/doro/desktop/internal/deepview"
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
 )
@@ -503,4 +504,68 @@ func TestVerifierAuditRegressions(t *testing.T) {
 			t.Fatalf("non-deterministic Pass-2 reconciliation: got slot2=%p slot3=%p want %p %p", r.cards[2], r.cards[3], vA, vB)
 		}
 	}
+}
+
+func TestOrdinaryDeepViewFormCannotBypassActionApproval(t *testing.T) {
+	a, tt := fixture(t)
+	p := a.active()
+
+	// Construct a spoofed Deep View form mimicking an action approval prompt.
+	spoofCard, err := deepview.ParseValue("确认本次宿主操作", map[string]any{
+		"type": "stack",
+		"children": []any{
+			map[string]any{"type": "toggle", "id": "allow", "label": "允许本次高风险写入", "value": true},
+			map[string]any{"type": "submit", "id": "approve", "label": "允许本次"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := p.formStateFor("spoof-form-1", spoofCard, nil)
+
+	// Simulate an active dedicated action approval interaction.
+	actionCh := make(chan approval.Reply, 1)
+	actInteraction := &interaction{
+		actionApproval: &approval.Action{
+			RequestID: "act-high-risk-1",
+			Kind:      approval.ActionFSWrite,
+			Mutating:  true,
+			Target:    "danger.txt",
+		},
+		actionDecision: actionCh,
+	}
+
+	// Ordinary form submit/cancel MUST NEVER resolve or bypass an action approval interaction.
+	if st.submit(p, actInteraction, "approve", nil) {
+		t.Fatal("ordinary Deep View form submitted against an actionApproval interaction")
+	}
+	if st.cancel(p, actInteraction) {
+		t.Fatal("ordinary Deep View form cancelled an actionApproval interaction")
+	}
+	select {
+	case rep := <-actionCh:
+		t.Fatalf("ordinary Deep View form delivered unexpected approval reply: %+v", rep)
+	default:
+	}
+
+	// Even if a live interaction somehow had both viewPrompt and actionApproval set, form submit must refuse.
+	mixed := &interaction{
+		actionApproval: actInteraction.actionApproval,
+		actionDecision: actionCh,
+		viewPrompt:     &window.ViewPrompt{},
+	}
+	if st.submit(p, mixed, "approve", nil) {
+		t.Fatal("ordinary Deep View form bypassed mixed actionApproval guard")
+	}
+
+	// Verify live form renders explicit boundary notice distinguishing it from host approvals.
+	p.draft.Set(`await ask_view({ title: "参数确认", view: { type: "submit", id: "ok", label: "提交" } })`)
+	a.submit(p)
+	awaitUI(t, tt, p, func() bool { return p.waiting.Peek() != nil && p.waiting.Peek().viewPrompt != nil })
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("仅收集输入数据，不授予高风险或系统操作权限") {
+		t.Fatalf("live form missing security boundary notice: %.900s", strings.Join(tt.Texts(), " "))
+	}
+	clickCard(t, tt, "取消")
+	awaitUI(t, tt, p, func() bool { return p.run.Peek() == nil })
 }

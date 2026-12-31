@@ -1646,3 +1646,133 @@ func TestFloor_Round2P2GuardsBackgroundBorrowStaleTurnAndFinishingWindow(t *test
 		t.Fatalf("BorrowFloor during TurnEventEnd (finishing window) = %v, want ErrBusy", endBorrowErr)
 	}
 }
+
+func TestFloor_StackSnapshotAndParentAttribution(t *testing.T) {
+	var (
+		sess          *session.Session
+		nestedStack   []session.FloorFrameInfo
+		eventsMu      sync.Mutex
+		turnEvents    []session.TurnEvent
+		consoleEvents []session.ConsoleEvent
+	)
+
+	userAsk := session.NewFunc("user.ask", func(ctx context.Context, _ []any) (any, error) {
+		return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "user"}, func(childCtx context.Context) (any, error) {
+			nestedStack = sess.FloorStack()
+			// Mutate our copy to ensure FloorStack returns a defensive snapshot.
+			if len(nestedStack) > 0 {
+				nestedStack[0].Actor = "mutated-outside"
+			}
+			nestedStack = sess.FloorStack()
+			r, err := sess.Submit(childCtx, session.Request{
+				Actor: "user",
+				Code:  `console.log("nested-user-log"); 42`,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return r.Value, nil
+		})
+	})
+
+	doroAsk := session.NewFunc("doro.ask", func(ctx context.Context, _ []any) (any, error) {
+		return sess.BorrowFloor(ctx, session.BorrowOptions{TargetActor: "doro"}, func(childCtx context.Context) (any, error) {
+			r, err := sess.Submit(childCtx, session.Request{
+				Actor: "doro",
+				Code:  `console.log("doro-log"); await require("bridge").userAsk()`,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return r.Value, nil
+		})
+	})
+
+	reg := modules.NewStaticRegistry(nil)
+	if err := reg.RegisterNative("bridge", map[string]any{
+		"doroAsk": doroAsk,
+		"userAsk": userAsk,
+	}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+
+	var err error
+	sess, err = session.New(session.Options{
+		Modules:         reg,
+		ReentrantActors: []string{"user"},
+		OnTurnEvent: func(ev session.TurnEvent) {
+			eventsMu.Lock()
+			turnEvents = append(turnEvents, ev)
+			eventsMu.Unlock()
+		},
+		OnConsole: func(ev session.ConsoleEvent) {
+			eventsMu.Lock()
+			consoleEvents = append(consoleEvents, ev)
+			eventsMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("session.New: %v", err)
+	}
+	defer sess.Close()
+
+	if stack := sess.FloorStack(); stack != nil {
+		t.Fatalf("idle FloorStack() = %+v, want nil", stack)
+	}
+
+	res, err := sess.Submit(context.Background(), session.Request{
+		Actor: "user",
+		Code:  `await require("bridge").doroAsk()`,
+	})
+	if err != nil || res.Value != int64(42) {
+		t.Fatalf("outer Submit = (%+v, %v), want 42", res, err)
+	}
+	if stack := sess.FloorStack(); stack != nil {
+		t.Fatalf("post-unwind FloorStack() = %+v, want nil", stack)
+	}
+
+	if len(nestedStack) != 3 {
+		t.Fatalf("nested FloorStack len = %d, want 3: %+v", len(nestedStack), nestedStack)
+	}
+	rootF, doroF, userF := nestedStack[0], nestedStack[1], nestedStack[2]
+	if rootF.Actor != "user" || rootF.Depth != 0 || rootF.FrameID == 0 || rootF.ParentFrameID != 0 || rootF.ActiveTurnSeq != 1 {
+		t.Fatalf("unexpected root frame: %+v", rootF)
+	}
+	if doroF.Actor != "doro" || doroF.Depth != 1 || doroF.FrameID == 0 ||
+		doroF.ParentFrameID != rootF.FrameID || doroF.ParentTurnSeq != 1 || doroF.ParentActor != "user" || doroF.ActiveTurnSeq != 2 {
+		t.Fatalf("unexpected doro frame: %+v (root=%+v)", doroF, rootF)
+	}
+	if userF.Actor != "user" || userF.Depth != 2 || userF.FrameID == 0 ||
+		userF.ParentFrameID != doroF.FrameID || userF.ParentTurnSeq != 2 || userF.ParentActor != "doro" {
+		t.Fatalf("unexpected nested user frame: %+v (doro=%+v)", userF, doroF)
+	}
+
+	eventsMu.Lock()
+	gotTurns := append([]session.TurnEvent(nil), turnEvents...)
+	gotLogs := append([]session.ConsoleEvent(nil), consoleEvents...)
+	eventsMu.Unlock()
+
+	var foundNestedTurn bool
+	for _, ev := range gotTurns {
+		if ev.Kind == session.TurnEventStart && ev.TurnSeq == 3 {
+			foundNestedTurn = true
+			if ev.Actor != "user" || ev.FloorDepth != 2 || ev.FrameID != userF.FrameID ||
+				ev.ParentFrameID != doroF.FrameID || ev.ParentTurnSeq != 2 || ev.ParentActor != "doro" {
+				t.Fatalf("nested TurnEvent mismatch: %+v", ev)
+			}
+		}
+	}
+	if !foundNestedTurn {
+		t.Fatalf("missing nested turn_start seq=3 in %+v", gotTurns)
+	}
+
+	if len(gotLogs) != 2 {
+		t.Fatalf("expected 2 console events, got %d: %+v", len(gotLogs), gotLogs)
+	}
+	if gotLogs[0].Actor != "doro" || gotLogs[0].FrameID != doroF.FrameID || gotLogs[0].ParentFrameID != rootF.FrameID || gotLogs[0].ParentTurnSeq != 1 {
+		t.Fatalf("doro ConsoleEvent mismatch: %+v", gotLogs[0])
+	}
+	if gotLogs[1].Actor != "user" || gotLogs[1].FrameID != userF.FrameID || gotLogs[1].ParentFrameID != doroF.FrameID || gotLogs[1].ParentTurnSeq != 2 {
+		t.Fatalf("nested user ConsoleEvent mismatch: %+v", gotLogs[1])
+	}
+}

@@ -499,6 +499,32 @@ func (a *workspace) openDiffPanel(p *sheet, selectPath string) {
 	a.openPanel(a.preview.panel)
 }
 
+// openTraceDiffPanel jumps from a trace summary or step receipt badge straight
+// into the "本次变更" diff panel for selectPath without altering user drafts
+// or active editor focus. When the backend has no live diff tracker (e.g.
+// restored/standalone sheets), fallbackDiffs populate the view read-only.
+func (a *workspace) openTraceDiffPanel(p *sheet, fallbackDiffs []filediff.FileDiff, selectPath string) {
+	if a.preview == nil || a.preview.panel == nil || p == nil {
+		return
+	}
+	p.syncFileDiffsFromTracker()
+	if len(p.fileDiffs.Peek()) == 0 && len(fallbackDiffs) > 0 {
+		p.mergeFileDiffs(fallbackDiffs)
+	}
+	st := a.previewState(p)
+	if st != nil && st.tab != nil {
+		st.tab.Set(previewTabDiff)
+	}
+	if selectPath != "" && p.diffSelectedPath != nil {
+		if _, k, ok := p.findTrackedDiff(selectPath); ok {
+			p.diffSelectedPath.Set(k)
+		} else {
+			p.diffSelectedPath.Set(selectPath)
+		}
+	}
+	a.openPanel(a.preview.panel)
+}
+
 func diffChangeTag(changeType string) (string, s.Color) {
 	switch strings.ToLower(strings.TrimSpace(changeType)) {
 	case "created":

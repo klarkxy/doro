@@ -29,9 +29,35 @@ const (
 	EventStreamRetry           WindowEventType = "stream_retry"
 	EventUsage                 WindowEventType = "usage"
 	EventAskPrompt             WindowEventType = "ask_prompt"
+	EventView                  WindowEventType = "view"
 	EventTurnEnd               WindowEventType = "turn_end"
 	EventSystemNotice          WindowEventType = "system_notice"
 )
+
+// ActorKind explicitly classifies the participant kind on an event or projected
+// record. The zero value (ActorUnknown) is reserved for legacy records missing
+// source metadata so frontends degrade neutrally without guessing from focus.
+type ActorKind string
+
+const (
+	ActorUnknown ActorKind = ""
+	ActorHuman   ActorKind = "human"
+	ActorAgent   ActorKind = "agent"
+	ActorSystem  ActorKind = "system"
+)
+
+// ViewEvent carries optional structured Deep View display or form metadata
+// emitted by show_view / ask_view or rich execution results.
+type ViewEvent struct {
+	RequestID string `json:"request_id,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Kind      string `json:"kind,omitempty"` // "display", "form", or "result_card"
+	Blocking  bool   `json:"blocking,omitempty"`
+	Status    string `json:"status,omitempty"` // "shown", "waiting", "submitted", "cancelled", "timed_out", "readonly"
+	Summary   string `json:"summary,omitempty"`
+	View      any    `json:"view,omitempty"`
+}
 
 // WindowEvent carries structured data before any text or widget rendering.
 type WindowEvent struct {
@@ -80,8 +106,24 @@ type WindowEvent struct {
 	// Duration optionally supplies elapsed turn wall-clock time for the Agent summary line.
 	Duration time.Duration `json:"duration,omitempty"`
 
+	// Optional explicit attribution and causal correlation fields (#448).
+	// All fields are omitempty so minimal CLI JSON output and legacy records
+	// stay strictly backward-compatible.
+	SessionID     string    `json:"session_id,omitempty"`
+	VMGeneration  int       `json:"vm_generation,omitempty"`
+	EventID       string    `json:"event_id,omitempty"`
+	ParentEventID string    `json:"parent_event_id,omitempty"`
+	CallID        string    `json:"call_id,omitempty"`
+	TurnSeq       int64     `json:"turn_seq,omitempty"`
+	ParentTurnSeq int64     `json:"parent_turn_seq,omitempty"`
+	FloorFrameID  uint64    `json:"floor_frame_id,omitempty"`
+	ActorKind     ActorKind `json:"actor_kind,omitempty"`
+	Detached      bool      `json:"detached,omitempty"`
+
 	// AskPrompt carries nested user.ask() prompt metadata.
 	AskPrompt *AskPromptEvent `json:"ask_prompt,omitempty"`
+	// View carries optional structured Deep View display/form metadata.
+	View *ViewEvent `json:"view,omitempty"`
 	// Notice carries system/lifecycle messages for EventSystemNotice.
 	Notice string `json:"notice,omitempty"`
 }
@@ -120,6 +162,7 @@ func FromAgentEvent(actor string, floorDepth int, ev agent.Event) WindowEvent {
 		Seq:               ev.Seq,
 		Timestamp:         ev.Timestamp,
 		Actor:             actor,
+		ActorKind:         ActorAgent,
 		FloorDepth:        floorDepth,
 		Step:              ev.Step,
 		Text:              ev.Text,
@@ -145,24 +188,46 @@ func FromAgentEvent(actor string, floorDepth int, ev agent.Event) WindowEvent {
 		we.Type = EventToolCallStart
 		if ev.ToolCall != nil {
 			we.Code = ev.ToolCall.Code
+			we.CallID = ev.ToolCall.CallID
 		}
 	case agent.EventToolCallResult:
 		we.Type = EventToolCallResult
-		if ev.ToolResult != nil && ev.ToolResult.Receipts != nil {
-			we.Receipts = ev.ToolResult.Receipts
+		if ev.ToolResult != nil {
+			we.CallID = ev.ToolResult.CallID
+			if ev.ToolResult.VMGeneration > 0 {
+				we.VMGeneration = ev.ToolResult.VMGeneration
+			}
+			if ev.ToolResult.Receipts != nil {
+				we.Receipts = ev.ToolResult.Receipts
+			}
 		}
 	case agent.EventBackgroundLogs:
 		we.Type = EventBackgroundLogs
+		if ev.BackgroundLogs != nil {
+			we.CallID = ev.BackgroundLogs.CallID
+		}
+		if we.CallID == "" {
+			we.Detached = true
+		}
 	case agent.EventPermissionRequest:
 		we.Type = EventPermissionRequest
+		if ev.PermissionRequest != nil {
+			we.CallID = ev.PermissionRequest.CallID
+		}
 	case agent.EventPermissionReply:
 		we.Type = EventPermissionReply
+		if ev.PermissionReply != nil {
+			we.CallID = ev.PermissionReply.CallID
+		}
 	case agent.EventLimitReminder:
 		we.Type = EventLimitReminder
 	case agent.EventContextPruned:
 		we.Type = EventContextPruned
 	case agent.EventLoopGuard:
 		we.Type = EventLoopGuard
+		if ev.LoopGuard != nil {
+			we.CallID = ev.LoopGuard.CallID
+		}
 	case agent.EventStreamRetry:
 		we.Type = EventStreamRetry
 	case agent.EventUsage:

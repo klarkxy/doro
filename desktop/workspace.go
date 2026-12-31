@@ -551,6 +551,15 @@ type rowSearchCache struct {
 type row struct {
 	id                  int
 	kind, caption, text string
+	actor               string
+	actorKind           console.ActorKind
+	floorDepth          int
+	sessionID           string
+	vmGeneration        int
+	late                bool
+	archivedReplay      bool
+	segmentID           string
+	showSpeaker         bool
 	generation          int
 	turn                int64
 	archived            string
@@ -631,6 +640,16 @@ type sheet struct {
 	pendingEffortSet    *ui.Signal[bool]
 	pendingEffortTarget string
 	ai                  *ui.Signal[bool]
+	recipient           *ui.Signal[string]
+	availableRecipients *ui.Signal[[]string]
+	recipientValidator  func(string) (bool, string)
+	recipientDrafts     map[string]*recipientDraftSlot
+	promptNotice        *ui.Signal[string]
+	speakerTracker      console.SpeakerSegmentTracker
+	activeSessionID     string
+	activeVMGen         int
+	runningAI           bool
+	runningRecipient    string
 	alternate           *editor.Buffer
 	otherHistory        []string
 	otherPos            int
@@ -678,7 +697,7 @@ type sheet struct {
 	tailRowStart               int
 	tailItemStart              int
 	tailFailureStart           int
-	tailGroupID                string
+	tailGroupIDs               []string
 	tailDirtyFrom              int
 	tailIncrementalOK          bool
 	cachedTraceRev             int
@@ -714,53 +733,57 @@ func newSheetShell(id string, proj *projectRecord, title string, src titleSource
 		src = titleDefault
 	}
 	return &sheet{
-		id:                id,
-		projectID:         projID,
-		project:           dir,
-		title:             ui.NewSignal(title),
-		titleSource:       src,
-		state:             ui.NewSignal(st),
-		unread:            ui.NewSignal(0),
-		boundary:          boundary,
-		boundaryChanged:   ui.NewSignal(false),
-		recovery:          ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
-		editors:           make(map[*editor.Buffer]*editor.State),
-		live:              ui.NewSignal(st == stateHot),
-		model:             ui.NewSignal(""),
-		modelRevision:     ui.NewSignal(0),
-		modelInfo:         ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
-		modelState:        ui.NewSignal(modelStateMissing),
-		modelError:        ui.NewSignal(""),
-		pendingModel:      ui.NewSignal(""),
-		pendingEffort:     ui.NewSignal(llm.ReasoningEffort("")),
-		pendingEffortSet:  ui.NewSignal(false),
-		ai:                ui.NewSignal(false),
-		waiting:           ui.NewSignal[*interaction](nil),
-		forms:             map[string]*formState{},
-		pendingFollowups:  ui.NewSignalFunc([]string(nil), slices.Equal),
-		alternate:         editor.NewBuffer(""),
-		cwd:               ui.NewSignal(dir),
-		snapshot:          ui.NewSignal[*snapshot](nil),
-		historical:        ui.NewSignal[*row](nil),
-		rows:              ui.NewSignalFunc([]*row{}, nil),
-		draft:             editor.NewBuffer(""),
-		run:               ui.NewSignal[*execution](nil),
-		generation:        ui.NewSignal(1),
-		ended:             ui.NewSignal(st == stateClosed),
-		lastActiveAt:      time.Now(),
-		traceExpanded:     map[string]bool{},
-		traceRev:          ui.NewSignal(0),
-		focusedFailure:    ui.NewSignal(""),
-		activeExecs:       map[string]*row{},
-		fileDiffs:         ui.NewSignalFunc([]filediff.FileDiff(nil), nil),
-		diffRev:           ui.NewSignal(0),
-		diffTargets:       map[string]diffTargetInfo{},
-		diffSelectedPath:  ui.NewSignal(""),
-		diffUndoStatus:    ui.NewSignal(""),
-		diffUndoErr:       ui.NewSignal(""),
-		diffUndoing:       ui.NewSignal(false),
-		projectCtxSummary: ui.NewSignal(""),
-		approvalSummary:   ui.NewSignal(""),
+		id:                  id,
+		projectID:           projID,
+		project:             dir,
+		title:               ui.NewSignal(title),
+		titleSource:         src,
+		state:               ui.NewSignal(st),
+		unread:              ui.NewSignal(0),
+		boundary:            boundary,
+		boundaryChanged:     ui.NewSignal(false),
+		recovery:            ui.NewSignalFunc[*archiveRecoveryState](nil, nil),
+		editors:             make(map[*editor.Buffer]*editor.State),
+		live:                ui.NewSignal(st == stateHot),
+		model:               ui.NewSignal(""),
+		modelRevision:       ui.NewSignal(0),
+		modelInfo:           ui.NewSignalFunc(cli.WindowModelInfo{}, nil),
+		modelState:          ui.NewSignal(modelStateMissing),
+		modelError:          ui.NewSignal(""),
+		pendingModel:        ui.NewSignal(""),
+		pendingEffort:       ui.NewSignal(llm.ReasoningEffort("")),
+		pendingEffortSet:    ui.NewSignal(false),
+		ai:                  ui.NewSignal(false),
+		recipient:           ui.NewSignal(console.DefaultAgentRecipient),
+		availableRecipients: ui.NewSignalFunc([]string(nil), slices.Equal),
+		recipientDrafts:     make(map[string]*recipientDraftSlot),
+		promptNotice:        ui.NewSignal(""),
+		waiting:             ui.NewSignal[*interaction](nil),
+		forms:               map[string]*formState{},
+		pendingFollowups:    ui.NewSignalFunc([]string(nil), slices.Equal),
+		alternate:           editor.NewBuffer(""),
+		cwd:                 ui.NewSignal(dir),
+		snapshot:            ui.NewSignal[*snapshot](nil),
+		historical:          ui.NewSignal[*row](nil),
+		rows:                ui.NewSignalFunc([]*row{}, nil),
+		draft:               editor.NewBuffer(""),
+		run:                 ui.NewSignal[*execution](nil),
+		generation:          ui.NewSignal(1),
+		ended:               ui.NewSignal(st == stateClosed),
+		lastActiveAt:        time.Now(),
+		traceExpanded:       map[string]bool{},
+		traceRev:            ui.NewSignal(0),
+		focusedFailure:      ui.NewSignal(""),
+		activeExecs:         map[string]*row{},
+		fileDiffs:           ui.NewSignalFunc([]filediff.FileDiff(nil), nil),
+		diffRev:             ui.NewSignal(0),
+		diffTargets:         map[string]diffTargetInfo{},
+		diffSelectedPath:    ui.NewSignal(""),
+		diffUndoStatus:      ui.NewSignal(""),
+		diffUndoErr:         ui.NewSignal(""),
+		diffUndoing:         ui.NewSignal(false),
+		projectCtxSummary:   ui.NewSignal(""),
+		approvalSummary:     ui.NewSignal(""),
 	}
 }
 
@@ -1320,6 +1343,19 @@ func (a *workspace) submit(s *sheet) {
 	if cls.Kind == console.InputEmpty {
 		return
 	}
+	if s.ai.Peek() {
+		if ok, reason := s.validateActiveRecipient(); !ok {
+			if s.promptNotice != nil {
+				s.promptNotice.Set(fmt.Sprintf("收件人 %s 当前不可用（%s），未自动改投其他收件人，草稿已保留。", s.activeRecipient(), reason))
+			}
+			return
+		}
+	}
+	if s.promptNotice != nil {
+		s.promptNotice.Set("")
+	}
+	s.runningAI = s.ai.Peek()
+	s.runningRecipient = s.activeRecipient()
 	a.ownedWindows[s.id] = true
 	s.totalTurns++
 	a.applyAutoTitle(s, text, s.ai.Peek())
@@ -1338,7 +1374,8 @@ func (a *workspace) submit(s *sheet) {
 	s.popTailKind("prompt")
 	if s.ai.Peek() {
 		s.number++
-		q := &row{id: s.number, kind: "question", caption: "user", text: text}
+		q := &row{id: s.number, kind: "question", caption: "user", text: text, actor: "user", actorKind: console.ActorHuman, floorDepth: 0}
+		s.applyRowSpeakerSegment(q)
 		s.appendRow(q)
 		a.bumpSearchRevIfActive()
 		s.activeQuestion = q
@@ -1349,14 +1386,18 @@ func (a *workspace) submit(s *sheet) {
 		s.activeQuestionToolReceipts = false
 		s.number++
 		r := &row{
-			id:        s.number,
-			kind:      "input",
-			caption:   "user",
-			text:      code,
-			eventID:   fmt.Sprintf("exec:%d", s.number),
-			status:    traceStatusRunning,
-			startedAt: time.Now(),
+			id:         s.number,
+			kind:       "input",
+			caption:    "user",
+			text:       code,
+			actor:      "user",
+			actorKind:  console.ActorHuman,
+			floorDepth: 0,
+			eventID:    fmt.Sprintf("exec:%d", s.number),
+			status:     traceStatusRunning,
+			startedAt:  time.Now(),
 		}
+		s.applyRowSpeakerSegment(r)
 		s.activeHumanExec = r
 		s.appendRow(r)
 		a.bumpSearchRevIfActive()
@@ -1531,8 +1572,10 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.live.Set(false)
 	}
 	s.run.Set(nil)
+	s.runningAI = false
 	s.clearAllInteractions()
 	s.endStream()
+	s.breakSpeakerSegment()
 	if !out.Exit {
 		s.refreshStatus()
 		s.syncFileDiffsFromTracker()
@@ -1629,6 +1672,9 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 }
 
 func (r *row) expired(p *sheet) bool {
+	if r != nil && (r.archivedReplay || (r.card != nil && r.card.snapshotOnly)) {
+		return true
+	}
 	return r.generation != 0 && (!p.live.Get() || p.generation.Get() != r.generation)
 }
 
@@ -1725,12 +1771,42 @@ func (s *sheet) resultText(text string) string {
 
 func (s *sheet) consume(ev console.WindowEvent) {
 	if ev.Type == console.EventTextDelta && ev.Text != "" {
+		vmGen := ev.VMGeneration
+		defaultActor := ""
+		if strings.TrimSpace(ev.Actor) == "" && ev.ActorKind == console.ActorUnknown && s.comment {
+			defaultActor = s.activeRecipient()
+		}
+		actor := strings.TrimSpace(ev.Actor)
+		if actor == "" {
+			actor = defaultActor
+		}
+		late := s.isEventStale(ev, vmGen)
+		detached := ev.Detached || late
+		if s.stream != nil {
+			sameStream := !detached && !s.stream.detached && !s.stream.late &&
+				s.stream.actor == actor &&
+				s.stream.floorDepth == ev.FloorDepth &&
+				(s.stream.sessionID == "" || ev.SessionID == "" || s.stream.sessionID == ev.SessionID) &&
+				(s.stream.vmGeneration == 0 || vmGen == 0 || s.stream.vmGeneration == vmGen)
+			if !sameStream {
+				s.endStream()
+			}
+		}
 		if s.stream == nil {
 			s.number++
-			s.stream = &row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(""), done: ui.NewSignal(false)}
+			caption := actor
+			if caption == "" {
+				caption = console.DefaultAgentRecipient
+			}
+			st := &row{id: s.number, kind: "markdown", caption: caption, filter: s.redact, live: ui.NewSignal(""), done: ui.NewSignal(false)}
+			s.stampRowAttribution(st, ev, defaultActor, console.ActorAgent, detached)
+			s.stream = st
 			s.beforeBusy(s.stream)
 		}
 		s.stream.live.Set(s.stream.live.Peek() + ev.Text)
+		if detached {
+			s.endStream()
+		}
 		return
 	}
 	renderer := s.win.Renderer()
@@ -1751,15 +1827,21 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	case console.EventToolCallStart:
 		s.endStream()
 		s.number++
+		actor := strings.TrimSpace(ev.Actor)
+		caption := actor
+		if caption == "" {
+			caption = console.DefaultAgentRecipient
+		}
 		r := &row{
 			id:        s.number,
 			kind:      "tool",
-			caption:   "doro",
+			caption:   caption,
 			text:      ev.Code,
 			startedAt: ev.Timestamp,
 			status:    traceStatusRunning,
 			eventID:   fmt.Sprintf("exec:%d", s.number),
 		}
+		s.stampRowAttribution(r, ev, "", console.ActorAgent, false)
 		if r.startedAt.IsZero() {
 			r.startedAt = time.Now()
 		}
@@ -1775,11 +1857,15 @@ func (s *sheet) consume(ev console.WindowEvent) {
 	case console.EventInput:
 		if ev.FloorDepth > 0 {
 			r := write("reply", "user", ev.Code)
-			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
-				r.parentEventID = s.activeHumanExec.eventID
+			if r != nil {
+				s.stampRowAttribution(r, ev, "user", console.ActorHuman, false)
+				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+					r.parentEventID = s.activeHumanExec.eventID
+				}
 			}
 		}
 	case console.EventStreamRetry:
+		s.breakSpeakerSegment()
 		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
 			if r := write("note", "重试", "上一段输出未完成，正在重试。"); r != nil {
 				r.detached = true
@@ -1793,14 +1879,30 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				s.stream.live.Set(end.FinalText)
 			}
 			if s.stream == nil && end.FinalText != "" {
+				defaultActor := ""
+				if strings.TrimSpace(ev.Actor) == "" && ev.ActorKind == console.ActorUnknown && s.comment {
+					defaultActor = s.activeRecipient()
+				}
+				caption := strings.TrimSpace(ev.Actor)
+				if caption == "" {
+					caption = defaultActor
+				}
+				if caption == "" {
+					caption = console.DefaultAgentRecipient
+				}
 				if hasDeepFence(end.FinalText) {
 					s.number++
-					s.beforeBusy(&row{id: s.number, kind: "markdown", caption: "doro", filter: s.redact, live: ui.NewSignal(end.FinalText), done: ui.NewSignal(true)})
+					r := &row{id: s.number, kind: "markdown", caption: caption, filter: s.redact, live: ui.NewSignal(end.FinalText), done: ui.NewSignal(true)}
+					s.stampRowAttribution(r, ev, defaultActor, console.ActorAgent, false)
+					s.beforeBusy(r)
 				} else {
-					write("reply", "doro", end.FinalText)
+					if r := write("reply", caption, end.FinalText); r != nil {
+						s.stampRowAttribution(r, ev, defaultActor, console.ActorAgent, false)
+					}
 				}
 			}
 			s.endStream()
+			s.breakSpeakerSegment()
 			if end.Error != "" {
 				safeErr := s.safeErrorMessage(end.Error)
 				if r := write("error", "错误", safeErr); r != nil {
@@ -1819,6 +1921,8 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if r := write("note", "提示", end.Notice); r != nil {
 				r.detached = true
 			}
+		} else {
+			s.breakSpeakerSegment()
 		}
 	case console.EventAskPrompt:
 		if ev.AskPrompt != nil {
@@ -1831,8 +1935,11 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				qText = s.redact(qText)
 			}
 			r := write("note", caption, qText)
-			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
-				r.parentEventID = s.activeHumanExec.eventID
+			if r != nil {
+				s.stampRowAttribution(r, ev, strings.TrimSpace(ev.AskPrompt.FromActor), console.ActorAgent, false)
+				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+					r.parentEventID = s.activeHumanExec.eventID
+				}
 			}
 		}
 	case console.EventActionApprovalReply:
@@ -1984,9 +2091,11 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			// folded into an unrelated execution step.
 			if r := write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true)); r != nil {
 				r.detached = true
+				s.stampRowAttribution(r, ev, "", console.ActorAgent, true)
 			}
 		}
 	case console.EventSystemNotice:
+		s.breakSpeakerSegment()
 		if r := write("note", "提示", strings.TrimSpace(ev.Notice)); r != nil {
 			r.detached = true
 		}

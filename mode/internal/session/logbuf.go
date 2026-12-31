@@ -116,11 +116,14 @@ func trimUTF8(s string, maxBytes int) string {
 }
 
 type turnLogSink struct {
-	buf        *boundedLogBuffer
-	turnSeq    int64
-	actor      string
-	floorDepth int
-	internal   bool
+	buf           *boundedLogBuffer
+	turnSeq       int64
+	actor         string
+	floorDepth    int
+	frameID       uint64
+	parentFrameID uint64
+	parentTurnSeq int64
+	internal      bool
 }
 
 // turnSink requires s.mu. Returns nil when the scope is background or detached.

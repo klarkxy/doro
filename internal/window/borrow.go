@@ -48,13 +48,24 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 	if top, ok := sess.FloorTop(); ok {
 		fromActor = top.Actor
 	}
-	sid, _ := w.currentIdentity()
+	sid, vmGen := w.currentIdentity()
+	if sid == "" {
+		sid = sess.ID()
+	}
 
 	var interruptedExec <-chan struct{}
 	value, err := sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
 		depth := sess.FloorDepth() - 1
 		if depth < 1 {
 			depth = 1
+		}
+		var (
+			frameID       uint64
+			parentTurnSeq int64
+		)
+		if top, ok := sess.FloorTop(); ok {
+			frameID = top.FrameID
+			parentTurnSeq = top.ParentTurnSeq
 		}
 		// BorrowFloor can detach this callback during the read. Capture the
 		// owning submit and tool together while this borrow is still live.
@@ -70,6 +81,18 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 		if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
 			tool = toolOrigin{}
+		}
+		parentOrigin := w.currentExecOrigin(floorCtx)
+		parentEventID := tool.eventID
+		if parentEventID == "" {
+			parentEventID = parentOrigin.eventID
+		}
+		if parentTurnSeq == 0 {
+			if tool.turnSeq > 0 {
+				parentTurnSeq = tool.turnSeq
+			} else {
+				parentTurnSeq = parentOrigin.turnSeq
+			}
 		}
 		var emit func(console.WindowEvent) error
 		if submission.Number != 0 {
@@ -98,15 +121,30 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// before the enclosing Submit returns. The request carries its identity.
 		replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
 		replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
+		replyCtx = context.WithValue(replyCtx, execOriginKey{}, nil)
 		replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
+		fromActorKind := parentOrigin.actorKind
+		if fromActorKind == console.ActorUnknown && fromActor != "" {
+			if fromActor == w.user.Name() {
+				fromActorKind = console.ActorHuman
+			} else {
+				fromActorKind = console.ActorAgent
+			}
+		}
 		askReq := UserAskRequest{
-			Submission: submission,
-			SessionID:  sid,
-			ToolCallID: tool.id,
-			FromActor:  fromActor,
-			FloorDepth: depth,
-			Question:   question,
-			Secret:     secret,
+			Submission:    submission,
+			SessionID:     sid,
+			VMGeneration:  vmGen,
+			EventID:       w.nextEventID(submission.Number),
+			ToolCallID:    tool.id,
+			ParentEventID: parentEventID,
+			ParentTurnSeq: parentTurnSeq,
+			FloorFrameID:  frameID,
+			FromActor:     fromActor,
+			FromActorKind: fromActorKind,
+			FloorDepth:    depth,
+			Question:      question,
+			Secret:        secret,
 		}
 		if secret {
 			var secretVal string
@@ -234,9 +272,18 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				cls.CommentText = *reply.CommentText
 			}
 			seq := w.record.NextSeq()
+			replyEvID := w.nextEventID(submission.Number)
 			if !appendCurrent(PublicTurn{
+				SessionID:      sid,
+				VMGeneration:   vmGen,
+				EventID:        replyEvID,
+				ParentEventID:  parentEventID,
+				CallID:         tool.id,
 				TurnSeq:        seq,
+				ParentTurnSeq:  parentTurnSeq,
+				FloorFrameID:   frameID,
 				Actor:          u.Name(),
+				ActorKind:      console.ActorHuman,
 				FloorDepth:     depth,
 				Code:           reply.RawInput,
 				CommentText:    cls.CommentText,
@@ -252,7 +299,17 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			if emit != nil {
 				_ = emit(console.WindowEvent{
 					Type:          console.EventInput,
+					SessionID:     sid,
+					VMGeneration:  vmGen,
+					EventID:       replyEvID,
+					ParentEventID: parentEventID,
+					CallID:        tool.id,
+					TurnSeq:       seq,
+					ShowIndex:     int(seq),
+					ParentTurnSeq: parentTurnSeq,
+					FloorFrameID:  frameID,
 					Actor:         u.Name(),
+					ActorKind:     console.ActorHuman,
 					FloorDepth:    depth,
 					Code:          reply.RawInput,
 					IsHuman:       true,
@@ -265,13 +322,27 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 			return "", nil
 		}
 
+		// Reserve TurnSeq and EventID before emitting EventInput so input and
+		// result share explicit parent/turn correlation.
+		seq := w.record.NextSeq()
+		replyEvID := w.nextEventID(submission.Number)
 		if emit != nil {
 			_ = emit(console.WindowEvent{
-				Type:       console.EventInput,
-				Actor:      u.Name(),
-				FloorDepth: depth,
-				Code:       reply.RawInput,
-				IsHuman:    true,
+				Type:          console.EventInput,
+				SessionID:     sid,
+				VMGeneration:  vmGen,
+				EventID:       replyEvID,
+				ParentEventID: parentEventID,
+				CallID:        tool.id,
+				TurnSeq:       seq,
+				ShowIndex:     int(seq),
+				ParentTurnSeq: parentTurnSeq,
+				FloorFrameID:  frameID,
+				Actor:         u.Name(),
+				ActorKind:     console.ActorHuman,
+				FloorDepth:    depth,
+				Code:          reply.RawInput,
+				IsHuman:       true,
 			})
 		}
 
@@ -281,7 +352,6 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// Execute reply verbatim on the borrowed `user` floor. mode natively binds
 		// `_<res.TurnSeq>` to the exact live JS value (even for multi-statement scripts,
 		// Map/Set/functions/circular objects, or >64 KiB strings that trigger Preview).
-		seq := w.record.NextSeq()
 		res, subErr := sess.Submit(floorCtx, mode.Request{
 			MinTurnSeq: seq,
 			Actor:      u.Name(),
@@ -327,9 +397,17 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		completed := PublicTurn{
 			BackgroundWarnings: warnings,
 
+			SessionID:      sid,
+			VMGeneration:   vmGen,
+			EventID:        replyEvID,
+			ParentEventID:  parentEventID,
+			CallID:         tool.id,
 			TurnSeq:        seq,
 			VMSeq:          res.TurnSeq,
+			ParentTurnSeq:  parentTurnSeq,
+			FloorFrameID:   frameID,
 			Actor:          u.Name(),
+			ActorKind:      console.ActorHuman,
 			Notice:         notice,
 			FloorDepth:     depth,
 			Code:           reply.RawInput,
@@ -351,8 +429,19 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		// potentially blocking consumer. Detached observers must not receive them.
 		batch := []PublicTurn{completed}
 		if len(res.BackgroundLogs) > 0 || res.BackgroundLogsTruncated || res.BackgroundLogsDropped > 0 {
-			batch = append(batch, PublicTurn{Actor: u.Name(), FloorDepth: depth, IsHuman: true, Status: mode.StatusCompleted,
-				Logs: res.BackgroundLogs, LogsTruncated: res.BackgroundLogsTruncated, LogsDropped: res.BackgroundLogsDropped, BackgroundLogs: true})
+			batch = append(batch, PublicTurn{
+				SessionID:      sid,
+				VMGeneration:   vmGen,
+				Actor:          u.Name(),
+				ActorKind:      console.ActorHuman,
+				FloorDepth:     depth,
+				IsHuman:        true,
+				Status:         mode.StatusCompleted,
+				Logs:           res.BackgroundLogs,
+				LogsTruncated:  res.BackgroundLogsTruncated,
+				LogsDropped:    res.BackgroundLogsDropped,
+				BackgroundLogs: true,
+			})
 		}
 		for _, turn := range batch {
 			w.record.appendVM(sess.ID(), turn)
@@ -366,12 +455,20 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				turnIdx = int(res.TurnSeq)
 			}
 			_ = emit(console.WindowEvent{
-				Type:       console.EventToolCallResult,
-				Actor:      u.Name(),
-				FloorDepth: depth,
-				TurnIndex:  turnIdx,
-				ShowIndex:  int(seq),
-				SourceCode: reply.RawInput,
+				Type:          console.EventToolCallResult,
+				SessionID:     sid,
+				VMGeneration:  vmGen,
+				ParentEventID: replyEvID,
+				CallID:        tool.id,
+				TurnSeq:       seq,
+				ParentTurnSeq: parentTurnSeq,
+				FloorFrameID:  frameID,
+				Actor:         u.Name(),
+				ActorKind:     console.ActorHuman,
+				FloorDepth:    depth,
+				TurnIndex:     turnIdx,
+				ShowIndex:     int(seq),
+				SourceCode:    reply.RawInput,
 				ToolResult: &agent.ToolCallResultEvent{
 					BackgroundWarnings: warnings,
 
@@ -397,9 +494,13 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		if len(batch) > 1 {
 			if emit != nil {
 				_ = emit(console.WindowEvent{
-					Type:       console.EventBackgroundLogs,
-					Actor:      u.Name(),
-					FloorDepth: depth,
+					Type:         console.EventBackgroundLogs,
+					SessionID:    sid,
+					VMGeneration: vmGen,
+					Actor:        u.Name(),
+					ActorKind:    console.ActorHuman,
+					FloorDepth:   depth,
+					Detached:     true,
 					BackgroundLogs: &agent.BackgroundLogsEvent{
 						Entries:   res.BackgroundLogs,
 						Truncated: res.BackgroundLogsTruncated,

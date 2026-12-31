@@ -215,3 +215,57 @@ func wrapTheme(theme console.Theme, seq, text string) string {
 	}
 	return seq + text + theme.Reset
 }
+
+// FormatFailureRecall renders an append-only index of recorded JS execution
+// failures and failing command/test summaries for `.failures` recall.
+// Emits zero ANSI escape sequences when theme.Enabled is false.
+func FormatFailureRecall(failures []console.FailureRef, cmdFailures []CommandFailureSummary, entries []console.ProjectedEntry, floorDepth int, theme console.Theme) string {
+	indent := console.FloorIndent(floorDepth)
+	if len(failures) == 0 && len(cmdFailures) == 0 {
+		return indent + wrapTheme(theme, theme.SystemNotice, "no execution or command failures recorded")
+	}
+
+	stepNumByID := make(map[string]int, len(entries))
+	entryByID := make(map[string]console.ProjectedEntry, len(entries))
+	stepNum := 0
+	for _, e := range entries {
+		entryByID[e.ID] = e
+		if e.Kind == console.EntryExecution && e.Execution != nil {
+			stepNum++
+			stepNumByID[e.ID] = stepNum
+		}
+	}
+
+	var sections []string
+	if len(failures) > 0 {
+		var lines []string
+		lines = append(lines, indent+wrapTheme(theme, theme.ErrorTitle, fmt.Sprintf("execution failures (%d):", len(failures))))
+		for i, f := range failures {
+			label := fmt.Sprintf("#%d", i+1)
+			if sn, ok := stepNumByID[f.EntryID]; ok {
+				label = fmt.Sprintf("step #%d", sn)
+			}
+			actor := f.Actor
+			if actor == "" {
+				actor = "unknown"
+			}
+			msg := strings.TrimSpace(f.Message)
+			if msg == "" {
+				msg = "execution error"
+			}
+			line := fmt.Sprintf("  %s (%s): %s", label, actor, truncateDisplayBytes(msg, maxFailureLineBytes))
+			lines = append(lines, indent+wrapTheme(theme, theme.Stderr, line))
+			if e, ok := entryByID[f.EntryID]; ok && e.Execution != nil && strings.TrimSpace(e.Execution.Code) != "" {
+				codeLine := singleLinePreview(e.Execution.Code, 96)
+				lines = append(lines, indent+"    "+wrapTheme(theme, theme.Dim, "code: "+codeLine))
+			}
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+	for i := range cmdFailures {
+		if block := FormatCommandFailures(&cmdFailures[i], floorDepth, theme); block != "" {
+			sections = append(sections, block)
+		}
+	}
+	return strings.Join(sections, "\n")
+}

@@ -223,12 +223,13 @@ func TestTUIConsumerAndPlainConsumerParity(t *testing.T) {
 		t.Fatalf("PlainConsumer emitted ANSI escape sequences:\n%q", plainStr)
 	}
 
-	// Both must render prompt, folded result with `_3`, `$` non-zero exit, CJK error caret, retry notice, and summary.
+	// Both must render lightweight historical prompt, per-segment speaker header, folded result with `_3`, `$` non-zero exit, CJK error caret, retry notice, and summary.
 	for name, s := range map[string]string{"tui": console.StripANSI(tuiStr), "plain": plainStr} {
 		for _, want := range []string{
-			"user › // 检查测试并分析结果",
+			"? 检查测试并分析结果",
+			"  ◉ doro",
 			"discarding partial output: transient EOF",
-			"  doro › await $`go test ./...`",
+			"  › await $`go test ./...`",
 			"  ok pkg/a",
 			"  exit 1",
 			"  …已折叠 5 行，_3 取全部",

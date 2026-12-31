@@ -1,6 +1,7 @@
 package window_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/agent"
+	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/llm"
 	"github.com/klarkxy/doro/internal/window"
@@ -283,5 +285,109 @@ func TestViewHostSurvivesSessionReset(t *testing.T) {
 	}
 	if s, _ := bgErr.(string); !strings.Contains(s, "background") && !strings.Contains(s, "busy") && !strings.Contains(s, "floor") {
 		t.Fatalf("expected background ask_view rejection, got %#v", bgErr)
+	}
+}
+
+func TestTerminalViewHostFallbackAndFormSecurityBoundary(t *testing.T) {
+	var out bytes.Buffer
+	answers := []string{"2", "4", "y", ""} // choice=#2 (prod), number=4, toggle=y, submit=Enter
+	ansIdx := 0
+	host := window.NewTerminalViewHost(window.TerminalViewHostConfig{
+		Out: &out,
+		PromptLine: func(_ context.Context, _ string) (string, error) {
+			if ansIdx >= len(answers) {
+				return "", nil
+			}
+			s := answers[ansIdx]
+			ansIdx++
+			return s, nil
+		},
+	})
+
+	approvalCalled := false
+	w, err := window.New(window.Config{
+		ViewHost: host,
+		Approval: &approval.Engine{
+			Mode: approval.ModeMutating,
+			Decider: approval.DeciderFunc(func(_ context.Context, _ approval.Action) (approval.Reply, error) {
+				approvalCalled = true
+				return approval.Reply{Decision: approval.DenyOnce, Reason: "blocked"}, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// 1. show_view with a chart and an unsupported diagram renders readable summary + explicit notice.
+	var got any
+	_, err = w.Submit(context.Background(), console.SubmitRequest{
+		Code: `
+			const r1 = show_view({ title: "访问统计", view: { type: "chart", kind: "bar", categories: ["周一","周二"], series: [{ name: "访问", values: [12, 30] }], unit: "次" } });
+			const r2 = show_view({ title: "架构图", view: { type: "diagram", label: "服务依赖", nodes: ["A","B"], edges: ["A->B"] } });
+			const ans = await ask_view({
+				title: "部署参数",
+				view: {
+					type: "stack",
+					children: [
+						{ type: "choice", id: "env", label: "环境", options: [{ label: "测试", value: "staging" }, { label: "生产", value: "prod" }] },
+						{ type: "number", id: "replicas", label: "副本数", value: 2 },
+						{ type: "toggle", id: "approve", label: "允许高风险操作", value: false },
+						{ type: "submit", id: "go", label: "确认提交" }
+					]
+				}
+			});
+			({ fallback: r1.fallback, unsupported: r2.unsupported, env: ans.values.env, replicas: ans.values.replicas, approve: ans.values.approve })
+		`,
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
+			got = ev.ToolResult.Result
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := got.(map[string]any)
+	if !ok || m["fallback"] != "terminal" || m["env"] != "prod" || m["approve"] != true {
+		t.Fatalf("unexpected terminal view host result: %#v", got)
+	}
+	if approvalCalled {
+		t.Fatal("ordinary ask_view form must not invoke or bypass dedicated Approval handler")
+	}
+	rendered := out.String()
+	for _, want := range []string{"访问统计", "12 次", "30 次", "终端不支持的视觉类型: diagram", "1. 测试", "2. 生产", "普通交互表单仅用于收集数据，不会授予系统或高风险操作权限"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("terminal output missing %q:\n%s", want, rendered)
+		}
+	}
+
+	// 2. Non-interactive terminal host explicitly informs user when ask_view cannot prompt.
+	var nonInteractiveBuf bytes.Buffer
+	nonInteractive := window.NewTerminalViewHost(window.TerminalViewHostConfig{Out: &nonInteractiveBuf})
+	w2, err := window.New(window.Config{ViewHost: nonInteractive})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+
+	var askErr any
+	_, err = w2.Submit(context.Background(), console.SubmitRequest{
+		Code: `let msg = ""; try { await ask_view({ title: "确认", view: { type: "options", id: "o", options: [{ label: "A" }, { label: "B" }] } }); } catch (e) { msg = String(e); } msg`,
+	}, func(ev console.WindowEvent) error {
+		if ev.Type == console.EventToolCallResult && ev.ToolResult != nil {
+			askErr = ev.ToolResult.Result
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := askErr.(string); !strings.Contains(s, "unavailable") {
+		t.Fatalf("expected interactive unsupported error, got %#v", askErr)
+	}
+	if !strings.Contains(nonInteractiveBuf.String(), "非交互模式") || !strings.Contains(nonInteractiveBuf.String(), "1. A") {
+		t.Fatalf("expected explicit non-interactive notice + text choices, got:\n%s", nonInteractiveBuf.String())
 	}
 }

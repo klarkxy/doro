@@ -141,6 +141,11 @@ func (a *workspace) view() {
 	once(ui.KeyK, a.focusSearch)
 	once(ui.KeyI, a.showDetails)
 	once(ui.KeyJ, a.openInspector)
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyX, func() {
+		if !a.c.ShortcutRepeated() {
+			a.openPlugins()
+		}
+	})
 	once(ui.KeyE, func() { a.jumpToFailedStep(a.active(), "") })
 	ui.Shortcut(ui.Cmd, ui.KeyEnd, a.bottom)
 	once(ui.KeyC, func() {
@@ -439,7 +444,7 @@ func (a *workspace) details() {
 		})
 		ui.Divider()
 		ui.Text("快捷键").Style(muted, s.FontSize(12))
-		for _, pair := range [][2]string{{"运行", "Ctrl + Enter"}, {"换行", "Shift + Enter"}, {"停止", "Ctrl + C"}, {"历史", "↑  ↓"}, {"新建窗口", "Ctrl + N"}, {"搜索窗口", "Ctrl + K"}, {"项目导航", "Ctrl + B"}, {"窗口详情", "Ctrl + I"}, {"变量与结果", "Ctrl + J"}} {
+		for _, pair := range [][2]string{{"运行", "Ctrl + Enter"}, {"换行", "Shift + Enter"}, {"切换 AI / JS", "Ctrl + /"}, {"停止", "Ctrl + C"}, {"历史", "↑  ↓"}, {"新建窗口", "Ctrl + N"}, {"搜索窗口", "Ctrl + K"}, {"项目导航", "Ctrl + B"}, {"窗口详情", "Ctrl + I"}, {"变量与结果", "Ctrl + J"}, {"APP", "Ctrl + Shift + X"}} {
 			ui.Row().Children(func() { ui.Text(pair[0]); ui.Spacer(); ui.Text(pair[1]).Style(muted, s.Font(mono), s.FontSize(12)) })
 		}
 	})

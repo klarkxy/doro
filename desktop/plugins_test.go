@@ -51,15 +51,45 @@ func TestPluginsSidebarPinOpenActionUnloadAndFocus(t *testing.T) {
 	t.Cleanup(tt.Close)
 	tt.Advance(350 * time.Millisecond)
 
-	// 1. Open Plugins Manager from top bar.
-	if err := tt.Click("插件"); err != nil {
-		t.Fatalf("open plugins manager: %v", err)
+	// 1. Open APP Manager from sidebar/top bar using unified uppercase "APP" entry.
+	if err := tt.Click("APP"); err != nil {
+		t.Fatalf("open APP manager: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if !tt.HasText("工作区速查样例") || !tt.HasText("标准只读插件") || !tt.HasText("能力支持矩阵（v0.1）") || !tt.HasText("校验失败（已隔离 1）") {
-		t.Fatalf("missing plugins manager content: %.1000s", strings.Join(tt.Texts(), " | "))
+	if !tt.HasText("已识别 APP（2）") || !tt.HasText("工作区速查样例") || !tt.HasText("标准只读插件") || !tt.HasText("能力支持矩阵（v0.1）") || !tt.HasText("校验失败（已隔离 1）") {
+		t.Fatalf("missing APP manager content: %.1000s", strings.Join(tt.Texts(), " | "))
+	}
+	// Panel ID, state file path, and discovery roots must stay strictly backward-compatible.
+	if a.plugins.panel.id != "doro.plugins" {
+		t.Fatalf("panel id changed: got %q want doro.plugins", a.plugins.panel.id)
+	}
+	if filepath.Base(a.pluginStatePath()) != "plugins.json" {
+		t.Fatalf("state path changed: %q", a.pluginStatePath())
 	}
 	capture(t, tt, "plugins-manager")
+
+	// Rescan notice uses unified APP copy.
+	if err := tt.Click("重新扫描 APP"); err != nil {
+		t.Fatalf("rescan APP: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("已完成 APP 目录扫描") {
+		t.Fatalf("missing APP rescan notice: %.1000s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// In-panel filter handles matches and empty state cleanly.
+	a.plugins.query.Set("no-such-app-xyz")
+	tt.Advance(150 * time.Millisecond)
+	if !tt.HasText("没有匹配的 APP。") {
+		t.Fatalf("missing APP filter empty state: %.1000s", strings.Join(tt.Texts(), " | "))
+	}
+	if err := tt.Click("清空 APP 筛选"); err != nil {
+		t.Fatalf("clear APP filter: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if !tt.HasText("工作区速查样例") {
+		t.Fatalf("APP list did not recover after clearing filter")
+	}
 
 	// 2. Pin the bundled sample plugin to top navigation.
 	basePanels := len(a.panels.Peek())
@@ -76,7 +106,7 @@ func TestPluginsSidebarPinOpenActionUnloadAndFocus(t *testing.T) {
 		t.Fatalf("click pinned nav button: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if !tt.HasText("声明式安全边界") || !tt.HasText("插入会话状态") || !tt.HasText("常用参考") || !tt.HasText("首版验收要点") {
+	if !tt.HasText("声明式安全边界") || !tt.HasText("插入会话状态") || !tt.HasText("常用参考") || !tt.HasText("首版验收要点") || !tt.HasText("APP 管理") {
 		t.Fatalf("declarative sidebar view missing content: %.1000s", strings.Join(tt.Texts(), " | "))
 	}
 	capture(t, tt, "plugin-sidebar-view")
@@ -209,5 +239,192 @@ func TestPluginAIDraftGuardAndLayoutPreservationOnClose(t *testing.T) {
 	saved := loadLayout(layoutPath)
 	if !saved.Right {
 		t.Fatalf("expected layout.Right preserved as true on close, got %+v", saved)
+	}
+}
+
+func TestAppLegacyStateKeyboardSearchNarrowAndCollapsedSidebars(t *testing.T) {
+	workDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "doro")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	layoutPath := filepath.Join(stateDir, "layout.json")
+
+	// Seed a legacy plugins.json state file with pinned bundled sample.
+	legacyState := `{
+		"version": 1,
+		"plugins": {
+			"doro-workbench-sample": {
+				"enabled": true,
+				"pinned": true
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(stateDir, "plugins.json"), []byte(legacyState), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed one broken plugin to ensure invalid diagnostics never leak into sidebar search.
+	badDir := filepath.Join(workDir, ".doro", "plugins", "secret-broken")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "plugin.json"), []byte(`{
+		"$schema": "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json",
+		"name": "broken-hidden-id"
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := newWorkspace(workDir, layoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+	tt := ui.NewTester(a.view, 1140, 760)
+	t.Cleanup(tt.Close)
+	tt.Advance(300 * time.Millisecond)
+
+	// 1. Legacy plugins.json state loads cleanly and preserves discovery roots.
+	roots := a.pluginRoots()
+	if len(roots) != 2 || !strings.HasSuffix(filepath.ToSlash(roots[0].Dir), "/.doro/plugins") || !strings.HasSuffix(filepath.ToSlash(roots[1].Dir), "/plugins") {
+		t.Fatalf("unexpected plugin roots: %+v", roots)
+	}
+	if _, ok := tt.Find("工作区速查"); !ok {
+		t.Fatalf("legacy pinned plugin not restored: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// 2. Collapse BOTH sidebars -> full normal REPL operation still works.
+	a.left.Set(false)
+	a.right.Set(false)
+	tt.Advance(200 * time.Millisecond)
+	p := a.active()
+	runLine(t, tt, p, "1+2")
+	if !tt.HasExactText("3") {
+		t.Fatalf("REPL did not run with both sidebars collapsed: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// 3. Keyboard shortcut Ctrl+Shift+X opens APP manager, pressing again closes & restores focus.
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyX)
+	tt.Advance(250 * time.Millisecond)
+	if !a.right.Peek() || a.panel.Peek() != a.plugins.panel || !tt.HasText("已识别 APP（1）") {
+		t.Fatalf("Ctrl+Shift+X did not open APP manager: right=%v panel=%v", a.right.Peek(), a.panel.Peek())
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyX)
+	tt.Advance(200 * time.Millisecond)
+	if a.right.Peek() {
+		t.Fatal("second Ctrl+Shift+X did not collapse APP manager")
+	}
+	tt.Type("after_shortcut")
+	if p.draft.String() != "after_shortcut" {
+		t.Fatalf("focus not restored after closing APP manager via shortcut: %q", p.draft.String())
+	}
+	p.draft.Set("")
+
+	// 4. Window details panel lists concrete feature name "变量与结果" and "Ctrl + Shift + X".
+	tt.Key(ui.Cmd, ui.KeyI)
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("变量与结果") || !tt.HasText("Ctrl + Shift + X") {
+		t.Fatalf("details panel missing shortcut hint or concrete tool name: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+	tt.Key(ui.Cmd, ui.KeyI)
+	tt.Advance(150 * time.Millisecond)
+
+	// 5. Sidebar search surfaces APP for "APP", legacy "插件", and "工作区速查", never leaks invalid plugins,
+	// and never pollutes unrelated short/substring queries with the manager hit.
+	for _, q := range []string{"a", "p", "管", "理", "插", "apple"} {
+		for _, h := range a.searchApps(q) {
+			if h.OpenManager {
+				t.Fatalf("query %q unexpectedly matched APP manager: %+v", q, h)
+			}
+		}
+	}
+	if hits := a.searchApps("APP"); len(hits) == 0 || !hits[0].OpenManager || hits[0].Title != "APP" {
+		t.Fatalf("searchApps(APP) = %+v", hits)
+	}
+	if hits := a.searchApps("插件"); len(hits) == 0 || !hits[0].OpenManager || hits[0].Title != "APP" {
+		t.Fatalf("searchApps(插件) = %+v", hits)
+	}
+	if hits := a.searchApps("速查"); len(hits) != 1 || hits[0].PluginID != "doro-workbench-sample" {
+		t.Fatalf("searchApps(速查) = %+v", hits)
+	}
+	if hits := a.searchApps("broken-hidden-id"); len(hits) != 0 {
+		t.Fatalf("invalid plugin leaked into searchApps: %+v", hits)
+	}
+
+	// Clicking an APP manager search hit while APP manager is ALREADY open must keep it open (not toggle-close).
+	a.left.Set(true)
+	a.openPanel(a.plugins.panel)
+	a.searchQuery.Set("APP")
+	tt.Advance(200 * time.Millisecond)
+	if !a.right.Peek() || a.panel.Peek() != a.plugins.panel {
+		t.Fatal("precondition: APP manager should be open")
+	}
+	if err := tt.Click("APP: APP"); err != nil {
+		t.Fatalf("click APP manager search hit: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !a.right.Peek() || a.panel.Peek() != a.plugins.panel {
+		t.Fatalf("clicking APP manager search hit toggle-closed the open panel: right=%v panel=%v", a.right.Peek(), a.panel.Peek())
+	}
+
+	// Verify UI search renders APP result and clicking it opens the sample view.
+	a.searchQuery.Set("速查")
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("APP: 工作区速查样例") && !tt.HasText("工作区速查样例") {
+		t.Fatalf("sidebar search did not render APP hit: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+	if err := tt.Click("APP: 工作区速查样例"); err != nil {
+		t.Fatalf("click APP search hit: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("声明式安全边界") || !tt.HasText("APP 管理") {
+		t.Fatalf("clicking APP search hit did not open view: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// 6. Narrow window layout renders APP drawer, manager, scan button, and cards cleanly without clipping.
+	tt.Resize(520, 720)
+	tt.Advance(300 * time.Millisecond)
+	tt.Key(ui.Cmd, ui.KeyB) // open narrow left drawer
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("APP") {
+		t.Fatalf("narrow drawer missing APP entry: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+	if err := tt.Click("APP"); err != nil {
+		t.Fatalf("open APP from narrow drawer: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if !a.inspector.Peek() || a.drawer.Peek() {
+		t.Fatalf("narrow APP open state wrong: drawer=%v inspector=%v", a.drawer.Peek(), a.inspector.Peek())
+	}
+	if _, ok := tt.Find("重新扫描 APP"); !ok {
+		t.Fatalf("narrow APP manager missing expected copy: %.800s", strings.Join(tt.Texts(), " | "))
+	}
+	capture(t, tt, "app-manager-narrow")
+	if b, ok := tt.Find("重新扫描 APP"); !ok || b.X < 0 || b.X+b.W > 520 {
+		t.Fatalf("scan button clipped on narrow window: ok=%v bounds=%+v", ok, b)
+	}
+
+	// Verify unloading the last active APP shows the Chinese empty state with compatible directories.
+	if err := a.plugins.manager.Unload("doro-workbench-sample"); err != nil {
+		t.Fatal(err)
+	}
+	a.plugins.bump()
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("当前没有已加载的 APP。") || !tt.HasText("已卸载 APP（1）") || !tt.HasText(".doro/plugins") {
+		t.Fatalf("missing APP empty/unloaded copy: %.1000s", strings.Join(tt.Texts(), " | "))
+	}
+
+	// Closing narrow APP drawer via Escape restores focus to active prompt
+	// once the drawer's closing animation unmounts the overlay.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(500 * time.Millisecond)
+	if a.inspector.Peek() {
+		t.Fatal("Escape did not close narrow APP drawer")
+	}
+	tt.Type("narrow_ok")
+	if p.draft.String() != "narrow_ok" {
+		t.Fatalf("focus not restored after narrow Escape: draft=%q fieldValid=%v fieldFocused=%v searchFocused=%v narrow=%v drawer=%v inspector=%v",
+			p.draft.String(), p.field.Valid(), p.field.Focused(), a.isSearchFocused(), a.narrow(), a.drawer.Peek(), a.inspector.Peek())
 	}
 }

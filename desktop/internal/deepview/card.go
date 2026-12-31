@@ -38,6 +38,26 @@ type Card struct {
 	Interactive bool   `json:"-"`
 }
 
+// Clone returns an independent deep copy of c so historical or archived
+// snapshots are completely detached from any live state or subsequent edits.
+func (c *Card) Clone() *Card {
+	if c == nil {
+		return nil
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		cp := *c
+		return &cp
+	}
+	var out Card
+	if err := json.Unmarshal(raw, &out); err != nil {
+		cp := *c
+		return &cp
+	}
+	out.Interactive = c.Interactive
+	return &out
+}
+
 // Option is one selectable choice or quick-reply option.
 type Option struct {
 	Label       string `json:"label"`

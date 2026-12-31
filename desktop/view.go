@@ -19,25 +19,102 @@ import (
 
 // One card belongs to one immutable result or one fenced block. The list
 // can unmount its rows at any time. Local choices survive that virtualization.
+// Cards ALWAYS hold frozen snapshot data and never bind back to live VM variables.
 type cardView struct {
-	card     *deepview.Card
-	src      string
-	raw      *ui.Signal[bool]
-	redact   func(string) string
-	controls map[*deepview.Node]*cardControls
+	card         *deepview.Card
+	src          string
+	raw          *ui.Signal[bool]
+	redact       func(string) string
+	controls     map[*deepview.Node]*cardControls
+	snapshotGen  int
+	snapshotOnly bool
 }
 
 type cardControls struct {
-	tabular *ui.Signal[bool]
-	point   *ui.Signal[int]
-	sort    *ui.Signal[ui.SortOrder]
-	layout  *ui.Signal[ui.TableLayout]
-	page    *ui.Signal[int]
-	tab     *ui.Signal[int]
+	tabular     *ui.Signal[bool]
+	expanded    *ui.Signal[bool]
+	point       *ui.Signal[int]
+	selectedRow *ui.Signal[int]
+	sort        *ui.Signal[ui.SortOrder]
+	layout      *ui.Signal[ui.TableLayout]
+	page        *ui.Signal[int]
+	tab         *ui.Signal[int]
 }
 
 func newCard(c *deepview.Card, src string) *cardView {
 	return &cardView{card: c, src: src, raw: ui.NewSignal(false), controls: map[*deepview.Node]*cardControls{}}
+}
+
+func (v *cardView) cloneSnapshot(fallbackGen int) *cardView {
+	if v == nil || v.card == nil {
+		return nil
+	}
+	gen := v.snapshotGen
+	if gen <= 0 {
+		gen = fallbackGen
+	}
+	cp := newCard(v.card.Clone(), v.src)
+	cp.redact = v.redact
+	cp.snapshotGen = gen
+	cp.snapshotOnly = true
+	return cp
+}
+
+func (v *cardView) isHistoricalSnapshot(p *sheet) bool {
+	if v == nil {
+		return false
+	}
+	if v.snapshotOnly {
+		return true
+	}
+	if p == nil {
+		return false
+	}
+	if p.ended != nil && p.ended.Get() {
+		return true
+	}
+	if p.live != nil && !p.live.Get() {
+		return true
+	}
+	if v.snapshotGen > 0 && p.generation != nil && p.generation.Get() > v.snapshotGen {
+		return true
+	}
+	return false
+}
+
+func (v *cardView) snapshotBadge(p *sheet) string {
+	if !v.isHistoricalSnapshot(p) {
+		return ""
+	}
+	if v.snapshotOnly {
+		if v.snapshotGen > 0 {
+			return fmt.Sprintf("归档快照 · VM 代次 %d（只读）", v.snapshotGen)
+		}
+		return "归档快照 · 只读"
+	}
+	if v.snapshotGen > 0 {
+		return fmt.Sprintf("历史快照 · VM 代次 %d（独立于当前活 VM）", v.snapshotGen)
+	}
+	return "历史快照"
+}
+
+func (v *cardView) snapshotCitationTag(p *sheet) string {
+	if v == nil {
+		return ""
+	}
+	historical := v.snapshotOnly
+	if !historical && p != nil {
+		if (p.ended != nil && p.ended.Peek()) || (p.live != nil && !p.live.Peek()) || (v.snapshotGen > 0 && p.generation != nil && p.generation.Peek() > v.snapshotGen) {
+			historical = true
+		}
+	}
+	if !historical {
+		return ""
+	}
+	if v.snapshotGen > 0 {
+		return fmt.Sprintf("历史快照 · VM 代次 %d", v.snapshotGen)
+	}
+	return "历史快照"
 }
 
 func (v *cardView) state(n *deepview.Node) *cardControls {
@@ -45,12 +122,14 @@ func (v *cardView) state(n *deepview.Node) *cardControls {
 		return st
 	}
 	st := &cardControls{
-		tabular: ui.NewSignal(false),
-		point:   ui.NewSignal(-1),
-		sort:    ui.NewSignal(ui.SortOrder{}),
-		layout:  ui.NewSignalFunc(ui.TableLayout{}, ui.TableLayout.Equal),
-		page:    ui.NewSignal(0),
-		tab:     ui.NewSignal(0),
+		tabular:     ui.NewSignal(false),
+		expanded:    ui.NewSignal(false),
+		point:       ui.NewSignal(-1),
+		selectedRow: ui.NewSignal(-1),
+		sort:        ui.NewSignal(ui.SortOrder{}),
+		layout:      ui.NewSignalFunc(ui.TableLayout{}, ui.TableLayout.Equal),
+		page:        ui.NewSignal(0),
+		tab:         ui.NewSignal(0),
 	}
 	v.controls[n] = st
 	return st
@@ -63,6 +142,9 @@ func (p *sheet) resultCard(v any) *cardView {
 	}
 	view := newCard(c, "")
 	view.redact = p.redact
+	if p != nil && p.generation != nil {
+		view.snapshotGen = max(1, p.generation.Peek())
+	}
 	return view
 }
 
@@ -380,6 +462,14 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 			}
 			v = newCard(card, state.code)
 			v.redact = r.filter
+			if r.vmGeneration > 0 {
+				v.snapshotGen = r.vmGeneration
+				if p != nil && p.generation != nil && p.generation.Peek() > r.vmGeneration {
+					v.snapshotOnly = true
+				}
+			} else if p != nil && p.generation != nil {
+				v.snapshotGen = max(1, p.generation.Peek())
+			}
 			r.cards[slot] = v
 		}
 		a.drawCard(p, v, func() string { return state.code })
@@ -387,9 +477,29 @@ func (a *workspace) deepFence(p *sheet, r *row, b *markdown.CodeBlockView) {
 }
 
 func (a *workspace) drawCard(p *sheet, v *cardView, source func() string) {
-	ui.Column().Label(v.safe(v.card.AccessibleText())).Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(14), s.Background(side), s.Gap(12), s.Radius(10)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Text(v.safe(v.card.Title)).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.FontSize(16)).Selectable()
+	if v == nil || v.card == nil {
+		return
+	}
+	if v.snapshotGen == 0 && !v.snapshotOnly && p != nil && p.generation != nil {
+		v.snapshotGen = max(1, p.generation.Peek())
+	}
+	// Single visual boundary: all inner Deep View nodes render flat inside this
+	// single container so rich views have at most ONE necessary visual border.
+	ui.Column().Label(v.safe(v.card.AccessibleText())).Style(
+		s.Width(s.Fill), s.MinWidth(0), s.Padding(12, 14),
+		s.Background(side), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Gap(10), s.Radius(8),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(v.safe(v.card.Title)).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.FontSize(15)).Selectable()
+			ui.DynamicOn(func() string { return v.snapshotBadge(p) }, func(badge string) {
+				if badge == "" {
+					return
+				}
+				ui.Text(badge).Unselectable().
+					Tooltip("此视图展示捕获时的静态数据快照，不会绑定或读取当前活 VM 中的同名变量").
+					Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning), s.NoWrap(true))
+			})
 			ui.DynamicOn(v.raw.Get, func(raw bool) {
 				label := "查看原文"
 				if raw {
@@ -419,7 +529,7 @@ func (a *workspace) drawNode(p *sheet, v *cardView, n *deepview.Node) {
 		}
 		children := func(row bool) {
 			if row {
-				ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(10)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(12)).Children(func() {
 					for i := range n.Children {
 						ui.Column().Style(s.MinWidth(0), s.Grow(1), s.Width(0), s.Gap(4)).Children(func() { a.drawNode(p, v, &n.Children[i]) })
 					}
@@ -455,10 +565,11 @@ func (a *workspace) drawNode(p *sheet, v *cardView, n *deepview.Node) {
 			})
 		})
 	case "metric":
-		ui.Column().Style(s.Background(surface), s.Radius(7), s.Padding(12), s.Gap(3), s.Width(s.Fill)).Children(func() {
-			kit.Muted(n.Label).Style(s.FontSize(13))
+		// Flat inside the card's single visual boundary (no nested inner card box).
+		ui.Column().Style(s.Padding(4, 2), s.Gap(2), s.Width(s.Fill)).Children(func() {
+			kit.Muted(n.Label).Style(s.FontSize(12))
 			ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
-				ui.Text(deepview.Text(n.Value)).Style(s.FontSize(24), s.FontWeight(s.Bold), s.TextColor(ink), s.MinWidth(0)).Selectable()
+				ui.Text(deepview.Text(n.Value)).Style(s.FontSize(22), s.FontWeight(s.Bold), s.TextColor(ink), s.MinWidth(0)).Selectable()
 				if n.Unit != "" {
 					kit.Muted(n.Unit).Style(s.FontSize(13))
 				}
@@ -475,7 +586,8 @@ func (a *workspace) drawNode(p *sheet, v *cardView, n *deepview.Node) {
 		if label == "" {
 			label = "进度"
 		}
-		ui.Column().Style(s.Background(surface), s.Radius(7), s.Padding(12), s.Gap(6), s.Width(s.Fill)).Children(func() {
+		// Flat inside the card's single visual boundary.
+		ui.Column().Style(s.Padding(4, 0), s.Gap(6), s.Width(s.Fill)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 				ui.Spacer()
@@ -484,14 +596,27 @@ func (a *workspace) drawNode(p *sheet, v *cardView, n *deepview.Node) {
 			feedback.ProgressBar(label, pct/100).Style(s.Width(s.Fill))
 		})
 	case "table":
-		a.cardTable(v, *n, v.state(n))
+		a.cardTable(p, v, *n, v.state(n))
 	case "chart":
 		a.cardChart(p, v, n)
+	case "callout":
+		accentColor := ink
+		switch n.Tone {
+		case "warn":
+			accentColor = s.Palette.Warning
+		case "bad":
+			accentColor = s.Palette.Danger
+		case "good":
+			accentColor = s.Palette.Success
+		}
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8), s.Padding(2, 0)).Children(func() {
+			ui.Box().Unselectable().Style(s.Width(2), s.AlignSelf(s.Stretch), s.Background(accentColor), s.Radius(1), s.Shrink(0))
+			ui.Text(deepview.Text(n.Text)).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13)).Selectable()
+		})
+	case "badge":
+		ui.Text(deepview.Text(n.Text)).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(ink)).Selectable()
 	default:
 		t := ui.Text(deepview.Text(n.Text)).Selectable()
-		if n.Type == "badge" || n.Type == "callout" {
-			t.Style(s.Background(surface), s.TextColor(ink), s.Radius(6), s.Padding(8))
-		}
 		if n.Tone == "muted" {
 			t.Style(muted)
 		}
@@ -512,6 +637,17 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 				}
 				return fmt.Sprintf("%d 个分类 · %d 组数据", len(n.Categories), len(n.Series))
 			}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.TextColor(quiet))
+			if !table {
+				ui.DynamicOn(st.expanded.Get, func(expanded bool) {
+					glyph := "plus"
+					zoomLabel := "放大图表"
+					if expanded {
+						glyph = "minus"
+						zoomLabel = "还原尺寸"
+					}
+					action(glyph, zoomLabel, zoomLabel, func() { flip(st.expanded) }).KeepFocus()
+				})
+			}
 			label := "查看数据"
 			if table {
 				label = "返回图表"
@@ -519,7 +655,7 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 			action("braces", label, label, func() { flip(st.tabular) }).KeepFocus()
 		})
 		if table {
-			a.cardTable(v, n.Table(), st)
+			a.cardTable(p, v, n.Table(), st)
 			return
 		}
 		label := v.card.Title
@@ -530,19 +666,26 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 		for i, series := range n.Series {
 			ss[i] = chart.Series{Name: series.Name, Values: series.Values}
 		}
-		opts := chart.LineOptions{Height: 214}
-		if n.Unit != "" {
-			opts.Format = "%g " + strings.ReplaceAll(n.Unit, "%", "%%")
-		}
-		ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Background(surface), s.Radius(7), s.Padding(10)).Children(func() {
-			switch {
-			case n.Kind == "bar" || len(n.Categories) == 1:
-				chart.GroupedBars(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
-			case n.Kind == "area":
-				chart.Area(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
-			default:
-				chart.Line(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
+		// Render directly inside the card's single visual boundary (no inner card box).
+		ui.DynamicOn(st.expanded.Get, func(expanded bool) {
+			height := float32(214)
+			if expanded {
+				height = 380
 			}
+			opts := chart.LineOptions{Height: height}
+			if n.Unit != "" {
+				opts.Format = "%g " + strings.ReplaceAll(n.Unit, "%", "%%")
+			}
+			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(4, 0)).Children(func() {
+				switch {
+				case n.Kind == "bar" || len(n.Categories) == 1:
+					chart.GroupedBars(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
+				case n.Kind == "area":
+					chart.Area(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
+				default:
+					chart.Line(label, n.Categories, ss, st.point, opts).Style(s.Width(s.Fill))
+				}
+			})
 		})
 		ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
 			step := func(delta int) {
@@ -559,7 +702,7 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 			action("arrow-left", "上一个数据点", "", func() { step(-1) })
 			action("chevron-right", "下一个数据点", "", func() { step(1) })
 			ui.Spacer()
-			if p.win.Doro() != nil {
+			if p != nil && p.win != nil && p.win.Doro() != nil {
 				action("pencil-line", "追问数据点", "追问这个点", func() {
 					i := st.point.Peek()
 					if i >= 0 && i < len(n.Categories) {
@@ -569,7 +712,19 @@ func (a *workspace) cardChart(p *sheet, v *cardView, n *deepview.Node) {
 						} else if n.ID != "" {
 							title += " · " + n.ID
 						}
-						a.askAboutPoint(p, v.safe("请分析图表《"+title+"》中的数据点「"+pointText(n, i)+"」。"))
+						detail := v.safe(pointText(n, i))
+						snapTag := v.snapshotCitationTag(p)
+						line := v.safe("请分析图表《" + title + "》中的数据点「" + pointText(n, i) + "」。")
+						if snapTag != "" {
+							line = v.safe("请分析" + snapTag + "图表《" + title + "》中的数据点「" + pointText(n, i) + "」。")
+						}
+						a.askAboutDataElement(p, draftCitation{
+							Kind:        "chart",
+							Title:       v.safe(title),
+							Detail:      detail,
+							SnapshotTag: snapTag,
+							Line:        line,
+						})
 					}
 				}).KeepFocus().Disabled(func() bool { return st.point.Get() < 0 || p.ended.Get() })
 			}
@@ -599,35 +754,68 @@ func pointText(n *deepview.Node, i int) string {
 	return n.Categories[i] + " · " + strings.Join(items, "，")
 }
 
-// Follow-up is an editable AI draft. Never auto-send and never overwrite the
-// JS draft. When the sheet currently lacks input turn (running execution or
-// active IME composition), queue the follow-up cleanly until input turn returns.
-func (a *workspace) askAboutPoint(p *sheet, question string) {
-	if a.closed.Load() || a.active() != p || p.ended.Peek() || p.win.Doro() == nil {
-		return
+func tableRowSummary(n deepview.Node, rowIdx int) string {
+	if rowIdx < 0 || rowIdx >= len(n.Rows) {
+		return ""
 	}
+	row := n.Rows[rowIdx]
+	var parts []string
+	for j, col := range n.Columns {
+		if j < len(row) {
+			parts = append(parts, col.Label+" "+deepview.Text(row[j]))
+		}
+	}
+	return strings.Join(parts, "，")
+}
+
+// Follow-up is an editable AI draft attachment. Never auto-send and never
+// overwrite the JS draft. When the sheet currently lacks input turn (running
+// execution or active IME composition), queue the follow-up cleanly until
+// input turn returns.
+func (a *workspace) askAboutPoint(p *sheet, question string) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return
+	}
+	a.askAboutDataElement(p, draftCitation{
+		Kind:   "chart",
+		Detail: question,
+		Line:   question,
+	})
+}
+
+func (a *workspace) askAboutDataElement(p *sheet, cite draftCitation) {
+	if a.closed.Load() || p == nil || a.active() != p || p.ended.Peek() || p.win == nil || p.win.Doro() == nil {
+		return
+	}
+	cite.Line = strings.TrimSpace(cite.Line)
+	if cite.Line == "" {
+		return
+	}
+	if cite.ID == "" {
+		cite.ID = nextCitationID()
 	}
 	composing := false
 	if st := p.editors[p.draft]; st != nil && st.Composing() {
 		composing = true
 	}
 	if p.run.Peek() != nil || composing {
-		p.pendingFollowups.Set(append(slices.Clone(p.pendingFollowups.Peek()), question))
+		p.pendingFollowups.Set(append(slices.Clone(p.pendingFollowups.Peek()), cite.Line))
+		p.queuePendingCitation(cite)
 		return
 	}
 	// Preserve chronological order if any follow-ups were queued earlier.
+	question := cite.Line
+	pendingCites := p.takePendingCitations()
 	if queued := p.pendingFollowups.Peek(); len(queued) > 0 {
 		p.pendingFollowups.Set(nil)
-		question = strings.Join(append(slices.Clone(queued), question), "\n")
+		question = strings.Join(append(slices.Clone(queued), cite.Line), "\n")
 	}
-	a.applyFollowupToAIDraft(p, question)
+	a.applyFollowupToAIDraft(p, question, append(pendingCites, cite))
 }
 
 func (a *workspace) flushPendingFollowups(p *sheet) {
-	if a.closed.Load() || p.run.Peek() != nil || p.ended.Peek() || p.win.Doro() == nil {
+	if a.closed.Load() || p == nil || p.run.Peek() != nil || p.ended.Peek() || p.win == nil || p.win.Doro() == nil {
 		return
 	}
 	if st := p.editors[p.draft]; st != nil && st.Composing() {
@@ -638,10 +826,11 @@ func (a *workspace) flushPendingFollowups(p *sheet) {
 		return
 	}
 	p.pendingFollowups.Set(nil)
-	a.applyFollowupToAIDraft(p, strings.Join(queued, "\n"))
+	cites := p.takePendingCitations()
+	a.applyFollowupToAIDraft(p, strings.Join(queued, "\n"), cites)
 }
 
-func (a *workspace) applyFollowupToAIDraft(p *sheet, question string) {
+func (a *workspace) applyFollowupToAIDraft(p *sheet, question string, cites []draftCitation) {
 	if !p.ai.Peek() {
 		p.toggleMode()
 	}
@@ -656,12 +845,16 @@ func (a *workspace) applyFollowupToAIDraft(p *sheet, question string) {
 		text += "\n"
 	}
 	p.draft.Set(text + question)
+	for _, c := range cites {
+		p.addDraftCitation(c)
+	}
 	if st := p.editors[p.draft]; st != nil {
 		st.Select(p.draft.Len(), p.draft.Len())
 	}
 	p.pos = len(p.history)
 	if a.active() == p {
 		a.bottom()
+		a.c.Post(a.focus)
 	} else if p.list != nil && p.list.Valid() {
 		p.list.ScrollToEnd()
 	}
@@ -698,7 +891,7 @@ func sortedRows(n deepview.Node, order ui.SortOrder) []int {
 	return indices
 }
 
-func (a *workspace) cardTable(v *cardView, n deepview.Node, st *cardControls) {
+func (a *workspace) cardTable(p *sheet, v *cardView, n deepview.Node, st *cardControls) {
 	label := v.card.Title
 	cols := make([]ui.TableColumn, len(n.Columns))
 	for j, c := range n.Columns {
@@ -734,10 +927,25 @@ func (a *workspace) cardTable(v *cardView, n deepview.Node, st *cardControls) {
 		opts.Sort = st.sort
 	}
 	data.DataTable(label, items, func(i int) int { return i }, cols, func(i, j int) {
-		ui.Text(deepview.Text(n.Rows[i][j])).Style(s.MinWidth(0), s.NoWrap(true), s.FontSize(13))
+		rowIdx := i
+		cellText := deepview.Text(n.Rows[i][j])
+		ui.ButtonBase().KeepFocus().Label(cellText).OnClick(func() {
+			st.selectedRow.Set(rowIdx)
+		}).Style(
+			s.Width(s.Fill), s.MinWidth(0), s.Padding(2, 0), s.Justify(s.Start),
+			s.When(func() bool { return st.selectedRow.Get() == rowIdx }, s.Of(s.TextColor(pink), s.FontWeight(s.Semibold))),
+		).Children(func() {
+			ui.Text(cellText).Style(s.MinWidth(0), s.NoWrap(true), s.FontSize(13))
+		})
 	}, opts).Style(s.Width(s.Fill))
 	ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-		kit.Muted(fmt.Sprintf("%d 行", len(n.Rows))).Style(s.FontSize(12))
+		ui.Text(func() string {
+			sel := st.selectedRow.Get()
+			if sel >= 0 && sel < len(n.Rows) {
+				return "已选行：" + v.safe(tableRowSummary(n, sel))
+			}
+			return fmt.Sprintf("%d 行", len(n.Rows))
+		}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), muted)
 		if totalPages > 1 {
 			action("arrow-left", "上一页", "", func() {
 				if cur := st.page.Peek(); cur > 0 {
@@ -753,7 +961,30 @@ func (a *workspace) cardTable(v *cardView, n deepview.Node, st *cardControls) {
 				}
 			}).KeepFocus().Disabled(func() bool { return st.page.Get() >= totalPages-1 })
 		}
-		ui.Spacer()
+		if p != nil && p.win != nil && p.win.Doro() != nil {
+			action("pencil-line", "追问表格行", "追问此行", func() {
+				sel := st.selectedRow.Peek()
+				if sel >= 0 && sel < len(n.Rows) {
+					title := v.card.Title
+					if n.Label != "" && n.Label != title {
+						title += " · " + n.Label
+					}
+					summary := v.safe(tableRowSummary(n, sel))
+					snapTag := v.snapshotCitationTag(p)
+					line := v.safe("请分析表格《" + title + "》中的数据行「" + tableRowSummary(n, sel) + "」。")
+					if snapTag != "" {
+						line = v.safe("请分析" + snapTag + "表格《" + title + "》中的数据行「" + tableRowSummary(n, sel) + "」。")
+					}
+					a.askAboutDataElement(p, draftCitation{
+						Kind:        "table",
+						Title:       v.safe(title),
+						Detail:      summary,
+						SnapshotTag: snapTag,
+						Line:        line,
+					})
+				}
+			}).KeepFocus().Disabled(func() bool { return st.selectedRow.Get() < 0 || p.ended.Get() })
+		}
 		action("copy", "复制为 Markdown 表格", "复制表格", func() {
 			out := tableText(n, st.sort.Peek(), st.layout.Peek())
 			a.c.WriteClipboard(v.safe(out))

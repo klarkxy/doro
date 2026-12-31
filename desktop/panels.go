@@ -86,7 +86,7 @@ func (a *workspace) panelButtons() {
 		action(a.preview.panel.glyph, a.preview.panel.title, "", a.openPreview)
 	}
 	if a.plugins != nil && a.plugins.panel != nil {
-		action(a.plugins.panel.glyph, a.plugins.panel.title, "", a.openPlugins)
+		action(a.plugins.panel.glyph, a.plugins.panel.title, "", a.openPlugins).Tooltip("APP（Ctrl + Shift + X）")
 	}
 }
 

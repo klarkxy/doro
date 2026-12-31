@@ -62,12 +62,13 @@ var readlineHighlightMu sync.Mutex
 // providing CJK/IME width handling, Emacs editing keys, command history, and
 // optional live JS syntax highlighting.
 type ReadlineEditor struct {
-	mu        sync.Mutex
-	readSem   chan struct{} // 1-buffered semaphore for context-cancelable terminal read ownership
-	editor    *readline.Editor
-	history   *simplehistory.Container
-	aiHistory *simplehistory.Container
-	colored   bool
+	mu          sync.Mutex
+	readSem     chan struct{} // 1-buffered semaphore for context-cancelable terminal read ownership
+	editor      *readline.Editor
+	history     *simplehistory.Container
+	aiHistory   *simplehistory.Container
+	aiHistories map[string]*simplehistory.Container
+	colored     bool
 
 	// activeMu guards activePrompt independently of mu so concurrent scrollback
 	// output can clear and repaint an in-progress draft while ReadLine waits.
@@ -141,15 +142,37 @@ func NewReadlineEditor(cfg ReadlineConfig) *ReadlineEditor {
 		ed.ResetColor = theme.Reset
 		ed.DefaultColor = ""
 	}
+	defaultAIHist := simplehistory.New()
 	return &ReadlineEditor{
 		readSem:           make(chan struct{}, 1),
 		editor:            ed,
 		history:           hist,
-		aiHistory:         simplehistory.New(),
+		aiHistory:         defaultAIHist,
+		aiHistories:       map[string]*simplehistory.Container{console.DefaultAgentRecipient: defaultAIHist},
 		colored:           cfg.Color,
 		completer:         cfg.Completer,
 		completerProvider: cfg.CompleterProvider,
 	}
+}
+
+func (e *ReadlineEditor) aiHistoryForLocked(recipient string) *simplehistory.Container {
+	name := console.NormalizeRecipient(recipient)
+	if e.aiHistories == nil {
+		e.aiHistories = make(map[string]*simplehistory.Container)
+	}
+	if name == console.DefaultAgentRecipient && e.aiHistory != nil {
+		e.aiHistories[name] = e.aiHistory
+		return e.aiHistory
+	}
+	if h, ok := e.aiHistories[name]; ok && h != nil {
+		return h
+	}
+	h := simplehistory.New()
+	e.aiHistories[name] = h
+	if name == console.DefaultAgentRecipient {
+		e.aiHistory = h
+	}
+	return h
 }
 
 // SetCompleter updates the static fallback Completer used for Tab completion.
@@ -398,7 +421,7 @@ func (e *ReadlineEditor) readLine(ctx context.Context, prompt string, mode input
 // editLine runs with the editor lock held.
 func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lineInput) (string, error) {
 	mode, first := input.mode, input.first
-	e.allowTabComplete = !input.confirm && mode != aiInput && e.hasCompleter()
+	e.allowTabComplete = !input.confirm && !input.noHistory && mode != aiInput && e.hasCompleter()
 	e.tabState = tabCompletionState{}
 	if e.allowTabComplete {
 		e.editor.BindKey(keys.CtrlI, &readline.GoCommand{Name: "CAPABILITY_COMPLETE", Func: e.completeCapability})
@@ -412,9 +435,9 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 		input.readline = e
 		defer installPromptKeys(ctx, e.editor, input)()
 	}
-	if input.confirm {
-		// Confirmation prompts never expose or mutate JS/AI history, disable
-		// syntax highlighting, and bind standalone Esc to deny once cleanly.
+	if input.confirm || input.noHistory {
+		// Confirmation and Deep View form prompts never expose or mutate JS/AI
+		// history and disable JS syntax highlighting.
 		origHistory := e.editor.History
 		origHighlight := e.editor.Highlight
 		e.editor.History = nil
@@ -424,9 +447,9 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 			e.editor.Highlight = origHighlight
 		}()
 	} else if mode == aiInput {
-		// Keep raw questions out of executable JS history.
+		// Keep raw questions out of executable JS history, separated per recipient.
 		highlight := e.editor.Highlight
-		e.editor.History, e.editor.Highlight = e.aiHistory, nil
+		e.editor.History, e.editor.Highlight = e.aiHistoryForLocked(input.recipient), nil
 		defer func() {
 			e.editor.History, e.editor.Highlight = e.history, highlight
 		}()
@@ -459,23 +482,46 @@ func (e *ReadlineEditor) editLine(ctx context.Context, prompt string, input *lin
 	toggle := false
 	if mode != "" && !input.confirm {
 		// Ctrl+/ is commonly delivered as Ctrl+_ (0x1f), normally Undo.
-		// Consume it without editing when any part of the input is nonempty.
+		// On a live top-level TUI prompt, save any in-progress draft+cursor and
+		// switch mode without submitting. On continuation lines, raw readInput,
+		// or superseded prompts draining stale keys, consume without switching.
 		e.editor.BindKey(keys.CtrlUnderbar, readline.AnonymousCommand(func(_ context.Context, b *readline.Buffer) readline.Result {
-			if !first || len(b.Buffer) != 0 {
+			if !first {
 				return readline.CONTINUE
 			}
+			if len(b.Buffer) != 0 {
+				if !input.preserveDraftOnToggle {
+					return readline.CONTINUE
+				}
+				if input.prompt != nil && input.prompt.owner.promptGeneration.Load() != input.prompt {
+					return readline.CONTINUE
+				}
+				input.capturedDraft = b.String()
+				input.capturedCursor = b.Cursor
+			}
+			input.switchedByToggle = true
 			toggle = true
 			return readline.ENTER
 		}))
 		defer e.editor.BindKey(keys.CtrlUnderbar, nil)
 	}
 
-	line, err := readWithPromptAttached(ctx, e.editor, prompt, e.setActivePrompt)
+	var lastPrompt *promptTTY
+	line, err := readWithPromptAttached(ctx, e.editor, prompt, func(pt *promptTTY) {
+		if pt != nil {
+			lastPrompt = pt
+		}
+		e.setActivePrompt(pt)
+	})
 	if escaped && err == nil {
 		return "", errConfirmationEscaped
 	}
 	if toggle && err == nil {
+		input.literal = false
 		return ".mode toggle", nil
+	}
+	if err == nil && first && lastPrompt != nil && lastPrompt.lastCursor >= 0 {
+		input.capturedCursor = lastPrompt.lastCursor
 	}
 	if errors.Is(err, readline.CtrlC) {
 		return "", ErrInterrupted
@@ -626,16 +672,33 @@ func (e *ReadlineEditor) AddHistory(entry string) {
 }
 
 func (e *ReadlineEditor) addHistory(entry string, mode inputMode) {
+	e.addHistoryFor(entry, mode, console.DefaultAgentRecipient)
+}
+
+func (e *ReadlineEditor) addHistoryFor(entry string, mode inputMode, recipient string) {
 	if strings.TrimSpace(entry) == "" {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if mode == aiInput {
-		e.aiHistory.Add(entry)
+		e.aiHistoryForLocked(recipient).Add(entry)
 	} else {
 		e.history.Add(entry)
 	}
+}
+
+// AIHistory returns the isolated AI question history for recipient (defaults to "doro").
+func (e *ReadlineEditor) AIHistory(recipient string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	h := e.aiHistoryForLocked(recipient)
+	n := h.Len()
+	out := make([]string, n)
+	for i := 0; i < n; i++ {
+		out[i] = h.At(i)
+	}
+	return out
 }
 
 // History returns the JS history. AI recall is isolated from executable input.

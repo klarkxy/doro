@@ -159,12 +159,15 @@ type LogEntry struct {
 // ConsoleEvent describes a single redacted console.* entry observed live via
 // Options.OnConsole, carrying turn attribution metadata alongside the LogEntry.
 type ConsoleEvent struct {
-	SessionID  string   `json:"session_id"`
-	TurnSeq    int64    `json:"turn_seq,omitempty"`
-	Actor      string   `json:"actor,omitempty"`
-	FloorDepth int      `json:"floor_depth"`
-	Background bool     `json:"background,omitempty"`
-	Entry      LogEntry `json:"entry"`
+	SessionID     string   `json:"session_id"`
+	TurnSeq       int64    `json:"turn_seq,omitempty"`
+	Actor         string   `json:"actor,omitempty"`
+	FloorDepth    int      `json:"floor_depth"`
+	FrameID       uint64   `json:"frame_id,omitempty"`
+	ParentFrameID uint64   `json:"parent_frame_id,omitempty"`
+	ParentTurnSeq int64    `json:"parent_turn_seq,omitempty"`
+	Background    bool     `json:"background,omitempty"`
+	Entry         LogEntry `json:"entry"`
 	// Buffered reports whether this entry was retained in the session's bounded
 	// egress buffer (Result.Logs, or Result.BackgroundLogs when Background is
 	// true) within MaxLogBytes / MaxBackgroundLogBytes. When false, the live
@@ -655,6 +658,9 @@ func (s *Session) appendLog(entry LogEntry, scope int64, background, observe, al
 			ev.TurnSeq = sink.turnSeq
 			ev.Actor = sink.actor
 			ev.FloorDepth = sink.floorDepth
+			ev.FrameID = sink.frameID
+			ev.ParentFrameID = sink.parentFrameID
+			ev.ParentTurnSeq = sink.parentTurnSeq
 		}
 	}
 	s.mu.Unlock()
@@ -892,10 +898,13 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 			s.mu.Lock()
 			logScopeID = scopeID
 			sink := &turnLogSink{
-				buf:        &turnBuf,
-				actor:      actor,
-				floorDepth: depth,
-				internal:   req.Internal,
+				buf:           &turnBuf,
+				actor:         actor,
+				floorDepth:    depth,
+				frameID:       frame.id,
+				parentFrameID: frame.parentFrameID,
+				parentTurnSeq: frame.parentTurnSeq,
+				internal:      req.Internal,
 			}
 			if !req.Internal {
 				sink.turnSeq = scopeID
@@ -918,12 +927,16 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 				s.eventMu.Lock()
 				emittedStart = true
 				s.onTurnEvent(TurnEvent{
-					Kind:       TurnEventStart,
-					SessionID:  s.id,
-					TurnSeq:    seq,
-					Actor:      actor,
-					FloorDepth: depth,
-					Code:       req.Code,
+					Kind:          TurnEventStart,
+					SessionID:     s.id,
+					TurnSeq:       seq,
+					Actor:         actor,
+					FloorDepth:    depth,
+					FrameID:       frame.id,
+					ParentFrameID: frame.parentFrameID,
+					ParentTurnSeq: frame.parentTurnSeq,
+					ParentActor:   frame.parentActor,
+					Code:          req.Code,
 				})
 				s.eventMu.Unlock()
 			}
@@ -951,6 +964,10 @@ func (s *Session) Submit(ctx context.Context, req Request) (Result, error) {
 				TurnSeq:       effectiveSeq,
 				Actor:         actor,
 				FloorDepth:    depth,
+				FrameID:       frame.id,
+				ParentFrameID: frame.parentFrameID,
+				ParentTurnSeq: frame.parentTurnSeq,
+				ParentActor:   frame.parentActor,
 				Status:        res.Status,
 				StatePartial:  res.StatePartial,
 				SessionClosed: res.SessionClosed,

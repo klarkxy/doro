@@ -791,6 +791,20 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		supportsSecretAsk = a.Frontend.SupportsSecretAsk
 		viewHost = a.Frontend.View
 		sharedRenderer = console.NewRenderer(nil, console.RenderConfig{HumanActor: "user"})
+	} else {
+		var promptLine func(context.Context, string) (string, error)
+		if interactive || opts.ForcePrompt {
+			promptLine = func(pCtx context.Context, prompt string) (string, error) {
+				if ui == nil {
+					return "", window.ErrViewInteractiveUnsupported
+				}
+				return ui.PromptViewLine(pCtx, prompt)
+			}
+		}
+		viewHost = window.NewTerminalViewHost(window.TerminalViewHostConfig{
+			Renderer:   sharedRenderer,
+			PromptLine: promptLine,
+		})
 	}
 
 	var doroCfg *window.DoroConfig

@@ -37,8 +37,12 @@ func (a *workspace) sidebar(narrow bool) {
 
 		action("plus", "新建窗口", "新建窗口", a.openWindow).Style(s.Background(surface), s.Width(s.Fill), s.Justify(s.Start), s.Padding(8, 12))
 
+		if a.plugins != nil && a.plugins.panel != nil {
+			a.sidebarAppButton()
+		}
+
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
-			searchBox := ui.TextInput(a.searchQuery).Placeholder("搜索窗口…").Label("搜索窗口")
+			searchBox := ui.TextInput(a.searchQuery).Placeholder("搜索窗口 / APP…").Label("搜索窗口或 APP")
 			if narrow {
 				a.searchFieldNarrow = searchBox
 				ui.OnCleanup(func() { a.searchFieldNarrow = ui.Element{} })
@@ -77,15 +81,47 @@ func (a *workspace) sidebar(narrow bool) {
 	})
 }
 
+func (a *workspace) sidebarAppButton() {
+	isOpen := func() bool {
+		if a.plugins == nil || a.plugins.panel == nil || a.panel.Get() != a.plugins.panel {
+			return false
+		}
+		if a.narrow() {
+			return a.inspector.Get()
+		}
+		return a.right.Get()
+	}
+	b := kit.Press(ui.ButtonBase().
+		Label("APP").
+		Tooltip("打开 APP（Ctrl + Shift + X）").
+		Checked(isOpen).
+		OnClick(a.openPlugins).
+		Style(
+			s.Width(s.Fill), s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start),
+			s.Radius(7), s.Gap(7), s.Padding(6, 12), s.MinHeight(30),
+			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Pressed(s.Background(s.Palette.SurfacePressed)),
+			s.Checked(s.Background(s.Palette.Accent.Alpha(0.16))),
+		))
+	b.Children(func() {
+		ui.Icon(icon.Must(a.plugins.panel.glyph)).Style(s.Width(16), s.Height(16), muted, s.When(isOpen, s.TextColor(s.Palette.Accent)))
+		ui.Text("APP").Style(s.FontSize(13), s.NoWrap(true))
+	})
+}
+
 func (a *workspace) searchResultList() {
 	type searchSnap struct {
-		list []searchHit
-		byID map[string]searchHit
+		list    []searchHit
+		byID    map[string]searchHit
+		appHits []appSearchHit
 	}
 	computed := ui.NewMemo(func() *searchSnap {
 		a.projects.Get()
 		a.selectedProject.Get()
 		a.searchRev.Get()
+		if a.plugins != nil && a.plugins.revision != nil {
+			a.plugins.revision.Get()
+		}
 		for _, sh := range a.sheets.Get() {
 			sh.title.Get()
 			sh.state.Get()
@@ -95,19 +131,24 @@ func (a *workspace) searchResultList() {
 			sh.boundaryChanged.Get()
 			sh.recovery.Get()
 		}
-		list := a.searchWindows(a.searchQuery.Get(), a.searchScope.Get())
+		query := a.searchQuery.Get()
+		list := a.searchWindows(query, a.searchScope.Get())
 		byID := make(map[string]searchHit, len(list))
 		for _, h := range list {
 			byID[h.WindowID] = h
 		}
-		return &searchSnap{list: list, byID: byID}
+		appHits := a.searchApps(query)
+		return &searchSnap{list: list, byID: byID, appHits: appHits}
 	})
 	hits := func() []searchHit {
 		return computed.Get().list
 	}
+	appHits := func() []appSearchHit {
+		return computed.Get().appHits
+	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Role(ui.RoleList).Children(func() {
-		ui.Show(func() bool { return len(hits()) == 0 }, func() {
-			ui.Text("没有匹配的窗口").Style(muted, s.FontSize(12), s.Padding(10, 8))
+		ui.Show(func() bool { return len(hits()) == 0 && len(appHits()) == 0 }, func() {
+			ui.Text("没有匹配的窗口或 APP").Style(muted, s.FontSize(12), s.Padding(10, 8))
 		})
 		ui.For(hits, func(h searchHit) string { return h.WindowID }, func(h searchHit) {
 			sh := a.sheetByID(h.WindowID)
@@ -119,6 +160,47 @@ func (a *workspace) searchResultList() {
 					return cur.ProjectLabel, cur.MatchField, cur.Snippet
 				}
 				return h.ProjectLabel, h.MatchField, h.Snippet
+			})
+		})
+		ui.Show(func() bool { return len(appHits()) > 0 }, func() {
+			ui.Text("APP").Style(muted, s.FontSize(11), s.FontWeight(s.Semibold), s.Padding(8, 8, 2, 8))
+			ui.For(appHits, func(h appSearchHit) string {
+				if h.OpenManager {
+					return "manager:" + h.PluginID
+				}
+				if h.View != nil {
+					return "app:" + h.PluginID + ":" + h.View.ID
+				}
+				return "app:" + h.PluginID
+			}, func(h appSearchHit) {
+				row := kit.Press(ui.ButtonBase().
+					Label("APP: "+h.Title).
+					Tooltip(h.Subtitle).
+					Role(ui.RoleListItem).
+					OnClick(func() {
+						if !h.OpenManager && h.Plugin != nil && h.View != nil {
+							a.openPluginView(h.Plugin, *h.View)
+							return
+						}
+						if a.plugins != nil && a.plugins.panel != nil {
+							a.openPanel(a.plugins.panel)
+						}
+					}).
+					Style(
+						s.Width(s.Fill), s.Direction(s.Vertical), s.Align(s.Stretch), s.Gap(2),
+						s.Padding(6, 8), s.Radius(7),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+					))
+				row.Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Icon(icon.Must(h.Glyph)).Style(s.Width(14), s.Height(14), muted)
+						ui.Text(h.Title).Style(s.FontSize(13), s.NoWrap(true), s.Grow(1), s.MinWidth(0))
+						kit.Chip("APP", quiet)
+					})
+					if h.Subtitle != "" {
+						kit.Muted(h.Subtitle).Style(s.FontSize(11), s.NoWrap(true), s.Padding(0, 0, 0, 20))
+					}
+				})
 			})
 		})
 	})

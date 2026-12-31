@@ -21,9 +21,47 @@ doro --npm-cache-dir ./npm-cache
 doro repl --cap none
 ```
 
-## 2. Human + Agent Shared Window Basics
+## 2. Prompts, Recipients & History
 
-- **Code executes directly**; **pure comments** (`// ...` or `/* ... */`) borrow the floor to ask the configured Agent (`await doro.ask("...")`).
+- **Active prompt vs lightweight history**: The editable line spells out the active mode and recipient — `JS › `, `问 doro › `, or `问 <recipient> › ` — with multiline continuations (`· `) aligned under `›`. After submission, history stays lightweight: `› ` for JS and `? ` for AI questions. *(Non-TTY/pipe fallback keeps `user › `.)*
+- **Per-segment Agent headers**: Contiguous output from the same Agent prints its header once per segment (`◉ doro`, or `◉ doro (延迟)` for stale/late packets), re-appearing on speaker switches, nested returns, or resumed turns.
+- **Mode & recipient switching**:
+  - Press `Ctrl+/` to toggle between JS and AI while preserving your draft, cursor, and per-mode/per-recipient history (never submits).
+  - Use first-line dot commands when terminals or IMEs intercept `Ctrl+/`:
+    - `.mode js` — switch to JS
+    - `.mode ai` — switch to AI (current recipient)
+    - `.mode ai <recipient>` or `.to <recipient>` — target a specific recipient *(Phase 1 ships with the default built-in `doro` recipient; additional recipients and multi-recipient history/draft isolation become active once added by the host / Phase 2 `.invite`)*
+    - `.mode toggle` — toggle JS / AI
+  - Unavailable recipients display a clear warning and preserve your draft without silently rerouting.
+  - Pure comments (`// ...` or `/* ... */`) still borrow the floor to ask the configured Agent (`await doro.ask("...")`). Bracketed multiline paste keeps embedded lines (including `.mode js`) literal.
+- **Append-only scrollback & `NO_COLOR`**: Printed history is never rewritten in place, and background notices do not overwrite your active input. Under `NO_COLOR`, monochrome terminals, or redirected output, all prompt labels, segment headers, and recall summaries remain readable with zero ANSI escapes.
+
+## 3. Append-Only Detail Recall & Retrieval Hints
+
+Long or truncated results emit a retrieval hint such as `…完整结果可用 _n 取回（session.show(n)）` so you can inspect the live binding `_n` or read the archived record via `session.show(n)`.
+
+Use these dot commands to **append** details at the bottom of scrollback (without rewriting history, executing JS, or mutating Agent context):
+
+| Command | Effect |
+|---|---|
+| `.trace` | Append a summary of the current session's Agent trace groups |
+| `.trace <step\|_n\|call_id>` | Append details for one specific step, result, or call ID |
+| `.failures` | Append recorded failure summaries |
+| `.receipts` | Append host action receipts and file-change summaries |
+| `.diff [path]` | Append unified diffs for tracked workspace edits |
+| `.undo [path]` | Revert tracked changes via `session.undo(...)` |
+
+## 4. Terminal Deep View Fallbacks
+
+When a turn or `show_view` / `ask_view` returns a `{ deepui: ... }` view:
+
+- **Charts & metrics** render as aligned text summaries and bar approximations.
+- **Tables** render as CJK-aligned text tables.
+- **Forms & choices** render as equivalent numbered text options in interactive sessions (non-interactive sessions emit an explicit notice). Ordinary forms cannot authorize high-risk approvals.
+- **Unsupported visual types** (such as diagrams, flowcharts, or maps) print an explicit capability notice instead of raw JSON dumps or silent omission.
+
+## 5. Node-First JS & npm Packages
+
 - **Top-level static `import` & `await`** work directly in interactive turns with **true live read-only bindings**:
 
 ```js
@@ -61,10 +99,10 @@ import ms from "ms";
 ms("2h"); // 7200000
 ```
 
-## 3. Interrupts & Inspection
+## 6. Interrupts, Inspection & Rollback
 
-- **Ctrl+C (once)**: soft-interrupts the running turn while preserving the VM, variables, `_n` results, and loaded ESM/CJS modules.
+- **Ctrl+C (once)**: soft-interrupts the running turn while preserving the VM, variables, `_n` results, and loaded ESM/CJS modules, then restores the active prompt.
 - **Ctrl+C (twice while stuck)**: hard-destroys the VM cleanly (logical session history remains accessible via `session.history()`).
-- **Inspect**: `help()`, `help.search("edit")`, `dir()`, `session.status()`.
+- **Inspect**: `help()`, `help.search("edit")`, `dir()`, `session.status()`, `session.show(n)`.
 - **Rollback**: pass `--compat-legacy-fs` if you have legacy `fs.read`/`fs.write` scripts (see [Upgrade and Rollback](upgrade-and-rollback.md)).
 - **Security notice**: `PathGuard` protects in-process file APIs (`.env`, `.git`, credentials, `--confine-workdir`), but is **not an OS sandbox** when `--cap exec` is enabled.

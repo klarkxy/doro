@@ -388,23 +388,61 @@ func (w *Window) withTurnActionApproval(ctx context.Context, actor string, floor
 	if eng.Mode == approval.ModeYOLO || eng.Decider == nil || emit == nil {
 		return approval.WithEngine(context.WithValue(ctx, baseApprovalKey{}, eng), eng)
 	}
+	parentOrigin := w.currentExecOrigin(ctx)
+	tool, _ := ctx.Value(toolKey{}).(toolOrigin)
+	if tool.window != w.id {
+		tool = toolOrigin{}
+	}
+	sessID := parentOrigin.sessionID
+	vmGen := parentOrigin.vmGen
+	if sessID == "" {
+		sessID, vmGen = w.currentIdentity()
+	}
+	parentEvID := tool.eventID
+	if parentEvID == "" {
+		parentEvID = parentOrigin.eventID
+	}
+	parentTurnSeq := tool.turnSeq
+	if parentTurnSeq == 0 {
+		parentTurnSeq = parentOrigin.turnSeq
+	}
+	actorKind := parentOrigin.actorKind
+	if actorKind == console.ActorUnknown && actor != "" {
+		if actor == w.user.Name() {
+			actorKind = console.ActorHuman
+		} else {
+			actorKind = console.ActorAgent
+		}
+	}
 	wrapped := &approval.Engine{
 		Mode:     eng.Mode,
 		Redactor: eng.Redactor,
 		Decider: approval.DeciderFunc(func(dCtx context.Context, act approval.Action) (approval.Reply, error) {
 			_ = emit(console.WindowEvent{
-				Type:       console.EventActionApprovalRequest,
-				Actor:      actor,
-				FloorDepth: floorDepth,
+				Type:          console.EventActionApprovalRequest,
+				SessionID:     sessID,
+				VMGeneration:  vmGen,
+				ParentEventID: parentEvID,
+				CallID:        tool.id,
+				ParentTurnSeq: parentTurnSeq,
+				Actor:         actor,
+				ActorKind:     actorKind,
+				FloorDepth:    floorDepth,
 				ActionApprovalRequest: &console.ActionApprovalRequestEvent{
 					Action: act,
 				},
 			})
 			reply, err := eng.Decider.DecideAction(dCtx, act)
 			_ = emit(console.WindowEvent{
-				Type:       console.EventActionApprovalReply,
-				Actor:      actor,
-				FloorDepth: floorDepth,
+				Type:          console.EventActionApprovalReply,
+				SessionID:     sessID,
+				VMGeneration:  vmGen,
+				ParentEventID: parentEvID,
+				CallID:        tool.id,
+				ParentTurnSeq: parentTurnSeq,
+				Actor:         actor,
+				ActorKind:     actorKind,
+				FloorDepth:    floorDepth,
 				ActionApprovalReply: &console.ActionApprovalReplyEvent{
 					RequestID: act.RequestID,
 					Decision:  reply.Decision,

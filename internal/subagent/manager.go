@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,10 +168,11 @@ type ModelResolver func(requestedModel string) (client llm.Client, model string,
 
 // ManagerConfig configures a per-window Subagent Manager.
 type ManagerConfig struct {
-	ParentSessionID string
-	Dispatcher      string
-	ParentHostCaps  hostcap.HostCaps
-	Budget          Budget
+	ParentSessionID    string
+	Dispatcher         string
+	ParentHostCaps     hostcap.HostCaps
+	ParentApprovalMode approval.Mode
+	Budget             Budget
 
 	// WritePolicy governs write capability requests (defaults to ReadOnlyWritePolicy).
 	WritePolicy WritePolicy
@@ -273,7 +275,11 @@ func (t *taskEntry) appendTranscriptLocked(kind, actor, text, status string, dur
 		Duration:  durMs,
 	}
 	if t.maxTranscript > 0 && len(t.transcript) >= t.maxTranscript {
-		// Keep bounded ring by dropping oldest non-start entry.
+		if len(t.transcript) == 1 {
+			t.transcript[0] = entry
+			return
+		}
+		// Preserve initial start entry at index 0 and drop oldest non-start entry at index 1.
 		copy(t.transcript[1:], t.transcript[2:])
 		t.transcript[len(t.transcript)-1] = entry
 		return
@@ -615,6 +621,9 @@ func (m *Manager) Spawn(ctx context.Context, req SpawnRequest) (TaskSnapshot, er
 	}
 	readOnly := modeReq == CapabilityReadOnly && len(wpDecision.AllowedWritePaths) == 0 && wpDecision.IsolatedWorkspaceDir == ""
 	if !readOnly {
+		if m.cfg.ParentApprovalMode == approval.ModeReadOnly {
+			return TaskSnapshot{}, newError(CodeEscalationDenied, ErrEscalationDenied, taskID, "parent window approval policy is readonly; write subagents are forbidden")
+		}
 		modeReq = CapabilityWrite
 	}
 
@@ -767,9 +776,9 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 	task.childSessionID = sess.ID()
 	task.mu.Unlock()
 
-	// Ensure context cancellation tears down any unresponsive child VM promptly.
+	// Ensure context cancellation immediately interrupts any unresponsive child VM.
 	stopWatch := context.AfterFunc(ctx, func() {
-		// Soft interrupt happens via Submit ctx; nothing extra needed unless Close runs.
+		sess.InterruptAll()
 	})
 	defer stopWatch()
 
@@ -781,17 +790,33 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 }
 
 func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRequired bool, allowedWritePaths []string, isolatedWorkspaceDir string) *approval.Engine {
+	parentMode := m.cfg.ParentApprovalMode
 	eng := &approval.Engine{
 		Mode:     approval.ModeReadOnly,
 		Redactor: m.cfg.Scrubber,
 	}
-	if readOnly {
+	if readOnly && parentMode != approval.ModeAll {
 		return eng
 	}
-	eng.Mode = approval.ModeMutating
+	if readOnly {
+		// Parent requires ModeAll (approve every host action including reads):
+		// never weaken parent's approval strictness, while still blocking any
+		// mutating action in a read-only subagent.
+		eng.Mode = approval.ModeAll
+	} else {
+		switch parentMode {
+		case approval.ModeReadOnly:
+			eng.Mode = approval.ModeReadOnly
+			return eng
+		case approval.ModeAll:
+			eng.Mode = approval.ModeAll
+		default:
+			eng.Mode = approval.ModeMutating
+		}
+	}
 	if m.cfg.ApprovalBridge == nil {
 		// Fail closed explicitly when no host approval channel is connected
-		// (NEVER auto-approve writes!).
+		// (NEVER auto-approve writes or ModeAll actions!).
 		eng.Decider = approval.DeciderFunc(func(_ context.Context, act approval.Action) (approval.Reply, error) {
 			return approval.Reply{
 				Decision: approval.DenyOnce,
@@ -813,8 +838,15 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 		baseWorkDir = strings.TrimSpace(m.cfg.WorkDir)
 	}
 	impactScope := formatSubagentImpactScope(normAllowed, isolatedWorkspaceDir)
+	if readOnly {
+		impactScope = "read-only (parent --approval all)"
+	}
 
 	eng.Decider = approval.DeciderFunc(func(ctx context.Context, act approval.Action) (approval.Reply, error) {
+		if readOnly && act.Mutating {
+			msg := fmt.Sprintf("mutating action %s on %q is forbidden in read-only subagent", act.Kind, act.Target)
+			return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeReadOnlyViolation, errors.Join(ErrReadOnlyViolation, approval.ErrDenied), taskID, msg)
+		}
 		// Reject late tool calls after manager close, cancel, or task termination.
 		if m.Closed() || ctx.Err() != nil {
 			return approval.Reply{Decision: approval.DenyOnce, Reason: "task canceled"}, newError(CodeApprovalRevoked, errors.Join(ErrApprovalRevoked, approval.ErrApprovalRevoked), taskID, "late tool call rejected after cancellation")
@@ -827,8 +859,20 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 		}
 
 		// Resolve canonical target path & enforce allowed write scope BEFORE prompting.
+		// For mutating actions, fail closed if canonical ResolvedPath is missing
+		// rather than guessing from an ambiguous/redacted display target (#463).
 		resolvedPath := strings.TrimSpace(act.ResolvedPath)
-		if resolvedPath == "" && strings.TrimSpace(act.Target) != "" {
+		if act.Mutating {
+			if resolvedPath == "" {
+				msg := fmt.Sprintf("mutating action %s on %q is missing canonical ResolvedPath", act.Kind, act.Target)
+				return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
+			}
+			resolvedPath = filepath.Clean(resolvedPath)
+			if len(normAllowed) > 0 && !IsPathWithinAllowedScope(resolvedPath, normAllowed) {
+				msg := fmt.Sprintf("target %q is outside subagent allowed write scope", act.Target)
+				return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
+			}
+		} else if resolvedPath == "" && strings.TrimSpace(act.Target) != "" {
 			if filepath.IsAbs(act.Target) {
 				resolvedPath = filepath.Clean(act.Target)
 			} else if baseWorkDir != "" {
@@ -837,17 +881,11 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 				resolvedPath = canonicalScopePath(act.Target)
 			}
 		}
-		if len(normAllowed) > 0 && act.Mutating {
-			if resolvedPath == "" || !IsPathWithinAllowedScope(resolvedPath, normAllowed) {
-				msg := fmt.Sprintf("target %q is outside subagent allowed write scope", act.Target)
-				return approval.Reply{Decision: approval.DenyOnce, Reason: msg}, newError(CodeEscalationDenied, errors.Join(ErrEscalationDenied, approval.ErrDenied), taskID, msg)
-			}
-		}
 
 		// Capture immutable FilePrecondition on disk BEFORE prompting.
 		var precond *FilePrecondition
 		precondDigest := ""
-		if resolvedPath != "" {
+		if resolvedPath != "" && act.Mutating {
 			captured, pErr := CaptureFilePrecondition(resolvedPath, normAllowed)
 			if pErr != nil {
 				return approval.Reply{Decision: approval.DenyOnce, Reason: pErr.Error()}, newError(CodeStaleApproval, errors.Join(ErrStaleApproval, pErr), taskID, fmt.Sprintf("failed to capture file precondition: %v", pErr))
@@ -861,10 +899,9 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 		if argsHash == "" {
 			argsHash = approval.CanonicalArgsHash(act.Kind, act.Target, act.Detail, precondDigest)
 		}
-		reqID := strings.TrimSpace(act.RequestID)
-		if reqID == "" {
-			reqID = m.approvals.NextRequestID(taskID)
-		}
+		// Always allocate a coordinator-owned globally unique RequestID per
+		// (taskID, seq) rather than trusting child-local engine IDs like "act_1" (#463).
+		reqID := m.approvals.NextRequestID(taskID)
 
 		enrichedAct := act
 		enrichedAct.RequestID = reqID
@@ -990,9 +1027,11 @@ func (m *Manager) buildChildApprovalEngine(task *taskEntry, readOnly, approvalRe
 				task.mu.Unlock()
 				return approval.Reply{Decision: approval.DenyOnce, Reason: vErr.Error()}, vErr
 			}
-			// Also check host-level WriteGuard for concurrent writers or newer committed versions.
+			// Also check host-level WriteGuard for concurrent writers or newer committed versions
+			// and atomically record the approved version as this task's read baseline so any
+			// concurrent write committing before BeginWrite triggers *WriteConflictError (#463).
 			if m.writeGuard != nil && act.Mutating {
-				if cErr := m.writeGuard.CheckConflict(taskID, precond.CanonicalPath, act.Target, precond.VersionToken); cErr != nil {
+				if cErr := m.writeGuard.RecordApprovedBaseline(taskID, precond.CanonicalPath, act.Target, precond.VersionToken); cErr != nil {
 					ticket.MarkStale(cErr.Error())
 					task.mu.Lock()
 					task.appendTranscriptLocked("approval", "host", fmt.Sprintf("request %s write conflict: %s", reqID, cErr.Error()), "conflict", 0, m.cfg.Scrubber)
@@ -1274,6 +1313,10 @@ func (m *Manager) finishTaskWithError(ctx context.Context, task *taskEntry, err 
 func (m *Manager) finishTaskSuccess(task *taskEntry, hasResult bool, val any, sizeBytes int, truncated bool, durMs int64) {
 	preview := formatResultPreview(val, m.cfg.Scrubber)
 	task.mu.Lock()
+	if task.status.IsTerminal() {
+		task.mu.Unlock()
+		return
+	}
 	task.status = StatusCompleted
 	task.endedAt = time.Now()
 	task.hasResult = hasResult
@@ -1647,12 +1690,42 @@ func (m *Manager) ExportArchivedTasks() []ArchivedTaskRecord {
 	return out
 }
 
+// SeedFromArchived advances m's monotonic task ID counter past any archived
+// `sub-<N>` IDs so newly spawned tasks after reopening an archived window never
+// collide with historical read-only archived task rows (#463).
+func (m *Manager) SeedFromArchived(records []ArchivedTaskRecord) {
+	if m == nil || len(records) == 0 {
+		return
+	}
+	var maxID uint64
+	for _, r := range records {
+		if raw, ok := strings.CutPrefix(strings.TrimSpace(r.Snapshot.ID), "sub-"); ok {
+			if n, err := strconv.ParseUint(raw, 10, 64); err == nil && n > maxID {
+				maxID = n
+			}
+		}
+	}
+	if maxID == 0 {
+		return
+	}
+	for {
+		cur := m.nextTaskID.Load()
+		if cur >= maxID {
+			return
+		}
+		if m.nextTaskID.CompareAndSwap(cur, maxID) {
+			return
+		}
+	}
+}
+
 // LoadArchivedTasks attaches read-only archived task snapshots for display and
 // inspection ONLY. It NEVER spawns goroutines, VMs, or re-dispatches tasks.
 func (m *Manager) LoadArchivedTasks(records []ArchivedTaskRecord) {
 	if m == nil || len(records) == 0 {
 		return
 	}
+	m.SeedFromArchived(records)
 	sanitized := make([]ArchivedTaskRecord, 0, len(records))
 	for _, r := range records {
 		cp := r

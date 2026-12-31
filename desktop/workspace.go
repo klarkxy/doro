@@ -1200,6 +1200,7 @@ func (a *workspace) close() {
 		a.ownedWindows[s.id] = true
 	}
 	a.persistState()
+	cleanupWorkspaceSubagentPanel(a)
 	l := layout{a.left.Peek(), a.right.Peek(), a.leftWidth.Peek(), a.rightWidth.Peek(), a.zoom.Peek(), a.font.Peek()}
 	a.closePreview()
 	a.closePlugins()

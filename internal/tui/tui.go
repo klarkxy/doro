@@ -119,6 +119,7 @@ type TUI struct {
 	modeDrafts        map[string]tuiDraftState
 	inputMu           sync.Mutex
 	approvalPromptMu  sync.Mutex
+	approvalPromptSem chan struct{}
 	ttyReadSemMu      sync.Mutex
 	ttyReadSem        chan struct{}
 	draftMu           sync.Mutex
@@ -253,6 +254,7 @@ func New(cfg Config) *TUI {
 		inputMode:         initialMode,
 		recipient:         recipient,
 		modeDrafts:        make(map[string]tuiDraftState),
+		approvalPromptSem: make(chan struct{}, 1),
 		ttyReadSem:        make(chan struct{}, 1),
 		queuedDraftCursor: -1,
 		actor:             actor,
@@ -498,7 +500,9 @@ func (t *TUI) Run(ctx context.Context) error {
 		// No prompt is printed while executing; events stream directly into scrollback.
 		var outcome console.SubmitOutcome
 		var submitErr error
-		intOutcome, _ := t.interrupts.RunWithInterrupt(
+		var softRevoked atomic.Int64
+		var softTakeoverCalled atomic.Bool
+		intOutcome, _ := t.interrupts.RunWithInterruptHooks(
 			ctx,
 			t.cfg.InterruptCh,
 			func(turnCtx context.Context) error {
@@ -510,6 +514,15 @@ func (t *TUI) Run(ctx context.Context) error {
 					AlreadyEchoed:  t.interactive && t.cfg.Editor == nil,
 				}, t.consumer.Consume)
 				return submitErr
+			},
+			func() {
+				// Trigger safe takeover immediately on 1st Ctrl+C so pending
+				// parent and cross-task subagent approvals are revoked and
+				// subsequent Agent dispatches stop without waiting (#463).
+				if rt, ok := t.cfg.Backend.(interface{ RequestTakeover() (bool, int) }); ok {
+					_, rev := rt.RequestTakeover()
+					softRevoked.Add(int64(rev))
+				}
 			},
 			func() {
 				_ = t.cfg.Backend.HardInterrupt()
@@ -544,8 +557,24 @@ func (t *TUI) Run(ctx context.Context) error {
 				Notice: notice,
 			})
 		} else if intOutcome.SoftInterrupted {
+			var revokedTotal int
+			var takeoverSideEffects []string
+			if tc := t.takeoverController(); tc != nil && softTakeoverCalled.CompareAndSwap(false, true) {
+				tCtx, tCancel := context.WithTimeout(ctx, 2*time.Second)
+				_, _, _, _, postRevoked, _, effects := tc.TakeoverStatus(tCtx)
+				tCancel()
+				revokedTotal = int(softRevoked.Load()) + postRevoked
+				takeoverSideEffects = effects
+			} else {
+				revokedTotal = int(softRevoked.Load())
+			}
 			notice := "interrupted (Ctrl+C): window and variables preserved"
-			if diffs := t.currentDiffs(); len(diffs) > 0 {
+			if revokedTotal > 0 {
+				notice += fmt.Sprintf("；已撤销 %d 项待审批", revokedTotal)
+			}
+			if len(takeoverSideEffects) > 0 {
+				notice += "；中断前已发生外部变更：" + strings.Join(takeoverSideEffects, ", ")
+			} else if diffs := t.currentDiffs(); len(diffs) > 0 {
 				var paths []string
 				for _, d := range diffs {
 					paths = append(paths, fmt.Sprintf("%s (%s)", d.Path, d.ChangeType))

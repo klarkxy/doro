@@ -184,6 +184,49 @@ func (g *WriteGuard) CheckConflict(owner, absPath, displayPath, expectedVersion 
 	return g.checkConflictLocked(owner, key, disp, strings.TrimSpace(expectedVersion))
 }
 
+// RecordApprovedBaseline atomically verifies there is no write conflict against
+// expectedVersion and records expectedVersion as owner's observed read baseline
+// under a single lock so any concurrent write committing between approval and
+// BeginWrite is guaranteed to fail with *WriteConflictError (#463).
+func (g *WriteGuard) RecordApprovedBaseline(owner, absPath, displayPath, expectedVersion string) error {
+	if g == nil || strings.TrimSpace(absPath) == "" {
+		return nil
+	}
+	owner = normalizeWriteOwner(owner)
+	key := CanonicalWriteKey(absPath)
+	disp := displayPath
+	if disp == "" {
+		disp = filepath.ToSlash(absPath)
+	}
+	ver := strings.TrimSpace(expectedVersion)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.checkConflictLocked(owner, key, disp, ver); err != nil {
+		return err
+	}
+	if ver != "" {
+		if g.ownerReads == nil {
+			g.ownerReads = make(map[string]map[string]string)
+		}
+		if g.ownerReads[owner] == nil {
+			g.ownerReads[owner] = make(map[string]string)
+		}
+		g.ownerReads[owner][key] = ver
+	}
+	return nil
+}
+
+// CurrentSeq returns the latest committed mutation sequence number (0 if none).
+func (g *WriteGuard) CurrentSeq() uint64 {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	seq := g.nextSeq
+	g.mu.Unlock()
+	return seq
+}
+
 // BeginWrite attempts to claim an exclusive in-flight write lease on absPath
 // for owner. If another owner currently holds an active write lease on the same
 // canonical path, or if a newer version was committed since expectedVersion (or

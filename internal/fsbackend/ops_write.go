@@ -547,6 +547,19 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 	unlock := b.lockPaths(absPath)
 	defer unlock()
 
+	// Coordinate cross-task / parent-vs-subagent unlink conflicts & side effects (#463).
+	var unlinkLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		unlinkLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
+		if wgErr != nil {
+			mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
+			rh.MarkFailed("conflict", mapped.Error(), nil)
+			return mapped
+		}
+		defer unlinkLease.Release()
+	}
+
 	info, lstatErr := os.Lstat(absPath)
 	if lstatErr != nil {
 		mapped := mapOSError(lstatErr, syscallName, safeDisplay, "")
@@ -669,6 +682,9 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 			DiffID:     fd.ID,
 		}
 	}
+	if unlinkLease != nil {
+		unlinkLease.Commit("missing", "deleted")
+	}
 	rh.MarkCompleted(diffStat, nil)
 	return nil
 }
@@ -734,6 +750,8 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
 		Detail:         fmt.Sprintf("%s recursive=%t force=%t", syscallName, opts.Recursive, opts.Force),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, syscallName, fmt.Sprintf("recursive=%t", opts.Recursive), fmt.Sprintf("force=%t", opts.Force)),
 	}, rh); err != nil {
 		return err
 	}
@@ -780,6 +798,17 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 			notDir := newFSError(CodeENOTDIR, syscallName, safeDisplay, "", "not a directory", nil)
 			rh.MarkFailed("not_dir", notDir.Error(), nil)
 			return notDir
+		}
+		var rmLease *approval.WriteLease
+		if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+			var wgErr error
+			rmLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
+			if wgErr != nil {
+				mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
+				rh.MarkFailed("conflict", mapped.Error(), nil)
+				return mapped
+			}
+			defer rmLease.Release()
 		}
 		tracker := b.activeTracker(ctx)
 		var (
@@ -885,6 +914,9 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 				Binary:     fd.Binary,
 				DiffID:     fd.ID,
 			}
+		}
+		if rmLease != nil {
+			rmLease.Commit("missing", "deleted")
 		}
 		rh.MarkCompleted(diffStat, nil)
 		return nil
@@ -1073,6 +1105,41 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		return mapped
 	}
 
+	// Acquire WriteGuard leases across all regular files (and root dir) BEFORE
+	// removing any entry so recursive delete participates in cross-task conflict
+	// detection and side-effect recording without partial clobbers (#463).
+	var (
+		rootRmLease *approval.WriteLease
+		fileLeases  []*approval.WriteLease
+	)
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		rootRmLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
+		if wgErr != nil {
+			mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
+			rh.MarkFailed("conflict", mapped.Error(), nil)
+			return mapped
+		}
+		defer rootRmLease.Release()
+		fileLeases = make([]*approval.WriteLease, len(files))
+		defer func() {
+			for _, l := range fileLeases {
+				if l != nil {
+					l.Release()
+				}
+			}
+		}()
+		for i, rf := range files {
+			lease, lErr := wg.BeginWrite(owner, rf.abs, rf.disp, "")
+			if lErr != nil {
+				mapped := mapOSError(lErr, syscallName, rf.disp, "")
+				rh.MarkFailed("conflict", mapped.Error(), nil)
+				return mapped
+			}
+			fileLeases[i] = lease
+		}
+	}
+
 	rh.MarkStarted(nil)
 	type deletedRec struct {
 		disp   string
@@ -1104,7 +1171,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		return mapped
 	}
 
-	for _, rf := range files {
+	for i, rf := range files {
 		if ctx != nil && ctx.Err() != nil {
 			recordPartialDeletedReceipts()
 			brief := "context canceled during recursive rm"
@@ -1176,6 +1243,9 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 			fd := tracker.RecordMutation(rf.abs, rf.disp, "deleted", oldForMutation, nil, "")
 			diffID = fd.ID
 		}
+		if i < len(fileLeases) && fileLeases[i] != nil {
+			fileLeases[i].Commit("missing", "deleted")
+		}
 		deletedRecords = append(deletedRecords, deletedRec{disp: rf.disp, diffID: diffID})
 	}
 	for _, nf := range nonFileEntries {
@@ -1214,6 +1284,9 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	}
 	if tracker != nil {
 		tracker.RecordRemovedDir(absPath, curRootInfo.Mode().Perm())
+	}
+	if rootRmLease != nil {
+		rootRmLease.Commit("missing", "deleted")
 	}
 
 	diffStat := &receipts.DiffStat{ChangeType: "deleted"}
@@ -1438,6 +1511,18 @@ func (b *Backend) rmdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 		return conflict
 	}
 
+	var rmdirLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		rmdirLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
+		if wgErr != nil {
+			mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
+			rh.MarkFailed("conflict", mapped.Error(), nil)
+			return mapped
+		}
+		defer rmdirLease.Release()
+	}
+
 	info, err := os.Lstat(absPath)
 	if err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
@@ -1458,6 +1543,9 @@ func (b *Backend) rmdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 	}
 	if tr := b.activeTracker(ctx); tr != nil {
 		tr.RecordRemovedDir(absPath, info.Mode().Perm())
+	}
+	if rmdirLease != nil {
+		rmdirLease.Commit("missing", "deleted")
 	}
 	rh.MarkCompleted(nil, nil)
 	return nil
@@ -1594,6 +1682,31 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 
 	unlock := b.lockPaths(oldAbs, newAbs)
 	defer unlock()
+
+	// Coordinate cross-task / parent-vs-subagent rename conflicts & side effects (#463).
+	var (
+		srcRenameLease *approval.WriteLease
+		dstRenameLease *approval.WriteLease
+	)
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		srcRenameLease, wgErr = wg.BeginWrite(owner, oldAbs, safeOld, "")
+		if wgErr != nil {
+			mapped := mapOSError(wgErr, syscallName, safeOld, safeNew)
+			rh.MarkFailed("conflict", mapped.Error(), nil)
+			return mapped
+		}
+		defer srcRenameLease.Release()
+		if !sameResolvedPath(oldAbs, newAbs) {
+			dstRenameLease, wgErr = wg.BeginWrite(owner, newAbs, safeNew, "")
+			if wgErr != nil {
+				mapped := mapOSError(wgErr, syscallName, safeOld, safeNew)
+				rh.MarkFailed("conflict", mapped.Error(), nil)
+				return mapped
+			}
+			defer dstRenameLease.Release()
+		}
+	}
 
 	oldInfo, err := os.Lstat(oldAbs)
 	if err != nil {
@@ -1888,6 +2001,22 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 		diffStat = &receipts.DiffStat{ChangeType: "renamed_dir_non_undoable"}
 	} else if !isSameTarget {
 		diffStat = &receipts.DiffStat{ChangeType: "renamed_non_undoable"}
+	}
+	if !isSameTarget {
+		if srcRenameLease != nil {
+			srcRenameLease.Commit("missing", "deleted")
+		}
+		if dstRenameLease != nil {
+			dstCommitVer := srcVer
+			if dstCommitVer == "" {
+				dstCommitVer = "renamed"
+			}
+			dstChange := "renamed"
+			if dstExisted {
+				dstChange = "modified"
+			}
+			dstRenameLease.Commit(dstCommitVer, dstChange)
+		}
 	}
 	rh.MarkCompleted(diffStat, nil)
 	return nil

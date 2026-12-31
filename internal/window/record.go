@@ -510,11 +510,17 @@ func (p *PublicRecord) ExportJS() string {
 				b.WriteByte('\n')
 			}
 			if quoted, err := json.Marshal(t.CommentText); err == nil {
-				target := "doro"
-				if t.TargetActor != "" && isJSIdentString(t.TargetActor) {
-					target = t.TargetActor
+				switch {
+				case t.TargetActor == "":
+					fmt.Fprintf(&b, "await doro.ask(%s);\n", string(quoted))
+				case isJSIdentString(t.TargetActor):
+					fmt.Fprintf(&b, "await %s.ask(%s);\n", t.TargetActor, string(quoted))
+				default:
+					// Non-JS-identifier participant name (e.g. "my-agent"): NEVER
+					// silently fall back to doro.ask(); preserve true target as an audit comment (#463).
+					fmt.Fprintf(&b, "// target participant %q (non-JS identifier; not rerouted to doro): ask(%s)\n",
+						sanitizeJSLineComment(t.TargetActor), sanitizeJSLineComment(string(quoted)))
 				}
-				fmt.Fprintf(&b, "await %s.ask(%s);\n", target, string(quoted))
 			}
 		} else if code != "" {
 			b.WriteString(code)

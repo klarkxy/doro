@@ -21,6 +21,8 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/internal/window"
@@ -302,6 +304,50 @@ func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) erro
 	return err
 }
 
+func resolveDesktopSubagentCaps(b capabilityBoundary) hostcap.HostCaps {
+	capList := slices.Clone(b.HostCaps)
+	if len(capList) == 0 && len(b.LegacyPresets) > 0 {
+		if mapped, ok := mapLegacyPresetsToHostCaps(b.LegacyPresets); ok {
+			capList = mapped
+		}
+	}
+	if len(capList) == 0 {
+		return hostcap.None()
+	}
+	if parsed, err := hostcap.ParseList(capList); err == nil {
+		return parsed
+	}
+	return hostcap.None()
+}
+
+func buildDesktopSubagentBridgeConfig(a *workspace, p *sheet, workDir string) window.SubagentBridgeConfig {
+	workDirs := slices.Clone(p.boundary.WorkDirs)
+	if len(workDirs) == 0 && strings.TrimSpace(workDir) != "" {
+		workDirs = []string{strings.TrimSpace(workDir)}
+	}
+	parentCaps := resolveDesktopSubagentCaps(p.boundary)
+	parentApprovalMode := approval.ModeReadOnly
+	if parentCaps.HasFSWrite() {
+		parentApprovalMode = approval.ModeMutating
+	}
+	return window.SubagentBridgeConfig{
+		ParentSessionID:    p.id,
+		Dispatcher:         "user",
+		WorkDir:            workDir,
+		WorkDirs:           workDirs,
+		ConfineWorkDir:     p.boundary.ConfineWorkDir,
+		ParentHostCaps:     parentCaps,
+		ParentApprovalMode: parentApprovalMode,
+		PathGuard:          pathguard.PathGuardConfig{},
+		Scrubber:           secrets.NewSecretScrubber(),
+		EnableScopedWrites: true,
+		ApprovalBridge:     a.subagentApprovalBridge(p),
+		OnTaskEvent: func(ev subagent.TaskEvent) {
+			a.handleSubagentTaskEvent(p, ev)
+		},
+	}
+}
+
 func standalone(a *workspace, p *sheet) error {
 	workDir := p.project
 	if workDir == "" {
@@ -333,16 +379,7 @@ func standalone(a *workspace, p *sheet) error {
 		Key:        key,
 		HumanActor: "user",
 	}
-	subBridge, err := window.AttachSubagentToHostBridge(&hbCfg, window.SubagentBridgeConfig{
-		ParentSessionID: p.id,
-		Dispatcher:      "user",
-		WorkDir:         workDir,
-		ConfineWorkDir:  p.boundary.ConfineWorkDir,
-		ApprovalBridge:  a.subagentApprovalBridge(p),
-		OnTaskEvent: func(ev subagent.TaskEvent) {
-			a.handleSubagentTaskEvent(p, ev)
-		},
-	})
+	subBridge, err := window.AttachSubagentToHostBridge(&hbCfg, buildDesktopSubagentBridgeConfig(a, p, workDir))
 	if err != nil {
 		return err
 	}

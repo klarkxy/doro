@@ -743,6 +743,12 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			return client, target, "You are an isolated subagent running in an independent JavaScript VM. Complete the assigned task concisely using only run_code.", nil
 		}
 	}
+	var parentApprovalMode approval.Mode
+	winStateMu.Lock()
+	if activeApproval != nil {
+		parentApprovalMode = activeApproval.Mode
+	}
+	winStateMu.Unlock()
 	subBridge, subErr := window.AttachSubagentToHostBridge(&hbCfg, window.SubagentBridgeConfig{
 		ParentSessionID:    sessionKey.String(),
 		Dispatcher:         "user",
@@ -750,6 +756,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 		WorkDirs:           dirs,
 		ConfineWorkDir:     opts.Common.ConfineWorkDir,
 		ParentHostCaps:     resolvedCaps,
+		ParentApprovalMode: parentApprovalMode,
 		PathGuard:          opts.Common.Guardrails,
 		Scrubber:           scrubber,
 		EnableScopedWrites: true,

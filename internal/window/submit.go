@@ -84,6 +84,19 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	}
 	submitDone := make(chan struct{})
 	startSeq := w.record.LatestAppendedSeq()
+	var startWriteSeq uint64
+	if wg := w.WriteGuard(); wg != nil {
+		startWriteSeq = wg.CurrentSeq()
+	}
+	var startDiffs map[string]string
+	if tr := w.activeTracker(runCtx); tr != nil {
+		if existing := tr.ListChanges(); len(existing) > 0 {
+			startDiffs = make(map[string]string, len(existing))
+			for _, ch := range existing {
+				startDiffs[ch.Path] = ch.NewVersion + "|" + ch.ChangeType
+			}
+		}
+	}
 	w.activeMu.Lock()
 	w.activeEmit = wrappedEmit
 	w.activeCancel = cancel
@@ -92,8 +105,9 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 	w.activeTakeover = false
 	w.activeSubmitDone = submitDone
 	w.activeStartTurnSeq = startSeq
+	w.activeStartWriteSeq = startWriteSeq
+	w.activeStartDiffVersions = startDiffs
 	w.activeApprovalCancels = make(map[string]context.CancelFunc)
-	w.activeRevokedApprovals = 0
 	w.activeExitRequested = false
 	w.activeExitCode = 0
 	w.activeSubmitID = subID
@@ -184,23 +198,33 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 
 func (w *Window) resolveCommentTarget(commentText string) (*DoroParticipant, string, error) {
 	if targetName, body, hasMention := ParseAtMention(commentText); hasMention {
-		if strings.TrimSpace(body) == "" {
-			return nil, "", fmt.Errorf("%w: @%s 需要附带提问内容，未转发给其他参与者", mode.ErrInvalidArgument, targetName)
+		// In a single-Agent window (no invited or departed participants), only
+		// treat `@<name>` as a participant mention when `<name>` matches a
+		// registered participant so ordinary `@...` comments keep forwarding to
+		// the default recipient cleanly (#463).
+		_, isActive := w.Participant(targetName)
+		if !isActive && !w.WasInvitedParticipant(targetName) && !w.HasInvitedParticipants() {
+			hasMention = false
 		}
-		if ok, reason := w.ValidateRecipient(targetName); !ok {
-			if w.WasInvitedParticipant(targetName) {
+		if hasMention {
+			if strings.TrimSpace(body) == "" {
+				return nil, "", fmt.Errorf("%w: @%s 需要附带提问内容，未转发给其他参与者", mode.ErrInvalidArgument, targetName)
+			}
+			if ok, reason := w.ValidateRecipient(targetName); !ok {
+				if w.WasInvitedParticipant(targetName) {
+					return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantNotFound, targetName, reason)
+				}
+				if _, exists := w.Participant(targetName); exists {
+					return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantUnavailable, targetName, reason)
+				}
 				return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantNotFound, targetName, reason)
 			}
-			if _, exists := w.Participant(targetName); exists {
-				return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantUnavailable, targetName, reason)
+			p, ok := w.Participant(targetName)
+			if !ok {
+				return nil, "", fmt.Errorf("%w: 参与者 %q 不存在，未自动改投其他参与者", ErrParticipantNotFound, targetName)
 			}
-			return nil, "", fmt.Errorf("%w: 参与者 %q %s，未自动改投其他参与者", ErrParticipantNotFound, targetName, reason)
+			return p, body, nil
 		}
-		p, ok := w.Participant(targetName)
-		if !ok {
-			return nil, "", fmt.Errorf("%w: 参与者 %q 不存在，未自动改投其他参与者", ErrParticipantNotFound, targetName)
-		}
-		return p, body, nil
 	}
 
 	defName := w.DefaultRecipient()

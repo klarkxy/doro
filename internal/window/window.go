@@ -161,34 +161,36 @@ type Window struct {
 	unknownReceiptMu  sync.RWMutex
 	hadUnknownReceipt bool
 
-	participantsMu   sync.RWMutex
-	participants     map[string]*DoroParticipant
-	participantOrder []string
-	leftParticipants map[string]bool
-	defaultRecipient string
-	disclosures      []OnboardingDisclosure
+	participantsMu      sync.RWMutex
+	participants        map[string]*DoroParticipant
+	participantOrder    []string
+	leftParticipants    map[string]bool
+	pendingMountGlobals map[string]bool
+	defaultRecipient    string
+	disclosures         []OnboardingDisclosure
 
 	subagentMu     sync.RWMutex
 	subagentBridge *SubagentBridge
 	writeGuard     *approval.WriteGuard
 
-	activeMu               sync.RWMutex
-	activeEmit             func(console.WindowEvent) error
-	activeCancel           context.CancelFunc
-	activeTurnUsedDoro     bool
-	activeTurnParticipants map[string]bool
-	activeTakeover         bool
-	activeSubmitDone       chan struct{}
-	activeStartTurnSeq     int64
-	activeApprovalCancels  map[string]context.CancelFunc
-	activeRevokedApprovals int
-	activeExitRequested    bool
-	activeExitCode         int
-	activeSubmitID         uint64
-	inTopLevelSubmit       bool
-	lastDoroReply          string
-	lastReplyActor         string
-	hasLastDoroReply       bool
+	activeMu                sync.RWMutex
+	activeEmit              func(console.WindowEvent) error
+	activeCancel            context.CancelFunc
+	activeTurnUsedDoro      bool
+	activeTurnParticipants  map[string]bool
+	activeTakeover          bool
+	activeSubmitDone        chan struct{}
+	activeStartTurnSeq      int64
+	activeStartWriteSeq     uint64
+	activeStartDiffVersions map[string]string
+	activeApprovalCancels   map[string]context.CancelFunc
+	activeExitRequested     bool
+	activeExitCode          int
+	activeSubmitID          uint64
+	inTopLevelSubmit        bool
+	lastDoroReply           string
+	lastReplyActor          string
+	hasLastDoroReply        bool
 }
 
 var _ console.WindowBackend = (*Window)(nil)
@@ -358,6 +360,9 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog window
 		_ = sess.Close()
 		return nil, err
 	}
+	w.participantsMu.Lock()
+	w.pendingMountGlobals = nil
+	w.participantsMu.Unlock()
 	return sess, nil
 }
 
@@ -923,7 +928,6 @@ func (w *Window) registerSubmissionApprovalCancel(subID uint64, reqID string, ca
 	w.activeMu.Lock()
 	defer w.activeMu.Unlock()
 	if w.activeTakeover && (subID == 0 || w.activeSubmitID == subID) {
-		w.activeRevokedApprovals++
 		return true
 	}
 	if subID != 0 && w.activeSubmitID != subID {
@@ -1066,7 +1070,14 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 	}
 	sess := w.currentSession()
 	if sess != nil && !sess.Closed() {
-		return w.checkPublished(sess)
+		checked, err := w.checkPublished(sess)
+		if err != nil {
+			return nil, err
+		}
+		if checked != nil && checked.FloorDepth() == 0 && w.hasPendingParticipantGlobals() {
+			w.syncPendingParticipantGlobals(checked)
+		}
+		return checked, nil
 	}
 	// If the underlying VM died (e.g. HardInterrupt or stuck self-destroy) while
 	// the logical Window is still open, rebuild a fresh VM generation cleanly.

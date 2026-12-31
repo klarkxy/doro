@@ -25,15 +25,16 @@ import (
 //
 // MCP (`doro mcp`) and ACP (`doro acp`) hosts MUST NOT attach a SubagentBridge.
 type SubagentBridgeConfig struct {
-	ParentSessionID string
-	Dispatcher      string
-	WorkDir         string
-	WorkDirs        []string
-	ConfineWorkDir  bool
-	ParentHostCaps  hostcap.HostCaps
-	PathGuard       pathguard.PathGuardConfig
-	Scrubber        *secrets.SecretScrubber
-	Budget          subagent.Budget
+	ParentSessionID    string
+	Dispatcher         string
+	WorkDir            string
+	WorkDirs           []string
+	ConfineWorkDir     bool
+	ParentHostCaps     hostcap.HostCaps
+	ParentApprovalMode approval.Mode
+	PathGuard          pathguard.PathGuardConfig
+	Scrubber           *secrets.SecretScrubber
+	Budget             subagent.Budget
 
 	// Extension hooks for #457 (cross-task approval & write-conflict policy).
 	WritePolicy         subagent.WritePolicy
@@ -221,6 +222,13 @@ func (s *subagentWindowBackend) TakeoverStatus(ctx context.Context) (wasBusy, re
 	return false, true, false, true, 0, nil, nil
 }
 
+func (s *subagentWindowBackend) RequestTakeover() (bool, int) {
+	if rt, ok := s.WindowBackend.(interface{ RequestTakeover() (bool, int) }); ok {
+		return rt.RequestTakeover()
+	}
+	return false, 0
+}
+
 func (s *subagentWindowBackend) RunningSubagentSummaries() []string {
 	if rs, ok := s.WindowBackend.(interface{ RunningSubagentSummaries() []string }); ok {
 		return rs.RunningSubagentSummaries()
@@ -274,6 +282,21 @@ func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
 		}
 	}
 
+	modelResolver := cfg.ModelResolver
+	if modelResolver == nil {
+		modelResolver = func(requestedModel string) (llm.Client, string, string, error) {
+			w := b.winRef.Load()
+			if w == nil || w.cfg.Agent == nil || w.cfg.Agent.Client == nil {
+				return nil, "", "", subagent.ErrNoModelConfigured
+			}
+			res := modelResolverFromDoroConfig(w.cfg.Agent)
+			if res == nil {
+				return nil, "", "", subagent.ErrNoModelConfigured
+			}
+			return res(requestedModel)
+		}
+	}
+
 	factory := cfg.ChildSessionFactory
 	if factory == nil {
 		factory = buildDefaultChildSessionFactory(cfg)
@@ -282,6 +305,7 @@ func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
 		ParentSessionID:     cfg.ParentSessionID,
 		Dispatcher:          cfg.Dispatcher,
 		ParentHostCaps:      cfg.ParentHostCaps,
+		ParentApprovalMode:  cfg.ParentApprovalMode,
 		Budget:              cfg.Budget,
 		WritePolicy:         writePolicy,
 		ApprovalBridge:      cfg.ApprovalBridge,
@@ -297,7 +321,7 @@ func NewSubagentBridge(cfg SubagentBridgeConfig) *SubagentBridge {
 		BaseEnv:             cfg.BaseEnv,
 		ChildSessionFactory: factory,
 		ChildModules:        cfg.ChildModules,
-		ModelResolver:       cfg.ModelResolver,
+		ModelResolver:       modelResolver,
 		OnTaskEvent:         cfg.OnTaskEvent,
 		OnOpenTask:          cfg.OnOpenTask,
 	})
@@ -323,6 +347,9 @@ func AttachSubagent(cfg *Config, bridgeCfg SubagentBridgeConfig) (*SubagentBridg
 		if parsed, err := hostcap.ParseList(cfg.HostCaps); err == nil {
 			bridgeCfg.ParentHostCaps = parsed
 		}
+	}
+	if bridgeCfg.ParentApprovalMode == "" && cfg.Approval != nil {
+		bridgeCfg.ParentApprovalMode = cfg.Approval.Mode
 	}
 	if bridgeCfg.Scrubber == nil && cfg.WindowState != nil {
 		bridgeCfg.Scrubber = cfg.WindowState.Secrets()

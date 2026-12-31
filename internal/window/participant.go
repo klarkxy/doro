@@ -501,22 +501,96 @@ var reservedParticipantNames = map[string]bool{
 }
 
 var ignoredAtMentionTags = map[string]bool{
-	"param":           true,
-	"returns":         true,
-	"return":          true,
-	"type":            true,
-	"typedef":         true,
-	"deprecated":      true,
-	"todo":            true,
-	"fixme":           true,
-	"note":            true,
-	"example":         true,
-	"see":             true,
-	"throws":          true,
-	"ts-ignore":       true,
-	"ts-expect-error": true,
-	"ts-nocheck":      true,
-	"ts-check":        true,
+	"param":                    true,
+	"returns":                  true,
+	"return":                   true,
+	"type":                     true,
+	"typedef":                  true,
+	"callback":                 true,
+	"template":                 true,
+	"deprecated":               true,
+	"todo":                     true,
+	"fixme":                    true,
+	"note":                     true,
+	"example":                  true,
+	"see":                      true,
+	"throws":                   true,
+	"throw":                    true,
+	"author":                   true,
+	"link":                     true,
+	"description":              true,
+	"desc":                     true,
+	"version":                  true,
+	"license":                  true,
+	"since":                    true,
+	"class":                    true,
+	"constructor":              true,
+	"property":                 true,
+	"prop":                     true,
+	"override":                 true,
+	"readonly":                 true,
+	"namespace":                true,
+	"extends":                  true,
+	"augments":                 true,
+	"implements":               true,
+	"private":                  true,
+	"public":                   true,
+	"protected":                true,
+	"internal":                 true,
+	"memberof":                 true,
+	"member":                   true,
+	"default":                  true,
+	"defaultvalue":             true,
+	"global":                   true,
+	"ignore":                   true,
+	"suppress":                 true,
+	"file":                     true,
+	"fileoverview":             true,
+	"module":                   true,
+	"exports":                  true,
+	"function":                 true,
+	"func":                     true,
+	"method":                   true,
+	"var":                      true,
+	"const":                    true,
+	"enum":                     true,
+	"interface":                true,
+	"mixin":                    true,
+	"mixes":                    true,
+	"borrows":                  true,
+	"fires":                    true,
+	"emits":                    true,
+	"listens":                  true,
+	"event":                    true,
+	"summary":                  true,
+	"async":                    true,
+	"generator":                true,
+	"yields":                   true,
+	"this":                     true,
+	"abstract":                 true,
+	"virtual":                  true,
+	"static":                   true,
+	"access":                   true,
+	"alias":                    true,
+	"lends":                    true,
+	"requires":                 true,
+	"tutorial":                 true,
+	"variation":                true,
+	"copyright":                true,
+	"preserve":                 true,
+	"ts-ignore":                true,
+	"ts-expect-error":          true,
+	"ts-nocheck":               true,
+	"ts-check":                 true,
+	"eslint-disable":           true,
+	"eslint-enable":            true,
+	"eslint-disable-next":      true,
+	"eslint-disable-line":      true,
+	"eslint-disable-next-line": true,
+	"jsx":                      true,
+	"jsxfrag":                  true,
+	"jsxruntime":               true,
+	"jsximportsource":          true,
 }
 
 // ValidateParticipantName checks that name is a safe, non-reserved JS-compatible
@@ -917,11 +991,19 @@ func (w *Window) InviteParticipant(opts InviteParticipantOptions) (*DoroParticip
 	w.disclosures = append(w.disclosures, disclosure)
 	w.participantsMu.Unlock()
 
-	// Mount JS global on the live VM if it is currently idle (when invoked inside
-	// a turn via doro.new(), JS bootstrap defines globalThis[name] synchronously;
-	// on VM rebuild, bootstrapSession re-mounts all active invited participants).
-	if sess := w.currentSession(); sess != nil && !sess.Closed() && sess.FloorDepth() == 0 && isJSIdentString(name) {
-		_ = w.mountParticipantGlobal(sess, name)
+	// Mount JS global on the live VM immediately if currently idle; otherwise
+	// queue it so it is mounted as soon as the floor becomes idle or before the
+	// next evaluation (without waiting for a full VM rebuild) (#463).
+	if isJSIdentString(name) {
+		mounted := false
+		if sess := w.currentSession(); sess != nil && !sess.Closed() && sess.FloorDepth() == 0 {
+			if err := w.mountParticipantGlobal(sess, name); err == nil {
+				mounted = true
+			}
+		}
+		if !mounted {
+			w.queueParticipantGlobalSync(name, true)
+		}
 	}
 
 	return p, disclosure, nil
@@ -974,8 +1056,16 @@ func (w *Window) LeaveParticipant(name string) error {
 	w.leftParticipants[target] = true
 	w.participantsMu.Unlock()
 
-	if sess := w.currentSession(); sess != nil && !sess.Closed() && sess.FloorDepth() == 0 && isJSIdentString(target) {
-		_ = w.unmountParticipantGlobal(sess, target)
+	if isJSIdentString(target) {
+		unmounted := false
+		if sess := w.currentSession(); sess != nil && !sess.Closed() && sess.FloorDepth() == 0 {
+			if err := w.unmountParticipantGlobal(sess, target); err == nil {
+				unmounted = true
+			}
+		}
+		if !unmounted {
+			w.queueParticipantGlobalSync(target, false)
+		}
 	}
 	return nil
 }
@@ -1237,19 +1327,32 @@ func (w *Window) inviteParticipantFromJS(args []any) (any, error) {
 				}
 			}
 			if s := strings.TrimLeft(b.String(), "_0123456789"); s != "" {
-				if len(s) > 24 {
-					s = s[:24]
+				// Truncate by rune (never mid-UTF-8-byte) and keep byte length well
+				// below ValidateParticipantName's 48-byte limit so suffixes always fit (#463).
+				runes := []rune(s)
+				if len(runes) > 24 {
+					runes = runes[:24]
 				}
-				base = s
+				s = string(runes)
+				for len(s) > 36 && len(runes) > 1 {
+					runes = runes[:len(runes)-1]
+					s = string(runes)
+				}
+				if ValidateParticipantName(s) == nil {
+					base = s
+				}
 			}
 		}
 		candidate := base
-		for idx := 2; ; idx++ {
+		for idx := 2; idx <= 10000; idx++ {
 			if _, exists := w.Participant(candidate); !exists && ValidateParticipantName(candidate) == nil {
 				opts.Name = candidate
 				break
 			}
 			candidate = fmt.Sprintf("%s_%d", base, idx)
+		}
+		if opts.Name == "" {
+			return nil, fmt.Errorf("%w: unable to auto-generate a valid participant name", mode.ErrInvalidArgument)
 		}
 	}
 	p, disclosure, err := w.InviteParticipant(opts)
@@ -1357,6 +1460,55 @@ func (w *Window) participantHostFuncs() map[string]any {
 			}
 			return p.Forget(), nil
 		}),
+	}
+}
+
+func (w *Window) queueParticipantGlobalSync(name string, mount bool) {
+	if w == nil || !isJSIdentString(name) {
+		return
+	}
+	w.participantsMu.Lock()
+	if w.pendingMountGlobals == nil {
+		w.pendingMountGlobals = make(map[string]bool)
+	}
+	w.pendingMountGlobals[name] = mount
+	w.participantsMu.Unlock()
+}
+
+func (w *Window) hasPendingParticipantGlobals() bool {
+	if w == nil {
+		return false
+	}
+	w.participantsMu.RLock()
+	n := len(w.pendingMountGlobals)
+	w.participantsMu.RUnlock()
+	return n > 0
+}
+
+func (w *Window) syncPendingParticipantGlobals(sess *mode.Session) {
+	if w == nil || sess == nil || sess.Closed() || sess.FloorDepth() != 0 {
+		return
+	}
+	w.participantsMu.Lock()
+	if len(w.pendingMountGlobals) == 0 {
+		w.participantsMu.Unlock()
+		return
+	}
+	pending := w.pendingMountGlobals
+	w.pendingMountGlobals = nil
+	w.participantsMu.Unlock()
+
+	for name, shouldMount := range pending {
+		_, active := w.Participant(name)
+		if shouldMount && active {
+			if err := w.mountParticipantGlobal(sess, name); err != nil {
+				w.queueParticipantGlobalSync(name, true)
+			}
+		} else if !shouldMount && !active {
+			if err := w.unmountParticipantGlobal(sess, name); err != nil {
+				w.queueParticipantGlobalSync(name, false)
+			}
+		}
 	}
 }
 

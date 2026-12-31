@@ -730,6 +730,12 @@ func (r *subagentOverlayRegistry) ListAvailable() []mode.ModuleInfo {
 			Description: r.mod.Description,
 		})
 	}
+	slices.SortFunc(out, func(a, b mode.ModuleInfo) int {
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Kind, b.Kind)
+	})
 	return out
 }
 

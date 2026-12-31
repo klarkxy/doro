@@ -719,8 +719,17 @@ func (c *ApprovalCoordinator) NextRequestID(taskID string) string {
 }
 
 // Open registers a new pending ApprovalTicket bound to req and binding.
+// Duplicate or empty RequestIDs are always assigned a unique coordinator-owned
+// ID under lock so concurrent subagents can never overwrite each other (#463).
 func (c *ApprovalCoordinator) Open(req TaskApprovalRequest, binding ApprovalBinding) *ApprovalTicket {
-	if req.RequestID == "" {
+	c.mu.Lock()
+	if strings.TrimSpace(req.RequestID) == "" {
+		req.RequestID = c.NextRequestID(req.TaskID)
+	}
+	for {
+		if _, exists := c.tickets[req.RequestID]; !exists {
+			break
+		}
 		req.RequestID = c.NextRequestID(req.TaskID)
 	}
 	binding.RequestID = req.RequestID
@@ -742,7 +751,6 @@ func (c *ApprovalCoordinator) Open(req TaskApprovalRequest, binding ApprovalBind
 		})
 	}
 
-	c.mu.Lock()
 	c.tickets[req.RequestID] = t
 	c.order = append(c.order, req.RequestID)
 	// Keep bounded history of settled tickets.

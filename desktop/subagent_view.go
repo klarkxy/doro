@@ -109,8 +109,18 @@ func (a *workspace) attachSubagentManager(sh *sheet, mgr *subagent.Manager) {
 	}
 	st := getSubagentSheetState(sh.id, true)
 	st.mu.Lock()
+	archived := slices.Clone(st.archived)
+	if len(archived) == 0 {
+		archived = peekArchivedSubagentTasks(sh.id)
+		if len(archived) > 0 {
+			st.archived = slices.Clone(archived)
+		}
+	}
 	st.mgr = mgr
 	st.mu.Unlock()
+	if len(archived) > 0 {
+		mgr.SeedFromArchived(archived)
+	}
 	st.revision.Update(func(n int) int { return n + 1 })
 }
 
@@ -393,7 +403,7 @@ func (a *workspace) handleSubagentTaskEvent(sh *sheet, ev subagent.TaskEvent) {
 func (a *workspace) ensureSubagentTaskRow(sh *sheet, snap subagent.TaskSnapshot) {
 	rs := sh.rows.Peek()
 	for _, r := range rs {
-		if r != nil && r.kind == "subagent_task" && r.eventID == snap.ID {
+		if r != nil && r.kind == "subagent_task" && r.archived == "" && r.eventID == snap.ID {
 			r.status = string(snap.Status)
 			return
 		}
@@ -423,7 +433,7 @@ func (a *workspace) ensureSubagentTaskRow(sh *sheet, snap subagent.TaskSnapshot)
 func (a *workspace) updateSubagentTaskRowStatus(sh *sheet, snap subagent.TaskSnapshot) {
 	rs := sh.rows.Peek()
 	for _, r := range rs {
-		if r != nil && r.kind == "subagent_task" && r.eventID == snap.ID {
+		if r != nil && r.kind == "subagent_task" && r.archived == "" && r.eventID == snap.ID {
 			r.status = string(snap.Status)
 			if snap.Archived {
 				r.archived = "readonly"
@@ -481,6 +491,23 @@ func (st *subagentSheetState) allSnapshots() []subagent.TaskSnapshot {
 		out = append(out, cp)
 	}
 	return out
+}
+
+func (st *subagentSheetState) lookupArchivedSnapshotAndTranscript(id string) (subagent.TaskSnapshot, []subagent.TranscriptEntry, bool) {
+	if st == nil || id == "" {
+		return subagent.TaskSnapshot{}, nil, false
+	}
+	st.mu.RLock()
+	archived := slices.Clone(st.archived)
+	st.mu.RUnlock()
+	for _, ar := range archived {
+		if ar.Snapshot.ID == id {
+			cp := ar.Snapshot
+			cp.Archived = true
+			return cp, slices.Clone(ar.Transcript), true
+		}
+	}
+	return subagent.TaskSnapshot{}, nil, false
 }
 
 func (st *subagentSheetState) lookupSnapshotAndTranscript(id string) (subagent.TaskSnapshot, []subagent.TranscriptEntry, bool) {
@@ -543,7 +570,15 @@ func (a *workspace) renderSubagentTaskRow(p *sheet, r *row) {
 	ui.DynamicOn(func() int {
 		return st.revision.Get()
 	}, func(_ int) {
-		snap, _, found := st.lookupSnapshotAndTranscript(taskID)
+		var (
+			snap  subagent.TaskSnapshot
+			found bool
+		)
+		if isArchivedRow {
+			snap, _, found = st.lookupArchivedSnapshotAndTranscript(taskID)
+		} else {
+			snap, _, found = st.lookupSnapshotAndTranscript(taskID)
+		}
 		status := subagent.TaskStatus(r.status)
 		title := r.text
 		archived := isArchivedRow
@@ -773,6 +808,15 @@ func peekArchivedSubagentTasks(windowID string) []subagent.ArchivedTaskRecord {
 	subagentStateMu.Lock()
 	defer subagentStateMu.Unlock()
 	return slices.Clone(archivedSubagentRecords[windowID])
+}
+
+func cleanupWorkspaceSubagentPanel(a *workspace) {
+	if a == nil {
+		return
+	}
+	subagentStateMu.Lock()
+	delete(subagentPanelsByWS, a)
+	subagentStateMu.Unlock()
 }
 
 func cleanupSubagentsOnClose(windowID string) {

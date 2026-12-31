@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,6 +222,7 @@ func TestSubagentReadOnlyGuardAnd457HookPoints(t *testing.T) {
 	// 2. Verify #457 WritePolicy + ApprovalBridge hook points wire cleanly.
 	var sawWritePolicyReq WritePolicyRequest
 	var sawApprovalReq TaskApprovalRequest
+	outPath := filepath.Join(t.TempDir(), "out.txt")
 	customMgr := NewManager(ManagerConfig{
 		ParentSessionID: "parent-457",
 		Dispatcher:      "doro",
@@ -229,7 +231,7 @@ func TestSubagentReadOnlyGuardAnd457HookPoints(t *testing.T) {
 			sawWritePolicyReq = req
 			return WritePolicyDecision{
 				Allowed:           true,
-				AllowedWritePaths: req.WritePaths,
+				AllowedWritePaths: []string{outPath},
 				ApprovalRequired:  true,
 			}, nil
 		}),
@@ -245,9 +247,10 @@ func TestSubagentReadOnlyGuardAnd457HookPoints(t *testing.T) {
 				Exports: map[string]any{
 					"put": mode.NewFunc("testwrite.put", func(ctx context.Context, _ []any) (any, error) {
 						if err := params.Approval.Check(ctx, approval.Action{
-							Kind:     approval.ActionFSWrite,
-							Mutating: true,
-							Target:   "out.txt",
+							Kind:         approval.ActionFSWrite,
+							Mutating:     true,
+							Target:       "out.txt",
+							ResolvedPath: outPath,
 						}, nil); err != nil {
 							return nil, err
 						}
@@ -265,7 +268,7 @@ func TestSubagentReadOnlyGuardAnd457HookPoints(t *testing.T) {
 		Title:      "457-hook-test",
 		Code:       `await require("testwrite").put()`,
 		Mode:       CapabilityWrite,
-		WritePaths: []string{"out.txt"},
+		WritePaths: []string{outPath},
 	})
 	if err != nil {
 		t.Fatalf("457 custom write policy spawn failed: %v", err)

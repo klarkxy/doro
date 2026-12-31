@@ -82,7 +82,6 @@ func (w *Window) RequestTakeover() (wasBusy bool, revoked int) {
 		}
 	}
 	revoked = len(approvalCancels)
-	w.activeRevokedApprovals += revoked
 	w.activeMu.Unlock()
 
 	for _, fn := range approvalCancels {
@@ -91,9 +90,6 @@ func (w *Window) RequestTakeover() (wasBusy bool, revoked int) {
 	if sb := w.SubagentBridge(); sb != nil && sb.Manager() != nil {
 		if subRevoked := sb.Manager().RevokePendingApprovals("revoked by human takeover"); subRevoked > 0 {
 			revoked += subRevoked
-			w.activeMu.Lock()
-			w.activeRevokedApprovals += subRevoked
-			w.activeMu.Unlock()
 		}
 	}
 	if cancel != nil {
@@ -125,6 +121,14 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 
 	w.activeMu.RLock()
 	startSeq := w.activeStartTurnSeq
+	startWriteSeq := w.activeStartWriteSeq
+	var startDiffs map[string]string
+	if len(w.activeStartDiffVersions) > 0 {
+		startDiffs = make(map[string]string, len(w.activeStartDiffVersions))
+		for k, v := range w.activeStartDiffVersions {
+			startDiffs[k] = v
+		}
+	}
 	submitDone := w.activeSubmitDone
 	w.activeMu.RUnlock()
 
@@ -135,7 +139,7 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 	}
 	sess := w.currentSession()
 	if !wasBusy && (sess == nil || sess.Closed() || sess.FloorDepth() == 0) {
-		sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq)
+		sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq, startWriteSeq, startDiffs)
 		return TakeoverResult{
 			WasBusy:          false,
 			Released:         true,
@@ -162,10 +166,6 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 		}
 	}
 
-	w.activeMu.RLock()
-	totalRevoked := max(revoked, w.activeRevokedApprovals)
-	w.activeMu.RUnlock()
-
 	var holders []string
 	preservedVM := false
 	if cur := w.currentSession(); cur != nil && !cur.Closed() {
@@ -183,13 +183,13 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 	if sb := w.SubagentBridge(); sb != nil && sb.Manager() != nil {
 		runningSubagents = sb.Manager().RunningTasks()
 	}
-	sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq)
+	sideEffects, diffs, recs := w.collectSideEffectsSince(startSeq, startWriteSeq, startDiffs)
 	return TakeoverResult{
 		WasBusy:          true,
 		Released:         released,
 		StillBusy:        !released,
 		PreservedVM:      preservedVM,
-		RevokedApprovals: totalRevoked,
+		RevokedApprovals: revoked,
 		FloorHolders:     holders,
 		SideEffects:      sideEffects,
 		FileDiffs:        diffs,
@@ -198,7 +198,7 @@ func (w *Window) Takeover(ctx context.Context) TakeoverResult {
 	}
 }
 
-func (w *Window) collectSideEffectsSince(startSeq int64) ([]string, []filediff.FileDiff, []receipts.TurnSummary) {
+func (w *Window) collectSideEffectsSince(startSeq int64, startWriteSeq uint64, startDiffs map[string]string) ([]string, []filediff.FileDiff, []receipts.TurnSummary) {
 	var (
 		effects []string
 		diffs   []filediff.FileDiff
@@ -206,12 +206,18 @@ func (w *Window) collectSideEffectsSince(startSeq int64) ([]string, []filediff.F
 	)
 	if tr := w.activeTracker(context.Background()); tr != nil {
 		for _, ch := range tr.ListChanges() {
+			if prev, existed := startDiffs[ch.Path]; existed && prev == ch.NewVersion+"|"+ch.ChangeType {
+				continue
+			}
 			diffs = append(diffs, ch)
 			effects = append(effects, fmt.Sprintf("file %s: %s (+%d/-%d)", ch.ChangeType, ch.Path, ch.Additions, ch.Deletions))
 		}
 	}
 	if wg := w.WriteGuard(); wg != nil {
 		for _, m := range wg.RecentMutations() {
+			if m.Seq <= startWriteSeq {
+				continue
+			}
 			disp := m.DisplayPath
 			if disp == "" {
 				disp = m.Path

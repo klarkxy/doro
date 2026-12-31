@@ -271,19 +271,20 @@ func TestWindowCoexistenceParticipantsSubagentCrossTaskApprovalConflictAndTakeov
 		t.Fatal("timed out waiting for pending-revoke approval")
 	}
 
-	// Start a slow parent turn awaiting bgRunning, then trigger Takeover!
+	// Start a slow parent turn that performs a write before awaiting bgRunning, then trigger Takeover!
 	slowDone := make(chan error, 1)
 	go func() {
 		_, sErr := w.Submit(t.Context(), console.SubmitRequest{
 			Actor: "user",
-			Code:  fmt.Sprintf(`await require("subagent").wait(%q)`, bgRunning.ID),
+			Code:  fmt.Sprintf(`await require("node:fs/promises").writeFile("turn-effect.txt", "before-takeover"); await require("subagent").wait(%q)`, bgRunning.ID),
 		}, nil)
 		slowDone <- sErr
 	}()
-	// Give the parent turn a moment to enter Submit and hold the floor.
+	// Give the parent turn a moment to finish the pre-wait write and enter wait().
+	turnEffectPath := filepath.Join(dir, "turn-effect.txt")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if w.Session() != nil && w.Session().FloorDepth() > 0 {
+		if _, statErr := os.Stat(turnEffectPath); statErr == nil && w.Session() != nil && w.Session().FloorDepth() > 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

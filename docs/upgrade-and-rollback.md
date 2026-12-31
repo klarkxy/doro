@@ -114,7 +114,7 @@ The Phase 1 continuous-interaction window update (lightweight JS rows, explicit 
 
 Phase 2 adds opt-in GUI/TUI collaboration capabilities on top of Phase 1 without breaking single-Agent workflows, legacy configs, archives, or MCP/ACP boundaries:
 
-- **Zero change when unused**: Windows with no invited participants and no `require("subagent")` calls keep identical single-Agent / pure-JS behavior, prompt layouts, and `_` / `_n` semantics.
+- **Minimal change when unused**: Windows with no invited participants and no `require("subagent")` calls keep identical single-Agent / pure-JS prompt layouts and `_` / `_n` semantics. Note that interactive windows always attach a host-level `WriteGuard` across human turns and Agent turns, so cross-writer stale overwrites to the same file (for example, human JS modifying a file after the Agent read it and before the Agent writes without re-reading) now fail safely with a write-conflict error instead of silently clobbering changes.
 - **Unchanged MCP & ACP boundary**: `doro mcp` and `doro acp` still expose strictly one tool (`run_code`) and do **not** mount `require("subagent")` or multi-participant orchestration.
 - **Read-only archive & exit safety**:
   - Closing or archiving a GUI/TUI window cancels and drains all active subagents and atomically revokes every pending cross-task approval.

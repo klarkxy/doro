@@ -129,6 +129,30 @@ func (t *TUI) SubagentApprovalBridge() subagent.ApprovalBridge {
 	})
 }
 
+func (t *TUI) acquireApprovalPromptLock(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.approvalPromptMu.Lock()
+	if t.approvalPromptSem == nil {
+		t.approvalPromptSem = make(chan struct{}, 1)
+	}
+	sem := t.approvalPromptSem
+	t.approvalPromptMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	default:
+	}
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // PromptTaskApproval presents a host-independent cross-task approval prompt on
 // the terminal, serializing concurrent subagent prompts cleanly and explicitly
 // displaying dispatcher, child task ID/title, target path, impact scope, and
@@ -144,8 +168,11 @@ func (t *TUI) PromptTaskApproval(ctx context.Context, req subagent.TaskApprovalR
 		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
 	}
 
-	t.approvalPromptMu.Lock()
-	defer t.approvalPromptMu.Unlock()
+	release, err := t.acquireApprovalPromptLock(ctx)
+	if err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+	defer release()
 
 	if err := ctx.Err(); err != nil {
 		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
@@ -239,7 +266,31 @@ func (t *TUI) PromptActionApproval(ctx context.Context, act approval.Action) (ap
 			first:   true,
 		}
 		readCtx := context.WithValue(ctx, lineInputKey{}, input)
-		raw, readErr := t.editor.ReadLine(readCtx, prompt)
+		type readResult struct {
+			raw string
+			err error
+		}
+		resCh := make(chan readResult, 1)
+		go func() {
+			r, e := t.editor.ReadLine(readCtx, prompt)
+			resCh <- readResult{raw: r, err: e}
+		}()
+
+		var raw string
+		var readErr error
+		select {
+		case res := <-resCh:
+			raw, readErr = res.raw, res.err
+		case <-ctx.Done():
+			// Immediately unblock and release the approval prompt lock when a
+			// pending approval is revoked/timed out while ReadLine is blocked (#463).
+			t.inputMu.Lock()
+			if t.promptGeneration.Load() == p {
+				t.promptGeneration.Store(nil)
+			}
+			t.inputMu.Unlock()
+			return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, ctx.Err()
+		}
 
 		if errors.Is(readErr, errConfirmationEscaped) {
 			t.inputMu.Lock()

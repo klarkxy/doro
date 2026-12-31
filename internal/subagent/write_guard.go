@@ -73,8 +73,12 @@ func CaptureFilePrecondition(absPath string, allowedScope []string) (FilePrecond
 	pre.Size = linfo.Size()
 	pre.ModTimeNano = linfo.ModTime().UTC().UnixNano()
 	if pre.IsDir {
-		pre.SHA256 = "dir"
-		pre.VersionToken = "dir"
+		dirSHA, dirTok, dErr := hashDirectoryTreeMetadata(absPath)
+		if dErr != nil {
+			return FilePrecondition{}, dErr
+		}
+		pre.SHA256 = dirSHA
+		pre.VersionToken = dirTok
 		return pre, nil
 	}
 	if !linfo.Mode().IsRegular() {
@@ -138,6 +142,59 @@ func (p FilePrecondition) Verify(liveAbsPath string, currentAllowedScope []strin
 		))
 	}
 	return nil
+}
+
+func hashDirectoryTreeMetadata(rootDir string) (shaHex, verToken string, err error) {
+	const maxDirPrecondEntries = 1024
+	type entryMeta struct {
+		rel   string
+		mode  uint32
+		size  int64
+		mtime int64
+	}
+	var entries []entryMeta
+	walkErr := filepath.WalkDir(rootDir, func(cur string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if cur == rootDir {
+			return nil
+		}
+		if len(entries) >= maxDirPrecondEntries {
+			return filepath.SkipAll
+		}
+		rel, rErr := filepath.Rel(rootDir, cur)
+		if rErr != nil {
+			return rErr
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return iErr
+		}
+		entries = append(entries, entryMeta{
+			rel:   filepath.ToSlash(rel),
+			mode:  uint32(info.Mode()),
+			size:  info.Size(),
+			mtime: info.ModTime().UTC().UnixNano(),
+		})
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return "", "", walkErr
+	}
+	slices.SortFunc(entries, func(a, b entryMeta) int {
+		return strings.Compare(a.rel, b.rel)
+	})
+	h := sha256.New()
+	_, _ = h.Write([]byte("dir-v1\x00"))
+	for _, e := range entries {
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00%d\x00%d\n", e.rel, e.mode, e.size, e.mtime)
+	}
+	sumHex := hex.EncodeToString(h.Sum(nil))
+	return "dir:" + sumHex, "dir:" + sumHex[:16], nil
 }
 
 func hashFileSHA256(absPath string) (shaHex, verToken string, err error) {
@@ -259,9 +316,6 @@ func (p *ScopedWritePolicy) EvaluateWrite(ctx context.Context, req WritePolicyRe
 				msg := fmt.Sprintf("isolated workspace %q escapes parent workspace confinement", isoDir)
 				return WritePolicyDecision{Allowed: false, Reason: msg}, newError(CodeEscalationDenied, ErrEscalationDenied, req.TaskID, msg)
 			}
-		}
-		if err := os.MkdirAll(isoDir, 0o700); err != nil {
-			return WritePolicyDecision{Allowed: false, Reason: err.Error()}, err
 		}
 		canonDir := canonicalScopePath(isoDir)
 		return WritePolicyDecision{

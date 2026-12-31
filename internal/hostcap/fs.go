@@ -1449,17 +1449,52 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	}
 
 	// Before recursively deleting a directory tree, verify no descendant triggers
-	// a sensitive-path or write-protection guardrail (without following symlinks).
+	// a sensitive-path or write-protection guardrail (without following symlinks),
+	// and acquire WriteGuard leases on every regular file inside the tree (#464).
 	if linfo.IsDir() {
 		if err := w.guard.CheckRemoveTree(ctx, targetPath); err != nil {
 			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 			return nil, err
+		}
+		var childLeases []*approval.WriteLease
+		if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+			defer func() {
+				for _, l := range childLeases {
+					if l != nil {
+						l.Release()
+					}
+				}
+			}()
+			walkErr := filepath.WalkDir(targetPath, func(cur string, d fs.DirEntry, wErr error) error {
+				if wErr != nil || cur == targetPath || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				disp := cur
+				if rel, rErr := filepath.Rel(targetPath, cur); rErr == nil {
+					disp = filepath.ToSlash(filepath.Join(displayPath, rel))
+				}
+				lease, lErr := wg.BeginWrite(owner, cur, disp, "")
+				if lErr != nil {
+					return lErr
+				}
+				childLeases = append(childLeases, lease)
+				return nil
+			})
+			if walkErr != nil {
+				rh.MarkFailed("conflict", walkErr.Error(), nil)
+				return nil, walkErr
+			}
 		}
 		rh.MarkStarted(nil)
 		if err := os.RemoveAll(targetPath); err != nil {
 			rmErr := fmt.Errorf("remove %q failed", displayPath)
 			rh.MarkFailed("io_error", rmErr.Error(), nil)
 			return nil, rmErr
+		}
+		for _, l := range childLeases {
+			if l != nil {
+				l.Commit("missing", "deleted")
+			}
 		}
 		if removeLease != nil {
 			removeLease.Commit("missing", "deleted")

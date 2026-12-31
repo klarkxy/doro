@@ -193,14 +193,6 @@ func parseTUIAtMentionRaw(text string) (target, body string, ok bool) {
 	return candidate, strings.TrimSpace(rest[end:]), true
 }
 
-func parseTUIAtMention(text string) (target, body string, hasMention bool) {
-	candidate, body, ok := parseTUIAtMentionRaw(text)
-	if !ok || ignoredTUIAtMentionTags[strings.ToLower(candidate)] {
-		return "", text, false
-	}
-	return candidate, body, true
-}
-
 func (t *TUI) hasInvitedSecondParticipantLocked() bool {
 	if pc := t.participantController(); pc != nil {
 		if len(pc.AvailableRecipients()) > 1 {

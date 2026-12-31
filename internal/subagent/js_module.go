@@ -18,9 +18,25 @@ const ModuleName = "subagent"
 // module with full help() metadata and structured error semantics.
 func NewNativeModule(mgr *Manager) mode.NativeModule {
 	ops := subagentOperations()
+	scopedWrites := mgr.AllowsScopedWrites()
+	modDesc := "Dispatch and manage isolated read-only subagent tasks in independent Sessions and VMs without polluting main-window variables or _/_n."
+	spawnDetail := `Dispatch an isolated read-only subagent in an independent Session, VM, transcript, and cancel scope.
+Provide either {code, inputs?} (JS task) or {prompt, model?, inputs?} (Agent task using single run_code tool).
+Optional caps (bounded by host budget): title, timeoutMs, maxSteps, maxToolCalls, maxResultBytes.
+Write capabilities, secrets/secret handles, cross-VM mutable references, recursive subagent dispatch, and DORO_NESTED bypasses are rejected.
+Example: const t = subagent.spawn({title: "sum", code: "inputs.nums.reduce((a, b) => a + b, 0)", inputs: {nums: [1, 2, 3]}})`
+	if scopedWrites {
+		modDesc = "Dispatch and manage isolated subagent tasks (read-only by default, or host-approved scoped writes) in independent Sessions and VMs without polluting main-window variables or _/_n."
+		spawnDetail = `Dispatch an isolated subagent in an independent Session, VM, transcript, and cancel scope.
+Provide either {code, inputs?} (JS task) or {prompt, model?, inputs?} (Agent task using single run_code tool).
+Tasks default to read-only. For scoped writes, pass {mode: "write", writePaths: [...]} or {mode: "write", isolatedWorkspace: true}; every mutating action requires host approval and cannot exceed parent HostCaps.
+Optional caps (bounded by host budget): title, timeoutMs, maxSteps, maxToolCalls, maxResultBytes.
+Secrets/secret handles, cross-VM mutable references, recursive subagent dispatch, and DORO_NESTED bypasses are rejected.
+Example: const t = subagent.spawn({title: "sum", code: "inputs.nums.reduce((a, b) => a + b, 0)", inputs: {nums: [1, 2, 3]}})`
+	}
 	return mode.NativeModule{
 		Name:        ModuleName,
-		Description: "Dispatch and manage isolated read-only subagent tasks in independent Sessions and VMs without polluting main-window variables or _/_n.",
+		Description: modDesc,
 		Discover: func() []mode.Operation {
 			return slices.Clone(ops)
 		},
@@ -31,11 +47,7 @@ func NewNativeModule(mgr *Manager) mode.NativeModule {
 				MinArgs:     1,
 				MaxArgs:     1,
 				Description: "subagent.spawn(opts) -> {id, title, status, mode, readonly, created_at, budget}",
-				Detail: `Dispatch an isolated read-only subagent in an independent Session, VM, transcript, and cancel scope.
-Provide either {code, inputs?} (JS task) or {prompt, model?, inputs?} (Agent task using single run_code tool).
-Optional caps (bounded by host budget): title, timeoutMs, maxSteps, maxToolCalls, maxResultBytes.
-Write capabilities, secrets/secret handles, cross-VM mutable references, recursive subagent dispatch, and DORO_NESTED bypasses are rejected.
-Example: const t = subagent.spawn({title: "sum", code: "inputs.nums.reduce((a, b) => a + b, 0)", inputs: {nums: [1, 2, 3]}})`,
+				Detail:      spawnDetail,
 			}, func(ctx context.Context, args []any) (any, error) {
 				req, err := parseSpawnOptions(args[0])
 				if err != nil {

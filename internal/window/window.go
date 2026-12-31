@@ -375,7 +375,13 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	if hasCollab {
 		inputs = w.participantHostFuncs()
 	}
-	invitedJSON, _ := json.Marshal(w.activeInvitedNames())
+	invitedGlobals := make([]string, 0)
+	for _, n := range w.activeInvitedNames() {
+		if isJSIdentString(n) {
+			invitedGlobals = append(invitedGlobals, n)
+		}
+	}
+	invitedJSON, _ := json.Marshal(invitedGlobals)
 	collabBlock := ""
 	if hasCollab {
 		collabBlock = `

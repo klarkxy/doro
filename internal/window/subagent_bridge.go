@@ -442,7 +442,7 @@ func modelResolverFromDoroConfig(doroCfg *DoroConfig) subagent.ModelResolver {
 		if sys != "" {
 			sys += "\n\n"
 		}
-		sys += "You are an isolated read-only subagent running in an independent JavaScript VM. Complete the assigned task concisely using only run_code."
+		sys += "You are an isolated subagent running in an independent JavaScript VM. Complete the assigned task concisely using only run_code."
 		return client, target, sys, nil
 	}
 }

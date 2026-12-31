@@ -121,9 +121,10 @@ func TestFix463ConcurrentApprovalIDsNeverCollide(t *testing.T) {
 	// Approve ONLY snapB's ticket; snapA MUST stay pending and untouched!
 	var reqA, reqB TaskApprovalRequest
 	for _, p := range prompts {
-		if p.TaskID == snapA.ID {
+		switch p.TaskID {
+		case snapA.ID:
 			reqA = p
-		} else if p.TaskID == snapB.ID {
+		case snapB.ID:
 			reqB = p
 		}
 	}
@@ -610,5 +611,56 @@ func TestFix463R2RenameScopeDynamicScrubberCancelUnblockArchiveValueAndIsolatedR
 	// Concurrency slot must be available immediately for a second task!
 	if _, err := concMgr.Spawn(t.Context(), SpawnRequest{Title: "slot-freed", Code: "1+1"}); err != nil {
 		t.Fatalf("expected concurrency slot to be freed immediately after Cancel, got %v", err)
+	}
+
+	// PR #464 #7: Directory FilePrecondition detects child file edits after approval!
+	treeDir := filepath.Join(dir, "tree-precond")
+	if err := os.MkdirAll(treeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childFile := filepath.Join(treeDir, "child.txt")
+	if err := os.WriteFile(childFile, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirPre, err := CaptureFilePrecondition(treeDir, []string{dir})
+	if err != nil {
+		t.Fatalf("CaptureFilePrecondition dir: %v", err)
+	}
+	if err := os.WriteFile(childFile, []byte("v2-edited-after-approval"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := dirPre.Verify(treeDir, []string{dir}); err == nil {
+		t.Fatal("expected directory FilePrecondition.Verify to fail after child file edit")
+	}
+
+	// PR #464 #14: Rejected isolatedWorkspace spawn MUST NOT leave .doro-subagent-work/<id> dir behind!
+	isoRoot := filepath.Join(dir, "iso-reject-root")
+	isoPolicy, err := NewScopedWritePolicy(ScopedWritePolicyConfig{
+		ParentHostCaps: hostcap.HostCaps{FS: hostcap.FSReadWrite},
+		WorkDirs:       []string{dir},
+		ConfineWorkDir: true,
+		IsolatedRoot:   isoRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roParentMgr := NewManager(ManagerConfig{
+		ParentSessionID:    "iso-ro-parent",
+		ParentHostCaps:     hostcap.HostCaps{FS: hostcap.FSReadWrite},
+		ParentApprovalMode: approval.ModeReadOnly,
+		WritePolicy:        isoPolicy,
+		WorkDir:            dir,
+	})
+	t.Cleanup(func() { _ = roParentMgr.Close() })
+	if _, err := roParentMgr.Spawn(t.Context(), SpawnRequest{
+		Title:             "rejected-iso",
+		Mode:              CapabilityWrite,
+		IsolatedWorkspace: true,
+		Code:              "1",
+	}); !errors.Is(err, ErrEscalationDenied) {
+		t.Fatalf("expected ErrEscalationDenied, got %v", err)
+	}
+	if _, statErr := os.Stat(isoRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected isolatedWorkspace spawn should not have created %q (stat err=%v)", isoRoot, statErr)
 	}
 }

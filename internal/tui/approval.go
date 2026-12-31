@@ -207,11 +207,12 @@ func (t *TUI) PromptTaskApproval(ctx context.Context, req subagent.TaskApprovalR
 		act.ArgsHash = req.ArgsHash
 	}
 
-	return t.PromptActionApproval(ctx, act)
+	return t.promptActionApprovalLocked(ctx, act)
 }
 
 // PromptActionApproval presents an IME-safe dispatch-time per-action
-// confirmation prompt (#411).
+// confirmation prompt (#411), serialized with cross-task subagent approvals so
+// parent and subagent prompts queue cleanly without superseding each other (#464).
 //
 // Security & UX invariants:
 //   - Accepts ONLY explicit typed `y`/`yes` (AllowOnce) or `n`/`no`/`Esc`/`Ctrl+C` (DenyOnce).
@@ -221,6 +222,18 @@ func (t *TUI) PromptTaskApproval(ctx context.Context, req subagent.TaskApprovalR
 //   - Never writes confirmation input to JS or AI history.
 //   - Fails closed with DenyOnce on EOF, context cancellation, or Ctrl+C.
 func (t *TUI) PromptActionApproval(ctx context.Context, act approval.Action) (approval.Reply, error) {
+	if err := ctx.Err(); err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+	release, err := t.acquireApprovalPromptLock(ctx)
+	if err != nil {
+		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
+	}
+	defer release()
+	return t.promptActionApprovalLocked(ctx, act)
+}
+
+func (t *TUI) promptActionApprovalLocked(ctx context.Context, act approval.Action) (approval.Reply, error) {
 	if err := ctx.Err(); err != nil {
 		return approval.Reply{Decision: approval.DenyOnce, Reason: "canceled"}, err
 	}

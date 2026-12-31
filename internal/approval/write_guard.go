@@ -157,14 +157,51 @@ func (g *WriteGuard) RecordRead(owner, absPath, version string) {
 	owner = normalizeWriteOwner(owner)
 	key := CanonicalWriteKey(absPath)
 	g.mu.Lock()
+	g.recordReadLocked(owner, key, strings.TrimSpace(version))
+	g.mu.Unlock()
+}
+
+// ForgetOwner removes cached read baselines for a finished writer owner (such as
+// a terminated subagent task) so WriteGuard memory stays bounded over long sessions (#464).
+func (g *WriteGuard) ForgetOwner(owner string) {
+	if g == nil {
+		return
+	}
+	norm := normalizeWriteOwner(owner)
+	g.mu.Lock()
+	delete(g.ownerReads, norm)
+	g.mu.Unlock()
+}
+
+const (
+	maxWriteGuardOwners        = 64
+	maxWriteGuardReadsPerOwner = 512
+)
+
+func (g *WriteGuard) recordReadLocked(owner, key, version string) {
 	if g.ownerReads == nil {
 		g.ownerReads = make(map[string]map[string]string)
 	}
-	if g.ownerReads[owner] == nil {
-		g.ownerReads[owner] = make(map[string]string)
+	if _, exists := g.ownerReads[owner]; !exists && len(g.ownerReads) >= maxWriteGuardOwners {
+		for oldOwner := range g.ownerReads {
+			if oldOwner != owner && oldOwner != "parent" && oldOwner != "user" {
+				delete(g.ownerReads, oldOwner)
+				break
+			}
+		}
 	}
-	g.ownerReads[owner][key] = strings.TrimSpace(version)
-	g.mu.Unlock()
+	reads := g.ownerReads[owner]
+	if reads == nil {
+		reads = make(map[string]string)
+		g.ownerReads[owner] = reads
+	}
+	if _, exists := reads[key]; !exists && len(reads) >= maxWriteGuardReadsPerOwner {
+		for oldKey := range reads {
+			delete(reads, oldKey)
+			break
+		}
+	}
+	reads[key] = version
 }
 
 // CheckConflict performs a non-mutating conflict check for owner against absPath
@@ -205,13 +242,7 @@ func (g *WriteGuard) RecordApprovedBaseline(owner, absPath, displayPath, expecte
 		return err
 	}
 	if ver != "" {
-		if g.ownerReads == nil {
-			g.ownerReads = make(map[string]map[string]string)
-		}
-		if g.ownerReads[owner] == nil {
-			g.ownerReads[owner] = make(map[string]string)
-		}
-		g.ownerReads[owner][key] = ver
+		g.recordReadLocked(owner, key, ver)
 	}
 	return nil
 }
@@ -318,10 +349,7 @@ func (g *WriteGuard) commitLease(key, owner, displayPath string, token uint64, n
 			owner:   owner,
 			seq:     seq,
 		}
-		if g.ownerReads[owner] == nil {
-			g.ownerReads[owner] = make(map[string]string)
-		}
-		g.ownerReads[owner][key] = ver
+		g.recordReadLocked(owner, key, ver)
 	}
 	if changeType == "" {
 		changeType = "modified"

@@ -732,6 +732,7 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 	if opts.HasModel && client != nil {
 		defaultSubModel := modelName
 		allowedSubModels := slices.Clone(allowedModels)
+		baseSubSys := strings.TrimSpace(a.buildAgentSystemPromptWithConfig(opts.Effective, opts.SystemPrompt, opts.SystemExtra))
 		subModelResolver = func(requestedModel string) (llm.Client, string, string, error) {
 			target := strings.TrimSpace(requestedModel)
 			if target == "" {
@@ -740,7 +741,11 @@ func (a *App) runInteractiveWindow(ctx context.Context, opts interactiveWindowOp
 			if len(allowedSubModels) > 0 && !slices.Contains(allowedSubModels, target) {
 				return nil, "", "", fmt.Errorf("%w: model %q is not in window allowlist %v", subagent.ErrEscalationDenied, target, allowedSubModels)
 			}
-			return client, target, "You are an isolated subagent running in an independent JavaScript VM. Complete the assigned task concisely using only run_code.", nil
+			sys := "You are an isolated subagent running in an independent JavaScript VM. Complete the assigned task concisely using only run_code."
+			if baseSubSys != "" {
+				sys = baseSubSys + "\n\n" + sys
+			}
+			return client, target, sys, nil
 		}
 	}
 	var parentApprovalMode approval.Mode

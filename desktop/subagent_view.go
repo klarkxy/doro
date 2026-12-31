@@ -379,10 +379,13 @@ func (a *workspace) handleSubagentTaskEvent(sh *sheet, ev subagent.TaskEvent) {
 		return
 	}
 	apply := func() {
-		if a.closed.Load() {
+		if a.closed.Load() || sh.ended.Peek() || sh.state.Peek() == stateClosed {
 			return
 		}
-		st := getSubagentSheetState(sh.id, true)
+		st := getSubagentSheetState(sh.id, false)
+		if st == nil {
+			return
+		}
 		if ev.Kind == "spawned" {
 			a.ensureSubagentTaskRow(sh, ev.Snapshot)
 		} else {

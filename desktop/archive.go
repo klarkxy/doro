@@ -599,12 +599,13 @@ func (a *workspace) archiveSheet(windowID string) error {
 	if p.run.Peek() != nil {
 		return errors.New("窗口仍在运行，请先停止或等待结束后再归档")
 	}
-	captureArchivedReplayRows(p)
 	p.clearDraftCitations()
 	archived, err := p.archiveAndDetach(host.ArchiveReasonManual)
 	if !archived {
 		return err
 	}
+	snapshotSubagentsForArchive(p)
+	captureArchivedReplayRows(p)
 	a.picker.Set(false)
 	p.archiveSaveFailed = err != nil
 	p.state.Set(stateArchived)
@@ -649,6 +650,12 @@ func (a *workspace) closeSheet(windowID string) error {
 		p.endStream()
 		p.state.Set(stateClosed)
 		if e != nil {
+			// Escalate any run already in stopping/waiting state so closeSheet
+			// can never hang waiting for cooperative release (#464).
+			select {
+			case e.escalate <- struct{}{}:
+			default:
+			}
 			e.cancel()
 			<-e.done
 		}

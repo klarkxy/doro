@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -477,6 +478,18 @@ func (m *Manager) currentVMGeneration() int {
 	return 1
 }
 
+// AllowsScopedWrites reports whether this Manager is configured with a
+// write-capable policy (such as ScopedWritePolicy) rather than ReadOnlyWritePolicy.
+func (m *Manager) AllowsScopedWrites() bool {
+	if m == nil || m.policy == nil {
+		return false
+	}
+	if _, ro := m.policy.(ReadOnlyWritePolicy); ro {
+		return false
+	}
+	return m.cfg.ParentHostCaps.HasFSWrite()
+}
+
 // Budget returns the normalized effective budget for this Manager.
 func (m *Manager) Budget() Budget {
 	if m == nil {
@@ -762,6 +775,9 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 		if m.approvals != nil {
 			m.approvals.RevokeTask(task.id, "task ended")
 		}
+		if m.writeGuard != nil {
+			m.writeGuard.ForgetOwner(task.id)
+		}
 		task.mu.Lock()
 		if task.cancel != nil {
 			task.cancel()
@@ -797,6 +813,13 @@ func (m *Manager) runTask(ctx context.Context, task *taskEntry, p runParams) {
 		MaxInputBytes:        m.budget.MaxInputBytes,
 		MaxInputDepth:        m.budget.MaxInputDepth,
 		OnLog:                onLog,
+	}
+
+	if !p.readOnly && strings.TrimSpace(p.isolatedWorkspaceDir) != "" {
+		if mkErr := os.MkdirAll(p.isolatedWorkspaceDir, 0o700); mkErr != nil {
+			m.finishTaskWithError(ctx, task, mkErr)
+			return
+		}
 	}
 
 	sess, cleanup, err := m.openChildSession(ctx, childParams)

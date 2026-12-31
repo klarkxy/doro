@@ -1684,10 +1684,13 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 	unlock := b.lockPaths(oldAbs, newAbs)
 	defer unlock()
 
-	// Coordinate cross-task / parent-vs-subagent rename conflicts & side effects (#463).
+	// Coordinate cross-task / parent-vs-subagent rename conflicts & side effects (#463/#464).
+	// On case-insensitive filesystems (Windows/macOS), a case-only rename maps to
+	// the same CanonicalWriteKey; acquire only ONE lease so it never conflicts with itself!
 	var (
 		srcRenameLease *approval.WriteLease
 		dstRenameLease *approval.WriteLease
+		sameWriteKey   = approval.CanonicalWriteKey(oldAbs) == approval.CanonicalWriteKey(newAbs)
 	)
 	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
 		var wgErr error
@@ -1698,7 +1701,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 			return mapped
 		}
 		defer srcRenameLease.Release()
-		if !sameResolvedPath(oldAbs, newAbs) {
+		if !sameWriteKey {
 			dstRenameLease, wgErr = wg.BeginWrite(owner, newAbs, safeNew, "")
 			if wgErr != nil {
 				mapped := mapOSError(wgErr, syscallName, safeOld, safeNew)
@@ -2005,7 +2008,15 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 	}
 	if !isSameTarget {
 		if srcRenameLease != nil {
-			srcRenameLease.Commit("missing", "deleted")
+			if sameWriteKey {
+				dstCommitVer := srcVer
+				if dstCommitVer == "" {
+					dstCommitVer = "renamed"
+				}
+				srcRenameLease.Commit(dstCommitVer, "renamed")
+			} else {
+				srcRenameLease.Commit("missing", "deleted")
+			}
 		}
 		if dstRenameLease != nil {
 			dstCommitVer := srcVer

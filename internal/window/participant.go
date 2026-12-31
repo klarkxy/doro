@@ -977,6 +977,10 @@ func (w *Window) InviteParticipant(opts InviteParticipantOptions) (*DoroParticip
 	p.disclosure = &discCopy
 	p.mu.Unlock()
 
+	const (
+		maxActiveParticipants     = 16
+		maxParticipantDisclosures = 64
+	)
 	w.participantsMu.Lock()
 	if w.participants == nil {
 		w.participants = make(map[string]*DoroParticipant)
@@ -984,6 +988,10 @@ func (w *Window) InviteParticipant(opts InviteParticipantOptions) (*DoroParticip
 	if _, exists := w.participants[name]; exists {
 		w.participantsMu.Unlock()
 		return nil, OnboardingDisclosure{}, fmt.Errorf("%w: %q is already active in this session", ErrParticipantExists, name)
+	}
+	if len(w.participants) >= maxActiveParticipants {
+		w.participantsMu.Unlock()
+		return nil, OnboardingDisclosure{}, fmt.Errorf("%w: active participant limit (%d) reached; remove a participant before inviting another", mode.ErrInvalidArgument, maxActiveParticipants)
 	}
 	w.participants[name] = p
 	w.participantOrder = append(w.participantOrder, name)
@@ -994,6 +1002,9 @@ func (w *Window) InviteParticipant(opts InviteParticipantOptions) (*DoroParticip
 		w.defaultRecipient = name
 	}
 	w.disclosures = append(w.disclosures, disclosure)
+	if len(w.disclosures) > maxParticipantDisclosures {
+		w.disclosures = w.disclosures[len(w.disclosures)-maxParticipantDisclosures:]
+	}
 	w.participantsMu.Unlock()
 
 	// Mount JS global on the live VM immediately if currently idle; otherwise

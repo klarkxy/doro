@@ -14,6 +14,8 @@ package approval
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -40,6 +42,16 @@ var (
 	ErrNoChannel = errors.New("approval: no interactive confirmation channel available")
 	// ErrDuplicateReply indicates a confirmation gate has already been settled or canceled.
 	ErrDuplicateReply = errors.New("approval: request already settled")
+	// ErrStaleApproval indicates an approval decision failed binding or precondition
+	// re-verification (e.g. target path, permission scope, VM generation, args, or
+	// file version/hash changed since request).
+	ErrStaleApproval = errors.New("approval: stale or mismatched approval rejected")
+	// ErrApprovalRevoked indicates an approval request was revoked (e.g. by task
+	// cancellation, human takeover, or host shutdown).
+	ErrApprovalRevoked = errors.New("approval: approval request revoked")
+	// ErrWriteConflict indicates concurrent or stale-version conflicting writes to
+	// the same canonical file path.
+	ErrWriteConflict = errors.New("approval: concurrent file write conflict detected")
 )
 
 // Mode controls which host actions require dispatch-time confirmation.
@@ -116,6 +128,37 @@ type Action struct {
 	Detail         string     `json:"detail,omitempty"`
 	SecretEnvNames []string   `json:"secret_env_names,omitempty"`
 	BoundaryNote   string     `json:"boundary_note,omitempty"`
+
+	// Optional cross-task approval binding & presentation metadata (#457).
+	// All JSON fields are omitempty so existing single-window JSON output stays unchanged.
+	TaskID       string `json:"task_id,omitempty"`
+	TaskTitle    string `json:"task_title,omitempty"`
+	Dispatcher   string `json:"dispatcher,omitempty"`
+	ImpactScope  string `json:"impact_scope,omitempty"`
+	VMGeneration int    `json:"vm_generation,omitempty"`
+	ArgsHash     string `json:"args_hash,omitempty"`
+	Precondition string `json:"precondition,omitempty"`
+	// ResolvedPath holds the canonical host path for server-side binding and
+	// precondition verification; omitted from JSON so confined hosts never leak
+	// absolute filesystem paths into transcripts or event streams.
+	ResolvedPath string `json:"-"`
+	// ResolvedPaths optionally holds all affected canonical host paths for
+	// multi-path mutating operations (such as rename source + destination).
+	ResolvedPaths []string `json:"-"`
+}
+
+// CanonicalArgsHash computes a deterministic SHA-256 hex digest over an action's
+// kind, canonical target, and resolved argument components for strict approval binding.
+func CanonicalArgsHash(kind ActionKind, target string, parts ...string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(kind))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(target))
+	for _, p := range parts {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(p))
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 // Decision represents a single-use approval outcome.
@@ -372,6 +415,11 @@ func (e *Engine) sanitizeAction(act Action) Action {
 	out.Target = sanitizeApprovalText(act.Target, e.Redactor, maxTargetBytes)
 	out.Detail = sanitizeApprovalText(act.Detail, e.Redactor, maxDetailBytes)
 	out.BoundaryNote = sanitizeApprovalText(act.BoundaryNote, e.Redactor, maxTargetBytes)
+	out.TaskID = sanitizeApprovalText(act.TaskID, e.Redactor, 128)
+	out.TaskTitle = sanitizeApprovalText(act.TaskTitle, e.Redactor, 160)
+	out.Dispatcher = sanitizeApprovalText(act.Dispatcher, e.Redactor, 128)
+	out.ImpactScope = sanitizeApprovalText(act.ImpactScope, e.Redactor, maxTargetBytes)
+	out.Precondition = sanitizeApprovalText(act.Precondition, e.Redactor, maxDetailBytes)
 	if out.Kind.IsExec() && out.BoundaryNote == "" {
 		out.BoundaryNote = "subprocess runs with host-user privileges (PathGuard is not an OS sandbox)"
 	}

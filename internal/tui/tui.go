@@ -91,6 +91,13 @@ type Config struct {
 	// implements DiscoverySnapshot() *catalog.DiscoverySnapshot, TUI derives a
 	// dynamic provider automatically.
 	CompleterProvider func() *Completer
+	// Participants optionally overrides the in-session multi-participant
+	// controller (automatically derived from Backend when it implements
+	// ParticipantController, such as *window.Window).
+	Participants ParticipantController
+	// Takeover optionally overrides the safe human takeover controller
+	// (automatically derived from Backend when it implements TakeoverController).
+	Takeover TakeoverController
 }
 
 type tuiDraftState struct {
@@ -111,6 +118,8 @@ type TUI struct {
 	recipient         string
 	modeDrafts        map[string]tuiDraftState
 	inputMu           sync.Mutex
+	approvalPromptMu  sync.Mutex
+	approvalPromptSem chan struct{}
 	ttyReadSemMu      sync.Mutex
 	ttyReadSem        chan struct{}
 	draftMu           sync.Mutex
@@ -245,6 +254,7 @@ func New(cfg Config) *TUI {
 		inputMode:         initialMode,
 		recipient:         recipient,
 		modeDrafts:        make(map[string]tuiDraftState),
+		approvalPromptSem: make(chan struct{}, 1),
 		ttyReadSem:        make(chan struct{}, 1),
 		queuedDraftCursor: -1,
 		actor:             actor,
@@ -292,6 +302,9 @@ func (t *TUI) SetRecipient(name string) error {
 		return fmt.Errorf("recipient %q unavailable: %s", target, reason)
 	}
 	t.recipient = target
+	if pc := t.participantController(); pc != nil {
+		_ = pc.SetDefaultRecipient(target)
+	}
 	return nil
 }
 
@@ -348,10 +361,10 @@ func (t *TUI) validateRecipientLocked(recipient string) (bool, string) {
 	if name == "" {
 		return false, "未指定收件人"
 	}
-	if !t.cfg.HasModel {
-		return false, "未配置模型"
-	}
 	if t.cfg.RecipientValidator != nil {
+		if !t.cfg.HasModel {
+			return false, "未配置模型"
+		}
 		ok, reason := t.cfg.RecipientValidator(name)
 		if !ok && strings.TrimSpace(reason) == "" {
 			reason = "收件人不可用"
@@ -359,11 +372,20 @@ func (t *TUI) validateRecipientLocked(recipient string) (bool, string) {
 		return ok, reason
 	}
 	if t.cfg.AvailableRecipients != nil {
+		if !t.cfg.HasModel {
+			return false, "未配置模型"
+		}
 		avail := t.cfg.AvailableRecipients()
 		if !slices.Contains(avail, name) {
 			return false, "不在当前可用收件人列表中"
 		}
 		return true, ""
+	}
+	if pc := t.participantController(); pc != nil {
+		return pc.ValidateRecipient(name)
+	}
+	if !t.cfg.HasModel {
+		return false, "未配置模型"
 	}
 	if name != console.DefaultAgentRecipient {
 		return false, "未找到该收件人"
@@ -478,7 +500,9 @@ func (t *TUI) Run(ctx context.Context) error {
 		// No prompt is printed while executing; events stream directly into scrollback.
 		var outcome console.SubmitOutcome
 		var submitErr error
-		intOutcome, _ := t.interrupts.RunWithInterrupt(
+		var softRevoked atomic.Int64
+		var softTakeoverCalled atomic.Bool
+		intOutcome, _ := t.interrupts.RunWithInterruptHooks(
 			ctx,
 			t.cfg.InterruptCh,
 			func(turnCtx context.Context) error {
@@ -490,6 +514,15 @@ func (t *TUI) Run(ctx context.Context) error {
 					AlreadyEchoed:  t.interactive && t.cfg.Editor == nil,
 				}, t.consumer.Consume)
 				return submitErr
+			},
+			func() {
+				// Trigger safe takeover immediately on 1st Ctrl+C so pending
+				// parent and cross-task subagent approvals are revoked and
+				// subsequent Agent dispatches stop without waiting (#463).
+				if rt, ok := t.cfg.Backend.(interface{ RequestTakeover() (bool, int) }); ok {
+					_, rev := rt.RequestTakeover()
+					softRevoked.Add(int64(rev))
+				}
 			},
 			func() {
 				_ = t.cfg.Backend.HardInterrupt()
@@ -524,9 +557,36 @@ func (t *TUI) Run(ctx context.Context) error {
 				Notice: notice,
 			})
 		} else if intOutcome.SoftInterrupted {
+			var revokedTotal int
+			var takeoverSideEffects []string
+			if tc := t.takeoverController(); tc != nil && softTakeoverCalled.CompareAndSwap(false, true) {
+				tCtx, tCancel := context.WithTimeout(ctx, 2*time.Second)
+				_, _, _, _, postRevoked, _, effects := tc.TakeoverStatus(tCtx)
+				tCancel()
+				revokedTotal = int(softRevoked.Load()) + postRevoked
+				takeoverSideEffects = effects
+			} else {
+				revokedTotal = int(softRevoked.Load())
+			}
+			notice := "interrupted (Ctrl+C): window and variables preserved"
+			if revokedTotal > 0 {
+				notice += fmt.Sprintf("；已撤销 %d 项待审批", revokedTotal)
+			}
+			if len(takeoverSideEffects) > 0 {
+				notice += "；中断前已发生外部变更：" + strings.Join(takeoverSideEffects, ", ")
+			} else if diffs := t.currentDiffs(); len(diffs) > 0 {
+				var paths []string
+				for _, d := range diffs {
+					paths = append(paths, fmt.Sprintf("%s (%s)", d.Path, d.ChangeType))
+				}
+				notice += "；中断前已发生外部变更：" + strings.Join(paths, ", ")
+			}
+			if running := t.runningSubagentSummaries(); len(running) > 0 {
+				notice += "；仍在运行的后台子任务：" + strings.Join(running, ", ")
+			}
 			_ = t.consumer.Consume(console.WindowEvent{
 				Type:   console.EventSystemNotice,
-				Notice: "interrupted (Ctrl+C): window and variables preserved",
+				Notice: notice,
 			})
 		}
 

@@ -471,6 +471,8 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 		OutOfWorkspace: w.isOutOfWorkspace(absPath),
 		Target:         displayPath,
 		Detail:         fmt.Sprintf("bytes=%d dryRun=%t", len(content), dryRun),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSWrite, absPath, fmt.Sprintf("dryRun=%t expected=%s", dryRun, expectedVersion), filediff.VersionOf([]byte(content))),
 	}, rh); err != nil {
 		return nil, err
 	}
@@ -591,6 +593,16 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 	}
 
 	rh.MarkStarted(nil)
+	var writeLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		writeLease, wgErr = wg.BeginWrite(owner, approvedAbsPath, displayPath, expectedVersion)
+		if wgErr != nil {
+			rh.MarkFailed("conflict", wgErr.Error(), nil)
+			return nil, wgErr
+		}
+		defer writeLease.Release()
+	}
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		err = fmt.Errorf("create parent directories for %q failed", displayPath)
 		rh.MarkFailed("io_error", err.Error(), nil)
@@ -704,6 +716,9 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 			Unified:    diffRes.Unified,
 			NewVersion: newVer,
 		}
+	}
+	if writeLease != nil {
+		writeLease.Commit(fd.NewVersion, fd.ChangeType)
 	}
 	rh.MarkCompleted(&receipts.DiffStat{
 		ChangeType: fd.ChangeType,
@@ -858,6 +873,8 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 		OutOfWorkspace: w.isOutOfWorkspace(absPath),
 		Target:         displayPath,
 		Detail:         fmt.Sprintf("hunks=%d dryRun=%t", len(hunks), dryRun),
+		ResolvedPath:   absPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSEdit, absPath, fmt.Sprintf("hunks=%d dryRun=%t expected=%s", len(hunks), dryRun, expectedVersion)),
 	}, rh); err != nil {
 		return nil, err
 	}
@@ -978,6 +995,16 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 	}
 
 	rh.MarkStarted(nil)
+	var editLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		editLease, wgErr = wg.BeginWrite(owner, absPath, displayPath, expectedVersion)
+		if wgErr != nil {
+			rh.MarkFailed("conflict", wgErr.Error(), nil)
+			return nil, wgErr
+		}
+		defer editLease.Release()
+	}
 	if tracker != nil {
 		gitState := w.detectGitState(ctx, absPath)
 		tracker.CaptureBaselineOnce(absPath, displayPath, raw, info.Mode().Perm(), true, gitState)
@@ -1010,6 +1037,9 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 			Unified:    diffRes.Unified,
 			NewVersion: newVer,
 		}
+	}
+	if editLease != nil {
+		editLease.Commit(fd.NewVersion, fd.ChangeType)
 	}
 	rh.MarkCompleted(&receipts.DiffStat{
 		ChangeType: fd.ChangeType,
@@ -1342,6 +1372,8 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		OutOfWorkspace: w.isOutOfWorkspace(targetPath),
 		Target:         displayPath,
 		Detail:         "fs.remove",
+		ResolvedPath:   targetPath,
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, targetPath, "fs.remove"),
 	}, rh); err != nil {
 		return nil, err
 	}
@@ -1381,6 +1413,18 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		return nil, rmErr
 	}
 
+	// Coordinate cross-task / parent-vs-subagent remove conflicts & side effects (#463).
+	var removeLease *approval.WriteLease
+	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+		var wgErr error
+		removeLease, wgErr = wg.BeginWrite(owner, targetPath, displayPath, "")
+		if wgErr != nil {
+			rh.MarkFailed("conflict", wgErr.Error(), nil)
+			return nil, wgErr
+		}
+		defer removeLease.Release()
+	}
+
 	// For symlinks and irregular reparse points (such as Windows junctions),
 	// verify confinement and unlink only the link itself rather than deleting its target.
 	if linfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 {
@@ -1394,6 +1438,9 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 			rh.MarkFailed("io_error", rmErr.Error(), nil)
 			return nil, rmErr
 		}
+		if removeLease != nil {
+			removeLease.Commit("missing", "deleted")
+		}
 		rh.MarkCompleted(&receipts.DiffStat{ChangeType: "deleted"}, nil)
 		return map[string]any{
 			"path":    displayPath,
@@ -1402,17 +1449,55 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 	}
 
 	// Before recursively deleting a directory tree, verify no descendant triggers
-	// a sensitive-path or write-protection guardrail (without following symlinks).
+	// a sensitive-path or write-protection guardrail (without following symlinks),
+	// and acquire WriteGuard leases on every regular file inside the tree (#464).
 	if linfo.IsDir() {
 		if err := w.guard.CheckRemoveTree(ctx, targetPath); err != nil {
 			rh.MarkDenied(receiptErrorCategory(err, "path_guard"), err.Error())
 			return nil, err
+		}
+		var childLeases []*approval.WriteLease
+		if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
+			defer func() {
+				for _, l := range childLeases {
+					if l != nil {
+						l.Release()
+					}
+				}
+			}()
+			walkErr := filepath.WalkDir(targetPath, func(cur string, d fs.DirEntry, wErr error) error {
+				if wErr != nil || cur == targetPath || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+					return nil
+				}
+				disp := cur
+				if rel, rErr := filepath.Rel(targetPath, cur); rErr == nil {
+					disp = filepath.ToSlash(filepath.Join(displayPath, rel))
+				}
+				lease, lErr := wg.BeginWrite(owner, cur, disp, "")
+				if lErr != nil {
+					return lErr
+				}
+				childLeases = append(childLeases, lease)
+				return nil
+			})
+			if walkErr != nil {
+				rh.MarkFailed("conflict", walkErr.Error(), nil)
+				return nil, walkErr
+			}
 		}
 		rh.MarkStarted(nil)
 		if err := os.RemoveAll(targetPath); err != nil {
 			rmErr := fmt.Errorf("remove %q failed", displayPath)
 			rh.MarkFailed("io_error", rmErr.Error(), nil)
 			return nil, rmErr
+		}
+		for _, l := range childLeases {
+			if l != nil {
+				l.Commit("missing", "deleted")
+			}
+		}
+		if removeLease != nil {
+			removeLease.Commit("missing", "deleted")
 		}
 		rh.MarkCompleted(&receipts.DiffStat{ChangeType: "deleted"}, nil)
 		return map[string]any{
@@ -1493,6 +1578,9 @@ func (w *workspace) fsRemove(ctx context.Context, args []any) (any, error) {
 		}
 	} else {
 		diffStat = &receipts.DiffStat{ChangeType: "deleted"}
+	}
+	if removeLease != nil {
+		removeLease.Commit("missing", "deleted")
 	}
 	rh.MarkCompleted(diffStat, nil)
 	return map[string]any{

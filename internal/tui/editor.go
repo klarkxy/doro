@@ -639,7 +639,7 @@ func (k *promptKeys) readKey() (string, error) {
 	if err != nil || (next == p && k.ctx.Err() == nil) {
 		return key, err
 	}
-	if (k.draining || k.ctx.Err() != nil) && p.turn != nil && p.turn == next.turn {
+	if next != nil && (k.draining || k.ctx.Err() != nil) && p.turn != nil && p.turn == next.turn {
 		if key == keys.CtrlC {
 			// The retry may itself have expired while waiting for the lock.
 			// Never rely on another readline to deliver a turn interrupt.

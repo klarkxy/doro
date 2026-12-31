@@ -91,6 +91,13 @@ type DoroParticipant struct {
 	baseCapabilities      llm.Capabilities
 
 	mu             sync.Mutex
+	primary        bool
+	provider       string
+	disclosure     *OnboardingDisclosure
+	available      bool
+	offlineReason  string
+	historyMinSeq  int64
+	left           atomic.Bool
 	model          string
 	allowedModels  []string
 	allowedSet     map[string]bool
@@ -207,6 +214,8 @@ func newDoroParticipant(win *Window, cfg DoroConfig) (*DoroParticipant, error) {
 		maxPublicContextBytes: maxCtxBytes,
 		resolveModel:          cfg.ResolveModel,
 		baseCapabilities:      cfg.Capabilities,
+		primary:               true,
+		available:             cfg.Client != nil,
 		model:                 model,
 		allowedModels:         allowed,
 		allowedSet:            allowedSet,
@@ -248,6 +257,51 @@ func (d *DoroParticipant) Name() string {
 	return d.name
 }
 
+// Left reports whether this participant has left the session.
+func (d *DoroParticipant) Left() bool {
+	if d == nil {
+		return true
+	}
+	return d.left.Load()
+}
+
+// SetAvailable updates whether this participant is currently online/reachable.
+// When available is false, asks addressed to this participant fail cleanly with
+// ErrParticipantUnavailable instead of misrouting to another participant.
+func (d *DoroParticipant) SetAvailable(available bool, reason string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.available = available && d.client != nil
+	if d.available {
+		d.offlineReason = ""
+	} else {
+		d.offlineReason = strings.TrimSpace(reason)
+	}
+	d.mu.Unlock()
+}
+
+func (d *DoroParticipant) isAvailable() bool {
+	if d == nil || d.left.Load() {
+		return false
+	}
+	d.mu.Lock()
+	avail := d.available && d.client != nil
+	d.mu.Unlock()
+	return avail
+}
+
+func (d *DoroParticipant) offlineReasonText() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	r := d.offlineReason
+	d.mu.Unlock()
+	return r
+}
+
 // Status returns read-only status metadata for `doro.status()`.
 func (d *DoroParticipant) Status() ParticipantStatus {
 	d.mu.Lock()
@@ -261,11 +315,22 @@ func (d *DoroParticipant) Status() ParticipantStatus {
 	if !capsCopy.IsEmpty() {
 		capsPtr = &capsCopy
 	}
+	var discPtr *OnboardingDisclosure
+	if d.disclosure != nil {
+		cp := *d.disclosure
+		cp.GrantedCapabilities = slices.Clone(cp.GrantedCapabilities)
+		discPtr = &cp
+	}
+	left := d.left.Load()
 	return ParticipantStatus{
 		Name:            d.name,
 		Kind:            "agent",
-		Available:       d.client != nil,
+		Primary:         d.primary,
+		Active:          !left,
+		Available:       !left && d.available && d.client != nil,
+		OfflineReason:   d.offlineReason,
 		Model:           d.model,
+		Provider:        d.provider,
 		AllowedModels:   allowed,
 		Effort:          d.effort,
 		ContextWindow:   d.capabilities.ContextWindow,
@@ -274,6 +339,7 @@ func (d *DoroParticipant) Status() ParticipantStatus {
 		LastSeenTurn:    d.lastSeenSeq,
 		Steps:           d.totalSteps,
 		ToolCalls:       d.totalToolCalls,
+		Disclosure:      discPtr,
 	}
 }
 
@@ -282,6 +348,8 @@ func (d *DoroParticipant) statusMap() map[string]any {
 	out := map[string]any{
 		"name":             st.Name,
 		"kind":             st.Kind,
+		"primary":          st.Primary,
+		"active":           st.Active,
 		"available":        st.Available,
 		"model":            st.Model,
 		"allowed_models":   st.AllowedModels,
@@ -289,6 +357,12 @@ func (d *DoroParticipant) statusMap() map[string]any {
 		"last_seen_turn":   st.LastSeenTurn,
 		"steps":            st.Steps,
 		"tool_calls":       st.ToolCalls,
+	}
+	if st.Provider != "" {
+		out["provider"] = st.Provider
+	}
+	if st.OfflineReason != "" {
+		out["offline_reason"] = st.OfflineReason
 	}
 	if st.ContextWindow > 0 {
 		out["context_window"] = st.ContextWindow
@@ -298,6 +372,9 @@ func (d *DoroParticipant) statusMap() map[string]any {
 	}
 	if st.Capabilities != nil {
 		out["capabilities"] = capabilitiesToMap(*st.Capabilities)
+	}
+	if st.Disclosure != nil {
+		out["disclosure"] = st.Disclosure.toMap()
 	}
 	return out
 }
@@ -636,11 +713,21 @@ func (d *DoroParticipant) markSeen(seq int64, hasWarnings bool) {
 // When called directly from Go on an idle window (FloorDepth == 0), Ask starts
 // a root turn via Window.Submit so the floor stack is initialized properly.
 func (d *DoroParticipant) Ask(ctx context.Context, question string) (any, error) {
+	if d == nil || d.left.Load() {
+		return nil, ErrParticipantNotFound
+	}
 	if d.client == nil {
 		return nil, ErrModelNotConfigured
 	}
+	if !d.isAvailable() {
+		reason := d.offlineReasonText()
+		if reason != "" {
+			return nil, fmt.Errorf("%w: %s (%s)", ErrParticipantUnavailable, d.name, reason)
+		}
+		return nil, fmt.Errorf("%w: %s", ErrParticipantUnavailable, d.name)
+	}
 	if strings.TrimSpace(question) == "" {
-		return nil, fmt.Errorf("%w: doro.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: %s.ask(msg) requires a non-empty prompt string", mode.ErrInvalidArgument, d.name)
 	}
 
 	if d.win.Closed() {
@@ -652,19 +739,32 @@ func (d *DoroParticipant) Ask(ctx context.Context, question string) (any, error)
 	// rebuild after HardInterrupt; capture the exact untruncated FinalText via
 	// Window's Go-side hook so >64 KiB replies never suffer mode.Result Preview truncation.
 	if sess == nil || sess.Closed() || sess.FloorDepth() == 0 {
-		quoted, err := json.Marshal(question)
-		if err != nil {
-			return nil, err
-		}
 		var (
 			gotVal any
 			gotErr error
 		)
-		_, submitErr := d.win.Submit(ctx, console.SubmitRequest{
-			Actor:      d.win.user.Name(),
-			Code:       fmt.Sprintf("await doro.ask(%s)", string(quoted)),
-			FloorDepth: 0,
-		}, func(ev console.WindowEvent) error {
+		var submitReq console.SubmitRequest
+		if d == d.win.doro {
+			quoted, err := json.Marshal(question)
+			if err != nil {
+				return nil, err
+			}
+			submitReq = console.SubmitRequest{
+				Actor:      d.win.user.Name(),
+				Code:       fmt.Sprintf("await doro.ask(%s)", string(quoted)),
+				FloorDepth: 0,
+			}
+		} else {
+			rawMention := "@" + d.name + " " + question
+			code, cls := console.PrepareInput(rawMention, true)
+			submitReq = console.SubmitRequest{
+				Actor:          d.win.user.Name(),
+				Code:           code,
+				Classification: cls,
+				FloorDepth:     0,
+			}
+		}
+		_, submitErr := d.win.Submit(ctx, submitReq, func(ev console.WindowEvent) error {
 			if ev.Type == console.EventToolCallResult && ev.ToolResult != nil && ev.Actor == d.win.user.Name() && ev.FloorDepth == 0 {
 				if ev.ToolResult.IsError && ev.ToolResult.Error != nil {
 					gotErr = fmt.Errorf("%s", ev.ToolResult.Error.Message)
@@ -680,7 +780,7 @@ func (d *DoroParticipant) Ask(ctx context.Context, question string) (any, error)
 		if gotErr != nil {
 			return nil, gotErr
 		}
-		if fullText, ok := d.win.lastDirectDoroReply(); ok {
+		if fullText, ok := d.win.lastDirectReplyFor(d.name); ok {
 			return fullText, nil
 		}
 		return gotVal, nil
@@ -696,6 +796,17 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	question string,
 	emit func(console.WindowEvent) error,
 ) (string, error) {
+	if d.left.Load() {
+		return "", ErrParticipantNotFound
+	}
+	if !d.isAvailable() {
+		reason := d.offlineReasonText()
+		if reason != "" {
+			return "", fmt.Errorf("%w: %s (%s)", ErrParticipantUnavailable, d.name, reason)
+		}
+		return "", fmt.Errorf("%w: %s", ErrParticipantUnavailable, d.name)
+	}
+
 	d.mu.Lock()
 	model := d.model
 	maxTokens := d.maxTokens
@@ -713,6 +824,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	startForgetGen := d.forgetGen
 	startCompactGen := d.compactGen
 	seenSeq := d.lastSeenSeq
+	if d.historyMinSeq > seenSeq {
+		seenSeq = d.historyMinSeq
+	}
 	pendingSeq := d.pendingAskWarningSeq
 	d.mu.Unlock()
 
@@ -758,9 +872,14 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		parentTurnSeq = parentOrigin.turnSeq
 	}
 	subID := d.win.submission(floorCtx).Number
+	if subID != 0 && d.win.isSubmissionTakenOver(subID) {
+		return "", context.Canceled
+	}
 
 	runner := &windowFloorRunner{
 		win:           d.win,
+		participant:   d,
+		subID:         subID,
 		sess:          sess,
 		actor:         d.name,
 		floorDepth:    floorDepth,
@@ -797,7 +916,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 		ToolTimeout:       d.toolTimeout,
 		Budget:            agent.Budget{MaxSteps: maxSteps, MaxToolCalls: maxToolCalls, MaxDuration: maxDuration, MaxTotalTokens: maxTotalTokens},
 		Compactor:         d.effectiveCompactor(compactor),
-		PermissionDecider: decider,
+		PermissionDecider: d.win.wrapSubmissionPermissionDecider(subID, decider),
 		InitialHistory:    prevHistory,
 		InitialBaseline:   initBaseline,
 	})
@@ -806,6 +925,9 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	}
 
 	agentEmit := func(ev agent.Event) error {
+		if d.left.Load() {
+			return ErrParticipantNotFound
+		}
 		switch ev.Type {
 		case agent.EventToolCallStart:
 			if ev.ToolCall != nil {
@@ -988,7 +1110,7 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	d.mu.Unlock()
 
 	if historyCommitted {
-		d.win.markActiveTurnUsedDoroAsk()
+		d.win.markActiveTurnParticipant(d.name)
 	}
 
 	if runErr != nil {
@@ -997,16 +1119,16 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 	if res.StopReason != agent.StopCompleted {
 		if res.Err != nil {
 			if res.Error != "" {
-				return "", fmt.Errorf("doro stopped (%s): %s: %w", res.StopReason, res.Error, res.Err)
+				return "", fmt.Errorf("%s stopped (%s): %s: %w", d.name, res.StopReason, res.Error, res.Err)
 			}
-			return "", fmt.Errorf("doro stopped (%s): %w", res.StopReason, res.Err)
+			return "", fmt.Errorf("%s stopped (%s): %w", d.name, res.StopReason, res.Err)
 		}
 		if res.Error != "" {
-			return "", fmt.Errorf("doro stopped (%s): %s", res.StopReason, res.Error)
+			return "", fmt.Errorf("%s stopped (%s): %s", d.name, res.StopReason, res.Error)
 		}
-		return "", fmt.Errorf("doro stopped (%s)", res.StopReason)
+		return "", fmt.Errorf("%s stopped (%s)", d.name, res.StopReason)
 	}
-	d.win.setLastDirectDoroReply(res.FinalText)
+	d.win.setLastDirectReply(d.name, res.FinalText)
 	return res.FinalText, nil
 }
 
@@ -1015,6 +1137,8 @@ func (d *DoroParticipant) runOnBorrowedFloor(
 // PublicRecord and binding `_n` / `_`.
 type windowFloorRunner struct {
 	win           *Window
+	participant   *DoroParticipant
+	subID         uint64
 	sess          *mode.Session
 	actor         string
 	floorDepth    int
@@ -1135,6 +1259,24 @@ func (r *windowFloorRunner) valueBoundForCall(callID string) bool {
 }
 
 func (r *windowFloorRunner) Execute(ctx context.Context, req agent.ExecRequest) (agent.ExecResult, error) {
+	if r.participant != nil && r.participant.left.Load() {
+		return agent.ExecResult{
+			Status: string(mode.StatusCanceled),
+			Error: &agent.ToolError{
+				Status:  string(mode.StatusCanceled),
+				Message: ErrParticipantNotFound.Error(),
+			},
+		}, ErrParticipantNotFound
+	}
+	if r.subID != 0 && r.win.isSubmissionTakenOver(r.subID) {
+		return agent.ExecResult{
+			Status: string(mode.StatusInterrupted),
+			Error: &agent.ToolError{
+				Status:  string(mode.StatusInterrupted),
+				Message: "interrupted by human takeover",
+			},
+		}, context.Canceled
+	}
 	sess := r.sess
 	if r.Closed() {
 		return agent.ExecResult{

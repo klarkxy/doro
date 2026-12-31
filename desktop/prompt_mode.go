@@ -411,7 +411,7 @@ func promptEditorAccessibleName(ai bool, recipient string) string {
 
 func runningStatusText(stopping, ai bool, recipient string) string {
 	if stopping {
-		return "正在停止…"
+		return "正在停止…等待执行环境安全释放发言权（再次点击强制重置）"
 	}
 	if ai {
 		return fmt.Sprintf("正在向 %s 提问…", console.NormalizeRecipient(recipient))
@@ -486,7 +486,7 @@ func (p *sheet) validateRecipient(name string) (bool, string) {
 	if target == "" {
 		return false, "未指定收件人"
 	}
-	if p == nil || p.win == nil || p.win.Doro() == nil || p.model.Peek() == "" {
+	if p == nil || p.win == nil || (p.win.Doro() == nil && !p.win.HasInvitedParticipants()) || p.model.Peek() == "" {
 		return false, "未配置模型"
 	}
 	if p.recipientValidator != nil {
@@ -499,10 +499,18 @@ func (p *sheet) validateRecipient(name string) (bool, string) {
 	if p.availableRecipients != nil {
 		if avail := p.availableRecipients.Peek(); avail != nil {
 			if !slices.Contains(avail, target) {
+				if p.win != nil {
+					if ok, reason := p.win.ValidateRecipient(target); !ok && reason != "" {
+						return false, reason
+					}
+				}
 				return false, "不在当前可用收件人列表中"
 			}
 			return true, ""
 		}
+	}
+	if p.win != nil {
+		return p.win.ValidateRecipient(target)
 	}
 	if target != console.DefaultAgentRecipient {
 		return false, "未找到该收件人"
@@ -566,6 +574,11 @@ func (p *sheet) selectRecipient(name string) error {
 	}
 	if p.recipient != nil {
 		p.recipient.Set(target)
+	}
+	if p.win != nil {
+		if _, exists := p.win.Participant(target); exists {
+			_ = p.win.SetDefaultRecipient(target)
+		}
 	}
 	if p.promptNotice != nil {
 		p.promptNotice.Set("")
@@ -705,49 +718,5 @@ func (a *workspace) renderPromptNotice(p *sheet) {
 }
 
 func (a *workspace) renderRecipientSelector(p *sheet) {
-	if p == nil || p.availableRecipients == nil {
-		return
-	}
-	ui.DynamicOn(func() string {
-		if !p.ai.Get() {
-			return ""
-		}
-		avail := p.availableRecipients.Get()
-		if len(avail) <= 1 {
-			return ""
-		}
-		return p.activeRecipientReactive() + "\x00" + strings.Join(avail, "\x00")
-	}, func(key string) {
-		if key == "" {
-			return
-		}
-		avail := p.availableRecipients.Peek()
-		cur := p.activeRecipient()
-		ui.Row().Unselectable().Label("收件人选择").Style(s.Align(s.Center), s.Gap(6), s.Padding(0, 0, 6, 0)).Children(func() {
-			ui.Text("收件人").Style(muted, s.FontSize(11), s.NoWrap(true))
-			for _, name := range avail {
-				target := name
-				selected := target == cur
-				bg := side
-				fg := muted
-				if selected {
-					bg = ink.Alpha(0.14)
-					fg = s.TextColor(pink)
-				}
-				lbl := "选择收件人 " + target
-				if selected {
-					lbl = "当前收件人 " + target
-				}
-				ui.ButtonBase().KeepFocus().Unselectable().Label(lbl).Tooltip("切换到 "+target+"（保留当前草稿，不自动提交）").OnClick(func() {
-					_ = p.selectRecipient(target)
-					a.c.Post(a.focus)
-				}).Style(
-					s.Padding(2, 8), s.Radius(999), s.Background(bg),
-					s.Hover(s.Background(s.Palette.SurfaceHover)),
-				).Children(func() {
-					ui.Text(target).Style(s.FontSize(11), s.FontWeight(s.Semibold), fg, s.NoWrap(true))
-				})
-			}
-		})
-	})
+	a.renderParticipantBar(p)
 }

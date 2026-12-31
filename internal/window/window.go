@@ -2,7 +2,7 @@ package window
 
 import (
 	"context"
-
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -96,6 +96,23 @@ type Config struct {
 	// InstalledPackagesProvider optionally returns currently installed npm packages
 	// for live capability-scoped discovery snapshots and editor completions.
 	InstalledPackagesProvider func() []catalog.InstalledPackage
+
+	// DefaultProvider optionally labels the model provider destination shown in
+	// participant OnboardingDisclosures (e.g. "anthropic", "openai", "gemini").
+	DefaultProvider string
+
+	// InviteResolver optionally resolves a client, provider label, and profile
+	// when inviting a new in-session participant via InviteParticipant / doro.new.
+	InviteResolver func(opts InviteParticipantOptions) (ResolvedInviteTarget, error)
+
+	// SubagentBridge optionally links a GUI/TUI SubagentBridge so Window shares
+	// its WriteGuard, reports still-running subagents on takeover, and cancels
+	// active subagents & pending cross-task approvals on Close (#457).
+	SubagentBridge *SubagentBridge
+
+	// WriteGuard optionally supplies a shared host-level file write conflict
+	// coordinator (auto-inherited from SubagentBridge when nil).
+	WriteGuard *approval.WriteGuard
 }
 
 var nextWindowID atomic.Uint64
@@ -144,16 +161,36 @@ type Window struct {
 	unknownReceiptMu  sync.RWMutex
 	hadUnknownReceipt bool
 
-	activeMu            sync.RWMutex
-	activeEmit          func(console.WindowEvent) error
-	activeCancel        context.CancelFunc
-	activeTurnUsedDoro  bool
-	activeExitRequested bool
-	activeExitCode      int
-	activeSubmitID      uint64
-	inTopLevelSubmit    bool
-	lastDoroReply       string
-	hasLastDoroReply    bool
+	participantsMu      sync.RWMutex
+	participants        map[string]*DoroParticipant
+	participantOrder    []string
+	leftParticipants    map[string]bool
+	pendingMountGlobals map[string]bool
+	defaultRecipient    string
+	disclosures         []OnboardingDisclosure
+
+	subagentMu     sync.RWMutex
+	subagentBridge *SubagentBridge
+	writeGuard     *approval.WriteGuard
+
+	activeMu                sync.RWMutex
+	activeEmit              func(console.WindowEvent) error
+	activeCancel            context.CancelFunc
+	activeTurnUsedDoro      bool
+	activeTurnParticipants  map[string]bool
+	activeTakeover          bool
+	activeSubmitDone        chan struct{}
+	activeStartTurnSeq      int64
+	activeStartWriteSeq     uint64
+	activeStartDiffVersions map[string]string
+	activeApprovalCancels   map[string]context.CancelFunc
+	activeExitRequested     bool
+	activeExitCode          int
+	activeSubmitID          uint64
+	inTopLevelSubmit        bool
+	lastDoroReply           string
+	lastReplyActor          string
+	hasLastDoroReply        bool
 }
 
 var _ console.WindowBackend = (*Window)(nil)
@@ -191,6 +228,10 @@ func New(cfg Config) (*Window, error) {
 		renderer:     renderer,
 		record:       NewPublicRecord(renderer),
 		vmGeneration: 1,
+		writeGuard:   cfg.WriteGuard,
+	}
+	if cfg.SubagentBridge != nil {
+		cfg.SubagentBridge.BindWindow(w)
 	}
 	w.initProjectContext()
 	w.user = &UserParticipant{
@@ -206,7 +247,11 @@ func New(cfg Config) (*Window, error) {
 		if doro.Name() == humanActor {
 			return nil, fmt.Errorf("%w: Agent.Name (%q) must differ from HumanActor (%q)", mode.ErrInvalidArgument, doro.Name(), humanActor)
 		}
+		doro.provider = inferProviderLabel("", cfg.Agent.Client, cfg.DefaultProvider)
 		w.doro = doro
+		w.participants = map[string]*DoroParticipant{doro.Name(): doro}
+		w.participantOrder = []string{doro.Name()}
+		w.defaultRecipient = doro.Name()
 	}
 
 	if cfg.HostBridge != nil {
@@ -315,6 +360,9 @@ func (w *Window) createBootstrappedSession(baseOpts mode.Options, catalog window
 		_ = sess.Close()
 		return nil, err
 	}
+	w.participantsMu.Lock()
+	w.pendingMountGlobals = nil
+	w.participantsMu.Unlock()
 	return sess, nil
 }
 
@@ -322,6 +370,86 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	// Mount frozen `session`, `user` (with native `_<turnSeq>` live-value wrapper
 	// for `user.ask`), and optional `doro`. Native `_`, `_n`, `_error`, `help`,
 	// `dir`, `sleep`, and `exit` are provided directly by mode.Session (#76).
+	hasCollab := w.doro != nil || w.HasInvitedParticipants()
+	var inputs map[string]any
+	if hasCollab {
+		inputs = w.participantHostFuncs()
+	}
+	invitedGlobals := make([]string, 0)
+	for _, n := range w.activeInvitedNames() {
+		if isJSIdentString(n) {
+			invitedGlobals = append(invitedGlobals, n)
+		}
+	}
+	invitedJSON, _ := json.Marshal(invitedGlobals)
+	collabBlock := ""
+	if hasCollab {
+		collabBlock = `
+  const _pInvite = inputs.__doro_p_invite;
+  const _pLeave = inputs.__doro_p_leave;
+  const _pList = inputs.__doro_p_list;
+  const _pAsk = inputs.__doro_p_ask;
+  const _pSet = inputs.__doro_p_set;
+  const _pStatus = inputs.__doro_p_status;
+  const _pCompact = inputs.__doro_p_compact;
+  const _pForget = inputs.__doro_p_forget;
+  const makeParticipantHandle = (n, mounted) => Object.freeze({
+    name: n,
+    js_global: mounted === true,
+    ask: (msg) => _pAsk(n, msg),
+    set: (opts) => _pSet(n, opts),
+    status: () => _pStatus(n),
+    compact: () => _pCompact(n),
+    forget: () => _pForget(n),
+  });
+  const mountParticipantGlobal = (n, asGlobal) => {
+    const canMount = asGlobal === true && !Object.prototype.hasOwnProperty.call(globalThis, n);
+    const h = makeParticipantHandle(n, canMount);
+    if (canMount) {
+      Object.defineProperty(globalThis, n, {
+        value: h,
+        writable: false,
+        enumerable: true,
+        configurable: true,
+      });
+    } else if (asGlobal === true && typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn("participant " + n + " invited without global binding (globalThis." + n + " already exists; use returned handle or @" + n + ")");
+    }
+    return h;
+  };
+  if (w.doro) {
+    const doroObj = {
+      name: w.doro.name,
+      ask: w.doro.ask,
+      set: w.doro.set,
+      status: w.doro.status,
+      compact: w.doro.compact,
+      forget: w.doro.forget,
+      new: (opts) => {
+        const res = opts === undefined ? _pInvite() : _pInvite(opts);
+        const h = mountParticipantGlobal(res.name, res.js_global === true);
+        return h;
+      },
+      participants: () => _pList(),
+      leave: (name) => {
+        const res = _pLeave(name);
+        const d = Object.getOwnPropertyDescriptor(globalThis, res.left);
+        if (d && d.configurable && d.value && typeof d.value === "object" && d.value.name === res.left && typeof d.value.ask === "function") {
+          delete globalThis[res.left];
+        }
+        return res;
+      },
+    };
+    defineRO("doro", doroObj);
+  }
+  for (const name of ` + string(invitedJSON) + `) {
+    mountParticipantGlobal(name, true);
+  }
+`
+	} else {
+		collabBlock = `  if (w.doro) defineRO("doro", w.doro);`
+	}
+
 	bootstrap := `(() => {
   const w = require("doro/window");
 
@@ -368,7 +496,7 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
   });
   defineRO("session", w.session);
   defineRO("user", userObj);
-  if (w.doro) defineRO("doro", w.doro);
+` + collabBlock + `
   if (w.show_view) defineRO("show_view", w.show_view);
   if (w.ask_view) defineRO("ask_view", w.ask_view);
 })();`
@@ -376,8 +504,18 @@ func (w *Window) bootstrapSession(sess *mode.Session) error {
 	w.bootstrapping.Store(sess, struct{}{})
 	defer w.bootstrapping.Delete(sess)
 
-	if err := sess.Bootstrap(context.Background(), bootstrap); err != nil {
-		return fmt.Errorf("window: mount globals: %w", err)
+	if inputs != nil {
+		if _, err := sess.Submit(context.Background(), mode.Request{
+			Internal: true,
+			Code:     bootstrap,
+			Inputs:   inputs,
+		}); err != nil {
+			return fmt.Errorf("window: mount globals: %w", err)
+		}
+	} else {
+		if err := sess.Bootstrap(context.Background(), bootstrap); err != nil {
+			return fmt.Errorf("window: mount globals: %w", err)
+		}
 	}
 	if w.cfg.OnSessionReady != nil {
 		if err := w.cfg.OnSessionReady(context.Background(), sess); err != nil {
@@ -553,13 +691,60 @@ func (w *Window) Closed() bool {
 	return closed
 }
 
-// Close permanently closes the Window and its underlying *mode.Session.
+// AttachSubagentBridge links bridge to w so parent Window turns and child
+// subagents share the same WriteGuard, takeover reporting, and Close cleanup.
+func (w *Window) AttachSubagentBridge(bridge *SubagentBridge) {
+	if w == nil || bridge == nil {
+		return
+	}
+	bridge.BindWindow(w)
+}
+
+func (w *Window) attachSubagentBridgeLocked(bridge *SubagentBridge) {
+	w.subagentMu.Lock()
+	w.subagentBridge = bridge
+	if bridge.writeGuard != nil {
+		w.writeGuard = bridge.writeGuard
+	}
+	w.subagentMu.Unlock()
+}
+
+// SubagentBridge returns the linked SubagentBridge, if any.
+func (w *Window) SubagentBridge() *SubagentBridge {
+	if w == nil {
+		return nil
+	}
+	w.subagentMu.RLock()
+	defer w.subagentMu.RUnlock()
+	return w.subagentBridge
+}
+
+// WriteGuard returns the shared host-level WriteGuard bound to this Window, if any.
+func (w *Window) WriteGuard() *approval.WriteGuard {
+	if w == nil {
+		return nil
+	}
+	w.subagentMu.RLock()
+	defer w.subagentMu.RUnlock()
+	return w.writeGuard
+}
+
+// Close permanently closes the Window, cancels & drains any linked subagents
+// and pending cross-task approvals, and closes its underlying *mode.Session.
 func (w *Window) Close() error {
 	w.mu.Lock()
 	w.closed = true
 	sess := w.sess
 	w.sess = nil
 	w.mu.Unlock()
+
+	w.subagentMu.RLock()
+	sb := w.subagentBridge
+	w.subagentMu.RUnlock()
+	if sb != nil {
+		_ = sb.Close()
+	}
+
 	w.vaultMu.Lock()
 	fv := w.fallbackVault
 	w.fallbackVault = nil
@@ -723,17 +908,92 @@ func (w *Window) consumePendingAction(sess *mode.Session, subID uint64) string {
 	return ""
 }
 
-func (w *Window) setLastDirectDoroReply(text string) {
+func (w *Window) setLastDirectReply(actor, text string) {
 	w.activeMu.Lock()
 	w.lastDoroReply = text
+	w.lastReplyActor = actor
 	w.hasLastDoroReply = true
 	w.activeMu.Unlock()
 }
 
-func (w *Window) lastDirectDoroReply() (string, bool) {
+func (w *Window) lastDirectReplyFor(actor string) (string, bool) {
 	w.activeMu.RLock()
 	defer w.activeMu.RUnlock()
-	return w.lastDoroReply, w.hasLastDoroReply
+	if !w.hasLastDoroReply || (actor != "" && w.lastReplyActor != "" && w.lastReplyActor != actor) {
+		return "", false
+	}
+	return w.lastDoroReply, true
+}
+
+func (w *Window) isSubmissionTakenOver(subID uint64) bool {
+	w.activeMu.RLock()
+	defer w.activeMu.RUnlock()
+	return w.activeTakeover && (subID == 0 || w.activeSubmitID == subID)
+}
+
+func (w *Window) registerSubmissionApprovalCancel(subID uint64, reqID string, cancel context.CancelFunc) bool {
+	if reqID == "" {
+		reqID = w.nextEventID(subID)
+	}
+	w.activeMu.Lock()
+	defer w.activeMu.Unlock()
+	if w.activeTakeover && (subID == 0 || w.activeSubmitID == subID) {
+		return true
+	}
+	if subID != 0 && w.activeSubmitID != subID {
+		return false
+	}
+	if w.activeApprovalCancels == nil {
+		w.activeApprovalCancels = make(map[string]context.CancelFunc)
+	}
+	w.activeApprovalCancels[reqID] = cancel
+	return false
+}
+
+func (w *Window) unregisterSubmissionApprovalCancel(subID uint64, reqID string) {
+	w.activeMu.Lock()
+	if (subID == 0 || w.activeSubmitID == subID) && w.activeApprovalCancels != nil {
+		delete(w.activeApprovalCancels, reqID)
+	}
+	w.activeMu.Unlock()
+}
+
+func (w *Window) wrapSubmissionPermissionDecider(subID uint64, decider agent.PermissionDecider) agent.PermissionDecider {
+	if decider == nil {
+		return nil
+	}
+	return agent.PermissionDeciderFunc(func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionReply, error) {
+		if w.isSubmissionTakenOver(subID) {
+			return agent.PermissionReply{
+				Decision: agent.PermissionDeny,
+				Reason:   "revoked by human takeover",
+			}, context.Canceled
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		key := req.RequestID
+		if key == "" {
+			key = req.CallID
+		}
+		if key == "" {
+			key = w.nextEventID(subID)
+		}
+		if w.registerSubmissionApprovalCancel(subID, key, cancel) {
+			return agent.PermissionReply{
+				Decision: agent.PermissionDeny,
+				Reason:   "revoked by human takeover",
+			}, context.Canceled
+		}
+		defer w.unregisterSubmissionApprovalCancel(subID, key)
+		reply, err := decider.Decide(dCtx, req)
+		if w.isSubmissionTakenOver(subID) || dCtx.Err() != nil {
+			return agent.PermissionReply{
+				Decision: agent.PermissionDeny,
+				Reason:   "revoked by human takeover",
+			}, context.Canceled
+		}
+		return reply, err
+	})
 }
 
 func (w *Window) getActiveEmit(ctx context.Context) func(console.WindowEvent) error {
@@ -788,9 +1048,17 @@ func (w *Window) currentExecOrigin(ctx context.Context) execOrigin {
 	return execOrigin{}
 }
 
-func (w *Window) markActiveTurnUsedDoroAsk() {
+func (w *Window) markActiveTurnParticipant(name string) {
 	w.activeMu.Lock()
-	w.activeTurnUsedDoro = true
+	if w.doro != nil && name == w.doro.Name() {
+		w.activeTurnUsedDoro = true
+	}
+	if name != "" {
+		if w.activeTurnParticipants == nil {
+			w.activeTurnParticipants = make(map[string]bool)
+		}
+		w.activeTurnParticipants[name] = true
+	}
 	w.activeMu.Unlock()
 }
 
@@ -812,7 +1080,14 @@ func (w *Window) ensureLiveSession(ctx context.Context) (*mode.Session, error) {
 	}
 	sess := w.currentSession()
 	if sess != nil && !sess.Closed() {
-		return w.checkPublished(sess)
+		checked, err := w.checkPublished(sess)
+		if err != nil {
+			return nil, err
+		}
+		if checked != nil && checked.FloorDepth() == 0 && w.hasPendingParticipantGlobals() {
+			w.syncPendingParticipantGlobals(checked)
+		}
+		return checked, nil
 	}
 	// If the underlying VM died (e.g. HardInterrupt or stuck self-destroy) while
 	// the logical Window is still open, rebuild a fresh VM generation cleanly.
@@ -923,6 +1198,9 @@ func (w *Window) ExecuteAgentTool(ctx context.Context, req agent.ExecRequest) (a
 		actorKind: console.ActorAgent,
 	})
 	runCtx := w.withTurnActionApproval(ctx, actor, 0, nil)
+	if wg := w.WriteGuard(); wg != nil {
+		runCtx = approval.WithWriteGuard(runCtx, wg, actor)
+	}
 	runCtx, rCol, ownedReceipts := w.startTurnReceipts(runCtx)
 	res, runErr := w.submitRoot(runCtx, sess, mode.Request{
 		MinTurnSeq: turnSeq,

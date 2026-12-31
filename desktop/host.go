@@ -21,7 +21,10 @@ import (
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
+	"github.com/klarkxy/doro/internal/hostcap"
+	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/secrets"
+	"github.com/klarkxy/doro/internal/subagent"
 	"github.com/klarkxy/doro/internal/window"
 )
 
@@ -301,6 +304,50 @@ func (w *wakeArchiveStore) Delete(ctx context.Context, key host.SessionKey) erro
 	return err
 }
 
+func resolveDesktopSubagentCaps(b capabilityBoundary) hostcap.HostCaps {
+	capList := slices.Clone(b.HostCaps)
+	if len(capList) == 0 && len(b.LegacyPresets) > 0 {
+		if mapped, ok := mapLegacyPresetsToHostCaps(b.LegacyPresets); ok {
+			capList = mapped
+		}
+	}
+	if len(capList) == 0 {
+		return hostcap.None()
+	}
+	if parsed, err := hostcap.ParseList(capList); err == nil {
+		return parsed
+	}
+	return hostcap.None()
+}
+
+func buildDesktopSubagentBridgeConfig(a *workspace, p *sheet, workDir string) window.SubagentBridgeConfig {
+	workDirs := slices.Clone(p.boundary.WorkDirs)
+	if len(workDirs) == 0 && strings.TrimSpace(workDir) != "" {
+		workDirs = []string{strings.TrimSpace(workDir)}
+	}
+	parentCaps := resolveDesktopSubagentCaps(p.boundary)
+	parentApprovalMode := approval.ModeReadOnly
+	if parentCaps.HasFSWrite() {
+		parentApprovalMode = approval.ModeMutating
+	}
+	return window.SubagentBridgeConfig{
+		ParentSessionID:    p.id,
+		Dispatcher:         "user",
+		WorkDir:            workDir,
+		WorkDirs:           workDirs,
+		ConfineWorkDir:     p.boundary.ConfineWorkDir,
+		ParentHostCaps:     parentCaps,
+		ParentApprovalMode: parentApprovalMode,
+		PathGuard:          pathguard.PathGuardConfig{},
+		Scrubber:           secrets.NewSecretScrubber(),
+		EnableScopedWrites: true,
+		ApprovalBridge:     a.subagentApprovalBridge(p),
+		OnTaskEvent: func(ev subagent.TaskEvent) {
+			a.handleSubagentTaskEvent(p, ev)
+		},
+	}
+}
+
 func standalone(a *workspace, p *sheet) error {
 	workDir := p.project
 	if workDir == "" {
@@ -328,10 +375,15 @@ func standalone(a *workspace, p *sheet) error {
 		store = wakeStore
 	}
 
-	bridge := window.NewHostBridgeWithConfig(window.HostBridgeConfig{
+	hbCfg := window.HostBridgeConfig{
 		Key:        key,
 		HumanActor: "user",
-	})
+	}
+	subBridge, err := window.AttachSubagentToHostBridge(&hbCfg, buildDesktopSubagentBridgeConfig(a, p, workDir))
+	if err != nil {
+		return err
+	}
+	bridge := window.NewHostBridgeWithConfig(hbCfg)
 	mgr, err := host.NewManager(host.Config{
 		DisableReaper: true,
 		VMFactory:     bridge.VMFactory(),
@@ -339,10 +391,12 @@ func standalone(a *workspace, p *sheet) error {
 		DefaultCWD:    workDir,
 	})
 	if err != nil {
+		_ = subBridge.Close()
 		return err
 	}
 	acq, err := mgr.Acquire(context.Background(), key, host.AcquireOptions{CWD: workDir})
 	if err != nil {
+		_ = subBridge.Close()
 		_ = mgr.Close()
 		return err
 	}
@@ -355,11 +409,14 @@ func standalone(a *workspace, p *sheet) error {
 		ViewHost:           a.makeViewHost(p, askViews),
 		HostBridge:         bridge,
 		HostSessionControl: ctrl,
+		SubagentBridge:     subBridge,
 	})
 	if err != nil {
+		_ = subBridge.Close()
 		_ = mgr.Close()
 		return err
 	}
+	a.attachSubagentManager(p, subBridge.Manager())
 	if wakeStore != nil {
 		wakeStore.commitReady()
 		_, p.reopenCWDNotice = wakeStore.cwdFallback()
@@ -396,6 +453,7 @@ func standalone(a *workspace, p *sheet) error {
 	}()
 	p.release = sync.OnceFunc(func() {
 		close(release)
+		_ = subBridge.Close()
 		_ = w.Close()
 		_ = mgr.Close()
 		<-done
@@ -503,13 +561,20 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 			return a.decideAction(ctx, p, act)
 		})
 		app.Frontend = &cli.WindowFrontend{
-			Ask:               a.makeUserAsker(p, ask),
-			SecretAsker:       func(ctx context.Context, req window.UserAskRequest) (string, error) { return a.askSecret(ctx, p, req) },
-			SupportsSecretAsk: true,
-			View:              a.makeViewHost(p, askViews),
-			SessionKey:        key,
-			ArchiveStore:      store,
-			PrimaryWorkDir:    primaryOverride,
+			Ask:                    a.makeUserAsker(p, ask),
+			SecretAsker:            func(ctx context.Context, req window.UserAskRequest) (string, error) { return a.askSecret(ctx, p, req) },
+			SupportsSecretAsk:      true,
+			View:                   a.makeViewHost(p, askViews),
+			SessionKey:             key,
+			ArchiveStore:           store,
+			PrimaryWorkDir:         primaryOverride,
+			SubagentApprovalBridge: a.subagentApprovalBridge(p),
+			OnSubagentEvent: func(ev subagent.TaskEvent) {
+				a.handleSubagentTaskEvent(p, ev)
+			},
+			OnSubagentManager: func(mgr *subagent.Manager) {
+				a.attachSubagentManager(p, mgr)
+			},
 			OnModelInfo: func(info cli.WindowModelInfo) {
 				modelInfoMu.Lock()
 				resolvedModelInfo = info

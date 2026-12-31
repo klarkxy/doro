@@ -34,16 +34,43 @@ func (a *workspace) busy(p *sheet) {
 			ui.Column().Style(s.Padding(14, 16), s.Gap(10), s.Background(side), s.Radius(8), s.Width(s.Fill)).Children(func() {
 				if v.actionApproval != nil {
 					act := v.actionApproval
-					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 						ui.Icon(icon.Must("shield-alert")).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Warning))
-						ui.Text("确认本次宿主操作").Style(s.FontWeight(s.Semibold))
+						if act.TaskID != "" {
+							ui.Text("跨任务审批 · 确认子任务宿主操作").Style(s.FontWeight(s.Semibold))
+						} else {
+							ui.Text("确认本次宿主操作").Style(s.FontWeight(s.Semibold))
+						}
 						kit.Chip(string(act.Kind), ink)
+						if act.TaskID != "" {
+							kit.Chip("子任务 "+act.TaskID, pink)
+						}
 						if act.OutOfWorkspace {
 							kit.Chip("工作区外", s.Palette.Danger)
 						}
 					})
+					if act.TaskID != "" {
+						dispatcher := act.Dispatcher
+						if dispatcher == "" {
+							dispatcher = "user"
+						}
+						taskDesc := act.TaskID
+						if act.TaskTitle != "" {
+							taskDesc += " · " + act.TaskTitle
+						}
+						scopeDesc := act.ImpactScope
+						if scopeDesc == "" {
+							scopeDesc = "受限子任务写入范围"
+						}
+						ui.Text("派发者："+dispatcher).Style(s.FontSize(12), s.FontWeight(s.Semibold))
+						ui.Text("子任务：" + taskDesc).Style(s.FontSize(12))
+						ui.Text("影响范围："+scopeDesc).Style(s.FontSize(12), muted)
+						if act.Precondition != "" {
+							ui.Text("前置校验："+act.Precondition).Style(s.Font(mono), s.FontSize(11), muted)
+						}
+					}
 					if act.Target != "" {
-						ui.Text("目标").Style(s.FontSize(12), s.FontWeight(s.Semibold))
+						ui.Text("目标路径").Style(s.FontSize(12), s.FontWeight(s.Semibold))
 						ui.Text(strings.ReplaceAll(act.Target, "\x1b", "\\x1b")).Style(s.Font(mono), s.FontSize(13), s.Background(surface), s.Padding(8), s.Radius(6)).Selectable()
 					}
 					if act.Detail != "" {
@@ -57,8 +84,8 @@ func (a *workspace) busy(p *sheet) {
 						ui.Text(act.BoundaryNote).Style(muted, s.FontSize(12))
 					}
 					ui.Row().Style(s.Gap(12)).Children(func() {
-						ui.Button("拒绝本次").OnClick(func() { v.decideAction(false) })
-						ui.PrimaryButton("允许本次").OnClick(func() { v.decideAction(true) })
+						ui.Button("拒绝本次").KeepFocus().OnClick(func() { v.decideAction(false) })
+						ui.PrimaryButton("允许本次").KeepFocus().OnClick(func() { v.decideAction(true) })
 					})
 					return
 				}

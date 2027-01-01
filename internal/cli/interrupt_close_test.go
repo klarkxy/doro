@@ -292,7 +292,10 @@ func TestRunAgentTurnWithInterrupt_ClosedAfterSoftInterruptDoesNotHardInterrupt(
 
 	close(release)
 	select {
-	case <-doneCh:
+	case runErr := <-doneCh:
+		if runErr != nil {
+			t.Fatalf("runAgentTurnWithInterrupt returned unexpected error: %v", runErr)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("runAgentTurnWithInterrupt hung after releasing unwinding turn")
 	}

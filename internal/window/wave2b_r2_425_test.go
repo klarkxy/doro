@@ -378,7 +378,7 @@ func TestR2Fix425_SessionUndoPerFileApprovalAndActionKind(t *testing.T) {
 	batchActs := append([]approval.Action(nil), actions...)
 	mu.Unlock()
 	if len(batchActs) != 3 {
-		t.Fatalf("expected 3 per-file approval requests for batch undo, got %d: %+v", len(batchActs), batchActs)
+		t.Fatalf("expected 3 per-file approval requests for batch undo, got %d: %+v (batchResult=%+v)", len(batchActs), batchActs, batchResult)
 	}
 	var sawExisting, sawGenerated, sawOutside bool
 	for _, act := range batchActs {

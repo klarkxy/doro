@@ -15,6 +15,15 @@ import (
 	"github.com/klarkxy/doro/internal/secrets"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return dir
+}
+
 func TestWriteFileAtomicPreservesOriginalOnCancelAndCleansTemp(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "config.txt")
@@ -318,7 +327,7 @@ func TestDetectGitStateStagedUnstagedUntrackedAndNonGit(t *testing.T) {
 }
 
 func TestUndoEnforcesPathGuardAndRejectsSwappedSymlinkOrDirectory(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	ws := filepath.Join(base, "ws")
 	outside := filepath.Join(base, "outside")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -404,7 +413,7 @@ func TestUndoEnforcesPathGuardAndRejectsSwappedSymlinkOrDirectory(t *testing.T) 
 // content MUST be rejected with ErrUndoConflict without deleting or mutating
 // the other directory's file.
 func TestUndoExpectedRejectsParentDirectorySymlinkOrJunctionSwap(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	otherDir := filepath.Join(ws, "other")
 	buildDir := filepath.Join(ws, "build")
 	if err := os.MkdirAll(otherDir, 0o755); err != nil {
@@ -693,7 +702,7 @@ func TestTrackerLookupAndRedactedTextsByID(t *testing.T) {
 }
 
 func TestMargo442_f065ee32cf97_SingleFileDeleteNeverRecreatesMovedParent(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	oldDir := filepath.Join(ws, "project", "old")
 	newDir := filepath.Join(ws, "project", "new")
 	if err := os.MkdirAll(oldDir, 0o755); err != nil {
@@ -734,7 +743,7 @@ func TestMargo442_f065ee32cf97_SingleFileDeleteNeverRecreatesMovedParent(t *test
 }
 
 func TestMargo442_f672c624877f_RecursiveDeleteUndoPreservesDirPerm(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	privDir := filepath.Join(ws, "private")
 	if err := os.MkdirAll(privDir, 0o700); err != nil {
 		t.Fatal(err)

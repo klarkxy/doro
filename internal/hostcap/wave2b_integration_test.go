@@ -242,6 +242,9 @@ func TestWave2B_ApprovalDispatchNonBypassable(t *testing.T) {
 
 func TestWave2B_SafeFileOpsDiffAndUndo(t *testing.T) {
 	wsDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(wsDir); err == nil {
+		wsDir = resolved
+	}
 	// Seed a UTF-8 BOM + CRLF text file and a binary file.
 	bomCRLFPath := filepath.Join(wsDir, "win.txt")
 	origBOMCRLF := append([]byte{0xEF, 0xBB, 0xBF}, []byte("line1\r\nline2\r\nline3\r\n")...)

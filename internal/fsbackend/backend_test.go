@@ -20,6 +20,15 @@ import (
 	"github.com/klarkxy/doro/internal/secrets"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return dir
+}
+
 func newTestBackend(t *testing.T, dirs []string, confine bool, access capstate.FSAccess, eng *approval.Engine, scrubber *secrets.SecretScrubber) (*Backend, *filediff.Tracker) {
 	t.Helper()
 	var guard *pathguard.PathGuard
@@ -276,7 +285,7 @@ func TestBackend_AsyncApprovalDenialAndAllow(t *testing.T) {
 }
 
 func TestBackend_ImplicitExternalDriftRejectionAndGitUndoPreservation(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 
 	// Initialize a git repo with pre-task staged, unstaged, and untracked files (skip git setup if git absent).
 	hasGit := exec.Command("git", "--version").Run() == nil
@@ -418,7 +427,7 @@ func TestBackend_FailClosedSizeAndEntryLimits(t *testing.T) {
 }
 
 func TestBackend_AllOperationsPOSIXCodesTextBOMCRLFAndBinary(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	b, tr := newTestBackend(t, []string{ws}, true, capstate.FSReadWrite, nil, nil)
 
 	// ENOENT on missing file & missing parent dir on WriteFile.
@@ -528,7 +537,7 @@ func TestBackend_AllOperationsPOSIXCodesTextBOMCRLFAndBinary(t *testing.T) {
 }
 
 func TestBackend_Audit356_OversizedBaselineUndoNeverTruncates(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	bigContent := bytes.Repeat([]byte("A"), 2048)
 	bigPath := filepath.Join(ws, "big.txt")
 	bigDelPath := filepath.Join(ws, "big_del.txt")
@@ -627,7 +636,7 @@ func TestBackend_Audit356_GlobFiltersSensitivePaths(t *testing.T) {
 }
 
 func TestBackend_Audit356_RenameDirGuardAndOversizedTracking(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(ws, "protected_dir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -688,7 +697,7 @@ func TestBackend_Audit356_RenameDirGuardAndOversizedTracking(t *testing.T) {
 }
 
 func TestBackend_Audit356_RmGuardBeforeEISDIRAndOverflowTracking(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=1"), 0o600); err != nil {
 		t.Fatal(err)
 	}

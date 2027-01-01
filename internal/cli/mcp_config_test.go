@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/pathguard"
 )
@@ -158,7 +159,7 @@ func TestLoadMCPConfigFile_RejectsUnknownFieldsConflictsAndRedactsSecrets(t *tes
 }
 
 func TestLoadMCPConfigFile_RelativePathsAndWorkspaceTrustBoundary(t *testing.T) {
-	root := t.TempDir()
+	root := host.ResolveWorkspaceDir(t.TempDir())
 	cfgDir := filepath.Join(root, "configs")
 	wsDir := filepath.Join(root, "workspace")
 	for _, d := range []string{cfgDir, wsDir} {

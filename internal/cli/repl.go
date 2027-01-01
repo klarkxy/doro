@@ -44,7 +44,10 @@ func drainInterrupts(ch <-chan struct{}) {
 	}
 	for {
 		select {
-		case <-ch:
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
 		default:
 			return
 		}
@@ -136,28 +139,46 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			hardDestroyed bool
 			terminatedSig bool
 		)
-		select {
-		case out = <-resCh:
-		case <-interruptCh:
-			interrupted = true
-			turnCancel()
-			// First Ctrl+C requests a soft interrupt (preserving window & variables).
-			// A second Ctrl+C while execution is still unwinding escalates to destroying the window.
+	waitSubmit:
+		for {
 			select {
 			case out = <-resCh:
-			case <-interruptCh:
-				hardDestroyed = true
-				_ = sess.Close()
-				out = <-resCh
+				break waitSubmit
+			case _, ok := <-interruptCh:
+				if !ok {
+					interruptCh = nil
+					continue
+				}
+				interrupted = true
+				turnCancel()
+				// First Ctrl+C requests a soft interrupt (preserving window & variables).
+				// A second Ctrl+C while execution is still unwinding escalates to destroying the window.
+				for {
+					select {
+					case out = <-resCh:
+						break waitSubmit
+					case _, ok := <-interruptCh:
+						if !ok {
+							interruptCh = nil
+							continue
+						}
+						hardDestroyed = true
+						_ = sess.Close()
+						out = <-resCh
+						break waitSubmit
+					case <-ctx.Done():
+						terminatedSig = true
+						_ = sess.Close()
+						out = <-resCh
+						break waitSubmit
+					}
+				}
 			case <-ctx.Done():
 				terminatedSig = true
-				_ = sess.Close()
+				turnCancel()
 				out = <-resCh
+				break waitSubmit
 			}
-		case <-ctx.Done():
-			terminatedSig = true
-			turnCancel()
-			out = <-resCh
 		}
 
 		if hardDestroyed && out.res.Status == mode.StatusClosed {
@@ -218,6 +239,7 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 		return ExitOK, false
 	}
 
+replLoop:
 	for {
 		if interactive {
 			if len(bufLines) == 0 {
@@ -227,86 +249,99 @@ func (a *App) defaultRunREPL(ctx context.Context, interruptCh <-chan struct{}, j
 			}
 		}
 
-		select {
-		case <-ctx.Done():
-			return ExitOK
-
-		case <-interruptCh:
-			if len(bufLines) > 0 {
-				bufLines = nil
-				fmt.Fprintln(a.stderr(), "repl: ^C (multiline input cleared)")
-			} else {
-				fmt.Fprintln(a.stderr(), "repl: ^C (use .exit or Ctrl+D to quit)")
-			}
-			continue
-
-		case item, ok := <-lineCh:
-			if !ok {
-				// EOF: flush any buffered multiline input before exiting.
-				if len(bufLines) > 0 {
-					code := strings.Join(bufLines, "\n")
-					if strings.TrimSpace(code) != "" {
-						codeExit, _ := submitCode(code)
-						return codeExit
-					}
-				}
+		var (
+			item replLine
+			ok   bool
+		)
+	waitInput:
+		for {
+			select {
+			case <-ctx.Done():
 				return ExitOK
-			}
-			if item.err != nil {
-				fmt.Fprintf(a.stderr(), "repl: read stdin: %v\n", item.err)
-				return ExitRuntimeError
-			}
 
-			rawLine := item.text
-			trimmed := strings.TrimSpace(rawLine)
-
-			// Handle REPL dot-commands only at top-level prompt (empty buffer).
-			if len(bufLines) == 0 {
-				if trimmed == "" {
+			case _, chOK := <-interruptCh:
+				if !chOK {
+					interruptCh = nil
 					continue
 				}
-				switch trimmed {
-				case ".exit", ".quit":
-					return ExitOK
-				case ".help":
-					fmt.Fprintln(a.stderr(), "REPL commands: .reset (destroy window and start fresh), .exit / .quit (exit), .help")
-					continue
-				case ".reset":
-					_ = sess.Close()
-					sess = nil
-					fresh, err := newBootstrappedSession()
-					if err != nil {
-						fmt.Fprintf(a.stderr(), "repl: reset session: %v\n", err)
-						return ExitRuntimeError
-					}
-					sess = fresh
-					fmt.Fprintln(a.stderr(), "repl: window reset; previous variables were lost; started a fresh window")
-					continue
+				if len(bufLines) > 0 {
+					bufLines = nil
+					fmt.Fprintln(a.stderr(), "repl: ^C (multiline input cleared)")
+				} else {
+					fmt.Fprintln(a.stderr(), "repl: ^C (use .exit or Ctrl+D to quit)")
+				}
+				continue replLoop
+
+			case item, ok = <-lineCh:
+				break waitInput
+			}
+		}
+
+		if !ok {
+			// EOF: flush any buffered multiline input before exiting.
+			if len(bufLines) > 0 {
+				code := strings.Join(bufLines, "\n")
+				if strings.TrimSpace(code) != "" {
+					codeExit, _ := submitCode(code)
+					return codeExit
 				}
 			}
+			return ExitOK
+		}
+		if item.err != nil {
+			fmt.Fprintf(a.stderr(), "repl: read stdin: %v\n", item.err)
+			return ExitRuntimeError
+		}
 
-			// Explicit backslash line continuation (strip trailing '\' and read next line).
-			lineCont := false
-			if hasTrailingLineContinuation(rawLine) {
-				rawLine = strings.TrimRight(rawLine, " \t")
-				rawLine = rawLine[:len(rawLine)-1]
-				lineCont = true
-			}
+		rawLine := item.text
+		trimmed := strings.TrimSpace(rawLine)
 
-			bufLines = append(bufLines, rawLine)
-			combined := strings.Join(bufLines, "\n")
-			if lineCont || console.IsUnclosedBlockJS(combined) {
+		// Handle REPL dot-commands only at top-level prompt (empty buffer).
+		if len(bufLines) == 0 {
+			if trimmed == "" {
 				continue
 			}
-
-			bufLines = nil
-			if strings.TrimSpace(combined) == "" {
+			switch trimmed {
+			case ".exit", ".quit":
+				return ExitOK
+			case ".help":
+				fmt.Fprintln(a.stderr(), "REPL commands: .reset (destroy window and start fresh), .exit / .quit (exit), .help")
+				continue
+			case ".reset":
+				_ = sess.Close()
+				sess = nil
+				fresh, err := newBootstrappedSession()
+				if err != nil {
+					fmt.Fprintf(a.stderr(), "repl: reset session: %v\n", err)
+					return ExitRuntimeError
+				}
+				sess = fresh
+				fmt.Fprintln(a.stderr(), "repl: window reset; previous variables were lost; started a fresh window")
 				continue
 			}
+		}
 
-			if exitCode, stop := submitCode(combined); stop {
-				return exitCode
-			}
+		// Explicit backslash line continuation (strip trailing '\' and read next line).
+		lineCont := false
+		if hasTrailingLineContinuation(rawLine) {
+			rawLine = strings.TrimRight(rawLine, " \t")
+			rawLine = rawLine[:len(rawLine)-1]
+			lineCont = true
+		}
+
+		bufLines = append(bufLines, rawLine)
+		combined := strings.Join(bufLines, "\n")
+		if lineCont || console.IsUnclosedBlockJS(combined) {
+			continue
+		}
+
+		bufLines = nil
+		if strings.TrimSpace(combined) == "" {
+			continue
+		}
+
+		if exitCode, stop := submitCode(combined); stop {
+			return exitCode
 		}
 	}
 }

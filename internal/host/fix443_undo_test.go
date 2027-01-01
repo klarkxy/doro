@@ -89,7 +89,7 @@ func TestFix443_CheckRawUndoSymlinkAndUndoReceiptDiffStat(t *testing.T) {
 }
 
 func TestSessionUndoJS_RedactsReturnedPaths(t *testing.T) {
-	wsDir := t.TempDir()
+	wsDir := ResolveWorkspaceDir(t.TempDir())
 	const secret = "TOP_SECRET_TOKEN_789"
 	singleName := "single_" + secret + ".txt"
 	batchName := "batch_" + secret + ".txt"

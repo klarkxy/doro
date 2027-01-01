@@ -319,7 +319,13 @@ func TestWave2B_SessionUndoApprovalSaveAndReceipts(t *testing.T) {
 
 func TestWave2B_ProjectContextStatusRefreshAndDoroCompact(t *testing.T) {
 	projA := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(projA); err == nil {
+		projA = resolved
+	}
 	projB := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(projB); err == nil {
+		projB = resolved
+	}
 
 	if err := os.WriteFile(filepath.Join(projA, "go.mod"), []byte("module example.com/proja\n"), 0o644); err != nil {
 		t.Fatal(err)

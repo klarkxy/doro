@@ -248,7 +248,13 @@ func TestR2Fix425_PerTurnDiffsUndoDiffAndNestedDoroNoDuplicate(t *testing.T) {
 
 func TestR2Fix425_SessionUndoPerFileApprovalAndActionKind(t *testing.T) {
 	wsDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(wsDir); err == nil {
+		wsDir = resolved
+	}
 	outsideDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(outsideDir); err == nil {
+		outsideDir = resolved
+	}
 	const synthSecret = "undo-path-secret-556677"
 
 	singleExist := filepath.Join(wsDir, "single_exist.txt")

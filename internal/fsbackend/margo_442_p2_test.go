@@ -715,7 +715,7 @@ func TestMargo442P2_64419bb142ae_GrepIOErrorClearsNextOffsetWarning(t *testing.T
 // Tracker.RecordRemovedDir so Undo restores files inside them, while externally
 // removed parent directories are still rejected with ErrUndoConflict.
 func TestMargo442P2_RecordRemovedDirEnablesUndoAfterRmAndRmdir(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	ctx := context.Background()
 	b, tracker := newTestBackend(t, []string{ws}, true, capstate.FSReadWrite, nil, nil)
 

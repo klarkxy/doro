@@ -16,7 +16,7 @@ import (
 )
 
 func TestFix443_CheckRawUndoSymlinkAndUndoReceiptDiffStat(t *testing.T) {
-	wsDir := t.TempDir()
+	wsDir := ResolveWorkspaceDir(t.TempDir())
 	aPath := filepath.Join(wsDir, "a.txt")
 	bPath := filepath.Join(wsDir, "b.txt")
 	if err := os.WriteFile(aPath, []byte("a-v1\n"), 0o600); err != nil {
@@ -89,7 +89,7 @@ func TestFix443_CheckRawUndoSymlinkAndUndoReceiptDiffStat(t *testing.T) {
 }
 
 func TestSessionUndoJS_RedactsReturnedPaths(t *testing.T) {
-	wsDir := t.TempDir()
+	wsDir := ResolveWorkspaceDir(t.TempDir())
 	const secret = "TOP_SECRET_TOKEN_789"
 	singleName := "single_" + secret + ".txt"
 	batchName := "batch_" + secret + ".txt"

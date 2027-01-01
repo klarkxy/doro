@@ -14,8 +14,8 @@ import (
 )
 
 func TestUnlinkPostApprovalCheckUnlinkTarget(t *testing.T) {
-	ws := t.TempDir()
-	outside := t.TempDir()
+	ws := canonicalTempDir(t)
+	outside := canonicalTempDir(t)
 	outsideFile := filepath.Join(outside, "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestUnlinkPostApprovalCheckUnlinkTarget(t *testing.T) {
 }
 
 func TestRemovalErrorCodesAcrossUnlinkRmRmdir(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	regFile := filepath.Join(ws, "file.txt")
 	if err := os.WriteFile(regFile, []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestRemovalErrorCodesAcrossUnlinkRmRmdir(t *testing.T) {
 }
 
 func TestRemovalPostApprovalPathSwapConflictMessages(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	dirA := filepath.Join(ws, "dir_a")
 	dirB := filepath.Join(ws, "dir_b")
 	if err := os.MkdirAll(dirA, 0o755); err != nil {

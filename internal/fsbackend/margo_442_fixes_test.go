@@ -390,7 +390,7 @@ func TestMargo442_ce09a5e6_And_38288b0c_NumericFlagsAndOctalStringModes(t *testi
 }
 
 func TestMargo442_68b9d7d2_And_699aeb91_CustomLargeMaxSnapshotBytesNeverZeroFillsUndo(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	guard, _ := pathguard.NewPathGuard([]string{dir}, true, pathguard.PathGuardConfig{})
 	// Configure Tracker with MaxSnapshotBytes LARGER than DefaultMaxSnapshotBytes (4 MiB)!
 	tracker := filediff.NewTrackerWithOptions(guard, nil, filediff.TrackerOptions{
@@ -540,7 +540,7 @@ func TestMargo442_dccc5baf_And_abe54404_CopyRawBytesAndMergedSecrets(t *testing.
 }
 
 func TestMargo442_490d1557_LstatDotAndWorkspaceRoot(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	sub := filepath.Join(dir, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)

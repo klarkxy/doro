@@ -70,7 +70,7 @@ func TestLogicalTurnFloorAcrossGenerations(t *testing.T) {
 
 func windowFixtureRoot(t *testing.T) string {
 	t.Helper()
-	root := t.TempDir()
+	root := ResolveWorkspaceDir(t.TempDir())
 	if err := os.Mkdir(filepath.Join(root, "sub"), 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -364,6 +364,9 @@ func TestStaleApprovalRejectionFileDriftVMGenAndDuplicateReply(t *testing.T) {
 
 func TestFailClosedNoApprovalChannelAndNoPrivilegeEscalation(t *testing.T) {
 	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
 	allowedFile := filepath.Join(dir, "allowed.txt")
 	otherFile := filepath.Join(dir, "other.txt")
 	if err := os.WriteFile(allowedFile, []byte("a"), 0o644); err != nil {

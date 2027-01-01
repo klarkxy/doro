@@ -214,7 +214,7 @@ func TestResolveBudgetTruncationAndOmission(t *testing.T) {
 }
 
 func TestResolveBlocksRelativeUserConfigAndOutOfBounds(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	outside := filepath.Join(base, "outside")
 	repo := filepath.Join(base, "repo")
 
@@ -357,7 +357,7 @@ func TestResolveBlocksNonUTF8AndProtectedAgents(t *testing.T) {
 }
 
 func TestResolveNestedMultiWorkspaceConfineStopsAtInnerRoot(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	outer := filepath.Join(base, "outer")
 	inner := filepath.Join(outer, "inner")
 	sub := filepath.Join(inner, "pkg")

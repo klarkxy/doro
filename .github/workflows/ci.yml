@@ -279,4 +279,15 @@ jobs:
         run: go vet -tags debug ./...
 
       - name: Test root module packages (non-verify)
-        run: go test -count=1 -timeout 15m . ./examples/... ./internal/...
+        run: |
+          $out = go test -count=1 -timeout 15m . ./examples/... ./internal/... 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) {
+            $fails = $out | Where-Object { $_ -match '^FAIL\s|--- FAIL:|_test\.go:\d+:|panic:' } | Select-Object -First 30
+            for ($i = 0; $i -lt $fails.Count; $i += 4) {
+              $chunk = ($fails[$i..([Math]::Min($i + 3, $fails.Count - 1))] -join ' || ')
+              Write-Output "::error::$chunk"
+            }
+          }
+          exit $code

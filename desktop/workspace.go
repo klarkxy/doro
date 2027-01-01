@@ -1351,7 +1351,22 @@ func (a *workspace) submit(s *sheet) {
 	}
 	runningRecipient := s.activeRecipient()
 	if s.ai.Peek() {
-		if mentionTarget, mentionBody, hasMention := window.ParseAtMention(text); hasMention {
+		mention := console.ResolveAtMention(text, console.AtMentionLookup{
+			IsKnownParticipant: func(name string) bool {
+				if s.win != nil {
+					_, isActive := s.win.Participant(name)
+					if isActive || s.win.WasInvitedParticipant(name) {
+						return true
+					}
+				}
+				return false
+			},
+			HasInvitedParticipants: func() bool {
+				return s.win != nil && s.win.HasInvitedParticipants()
+			},
+		})
+		if mention.HasMention {
+			mentionTarget, mentionBody := mention.Target, mention.Body
 			if strings.TrimSpace(mentionBody) == "" {
 				if s.promptNotice != nil {
 					s.promptNotice.Set(fmt.Sprintf("@%s 需要附带提问内容，未自动改投其他收件人，草稿已保留。", mentionTarget))

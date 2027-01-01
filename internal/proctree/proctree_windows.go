@@ -136,7 +136,7 @@ func (h *Handle) AfterStart() error {
 		}
 		return nil
 	}
-	defer windows.CloseHandle(proc)
+	defer func() { _ = windows.CloseHandle(proc) }()
 
 	assign := windows.AssignProcessToJobObject
 	if assignProcessToJobHook != nil {
@@ -195,7 +195,7 @@ func resumeProcessThreads(pid uint32) error {
 	if err != nil {
 		return fmt.Errorf("snapshot threads: %w", err)
 	}
-	defer windows.CloseHandle(snap)
+	defer func() { _ = windows.CloseHandle(snap) }()
 
 	var te windows.ThreadEntry32
 	te.Size = uint32(unsafe.Sizeof(te))

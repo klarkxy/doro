@@ -14,7 +14,7 @@ func testPIDAlive(pid int) bool {
 	if err != nil {
 		return err == windows.ERROR_ACCESS_DENIED
 	}
-	defer windows.CloseHandle(h)
+	defer func() { _ = windows.CloseHandle(h) }()
 	var code uint32
 	if err := windows.GetExitCodeProcess(h, &code); err != nil {
 		return false

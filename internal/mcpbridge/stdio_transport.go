@@ -66,10 +66,7 @@ func (t *stdioProcessTransport) Connect(ctx context.Context) (mcp.Connection, er
 	if td <= 0 {
 		td = stdioTerminateDuration
 	}
-	stdoutReader := &eofNotifyReader{
-		r:  stdout,
-		ch: make(chan struct{}),
-	}
+	stdoutReader := newEOFNotifyReader(stdout)
 	closer := &stdioProcessCloser{
 		cmd:               t.cmd,
 		stdin:             stdin,
@@ -86,32 +83,61 @@ func (t *stdioProcessTransport) Connect(ctx context.Context) (mcp.Connection, er
 	}
 	conn, err := ioTransport.Connect(ctx)
 	if err != nil {
+		stdoutReader.markStopped()
 		_ = closer.Close()
 		return nil, err
 	}
 	return conn, nil
 }
 
+const readerSettleWindow = 25 * time.Millisecond
+
 // eofNotifyReader wraps a pipe reader and closes ch once Read returns EOF or
 // any error, letting teardown observe when the server and all stdout-inheriting
 // descendants have closed stdout without reaping the leader process yet. It
-// also tracks whether any caller is actively reading so teardown can fall back
-// immediately if no reader is draining stdout.
+// also tracks reader lifecycle (started, explicitly stopped, and in-flight
+// Read calls) so teardown can fall back immediately when no reader ever started
+// or Connect failed, while avoiding premature Kill() during brief gaps between
+// consecutive Read() calls.
 type eofNotifyReader struct {
-	r      io.Reader
-	once   sync.Once
-	ch     chan struct{}
-	active atomic.Int32
+	r         io.Reader
+	once      sync.Once
+	ch        chan struct{}
+	readEnter chan struct{}
+	started   atomic.Bool
+	stopped   atomic.Bool
+	active    atomic.Int32
+}
+
+func newEOFNotifyReader(r io.Reader) *eofNotifyReader {
+	return &eofNotifyReader{
+		r:         r,
+		ch:        make(chan struct{}),
+		readEnter: make(chan struct{}, 1),
+	}
 }
 
 func (e *eofNotifyReader) Read(p []byte) (int, error) {
+	e.started.Store(true)
 	e.active.Add(1)
+	if e.readEnter != nil {
+		select {
+		case e.readEnter <- struct{}{}:
+		default:
+		}
+	}
 	defer e.active.Add(-1)
 	n, err := e.r.Read(p)
 	if err != nil {
 		e.once.Do(func() { close(e.ch) })
 	}
 	return n, err
+}
+
+func (e *eofNotifyReader) markStopped() {
+	if e != nil {
+		e.stopped.Store(true)
+	}
 }
 
 func (e *eofNotifyReader) eof() <-chan struct{} {
@@ -133,8 +159,39 @@ func (e *eofNotifyReader) isEOF() bool {
 	}
 }
 
-func (e *eofNotifyReader) hasActiveReader() bool {
-	return e != nil && e.active.Load() > 0
+// awaitActiveReader reports whether an upstream reader is actively draining
+// stdout. If no reader ever started or the reader was explicitly marked
+// stopped, it returns false immediately. If a reader has previously read but
+// is momentarily between two Read() calls processing a message, it waits up to
+// min(maxWait, readerSettleWindow) for Read() to resume or EOF to arrive.
+func (e *eofNotifyReader) awaitActiveReader(maxWait time.Duration) bool {
+	if e == nil || e.stopped.Load() || !e.started.Load() {
+		return false
+	}
+	if e.active.Load() > 0 {
+		return true
+	}
+	wait := readerSettleWindow
+	if maxWait > 0 && maxWait < wait {
+		wait = maxWait
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		if e.active.Load() > 0 {
+			return true
+		}
+		if e.isEOF() || e.stopped.Load() {
+			return false
+		}
+		select {
+		case <-e.readEnter:
+		case <-e.ch:
+			return false
+		case <-timer.C:
+			return e.active.Load() > 0
+		}
+	}
 }
 
 type stdioProcessCloser struct {
@@ -194,14 +251,16 @@ func (c *stdioProcessCloser) closeTree() error {
 	forcedStop := false
 	var stopErr error
 	if !c.stdoutReader.isEOF() {
-		if !c.stdoutReader.hasActiveReader() {
-			forcedStop = true
-			stopErr = c.tree.Kill()
+		if !c.stdoutReader.awaitActiveReader(td) {
+			if !c.stdoutReader.isEOF() {
+				forcedStop = true
+				stopErr = c.tree.Kill()
+			}
 		} else if !waitFor(c.stdoutReader.eof(), td) {
 			forcedStop = true
-			if !c.stdoutReader.hasActiveReader() && !c.stdoutReader.isEOF() {
+			if !c.stdoutReader.awaitActiveReader(td) && !c.stdoutReader.isEOF() {
 				stopErr = c.tree.Kill()
-			} else {
+			} else if !c.stdoutReader.isEOF() {
 				// 3. Escalate to full process-tree termination before reaping:
 				//    - Unix: SIGTERM to -pgid, wait up to td, then SIGKILL to -pgid.
 				//    - Windows: TerminateJobObject directly (never Process.Signal(SIGTERM)).

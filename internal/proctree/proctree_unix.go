@@ -84,11 +84,21 @@ func (h *Handle) signalGroup(sig syscall.Signal) error {
 	return err
 }
 
+func (h *Handle) isReaped() bool {
+	h.mu.Lock()
+	reaped := h.reaped
+	h.mu.Unlock()
+	return reaped
+}
+
 // Stop sends SIGTERM to the entire process group (-pgid), waits up to grace (or
 // ctx cancellation) for doneCh to close, and escalates to SIGKILL on -pgid if
 // the process has not exited.
 func (h *Handle) Stop(ctx context.Context, grace time.Duration, doneCh <-chan struct{}) error {
 	if h == nil || h.cmd == nil || h.cmd.Process == nil {
+		return nil
+	}
+	if h.isReaped() {
 		return nil
 	}
 	if grace > 0 {

@@ -23,6 +23,17 @@ func TestHelperMCPStdioServer(t *testing.T) {
 	pidFile := os.Getenv("DORO_MCP_TEST_PID_FILE")
 	serverMode := os.Getenv("DORO_MCP_TEST_MODE")
 
+	if serverMode == "echo_and_exit_on_eof" {
+		_, _ = os.Stdout.WriteString("ready\n")
+		buf := make([]byte, 64)
+		for {
+			if _, err := os.Stdin.Read(buf); err != nil {
+				break
+			}
+		}
+		os.Exit(0)
+	}
+
 	selfExe, err := os.Executable()
 	if err != nil {
 		os.Exit(2)
@@ -196,12 +207,32 @@ func TestMCPBridgeStdioHandshakeFailureRollbackTerminatesGrandchild(t *testing.T
 	t.Cleanup(func() { stdioTerminateDuration = prevTD })
 
 	pidFile := filepath.Join(t.TempDir(), "mcp-rollback-grandchild.pid")
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	hangPIDFile := filepath.Join(t.TempDir(), "mcp-hang-grandchild.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// Cancel handshake deterministically once both servers have started and
+	// spawned their grandchildren, avoiding timing flakes under heavy -race load.
+	go func() {
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, err1 := os.Stat(pidFile)
+				_, err2 := os.Stat(hangPIDFile)
+				if err1 == nil && err2 == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	// Launch one healthy stdio server (spawns grandchild) alongside a second server
-	// that hangs during handshake until ctx expires, triggering rollback teardown.
-	hangPIDFile := filepath.Join(t.TempDir(), "mcp-hang-grandchild.pid")
+	// that hangs during handshake until ctx is canceled, triggering rollback teardown.
 	callNum := 0
 	bridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
 		{
@@ -289,10 +320,7 @@ func TestStdioProcessCloserFastFallbackWithoutActiveReader(t *testing.T) {
 	}
 
 	grandPID := waitForMCPGrandchildPID(t, pidFile, 5*time.Second)
-	stdoutReader := &eofNotifyReader{
-		r:  stdout,
-		ch: make(chan struct{}),
-	}
+	stdoutReader := newEOFNotifyReader(stdout)
 	closer := &stdioProcessCloser{
 		cmd:               cmd,
 		stdin:             stdin,
@@ -310,4 +338,83 @@ func TestStdioProcessCloserFastFallbackWithoutActiveReader(t *testing.T) {
 		t.Fatalf("closer.Close() without active reader took %v, expected fast fallback (< 1s)", elapsed)
 	}
 	waitForMCPPIDExit(t, grandPID, 3*time.Second)
+}
+
+func TestStdioProcessCloserGracefulWaitBetweenReads(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cmd := exec.Command(selfExe, "-test.run=^TestHelperMCPStdioServer$")
+	cmd.Env = append(os.Environ(),
+		"DORO_MCP_TEST_ROLE=server",
+		"DORO_MCP_TEST_MODE=echo_and_exit_on_eof",
+	)
+
+	tree, err := proctree.Prepare(cmd, proctree.Options{})
+	if err != nil {
+		t.Fatalf("proctree.Prepare: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		tree.Close(false)
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = stdout.Close()
+		tree.Close(false)
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		tree.Close(false)
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := tree.AfterStart(); err != nil {
+		_ = stdin.Close()
+		tree.Close(true)
+		_ = cmd.Wait()
+		t.Fatalf("tree.AfterStart: %v", err)
+	}
+
+	stdoutReader := newEOFNotifyReader(stdout)
+	// Perform the first Read so the reader has started and received a message,
+	// then pause briefly (simulating message handling between two Read calls).
+	buf := make([]byte, 32)
+	if _, err := stdoutReader.Read(buf); err != nil {
+		_ = stdin.Close()
+		tree.Close(true)
+		_ = cmd.Wait()
+		t.Fatalf("initial Read: %v", err)
+	}
+
+	// Resume reading after a brief 5ms gap while closer.Close() is invoked.
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		time.Sleep(5 * time.Millisecond)
+		for {
+			if _, err := stdoutReader.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	closer := &stdioProcessCloser{
+		cmd:               cmd,
+		stdin:             stdin,
+		stdoutReader:      stdoutReader,
+		tree:              tree,
+		terminateDuration: 500 * time.Millisecond,
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("closer.Close() returned error: %v", err)
+	}
+	<-readerDone
+	if !stdoutReader.isEOF() {
+		t.Fatalf("expected stdoutReader to observe EOF gracefully during brief gap between Reads")
+	}
 }

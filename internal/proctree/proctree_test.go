@@ -219,8 +219,12 @@ func TestMarkReapedGuardsSubsequentSignals(t *testing.T) {
 		t.Errorf("Kill after MarkReaped: %v", err)
 	}
 	if runtime.GOOS != "windows" {
-		if err := tree.Stop(context.Background(), 50*time.Millisecond, nil); err != nil {
+		stopStart := time.Now()
+		if err := tree.Stop(context.Background(), 2*time.Second, nil); err != nil {
 			t.Errorf("Stop after MarkReaped: %v", err)
+		}
+		if elapsed := time.Since(stopStart); elapsed >= 500*time.Millisecond {
+			t.Errorf("Stop after MarkReaped with nil doneCh took %v, expected immediate return", elapsed)
 		}
 	}
 }

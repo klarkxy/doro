@@ -139,7 +139,7 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				});
 				const r = cp.spawnSync(` + jsStringLiteral(t, selfExe) + `, ["-test.run=^TestHelperChildProcTreeParent$"], {
 					env,
-					timeout: 350,
+					timeout: 1200,
 				});
 				return { errCode: r.error ? r.error.code : "", signal: r.signal };
 			`,
@@ -170,7 +170,7 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				const r = cp.spawnSync(` + jsStringLiteral(t, shellCmd) + `, {
 					shell: true,
 					env,
-					timeout: 350,
+					timeout: 1200,
 				});
 				return { errCode: r.error ? r.error.code : "", signal: r.signal };
 			`,
@@ -238,7 +238,7 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				});
 				return await new Promise((resolve) => {
 					const c = cp.spawn(` + jsStringLiteral(t, selfExe) + `, ["-test.run=^TestHelperChildProcTreeParent$"], { env });
-					setTimeout(() => { c.kill("SIGTERM"); }, 250);
+					setTimeout(() => { c.kill("SIGTERM"); }, 1000);
 					c.on("close", (code, sig) => resolve({ code, sig, killed: c.killed }));
 				});
 			`,

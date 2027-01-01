@@ -497,7 +497,8 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		statusMessage:   ui.NewSignal(""),
 		revision:        ui.NewSignal(0),
 	}
-	if status == archiveStatusAvailable {
+	switch status {
+	case archiveStatusAvailable:
 		for _, b := range bindings {
 			if b.Restorable {
 				rec.restorable = append(rec.restorable, b)
@@ -506,7 +507,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 				rec.skipped = append(rec.skipped, b)
 			}
 		}
-	} else if status == archiveStatusBoundaryChanged {
+	case archiveStatusBoundaryChanged:
 		// Under a changed capability boundary, mark every prior binding as
 		// skipped and never restorable.
 		for _, b := range bindings {
@@ -641,7 +642,8 @@ func (a *workspace) closeSheet(windowID string) error {
 	}
 	a.picker.Set(false)
 	var closeErr error
-	if st == stateHot {
+	switch st {
+	case stateHot:
 		// Invalidate p.run BEFORE canceling so any late queued worker callbacks
 		// cannot mutate rows or re-mark unread after close starts.
 		e := p.run.Peek()
@@ -660,7 +662,7 @@ func (a *workspace) closeSheet(windowID string) error {
 			<-e.done
 		}
 		closeErr = p.closeAndPurge()
-	} else if st == stateArchived {
+	case stateArchived:
 		proj := a.projectByID(p.projectID)
 		curBoundary := p.boundary.normalize()
 		if proj != nil {

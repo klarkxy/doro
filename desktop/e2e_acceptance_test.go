@@ -366,7 +366,6 @@ func TestMixed10000(t *testing.T) {
 	// Close tester & workspace (releasing retained UI/VM references) and measure heap release.
 	tt.Close()
 	a.close()
-	rows = nil
 	runtime.GC()
 	runtime.GC()
 	var mAfter runtime.MemStats

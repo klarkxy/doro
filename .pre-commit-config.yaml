@@ -8,19 +8,19 @@ repos:
         entry: >-
           bash -c 'set -euo pipefail; out="$(gofmt -l "$@")"; if [ -n "$out" ]; then echo "ERROR: unformatted Go files (run '\''gofmt -w .'\''):"; echo "$out"; exit 1; fi' --
       - id: golangci-lint
-        name: golangci-lint (root and mode modules)
+        name: golangci-lint (root, mode, and desktop modules)
         language: system
         types: [go]
-        exclude: ^desktop/
         entry: >-
           bash -c '
             set -euo pipefail
             run_root=0
             run_mode=0
+            run_desktop=0
             for f in "$@"; do
               case "$f" in
                 mode/*) run_mode=1 ;;
-                desktop/*) ;;
+                desktop/*) run_desktop=1 ;;
                 *) run_root=1 ;;
               esac
             done
@@ -29,5 +29,8 @@ repos:
             fi
             if [ "$run_mode" -eq 1 ]; then
               (cd mode && golangci-lint run --config=../.golangci.yml ./...)
+            fi
+            if [ "$run_desktop" -eq 1 ]; then
+              (cd desktop && GOOS=windows golangci-lint run --config=../.golangci.yml ./...)
             fi
           ' --

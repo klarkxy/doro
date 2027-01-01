@@ -1,7 +1,6 @@
 package main
 
 import (
-	"slices"
 	"testing"
 	"time"
 
@@ -101,9 +100,7 @@ func TestCompletionMouseClickStaleGuardAndAltShiftDownClose(t *testing.T) {
 	}
 	tt.Key(ui.Alt|ui.Shift, ui.KeyDown)
 	tt.Advance(150 * time.Millisecond)
-	if slices.Contains(tt.Texts(), "betaVal") && p.draft.String() == "beta" {
-		// Note: "betaVal" exists in transcript row `const betaVal = 2`, so verify Tab/Enter does not replace across lines.
-	}
+	// Note: "betaVal" exists in transcript row `const betaVal = 2`, so verify Tab/Enter does not replace across lines.
 	// Verify continuing Unicode middle-dot identifier in editor does not duplicate prefix.
 	p.draft.Reset("")
 	runLine(t, tt, p, "const a·bc = 9")

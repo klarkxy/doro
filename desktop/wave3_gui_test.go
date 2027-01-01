@@ -935,7 +935,10 @@ func TestWave3_SecretPromptCancelDismissClearsReplySignal(t *testing.T) {
 	// Cancel externally (simulating turn timeout / Ctrl+C outside the button).
 	cancel()
 	select {
-	case <-askDone:
+	case err := <-askDone:
+		if err == nil {
+			t.Fatal("askSecret returned nil error on context cancel")
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("askSecret did not return on context cancel")
 	}

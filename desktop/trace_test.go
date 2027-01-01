@@ -349,7 +349,7 @@ func TestDocumentCopyReadingOrderAndHistoryRefill(t *testing.T) {
 	idx1 := strings.Index(clip, "const alpha = 7; alpha")
 	idx2 := strings.Index(clip, "alpha * 6")
 	idx3 := strings.Index(clip, "42")
-	if idx1 < 0 || idx2 < 0 || idx3 < 0 || !(idx1 < idx2 && idx2 < idx3) {
+	if idx1 < 0 || idx2 < 0 || idx3 < 0 || idx1 >= idx2 || idx2 >= idx3 {
 		t.Fatalf("clipboard missing content or out of reading order: %q", clip)
 	}
 	for _, chrome := range []string{"复制到提示符", "复制输出", "复制代码", "检查历史结果", "javascript", "步骤 1", "执行时间线"} {

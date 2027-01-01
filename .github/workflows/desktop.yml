@@ -12,6 +12,7 @@ on:
       - 'go.sum'
       - 'CLI.md'
       - 'LICENSE'
+      - '.golangci.yml'
       - '.github/workflows/desktop.yml'
   pull_request:
     branches: [main]
@@ -24,6 +25,7 @@ on:
       - 'go.sum'
       - 'CLI.md'
       - 'LICENSE'
+      - '.golangci.yml'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
@@ -51,6 +53,15 @@ jobs:
             go.sum
             mode/go.sum
       - run: go mod tidy -diff
+      - name: Lint (desktop module)
+        uses: golangci/golangci-lint-action@v7
+        env:
+          GOTOOLCHAIN: local
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+          working-directory: desktop
+          args: --config=../.golangci.yml
       - run: go vet ./...
       - run: go test -count=1 -timeout=3m ./...
       - run: go build -trimpath -ldflags="-H windowsgui" -o "$env:RUNNER_TEMP/doro-desktop.exe" .

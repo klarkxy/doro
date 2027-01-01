@@ -739,10 +739,6 @@ func (p *sheet) toggleTraceOpenKeepFocus(key string, open bool, focusEl ui.Eleme
 	}
 }
 
-func (p *sheet) flipTraceOpen(key string, current bool) {
-	p.toggleTraceOpen(key, !current)
-}
-
 type failureTarget struct {
 	groupID string // empty for standalone error rows
 	eventID string // step eventID or "row:<id>"

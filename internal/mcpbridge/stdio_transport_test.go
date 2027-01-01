@@ -1,0 +1,246 @@
+package mcpbridge
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klarkxy/doro/mode"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func TestHelperMCPStdioServer(t *testing.T) {
+	role := os.Getenv("DORO_MCP_TEST_ROLE")
+	if role != "server" {
+		return
+	}
+	pidFile := os.Getenv("DORO_MCP_TEST_PID_FILE")
+	serverMode := os.Getenv("DORO_MCP_TEST_MODE")
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		os.Exit(2)
+	}
+	grand := exec.Command(selfExe, "-test.run=^TestHelperMCPStdioGrandchild$")
+	grand.Env = append(os.Environ(), "DORO_MCP_TEST_ROLE=grandchild")
+	// Inherit stdout/stderr just like wrapper-launched MCP workers.
+	grand.Stdout = os.Stdout
+	grand.Stderr = os.Stderr
+	if err := grand.Start(); err != nil {
+		os.Exit(3)
+	}
+	if pidFile != "" {
+		tmp := pidFile + ".tmp"
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(grand.Process.Pid)), 0o600); err != nil {
+			os.Exit(4)
+		}
+		if err := os.Rename(tmp, pidFile); err != nil {
+			os.Exit(5)
+		}
+	}
+
+	if serverMode == "hang_handshake" {
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+
+	srv := mcp.NewServer(&mcp.Implementation{
+		Name:    "test-stdio-mcp",
+		Version: "1.0.0",
+	}, nil)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "ping",
+		Description: "Return pong",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "pong"}},
+		}, nil, nil
+	})
+
+	_ = srv.Run(context.Background(), &mcp.StdioTransport{})
+	if serverMode == "serve_ignore_eof" {
+		// Simulate a wrapper that ignores stdin EOF so teardown must escalate
+		// via proctree.Stop (SIGTERM -> SIGKILL on Unix, TerminateJobObject on Windows).
+		time.Sleep(30 * time.Second)
+	}
+	os.Exit(0)
+}
+
+func TestHelperMCPStdioGrandchild(t *testing.T) {
+	if os.Getenv("DORO_MCP_TEST_ROLE") != "grandchild" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+func waitForMCPGrandchildPID(t *testing.T, path string, timeout time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw))); parseErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for MCP grandchild pid file %q", path)
+	return 0
+}
+
+func waitForMCPPIDExit(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !testPIDAlive(pid) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("MCP grandchild pid %d remained alive after %v", pid, timeout)
+}
+
+func TestMCPBridgeStdioCloseTerminatesGrandchild(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	prevTD := stdioTerminateDuration
+	stdioTerminateDuration = 200 * time.Millisecond
+	t.Cleanup(func() { stdioTerminateDuration = prevTD })
+
+	for _, serverMode := range []string{"serve", "serve_ignore_eof"} {
+		t.Run(serverMode, func(t *testing.T) {
+			pidFile := filepath.Join(t.TempDir(), "mcp-grandchild.pid")
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			bridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
+				{
+					Name:    "local",
+					Command: selfExe,
+					Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
+				},
+			}, MCPBridgeOptions{
+				ChildEnv: func(env []string) []string {
+					return append(env,
+						"DORO_MCP_TEST_ROLE=server",
+						"DORO_MCP_TEST_MODE="+serverMode,
+						"DORO_MCP_TEST_PID_FILE="+pidFile,
+					)
+				},
+			})
+			if err != nil {
+				t.Fatalf("ConnectMCPBridgeWithOptions(%s): %v", serverMode, err)
+			}
+
+			grandPID := waitForMCPGrandchildPID(t, pidFile, 5*time.Second)
+			if !testPIDAlive(grandPID) {
+				_ = bridge.Close()
+				t.Fatalf("expected MCP grandchild pid %d to be alive before Close", grandPID)
+			}
+
+			// Verify end-to-end tool call works over stdioProcessTransport.
+			reg := mode.NewStaticRegistry(nil)
+			if err := bridge.Register(reg); err != nil {
+				_ = bridge.Close()
+				t.Fatalf("bridge.Register: %v", err)
+			}
+			sess, err := mode.New(mode.Options{Modules: reg})
+			if err != nil {
+				_ = bridge.Close()
+				t.Fatalf("mode.New: %v", err)
+			}
+			defer sess.Close()
+			res, err := sess.Submit(ctx, mode.Request{
+				Code: `await require("mcp/local").call("ping", {})`,
+			})
+			if err != nil {
+				_ = bridge.Close()
+				t.Fatalf("ping tool call failed: %v", err)
+			}
+			if res.Value != "pong" {
+				_ = bridge.Close()
+				t.Fatalf("ping result = %#v, want %q", res.Value, "pong")
+			}
+
+			if err := bridge.Close(); err != nil {
+				t.Fatalf("bridge.Close(%s) returned error: %v", serverMode, err)
+			}
+			// Idempotent second Close must also succeed cleanly.
+			if err := bridge.Close(); err != nil {
+				t.Fatalf("second bridge.Close(%s) returned error: %v", serverMode, err)
+			}
+			waitForMCPPIDExit(t, grandPID, 3*time.Second)
+		})
+	}
+}
+
+func TestMCPBridgeStdioHandshakeFailureRollbackTerminatesGrandchild(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	prevTD := stdioTerminateDuration
+	stdioTerminateDuration = 200 * time.Millisecond
+	t.Cleanup(func() { stdioTerminateDuration = prevTD })
+
+	pidFile := filepath.Join(t.TempDir(), "mcp-rollback-grandchild.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Launch one healthy stdio server (spawns grandchild) alongside a second server
+	// that hangs during handshake until ctx expires, triggering rollback teardown.
+	hangPIDFile := filepath.Join(t.TempDir(), "mcp-hang-grandchild.pid")
+	callNum := 0
+	bridge, err := ConnectMCPBridgeWithOptions(ctx, []MCPServerSpec{
+		{
+			Name:    "healthy",
+			Command: selfExe,
+			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
+		},
+		{
+			Name:    "hanging",
+			Command: selfExe,
+			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
+		},
+	}, MCPBridgeOptions{
+		ChildEnv: func(env []string) []string {
+			callNum++
+			if callNum == 1 {
+				return append(env,
+					"DORO_MCP_TEST_ROLE=server",
+					"DORO_MCP_TEST_MODE=serve_ignore_eof",
+					"DORO_MCP_TEST_PID_FILE="+pidFile,
+				)
+			}
+			return append(env,
+				"DORO_MCP_TEST_ROLE=server",
+				"DORO_MCP_TEST_MODE=hang_handshake",
+				"DORO_MCP_TEST_PID_FILE="+hangPIDFile,
+			)
+		},
+	})
+	if bridge != nil {
+		_ = bridge.Close()
+		t.Fatalf("expected nil bridge when sibling handshake fails")
+	}
+	if err == nil {
+		t.Fatalf("expected ConnectMCPBridgeWithOptions error on handshake timeout")
+	}
+
+	healthyGrandPID := waitForMCPGrandchildPID(t, pidFile, 2*time.Second)
+	waitForMCPPIDExit(t, healthyGrandPID, 3*time.Second)
+
+	hangGrandPID := waitForMCPGrandchildPID(t, hangPIDFile, 2*time.Second)
+	waitForMCPPIDExit(t, hangGrandPID, 3*time.Second)
+}

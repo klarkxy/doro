@@ -20,6 +20,7 @@ import (
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/internal/proctree"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -91,10 +92,11 @@ func (w *overflowCancelWriter) Finalize(interrupted bool) ([]byte, bool) {
 }
 
 // activeChildHandle tracks one cancelable async child_process execution so
-// child.kill() and AbortSignal genuinely terminate the running OS process.
+// child.kill() and AbortSignal genuinely terminate the running OS process tree.
 type activeChildHandle struct {
 	mu       sync.Mutex
 	cancel   context.CancelFunc
+	tree     *proctree.Handle
 	killed   bool
 	finished bool
 	signal   string
@@ -139,6 +141,26 @@ func (r *childHandleRegistry) attachCancel(id int64, cancel context.CancelFunc) 
 	return false, ""
 }
 
+func (r *childHandleRegistry) attachTree(id int64, tree *proctree.Handle) {
+	r.mu.Lock()
+	h := r.handles[id]
+	r.mu.Unlock()
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.finished {
+		h.mu.Unlock()
+		return
+	}
+	h.tree = tree
+	alreadyKilled := h.killed
+	h.mu.Unlock()
+	if alreadyKilled && tree != nil {
+		_ = tree.Kill()
+	}
+}
+
 func (r *childHandleRegistry) kill(id int64, signal string) bool {
 	if strings.TrimSpace(signal) == "" {
 		signal = "SIGTERM"
@@ -159,7 +181,11 @@ func (r *childHandleRegistry) kill(id int64, signal string) bool {
 		h.signal = signal
 	}
 	cancel := h.cancel
+	tree := h.tree
 	h.mu.Unlock()
+	if tree != nil {
+		_ = tree.Kill()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -187,6 +213,7 @@ func (r *childHandleRegistry) release(id int64) {
 		h.mu.Lock()
 		h.finished = true
 		h.cancel = nil
+		h.tree = nil
 		h.mu.Unlock()
 	}
 }
@@ -1040,6 +1067,26 @@ func executeChildProcess(
 	cmd.Env = cleanEnv
 	cmd.WaitDelay = childProcWaitDelay
 
+	tree, prepErr := proctree.Prepare(cmd, proctree.Options{WireCancel: true})
+	if prepErr != nil {
+		code := classifyStartErrorCode(prepErr)
+		errMsg := scrubber.RedactOverlapping(fmt.Sprintf("spawn %s %s", cmdBase, code))
+		ec := -1
+		rh.MarkFailed("spawn_failed", errMsg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs), ExitCode: &ec})
+		return map[string]any{
+			"stdoutB64": "",
+			"stderrB64": "",
+			"status":    int64(-1),
+			"started":   false,
+			"signal":    "",
+			"timedOut":  false,
+			"truncated": false,
+			"killed":    false,
+			"errCode":   code,
+			"errMsg":    errMsg,
+		}, nil
+	}
+
 	var overflowed atomic.Bool
 	onOverflow := func() {
 		overflowed.Store(true)
@@ -1057,6 +1104,7 @@ func executeChildProcess(
 
 	startErr := cmd.Start()
 	if startErr != nil {
+		tree.Close(false)
 		code := classifyStartErrorCode(startErr)
 		errMsg := scrubber.RedactOverlapping(fmt.Sprintf("spawn %s %s", cmdBase, code))
 		ec := -1
@@ -1075,6 +1123,30 @@ func executeChildProcess(
 		}, nil
 	}
 
+	if afterErr := tree.AfterStart(); afterErr != nil {
+		tree.Close(true)
+		_ = cmd.Wait()
+		code := classifyStartErrorCode(afterErr)
+		errMsg := scrubber.RedactOverlapping(fmt.Sprintf("spawn %s %s", cmdBase, code))
+		ec := -1
+		rh.MarkFailed("spawn_failed", errMsg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs), ExitCode: &ec})
+		return map[string]any{
+			"stdoutB64": "",
+			"stderrB64": "",
+			"status":    int64(-1),
+			"started":   false,
+			"signal":    "",
+			"timedOut":  false,
+			"truncated": false,
+			"killed":    false,
+			"errCode":   code,
+			"errMsg":    errMsg,
+		}, nil
+	}
+	if handleID > 0 {
+		handles.attachTree(handleID, tree)
+	}
+
 	waitErr := cmd.Wait()
 	if timeoutTimer != nil {
 		timeoutTimer.Stop()
@@ -1088,6 +1160,7 @@ func executeChildProcess(
 	didOverflow := overflowed.Load()
 	parentCanceled := ctx.Err() != nil
 	interrupted := didTimeout || didOverflow || killedByHandle || parentCanceled
+	tree.Close(interrupted)
 
 	stdoutBytes, stdoutTrunc := stdoutW.Finalize(interrupted)
 	stderrBytes, stderrTrunc := stderrW.Finalize(interrupted)

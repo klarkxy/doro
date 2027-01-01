@@ -517,66 +517,48 @@ func AuthorizedBatchDiffs(
 	return out, nil
 }
 
-func (c *SessionControl) diffJS(ctx context.Context, args []any) (any, error) {
+// SessionFileOps holds caller-provided dependencies for shared session.diff
+// and session.undo execution across host and window runtimes.
+type SessionFileOps struct {
+	Tracker      *filediff.Tracker
+	Guard        *pathguard.PathGuard
+	Approval     *approval.Engine
+	BaseDir      string
+	VisitedCWDs  []string
+	EffectiveCWD string
+	Redact       func(string) string
+}
+
+// SessionDiffJS executes the shared session.diff(path?) workflow using
+// caller-supplied dependencies for tracking, path guarding, approval, and
+// secret redaction.
+func SessionDiffJS(ctx context.Context, ops SessionFileOps, args []any) (any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ws, guard := c.activeWindowStateAndGuard(ctx)
-	var redact func(string) string
-	if ws != nil && ws.Vault() != nil {
-		if sc := ws.Vault().Scrubber(); sc != nil {
-			redact = sc.RedactOverlapping
-		}
-	}
 	clean := func(s string) string {
-		if redact != nil && s != "" {
-			return redact(s)
+		if ops.Redact != nil && s != "" {
+			return ops.Redact(s)
 		}
 		return s
 	}
-	activeApproval := func() *approval.Engine {
-		if eng := approval.FromContext(ctx); eng != nil {
-			return eng
-		}
-		if ws != nil {
-			return ws.ApprovalEngine()
-		}
-		return nil
-	}
-
-	listAll := func() (any, error) {
-		var tracker *filediff.Tracker
-		baseDir := ""
-		if ws != nil {
-			tracker = ws.Tracker()
-			baseDir = strings.TrimSpace(ws.EffectiveCWD(ctx))
-		}
-		if baseDir == "" && guard != nil {
-			baseDir = guard.PrimaryRoot()
-		}
-		var visited []string
-		if dir := strings.TrimSpace(pathguard.CWDFromContext(ctx)); dir != "" {
-			visited = append(visited, dir)
-		}
-		return AuthorizedBatchDiffs(ctx, tracker, guard, activeApproval(), baseDir, visited, redact)
-	}
 
 	if len(args) == 0 || args[0] == nil {
-		return listAll()
+		return AuthorizedBatchDiffs(ctx, ops.Tracker, ops.Guard, ops.Approval, ops.BaseDir, ops.VisitedCWDs, ops.Redact)
 	}
 	rawPath, ok := args[0].(string)
 	if !ok {
 		return nil, fmt.Errorf("%w: session.diff(path?) expects a string path", mode.ErrInvalidArgument)
 	}
 	if strings.TrimSpace(rawPath) == "" {
-		return listAll()
+		return AuthorizedBatchDiffs(ctx, ops.Tracker, ops.Guard, ops.Approval, ops.BaseDir, ops.VisitedCWDs, ops.Redact)
 	}
 
-	if pathguard.CWDFromContext(ctx) == "" && ws != nil {
-		if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+	if pathguard.CWDFromContext(ctx) == "" {
+		if dir := strings.TrimSpace(ops.EffectiveCWD); dir != "" {
 			ctx = pathguard.WithCWD(ctx, dir)
 		}
 	}
@@ -584,12 +566,12 @@ func (c *SessionControl) diffJS(ctx context.Context, args []any) (any, error) {
 	absPath := rawPath
 	displayPath := rawPath
 	outOfWS := false
-	if guard != nil {
+	if ops.Guard != nil {
 		var (
 			hops []string
 			err  error
 		)
-		absPath, displayPath, hops, err = guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
+		absPath, displayPath, hops, err = ops.Guard.ResolvePathWithHopsCtx(ctx, rawPath, false)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, clean(rawPath)); rh != nil {
 				rh.MarkDenied("path_guard", err.Error())
@@ -597,21 +579,21 @@ func (c *SessionControl) diffJS(ctx context.Context, args []any) (any, error) {
 			return nil, err
 		}
 		if err == nil {
-			if err := guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
+			if err := ops.Guard.CheckOperationWithHops(pathguard.PathOpRead, rawPath, absPath, displayPath, hops); err != nil {
 				if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, clean(displayPath)); rh != nil {
 					rh.MarkDenied("path_guard", err.Error())
 				}
 				return nil, err
 			}
 		}
-		_, inWS := guard.MatchRoot(absPath)
+		_, inWS := ops.Guard.MatchRoot(absPath)
 		outOfWS = !inWS
 	}
 
 	safeDisplay := clean(displayPath)
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRead, false, safeDisplay)
-	if eng := activeApproval(); eng != nil {
-		if err := eng.Check(ctx, approval.Action{
+	if ops.Approval != nil {
+		if err := ops.Approval.Check(ctx, approval.Action{
 			Kind:           approval.ActionFSRead,
 			Mutating:       false,
 			OutOfWorkspace: outOfWS,
@@ -622,11 +604,11 @@ func (c *SessionControl) diffJS(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	rh.MarkCompleted(nil, nil)
-	if ws == nil || ws.Tracker() == nil {
+	if ops.Tracker == nil {
 		return nil, nil
 	}
-	if diff, found := ws.Tracker().GetDiff(absPath); found {
-		return hostcap.FileDiffToJSMap(diff, redact), nil
+	if diff, found := ops.Tracker.GetDiff(absPath); found {
+		return hostcap.FileDiffToJSMap(diff, ops.Redact), nil
 	}
 	return nil, nil
 }
@@ -638,40 +620,26 @@ func classifySessionUndoAction(ch filediff.FileDiff, hasTracked bool) (approval.
 	return approval.ActionFSWrite, receipts.KindFSWrite, pathguard.PathOpWrite, "session.undo (restore previous content)"
 }
 
-func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
+// SessionUndoJS executes the shared session.undo(path?, expectedID?) workflow
+// using caller-supplied dependencies for tracking, path guarding, approval, and
+// secret redaction.
+func SessionUndoJS(ctx context.Context, ops SessionFileOps, args []any) (any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ws, guard := c.activeWindowStateAndGuard(ctx)
-	var redact func(string) string
-	if ws != nil && ws.Vault() != nil {
-		if sc := ws.Vault().Scrubber(); sc != nil {
-			redact = sc.RedactOverlapping
-		}
-	}
 	clean := func(s string) string {
-		if redact != nil && s != "" {
-			return redact(s)
+		if ops.Redact != nil && s != "" {
+			return ops.Redact(s)
 		}
 		return s
 	}
-	activeApproval := func() *approval.Engine {
-		if eng := approval.FromContext(ctx); eng != nil {
-			return eng
-		}
-		if ws != nil {
-			return ws.ApprovalEngine()
-		}
-		return nil
-	}
 
-	var tracker *filediff.Tracker
-	if ws != nil {
-		tracker = ws.Tracker()
-	}
+	tracker := ops.Tracker
+	guard := ops.Guard
+	eng := ops.Approval
 
 	// Single-file undo when an argument is provided. Explicit null, non-string,
 	// or empty/whitespace-only arguments return ErrInvalidArgument.
@@ -698,15 +666,15 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 			return nil, filediff.ErrUndoNotTracked
 		}
 
-		if pathguard.CWDFromContext(ctx) == "" && ws != nil {
-			if dir := strings.TrimSpace(ws.EffectiveCWD(ctx)); dir != "" {
+		if pathguard.CWDFromContext(ctx) == "" {
+			if dir := strings.TrimSpace(ops.EffectiveCWD); dir != "" {
 				ctx = pathguard.WithCWD(ctx, dir)
 			}
 		}
 
 		// Reject symlink swaps at the requested path BEFORE ResolvePathWithHopsCtx
 		// follows the link onto another tracked file (e.g. a.txt -> b.txt).
-		if err := CheckRawUndoSymlink(ctx, tracker, guard, rawPath, expectedID, redact); err != nil {
+		if err := CheckRawUndoSymlink(ctx, tracker, guard, rawPath, expectedID, ops.Redact); err != nil {
 			if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSWrite, true, clean(rawPath)); rh != nil {
 				rh.MarkFailed("undo_error", err.Error(), nil)
 			}
@@ -766,7 +734,7 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 		}
 
 		rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisplay)
-		if eng := activeApproval(); eng != nil {
+		if eng != nil {
 			if err := eng.Check(ctx, approval.Action{
 				Kind:           actKind,
 				Mutating:       true,
@@ -779,7 +747,7 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 		}
 
 		// Re-check raw path symlink swap after approval in case the path was swapped mid-prompt.
-		if err := CheckRawUndoSymlink(ctx, tracker, guard, rawPath, expectedID, redact); err != nil {
+		if err := CheckRawUndoSymlink(ctx, tracker, guard, rawPath, expectedID, ops.Redact); err != nil {
 			rh.MarkFailed("undo_error", err.Error(), nil)
 			return nil, err
 		}
@@ -820,17 +788,6 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 		}, nil
 	}
 
-	baseDir := ""
-	if ws != nil {
-		baseDir = strings.TrimSpace(ws.EffectiveCWD(ctx))
-	}
-	if baseDir == "" && guard != nil {
-		baseDir = guard.PrimaryRoot()
-	}
-	var visited []string
-	if dir := strings.TrimSpace(pathguard.CWDFromContext(ctx)); dir != "" {
-		visited = append(visited, dir)
-	}
 	type resolvedChange struct {
 		diff    filediff.FileDiff
 		absPath string
@@ -838,11 +795,10 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 	}
 	targets := make([]resolvedChange, len(changes))
 	for i, ch := range changes {
-		absPath, found := ResolveTrackedAbsPath(tracker, guard, baseDir, visited, ch)
+		absPath, found := ResolveTrackedAbsPath(tracker, guard, ops.BaseDir, ops.VisitedCWDs, ch)
 		targets[i] = resolvedChange{diff: ch, absPath: absPath, ok: found}
 	}
 
-	eng := activeApproval()
 	undone := make([]any, 0, len(changes))
 	conflicts := make([]any, 0)
 	for i := len(targets) - 1; i >= 0; i-- {
@@ -862,7 +818,7 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 		targetAbs := tc.absPath
 		displayTarget := ch.Path
 		outOfWS := false
-		if err := CheckRawUndoSymlink(ctx, tracker, guard, tc.absPath, ch.ID, redact); err != nil {
+		if err := CheckRawUndoSymlink(ctx, tracker, guard, tc.absPath, ch.ID, ops.Redact); err != nil {
 			safeDisp := clean(ch.Path)
 			if rh := receipts.FromContext(ctx).Attempt(rcptKind, true, safeDisp); rh != nil {
 				rh.MarkFailed("undo_error", err.Error(), nil)
@@ -974,6 +930,63 @@ func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
 		"undone":    undone,
 		"conflicts": conflicts,
 	}, nil
+}
+
+func (c *SessionControl) sessionFileOps(ctx context.Context) SessionFileOps {
+	ws, guard := c.activeWindowStateAndGuard(ctx)
+	var tracker *filediff.Tracker
+	var redact func(string) string
+	effectiveCWD := ""
+	if ws != nil {
+		tracker = ws.Tracker()
+		effectiveCWD = strings.TrimSpace(ws.EffectiveCWD(ctx))
+		if ws.Vault() != nil {
+			if sc := ws.Vault().Scrubber(); sc != nil {
+				redact = sc.RedactOverlapping
+			}
+		}
+	}
+	eng := approval.FromContext(ctx)
+	if eng == nil && ws != nil {
+		eng = ws.ApprovalEngine()
+	}
+	baseDir := effectiveCWD
+	if baseDir == "" && guard != nil {
+		baseDir = guard.PrimaryRoot()
+	}
+	var visited []string
+	if dir := strings.TrimSpace(pathguard.CWDFromContext(ctx)); dir != "" {
+		visited = append(visited, dir)
+	}
+	return SessionFileOps{
+		Tracker:      tracker,
+		Guard:        guard,
+		Approval:     eng,
+		BaseDir:      baseDir,
+		VisitedCWDs:  visited,
+		EffectiveCWD: effectiveCWD,
+		Redact:       redact,
+	}
+}
+
+func (c *SessionControl) diffJS(ctx context.Context, args []any) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return SessionDiffJS(ctx, c.sessionFileOps(ctx), args)
+}
+
+func (c *SessionControl) undoJS(ctx context.Context, args []any) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return SessionUndoJS(ctx, c.sessionFileOps(ctx), args)
 }
 
 // PublishedIdentity is the logical identity and generation currently safe for

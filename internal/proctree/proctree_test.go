@@ -117,7 +117,7 @@ func TestPrepareWireCancelKillsGrandchildTree(t *testing.T) {
 	cancelStart := time.Now()
 	cancel()
 	_ = cmd.Wait()
-	tree.Close(true)
+	tree.Close(false)
 	elapsed := time.Since(cancelStart)
 
 	if elapsed >= 2*time.Second {
@@ -181,7 +181,7 @@ func TestStopGracefulToForcedKillsGrandchildTree(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for cmd.Wait after Stop")
 	}
-	tree.Close(true)
+	tree.Close(false)
 	waitForPIDExit(t, grandPID, 3*time.Second)
 }
 

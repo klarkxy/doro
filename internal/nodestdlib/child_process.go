@@ -1148,6 +1148,10 @@ func executeChildProcess(
 	}
 
 	waitErr := cmd.Wait()
+	// Mark the process group leader reaped immediately and release OS handles
+	// without signaling -pid after Wait has returned (all interruption paths
+	// already invoked tree.Kill() via cmd.Cancel or handles.kill() before Wait).
+	tree.Close(false)
 	if timeoutTimer != nil {
 		timeoutTimer.Stop()
 	}
@@ -1160,7 +1164,6 @@ func executeChildProcess(
 	didOverflow := overflowed.Load()
 	parentCanceled := ctx.Err() != nil
 	interrupted := didTimeout || didOverflow || killedByHandle || parentCanceled
-	tree.Close(interrupted)
 
 	stdoutBytes, stdoutTrunc := stdoutW.Finalize(interrupted)
 	stderrBytes, stderrTrunc := stderrW.Finalize(interrupted)

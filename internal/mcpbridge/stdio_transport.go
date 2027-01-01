@@ -65,9 +65,14 @@ func (t *stdioProcessTransport) Connect(ctx context.Context) (mcp.Connection, er
 	if td <= 0 {
 		td = stdioTerminateDuration
 	}
+	stdoutReader := &eofNotifyReader{
+		r:  stdout,
+		ch: make(chan struct{}),
+	}
 	closer := &stdioProcessCloser{
 		cmd:               t.cmd,
 		stdin:             stdin,
+		stdoutEOF:         stdoutReader.ch,
 		tree:              tree,
 		terminateDuration: td,
 	}
@@ -75,7 +80,7 @@ func (t *stdioProcessTransport) Connect(ctx context.Context) (mcp.Connection, er
 	// exclusively to closer.Close(), allowing cmd.Wait() to own closing the
 	// stdout read end cleanly after all descendants exit.
 	ioTransport := &mcp.IOTransport{
-		Reader: io.NopCloser(stdout),
+		Reader: io.NopCloser(stdoutReader),
 		Writer: closer,
 	}
 	conn, err := ioTransport.Connect(ctx)
@@ -86,9 +91,27 @@ func (t *stdioProcessTransport) Connect(ctx context.Context) (mcp.Connection, er
 	return conn, nil
 }
 
+// eofNotifyReader wraps a pipe reader and closes ch once Read returns EOF or
+// any error, letting teardown observe when the server and all stdout-inheriting
+// descendants have closed stdout without reaping the leader process yet.
+type eofNotifyReader struct {
+	r    io.Reader
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (e *eofNotifyReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil {
+		e.once.Do(func() { close(e.ch) })
+	}
+	return n, err
+}
+
 type stdioProcessCloser struct {
 	cmd               *exec.Cmd
 	stdin             io.WriteCloser
+	stdoutEOF         <-chan struct{}
 	tree              *proctree.Handle
 	terminateDuration time.Duration
 
@@ -114,51 +137,66 @@ func (c *stdioProcessCloser) closeTree() error {
 		stdinErr = nil
 	}
 
-	// 2. Reap cmd.Wait asynchronously so we can bound graceful exit and escalation.
-	doneCh := make(chan struct{})
-	var waitErr error
-	go func() {
-		waitErr = c.cmd.Wait()
-		close(doneCh)
-	}()
-
 	td := c.terminateDuration
 	if td <= 0 {
 		td = defaultStdioTerminateDuration
 	}
-	waitForExit := func(d time.Duration) bool {
+	waitFor := func(ch <-chan struct{}, d time.Duration) bool {
+		if ch == nil {
+			return false
+		}
 		timer := time.NewTimer(d)
 		defer timer.Stop()
 		select {
-		case <-doneCh:
+		case <-ch:
 			return true
 		case <-timer.C:
 			return false
 		}
 	}
 
+	// 2. Wait briefly for graceful shutdown (both leader and any stdout-inheriting
+	//    descendants closing stdout) BEFORE calling cmd.Wait(), keeping the leader
+	//    PID/PGID pinned in the kernel so group signals cannot target a recycled PGID.
 	forcedStop := false
-	if !waitForExit(td) {
+	var stopErr error
+	if !waitFor(c.stdoutEOF, td) {
 		forcedStop = true
-		// 3. Escalate to full process-tree termination:
+		// 3. Escalate to full process-tree termination before reaping:
 		//    - Unix: SIGTERM to -pgid, wait up to td, then SIGKILL to -pgid.
 		//    - Windows: TerminateJobObject directly (never Process.Signal(SIGTERM)).
-		stopErr := c.tree.Stop(context.Background(), td, doneCh)
-		if !waitForExit(td) {
+		stopErr = c.tree.Stop(context.Background(), td, c.stdoutEOF)
+		if !waitFor(c.stdoutEOF, td) {
 			_ = c.tree.Kill()
-			if !waitForExit(td) {
-				c.tree.Close(true)
-				if stopErr != nil {
-					return stopErr
-				}
-				return errors.New("unresponsive stdio MCP subprocess")
-			}
 		}
 	}
 
-	// 4. Always reap any lingering descendants (e.g. wrapper children that survived
-	//    leader exit) and release OS handles / mark Unix PGID reaped.
-	c.tree.Close(true)
+	// 4. Reap cmd.Wait asynchronously now that all group termination signals have
+	//    been issued. MarkReaped immediately upon Wait completion so no subsequent
+	//    signal can ever target a recycled Unix PGID.
+	doneCh := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = c.cmd.Wait()
+		c.tree.MarkReaped()
+		close(doneCh)
+	}()
+
+	if !waitFor(doneCh, td) {
+		forcedStop = true
+		_ = c.tree.Kill()
+		if !waitFor(doneCh, td) {
+			c.tree.Close(false)
+			if stopErr != nil {
+				return stopErr
+			}
+			return errors.New("unresponsive stdio MCP subprocess")
+		}
+	}
+
+	// 5. Release OS handles / mark Unix PGID reaped without sending any signals
+	//    after cmd.Wait() has already reaped the leader.
+	c.tree.Close(false)
 
 	if stdinErr != nil {
 		return fmt.Errorf("closing stdin: %w", stdinErr)

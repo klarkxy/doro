@@ -31,6 +31,7 @@ type Handle struct {
 	suspended  bool
 	assigned   bool
 	terminated bool
+	closed     bool
 }
 
 // Prepare creates an anonymous Windows Job Object configured with
@@ -261,15 +262,19 @@ func (h *Handle) Kill() error {
 		return nil
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
 	h.terminated = true
-	job := h.job
-	assigned := h.assigned
-	h.mu.Unlock()
-
-	if job != 0 && assigned {
-		if err := windows.TerminateJobObject(job, 1); err == nil {
+	if h.job != 0 && h.assigned {
+		err := windows.TerminateJobObject(h.job, 1)
+		h.mu.Unlock()
+		if err == nil {
 			return nil
 		}
+	} else {
+		h.mu.Unlock()
 	}
 	if h.cmd != nil && h.cmd.Process != nil {
 		return h.cmd.Process.Kill()
@@ -291,9 +296,10 @@ func (h *Handle) Close(killTree bool) {
 		return
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
 	job := h.job
 	h.job = 0
-	h.mu.Unlock()
 
 	if job != 0 {
 		if killTree {

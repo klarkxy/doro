@@ -108,7 +108,8 @@ func (h *Handle) Stop(ctx context.Context, grace time.Duration, doneCh <-chan st
 // Close releases process-tree state. When killTree is true, it sends a final
 // SIGKILL to any lingering process-group members before marking the leader
 // reaped so no orphan grandchildren remain and no future calls can signal a
-// recycled PGID.
+// recycled PGID. Callers must pass killTree=false after cmd.Wait has returned
+// so signals are never sent to a potentially recycled PGID.
 func (h *Handle) Close(killTree bool) {
 	if h == nil {
 		return

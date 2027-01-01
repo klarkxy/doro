@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestWindowsFailClosedJobAssignAndResumeFailures(t *testing.T) {
 		t.Fatalf("expected AfterStart error on simulated AssignProcessToJobObject failure")
 	}
 	_ = cmd.Wait()
-	tree.Close(true)
+	tree.Close(false)
 
 	pid := int(assignedPID.Load())
 	if pid <= 0 {
@@ -78,7 +79,7 @@ func TestWindowsFailClosedJobAssignAndResumeFailures(t *testing.T) {
 		t.Fatalf("expected AfterStart error on simulated resume failure")
 	}
 	_ = cmd2.Wait()
-	tree2.Close(true)
+	tree2.Close(false)
 
 	rpid := int(resumedPID.Load())
 	if rpid <= 0 {
@@ -88,4 +89,49 @@ func TestWindowsFailClosedJobAssignAndResumeFailures(t *testing.T) {
 	if _, statErr := os.Stat(markerPath2); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("child executed despite resume failure (marker %q stat err=%v)", markerPath2, statErr)
 	}
+}
+
+func TestWindowsConcurrentKillAndClose(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(selfExe, "-test.run=^TestHelperProcTreeGrandchild$")
+	cmd.Env = append(os.Environ(), "DORO_PROCTREE_HELPER_ROLE=grandchild")
+
+	tree, err := Prepare(cmd, Options{})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		tree.Close(false)
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := tree.AfterStart(); err != nil {
+		tree.Close(true)
+		_ = cmd.Wait()
+		t.Fatalf("AfterStart: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_ = tree.Kill()
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		tree.Close(true)
+	}()
+	close(startCh)
+	wg.Wait()
+
+	_ = cmd.Wait()
+	tree.Close(false)
 }

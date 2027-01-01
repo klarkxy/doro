@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -313,9 +314,10 @@ func Install(base mode.ModuleRegistry, static *mode.StaticRegistry, opts Options
 	}
 
 	reg := &overlayRegistry{
-		base:      base,
-		static:    static,
-		internals: internals,
+		base:            base,
+		static:          static,
+		baseWrapsStatic: registryWraps(base, static),
+		internals:       internals,
 	}
 
 	return &Bundle{
@@ -471,13 +473,46 @@ func buildClockHostExports(startTime time.Time) map[string]any {
 	}
 }
 
+const maxRegistryUnwrapDepth = 4096
+
+// registryWraps reports whether base is target or delegates virtual module
+// sources to target through UnwrapModuleSources(), guarding against
+// non-comparable registry values and cycles.
+func registryWraps(base mode.ModuleRegistry, target *mode.StaticRegistry) bool {
+	if base == nil || target == nil {
+		return false
+	}
+	var seen map[any]struct{}
+	for cur, steps := base, 0; cur != nil && steps < maxRegistryUnwrapDepth; steps++ {
+		if sr, ok := cur.(*mode.StaticRegistry); ok && sr == target {
+			return true
+		}
+		if reflect.ValueOf(cur).Comparable() && cur == cur {
+			if seen == nil {
+				seen = make(map[any]struct{})
+			}
+			if _, dup := seen[cur]; dup {
+				return false
+			}
+			seen[cur] = struct{}{}
+		}
+		overlay, ok := cur.(interface{ UnwrapModuleSources() mode.ModuleRegistry })
+		if !ok {
+			return false
+		}
+		cur = overlay.UnwrapModuleSources()
+	}
+	return false
+}
+
 // overlayRegistry serves private internal Go host bindings for nodestdlib
 // while keeping them completely hidden from ListNative, ListAvailable, and
 // CatalogNativeSource, and preserving UnwrapModuleSources for hostcap provenance.
 type overlayRegistry struct {
-	base      mode.ModuleRegistry
-	static    *mode.StaticRegistry
-	internals map[string]map[string]any
+	base            mode.ModuleRegistry
+	static          *mode.StaticRegistry
+	baseWrapsStatic bool
+	internals       map[string]map[string]any
 }
 
 func (o *overlayRegistry) LookupNative(name string) (*mode.NativeModule, bool) {
@@ -587,7 +622,7 @@ func (o *overlayRegistry) ListAvailable() []mode.ModuleInfo {
 	if o.base != nil {
 		out = append(out, mode.ModuleCandidates(o.base)...)
 	}
-	if o.static != nil && o.static != o.base {
+	if o.static != nil && o.static != o.base && !o.baseWrapsStatic {
 		seen := make(map[string]struct{}, len(out))
 		for _, info := range out {
 			seen[info.Kind+":"+info.Name] = struct{}{}
@@ -628,7 +663,7 @@ func (o *overlayRegistry) ListSourcePackages() []string {
 			out = append(out, l.ListSourcePackages()...)
 		}
 	}
-	if o.static != nil && o.static != o.base {
+	if o.static != nil && o.static != o.base && !o.baseWrapsStatic {
 		out = append(out, o.static.ListSourcePackages()...)
 	}
 	if len(out) == 0 {

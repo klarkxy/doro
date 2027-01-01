@@ -532,3 +532,194 @@ func TestResolve_PackageExportsNodeCondition(t *testing.T) {
 		}
 	}
 }
+
+type dynamicPackageLoader struct {
+	mu   sync.Mutex
+	pkgs []string
+}
+
+func (l *dynamicPackageLoader) Load(string) ([]byte, error) {
+	return nil, ErrModuleNotFound
+}
+
+func (l *dynamicPackageLoader) ListPackages() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.pkgs))
+	copy(out, l.pkgs)
+	return out
+}
+
+func (l *dynamicPackageLoader) setPackages(pkgs ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pkgs = append([]string(nil), pkgs...)
+}
+
+func TestStaticRegistryListAvailableCache(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterSourceWithHelp("/node_modules/alpha/index.js", []byte("exports.a = 1;"), &PackageHelp{
+		Summary: "Alpha helper",
+		Detail:  "Alpha detail",
+		Members: map[string]string{"a": "member a"},
+	}); err != nil {
+		t.Fatalf("RegisterSourceWithHelp: %v", err)
+	}
+
+	// First call populates availableCache and returns detached metadata.
+	first := reg.ListAvailable()
+	if len(first) != 1 || first[0].Name != "alpha" || first[0].Help == nil || first[0].Help.Members["a"] != "member a" {
+		t.Fatalf("unexpected first ListAvailable: %+v", first)
+	}
+	if reg.availableCache == nil {
+		t.Fatalf("expected availableCache to be populated on nil-loader StaticRegistry")
+	}
+
+	// Mutating the first returned slice and Help.Members must not corrupt the cache.
+	first[0].Help.Members["a"] = "corrupted-1"
+	first[0].Help.Members["extra"] = "leaked-1"
+	first[0].Name = "corrupted-name"
+
+	// Second call hits cache and must also return detached metadata.
+	second := reg.ListAvailable()
+	if len(second) != 1 || second[0].Name != "alpha" || second[0].Help == nil {
+		t.Fatalf("cache was corrupted by first caller: %+v", second)
+	}
+	if second[0].Help.Members["a"] != "member a" || second[0].Help.Members["extra"] != "" {
+		t.Fatalf("cached Help.Members corrupted by first caller: %+v", second[0].Help.Members)
+	}
+	second[0].Help.Members["a"] = "corrupted-2"
+
+	third := reg.ListAvailable()
+	if third[0].Help.Members["a"] != "member a" {
+		t.Fatalf("cached Help.Members corrupted by second caller: %+v", third[0].Help.Members)
+	}
+
+	// Invalidation on RegisterModule.
+	if err := reg.RegisterModule(NativeModule{Name: "beta-native", Description: "native mod"}); err != nil {
+		t.Fatalf("RegisterModule: %v", err)
+	}
+	if reg.availableCache != nil {
+		t.Fatalf("expected RegisterModule to clear availableCache")
+	}
+	afterNative := reg.ListAvailable()
+	if len(afterNative) != 2 || afterNative[1].Name != "beta-native" || afterNative[1].Kind != "native" {
+		t.Fatalf("unexpected listing after RegisterModule: %+v", afterNative)
+	}
+
+	// Invalidation on RegisterPackage.
+	if err := reg.RegisterPackage("gamma-pkg", map[string]string{
+		"package.json": `{"name":"gamma-pkg","main":"./index.js"}`,
+		"index.js":     `exports.g = 3;`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage: %v", err)
+	}
+	if reg.availableCache != nil {
+		t.Fatalf("expected RegisterPackage to clear availableCache")
+	}
+	afterPkg := reg.ListAvailable()
+	if len(afterPkg) != 3 || afterPkg[2].Name != "gamma-pkg" || afterPkg[2].Kind != "package" {
+		t.Fatalf("unexpected listing after RegisterPackage: %+v", afterPkg)
+	}
+
+	// Invalidation on RegisterSourceWithHelp update.
+	if err := reg.RegisterSourceWithHelp("/node_modules/alpha/index.js", []byte("exports.a = 2;"), &PackageHelp{
+		Summary: "Alpha v2",
+		Members: map[string]string{"a": "member a v2"},
+	}); err != nil {
+		t.Fatalf("RegisterSourceWithHelp update: %v", err)
+	}
+	if reg.availableCache != nil {
+		t.Fatalf("expected RegisterSourceWithHelp to clear availableCache")
+	}
+	afterHelpUpdate := reg.ListAvailable()
+	if afterHelpUpdate[0].Help == nil || afterHelpUpdate[0].Help.Members["a"] != "member a v2" {
+		t.Fatalf("unexpected listing after RegisterSourceWithHelp update: %+v", afterHelpUpdate[0])
+	}
+
+	// Invalidation on RegisterVersionedPackage.
+	if _, err := reg.RegisterVersionedPackage(PackageInstance{
+		RegistryID: "npm",
+		Name:       "ver-pkg",
+		Version:    "1.0.0",
+		Integrity:  "sha512-abc123",
+	}, map[string]string{
+		"index.js": `exports.v = 1;`,
+	}); err != nil {
+		t.Fatalf("RegisterVersionedPackage: %v", err)
+	}
+	if reg.availableCache != nil {
+		t.Fatalf("expected RegisterVersionedPackage to clear availableCache")
+	}
+}
+
+func TestStaticRegistryListAvailableBypassesCacheWithLoader(t *testing.T) {
+	loader := &dynamicPackageLoader{pkgs: []string{"disk-a"}}
+	reg := NewStaticRegistry(loader)
+	if err := reg.RegisterPackage("mem-pkg", map[string]string{
+		"package.json": `{"name":"mem-pkg","main":"./index.js"}`,
+		"index.js":     `exports.m = true;`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage: %v", err)
+	}
+
+	got1 := reg.ListAvailable()
+	if reg.availableCache != nil {
+		t.Fatalf("expected availableCache to stay nil when loader != nil")
+	}
+	if len(got1) != 2 || got1[0].Name != "disk-a" || got1[1].Name != "mem-pkg" {
+		t.Fatalf("unexpected initial loader listing: %+v", got1)
+	}
+
+	loader.setPackages("disk-a", "disk-b")
+	got2 := reg.ListAvailable()
+	if len(got2) != 3 || got2[0].Name != "disk-a" || got2[1].Name != "disk-b" || got2[2].Name != "mem-pkg" {
+		t.Fatalf("expected dynamic loader update to be visible immediately, got %+v", got2)
+	}
+}
+
+func TestStaticRegistryListAvailableConcurrentRace(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("base-pkg", map[string]string{
+		"package.json": `{"name":"base-pkg","main":"./index.js"}`,
+		"index.js":     `exports.base = true;`,
+	}); err != nil {
+		t.Fatalf("RegisterPackage: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 30 {
+				list := reg.ListAvailable()
+				for _, info := range list {
+					if info.Help != nil && info.Help.Members != nil {
+						info.Help.Members["mut"] = "x"
+					}
+				}
+				if i%3 == 0 {
+					_ = reg.RegisterNative("nat-"+string(rune('a'+id)), map[string]any{"i": i})
+				}
+				if i%5 == 0 {
+					_ = reg.RegisterSourceWithHelp("/node_modules/pkg-"+string(rune('a'+id))+"/index.js", []byte("exports.v = 1;"), &PackageHelp{
+						Summary: "concurrent",
+						Members: map[string]string{"v": "value"},
+					})
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	final := reg.ListAvailable()
+	if len(final) < 1 {
+		t.Fatalf("expected non-empty final listing, got %+v", final)
+	}
+	for _, info := range final {
+		if info.Help != nil && info.Help.Members["mut"] != "" {
+			t.Fatalf("concurrent caller mutation leaked into cached Help.Members: %+v", info.Help.Members)
+		}
+	}
+}

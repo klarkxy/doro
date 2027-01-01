@@ -425,6 +425,8 @@ type StaticRegistry struct {
 	builtinSources  map[string][]byte
 	versionedDeps   map[string]string
 	loader          SourceLoader
+	mutVersion      uint64
+	availableCache  []ModuleInfo
 	// Non-nil only on the private, synchronous discovery view.
 	probeManifests map[*registeredSource]scannedManifest
 }
@@ -485,6 +487,8 @@ func (r *StaticRegistry) RegisterModule(m NativeModule) error {
 	}
 	r.mu.Lock()
 	r.native[m.Name] = m
+	r.mutVersion++
+	r.availableCache = nil
 	r.mu.Unlock()
 	return nil
 }
@@ -543,6 +547,8 @@ func (r *StaticRegistry) RegisterSourceWithHelp(virtualPath string, source []byt
 
 	r.mu.Lock()
 	r.sources[cleaned] = &registeredSource{data: copied, help: help.clone()}
+	r.mutVersion++
+	r.availableCache = nil
 	r.mu.Unlock()
 	return nil
 }
@@ -572,6 +578,8 @@ func (r *StaticRegistry) RegisterPackage(pkgName string, files map[string]string
 	for p, b := range prepared {
 		r.sources[p] = &registeredSource{data: b}
 	}
+	r.mutVersion++
+	r.availableCache = nil
 	r.mu.Unlock()
 	return nil
 }
@@ -647,6 +655,8 @@ func (r *StaticRegistry) RegisterVersionedPackage(inst PackageInstance, files ma
 	for p, b := range prepared {
 		r.sources[p] = &registeredSource{data: b}
 	}
+	r.mutVersion++
+	r.availableCache = nil
 	r.mu.Unlock()
 	return pkgRoot, nil
 }
@@ -810,7 +820,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	scanner, bounded := pl.(packageScanner)
 	var candidates []string
 	var view *StaticRegistry
-	if bounded {
+	if bounded || available != nil {
 		view = NewStaticRegistry(nil)
 		view.probeManifests = make(map[*registeredSource]scannedManifest)
 	}
@@ -823,7 +833,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 		}
 	}
 	for vp, src := range r.sources {
-		if bounded {
+		if view != nil {
 			// Share immutable registrations so help can match the exact
 			// entry later loaded by the live registry.
 			view.sources[vp] = src
@@ -870,7 +880,10 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 			}
 		})
 	} else {
-		verifyMemory(r)
+		if available != nil && len(candidates) > 0 {
+			view.loader = r.loader
+			verifyMemory(view)
+		}
 		if filtered, ok := pl.(interface {
 			ListPackagesMatching(func(string) bool) []string
 		}); ok {
@@ -957,6 +970,16 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	if r == nil {
 		return nil
 	}
+	r.mu.RLock()
+	canCache := r.loader == nil
+	if canCache && r.availableCache != nil {
+		cached := r.availableCache
+		r.mu.RUnlock()
+		return SnapshotListing(cached)
+	}
+	ver := r.mutVersion
+	r.mu.RUnlock()
+
 	seen := make(map[string]ModuleInfo)
 	for _, name := range r.listSourcePackages(seen) {
 		seen[name] = ModuleInfo{Name: name, Kind: "package"}
@@ -969,6 +992,18 @@ func (r *StaticRegistry) ListAvailable() []ModuleInfo {
 	slices.SortFunc(out, func(a, b ModuleInfo) int {
 		return strings.Compare(a.Name, b.Name)
 	})
+
+	if canCache {
+		r.mu.Lock()
+		stored := r.loader == nil && r.mutVersion == ver
+		if stored {
+			r.availableCache = out
+		}
+		r.mu.Unlock()
+		if stored {
+			return SnapshotListing(out)
+		}
+	}
 	return out
 }
 

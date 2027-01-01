@@ -364,10 +364,7 @@ func stripFenceBodyPrefix(line string, open fenceMeta) string {
 	for range open.quotes {
 		cur = strings.TrimLeft(cur, " \t")
 		if strings.HasPrefix(cur, ">") {
-			cur = cur[1:]
-			if strings.HasPrefix(cur, " ") {
-				cur = cur[1:]
-			}
+			cur = strings.TrimPrefix(cur[1:], " ")
 		}
 	}
 	if open.postQuoteIndent > 0 {

@@ -414,7 +414,7 @@ func TestDeepViewMargo390DefectsFixed(t *testing.T) {
 	}
 	p1 := r3.cards[1].state(&r3.cards[1].card.View).point.Peek()
 	p2 := r3.cards[2].state(&r3.cards[2].card.View).point.Peek()
-	if !((p1 == 0 && p2 == -1) || (p1 == -1 && p2 == 0)) {
+	if (p1 != 0 || p2 != -1) && (p1 != -1 || p2 != 0) {
 		t.Fatalf("expected distinct point states (0, -1), got (%d, %d)", p1, p2)
 	}
 

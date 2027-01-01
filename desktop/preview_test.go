@@ -282,7 +282,9 @@ func TestPreviewBreadcrumbsBrowserRedactionProjectRootAndLiveResults(t *testing.
 	// HardInterrupt immediately invalidates pinned result even without generation increment.
 	a.previewState(p).errText = ""
 	a.preview.bump()
-	tt.Click("关闭详情")
+	if err := tt.Click("关闭详情"); err != nil {
+		t.Fatalf("click close preview detail: %v", err)
+	}
 	tt.Advance(150 * time.Millisecond)
 	a.openPreview()
 	tt.Advance(150 * time.Millisecond)

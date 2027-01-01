@@ -327,10 +327,6 @@ func classifyLineTokens(text string, baseStart, offset int, tokens []editor.Toke
 	return 0, true
 }
 
-func completionContext(before string) (moduleAt int, ok bool) {
-	return completionContextAt(before, len(before))
-}
-
 func completionsAt(view *window.Inspection, text string, offset int) (int, []editor.Completion) {
 	if offset < 0 || offset > len(text) || view == nil || !utf8.ValidString(text) {
 		return 0, nil

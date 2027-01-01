@@ -382,21 +382,15 @@ func (t *TUI) readPrompt(ctx context.Context, p *inputPrompt, depth int) (string
 		case dotCmdNone:
 			if p.mode == aiInput && cls.Kind != console.InputEmpty {
 				curRecipient := console.NormalizeRecipient(t.recipient)
-				mentionTarget, mentionBody, hasMention := "", "", false
-				if rawTarget, rawBody, okRaw := parseTUIAtMentionRaw(text); okRaw {
-					// Check registered/departed participants BEFORE applying JSDoc ignore list
-					// so an invited participant named e.g. "note" or "type" is never rerouted (#463).
-					validTarget, targetReason := t.validateRecipientLocked(rawTarget)
-					knownParticipant := validTarget || strings.Contains(targetReason, "已退出") || strings.Contains(targetReason, "离线")
-					if knownParticipant {
-						mentionTarget, mentionBody, hasMention = rawTarget, rawBody, true
-					} else if !ignoredTUIAtMentionTags[strings.ToLower(rawTarget)] && t.hasInvitedSecondParticipantLocked() {
-						// In multi-participant windows, unknown @name fails clearly without misrouting.
-						// In single-Agent windows with no 2nd participant, treat as ordinary AI text (#463).
-						mentionTarget, mentionBody, hasMention = rawTarget, rawBody, true
-					}
-				}
-				if hasMention {
+				mention := console.ResolveAtMention(text, console.AtMentionLookup{
+					IsKnownParticipant: func(name string) bool {
+						validTarget, targetReason := t.validateRecipientLocked(name)
+						return validTarget || strings.Contains(targetReason, "已退出") || strings.Contains(targetReason, "离线")
+					},
+					HasInvitedParticipants: t.hasInvitedSecondParticipantLocked,
+				})
+				if mention.HasMention {
+					mentionTarget, mentionBody := mention.Target, mention.Body
 					if strings.TrimSpace(mentionBody) == "" {
 						saveDraftLocked(aiInput, curRecipient, text, input.capturedCursor)
 						t.inputMu.Unlock()

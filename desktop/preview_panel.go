@@ -38,12 +38,15 @@ type sheetPreview struct {
 	dirListing   *preview.DirListing
 	dirErr       error
 	dirLoaded    bool
+	dirLoading   bool
+	dirReqSeq    uint64
 }
 
 type previewHost struct {
 	panel        *panel
 	revision     *ui.Signal[int]
 	states       map[string]*sheetPreview // sheet.id -> preview state
+	listDir      func(rootDir, relDir string) (*preview.DirListing, error)
 	pinned       *panel
 	pinnedRemove func()
 	pinnedOwner  string // sheet.id that owns pinned doc
@@ -84,6 +87,9 @@ func (a *workspace) closePreview() {
 		return
 	}
 	a.unpinPreview()
+	for _, st := range a.preview.states {
+		st.invalidateDirCache()
+	}
 	clear(a.preview.states)
 }
 
@@ -126,22 +132,70 @@ func (a *workspace) previewState(p *sheet) *sheetPreview {
 
 func (st *sheetPreview) invalidateDirCache() {
 	st.dirLoaded = false
+	st.dirLoading = false
+	st.dirReqSeq++
 	st.dirListing = nil
 	st.dirErr = nil
 }
 
-func (a *workspace) loadDirCached(p *sheet, st *sheetPreview) (*preview.DirListing, error) {
+func (a *workspace) loadDirCached(p *sheet, st *sheetPreview) (*preview.DirListing, error, bool) {
 	root := a.previewRoot(p)
-	if st.dirLoaded && st.dirCacheRoot == root && st.dirCacheRel == st.relDir {
-		return st.dirListing, st.dirErr
+	relDir := st.relDir
+	if st.dirLoaded && st.dirCacheRoot == root && st.dirCacheRel == relDir {
+		return st.dirListing, st.dirErr, false
 	}
-	listing, err := preview.ListDir(root, st.relDir)
+	if st.dirLoading && st.dirCacheRoot == root && st.dirCacheRel == relDir {
+		return nil, nil, true
+	}
+
+	listFn := preview.ListDir
+	if a.preview != nil && a.preview.listDir != nil {
+		listFn = a.preview.listDir
+	}
+
+	var post func(func())
+	if a.c != nil {
+		post = a.c.Post
+	}
+	if post == nil {
+		listing, err := listFn(root, relDir)
+		st.dirCacheRoot = root
+		st.dirCacheRel = relDir
+		st.dirListing = listing
+		st.dirErr = err
+		st.dirLoaded = true
+		st.dirLoading = false
+		return listing, err, false
+	}
+
+	st.dirReqSeq++
+	seq := st.dirReqSeq
 	st.dirCacheRoot = root
-	st.dirCacheRel = st.relDir
-	st.dirListing = listing
-	st.dirErr = err
-	st.dirLoaded = true
-	return listing, err
+	st.dirCacheRel = relDir
+	st.dirListing = nil
+	st.dirErr = nil
+	st.dirLoaded = false
+	st.dirLoading = true
+
+	go func() {
+		listing, err := listFn(root, relDir)
+		if a.closed.Load() {
+			return
+		}
+		post(func() {
+			if a.closed.Load() || st.dirReqSeq != seq || st.dirCacheRoot != root || st.dirCacheRel != relDir || st.relDir != relDir || a.previewRoot(p) != root {
+				return
+			}
+			st.dirListing = listing
+			st.dirErr = err
+			st.dirLoaded = true
+			st.dirLoading = false
+			if a.preview != nil {
+				a.preview.bump()
+			}
+		})
+	}()
+	return nil, nil, true
 }
 
 func (a *workspace) openPreview() {
@@ -783,13 +837,17 @@ func (a *workspace) previewBrowserSection(p *sheet, st *sheetPreview) {
 	})
 	files.PathBar("工作区路径", displayParts, at).Style(s.Width(s.Fill))
 
-	listing, err := a.loadDirCached(p, st)
+	listing, err, loading := a.loadDirCached(p, st)
+	if loading {
+		ui.Text("正在加载目录…").Style(muted, s.FontSize(12))
+		return
+	}
 	if err != nil {
 		ui.Text(redactPreviewText(p, preview.HumanMessage(err))).Style(muted, s.FontSize(12))
 		return
 	}
-	if len(listing.Entries) == 0 {
-		if listing.ScanTruncated {
+	if listing == nil || len(listing.Entries) == 0 {
+		if listing != nil && listing.ScanTruncated {
 			ui.Text("当前目录条目过多，首轮扫描窗口内未找到可预览文件，请直接在上方输入相对路径打开。").Style(muted, s.FontSize(12))
 		} else {
 			ui.Text("当前目录没有可预览的文件。").Style(muted, s.FontSize(12))

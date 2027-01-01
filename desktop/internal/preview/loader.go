@@ -113,11 +113,21 @@ type DirListing struct {
 	ScanTruncated bool
 }
 
+func isInvalidDirEntryName(name string) bool {
+	return name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, `/\`) ||
+		strings.ContainsRune(name, '\x00')
+}
+
 // ListDir enumerates entries inside relDir under rootDir while strictly filtering out
 // any symlink or junction target that escapes the authorized workspace root and bounding
 // scan volume so very large directories never block the UI.
 func ListDir(rootDir, relDir string) (*DirListing, error) {
-	resolved, relSlash, err := ResolveWithinWorkspace(rootDir, relDir)
+	realRoot, err := ResolveWorkspaceRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	resolved, relSlash, err := resolveWithinResolvedRoot(realRoot, relDir)
 	if err != nil {
 		return nil, err
 	}
@@ -147,31 +157,38 @@ func ListDir(rootDir, relDir string) (*DirListing, error) {
 
 	for _, de := range rawEntries {
 		name := de.Name()
-		if name == ".git" {
+		if name == ".git" || isInvalidDirEntryName(name) {
+			continue
+		}
+		entryInfo, err := de.Info()
+		if err != nil {
 			continue
 		}
 		childRel := name
 		if relSlash != "." && relSlash != "" {
 			childRel = path.Join(relSlash, name)
 		}
-		childResolved, _, err := ResolveWithinWorkspace(rootDir, childRel)
-		if err != nil {
-			// Hide symlink/junction targets that escape workspace root.
-			continue
+		if entryInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			childResolved, _, err := resolveWithinResolvedRoot(realRoot, childRel)
+			if err != nil {
+				// Hide symlink/junction targets that escape workspace root.
+				continue
+			}
+			st, err := os.Stat(childResolved)
+			if err != nil {
+				continue
+			}
+			entryInfo = st
 		}
-		st, err := os.Stat(childResolved)
-		if err != nil {
-			continue
-		}
-		if !st.IsDir() && !st.Mode().IsRegular() {
+		if !entryInfo.IsDir() && !entryInfo.Mode().IsRegular() {
 			continue
 		}
 		out.Entries = append(out.Entries, DirEntry{
 			Name:     name,
 			RelPath:  childRel,
-			Dir:      st.IsDir(),
-			Size:     st.Size(),
-			Modified: st.ModTime(),
+			Dir:      entryInfo.IsDir(),
+			Size:     entryInfo.Size(),
+			Modified: entryInfo.ModTime(),
 		})
 	}
 

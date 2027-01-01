@@ -1282,3 +1282,197 @@ func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+type countingPackageLoader struct {
+	listCalls atomic.Int32
+	pkgs      []string
+}
+
+func (l *countingPackageLoader) Load(virtualPath string) ([]byte, error) {
+	if virtualPath == "/node_modules/ext-pkg/index.js" {
+		return []byte("exports.ok = true;"), nil
+	}
+	return nil, mode.ErrModuleNotFound
+}
+
+func (l *countingPackageLoader) ListPackages() []string {
+	l.listCalls.Add(1)
+	return l.pkgs
+}
+
+type wrappingTestOverlay struct {
+	base *mode.StaticRegistry
+}
+
+func (o *wrappingTestOverlay) LookupNative(name string) (*mode.NativeModule, bool) {
+	return o.base.LookupNative(name)
+}
+
+func (o *wrappingTestOverlay) LoadSource(virtualPath string) ([]byte, error) {
+	return o.base.LoadSource(virtualPath)
+}
+
+func (o *wrappingTestOverlay) ListNative() []string {
+	return o.base.ListNative()
+}
+
+func (o *wrappingTestOverlay) ListAvailable() []mode.ModuleInfo {
+	return o.base.ListAvailable()
+}
+
+func (o *wrappingTestOverlay) ListSourcePackages() []string {
+	return o.base.ListSourcePackages()
+}
+
+func (o *wrappingTestOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o.base
+}
+
+type nonComparableOverlay struct {
+	base mode.ModuleRegistry
+	tag  []string // makes struct non-comparable
+}
+
+func (o nonComparableOverlay) LookupNative(name string) (*mode.NativeModule, bool) {
+	return o.base.LookupNative(name)
+}
+
+func (o nonComparableOverlay) LoadSource(virtualPath string) ([]byte, error) {
+	return o.base.LoadSource(virtualPath)
+}
+
+func (o nonComparableOverlay) ListNative() []string {
+	return o.base.ListNative()
+}
+
+func (o nonComparableOverlay) UnwrapModuleSources() mode.ModuleRegistry {
+	return o.base
+}
+
+type cyclicOverlay struct {
+	next mode.ModuleRegistry
+}
+
+func (o *cyclicOverlay) LookupNative(string) (*mode.NativeModule, bool) { return nil, false }
+func (o *cyclicOverlay) LoadSource(string) ([]byte, error)              { return nil, mode.ErrModuleNotFound }
+func (o *cyclicOverlay) ListNative() []string                           { return nil }
+func (o *cyclicOverlay) UnwrapModuleSources() mode.ModuleRegistry       { return o.next }
+
+func TestOverlayRegistryDeduplicatesWrappedStaticScans(t *testing.T) {
+	loader := &countingPackageLoader{pkgs: []string{"ext-pkg"}}
+	static := mode.NewStaticRegistry(loader)
+	wrapped := &wrappingTestOverlay{base: static}
+
+	bundle, err := nodestdlib.Install(wrapped, static, nodestdlib.Options{
+		HostCaps: hostcap.None(),
+	})
+	if err != nil {
+		t.Fatalf("nodestdlib.Install(wrapped, static): %v", err)
+	}
+
+	availLister, ok := bundle.Registry.(interface{ ListAvailable() []mode.ModuleInfo })
+	if !ok {
+		t.Fatalf("bundle.Registry does not implement ListAvailable")
+	}
+	avail := availLister.ListAvailable()
+	if got := loader.listCalls.Load(); got != 1 {
+		t.Fatalf("wrapped ListAvailable scanned static %d times, want 1", got)
+	}
+
+	hasPath := false
+	hasExt := false
+	for _, info := range avail {
+		if nodestdlib.IsReservedInternalModule(info.Name) {
+			t.Fatalf("reserved internal module leaked into ListAvailable: %q", info.Name)
+		}
+		if info.Name == "path" && info.Kind == "package" {
+			hasPath = true
+		}
+		if info.Name == "ext-pkg" && info.Kind == "package" {
+			hasExt = true
+		}
+	}
+	if !hasPath || !hasExt {
+		t.Fatalf("expected path and ext-pkg in ListAvailable, got hasPath=%v hasExt=%v", hasPath, hasExt)
+	}
+
+	loader.listCalls.Store(0)
+	srcLister, ok := bundle.Registry.(interface{ ListSourcePackages() []string })
+	if !ok {
+		t.Fatalf("bundle.Registry does not implement ListSourcePackages")
+	}
+	pkgs := srcLister.ListSourcePackages()
+	if got := loader.listCalls.Load(); got != 1 {
+		t.Fatalf("wrapped ListSourcePackages scanned static %d times, want 1", got)
+	}
+	if len(pkgs) != 1 || pkgs[0] != "ext-pkg" {
+		t.Fatalf("ListSourcePackages = %v, want [ext-pkg]", pkgs)
+	}
+}
+
+func TestOverlayRegistryIndependentBaseAndUnwrapGuards(t *testing.T) {
+	// 1. Independent base (does not wrap static) must still merge static candidates.
+	indepBase := mode.NewStaticRegistry(nil)
+	if err := indepBase.RegisterNative("custom-native", map[string]any{"v": 1}); err != nil {
+		t.Fatalf("RegisterNative: %v", err)
+	}
+	bundle, err := nodestdlib.Install(indepBase, nil, nodestdlib.Options{
+		HostCaps: hostcap.None(),
+	})
+	if err != nil {
+		t.Fatalf("nodestdlib.Install(indepBase, nil): %v", err)
+	}
+	avail := bundle.Registry.(interface{ ListAvailable() []mode.ModuleInfo }).ListAvailable()
+	hasCustom := false
+	hasPath := false
+	for _, info := range avail {
+		if nodestdlib.IsReservedInternalModule(info.Name) {
+			t.Fatalf("reserved internal module leaked into ListAvailable: %q", info.Name)
+		}
+		if info.Name == "custom-native" && info.Kind == "native" {
+			hasCustom = true
+		}
+		if info.Name == "path" && info.Kind == "package" {
+			hasPath = true
+		}
+	}
+	if !hasCustom || !hasPath {
+		t.Fatalf("expected custom-native and path in independent-base ListAvailable, got hasCustom=%v hasPath=%v", hasCustom, hasPath)
+	}
+
+	// 2. Non-comparable overlay wrapping static must not panic and must deduplicate.
+	loader := &countingPackageLoader{pkgs: []string{"ext-pkg"}}
+	static := mode.NewStaticRegistry(loader)
+	ncBase := nonComparableOverlay{base: static, tag: []string{"non-comparable"}}
+	ncBundle, err := nodestdlib.Install(ncBase, static, nodestdlib.Options{
+		HostCaps: hostcap.None(),
+	})
+	if err != nil {
+		t.Fatalf("nodestdlib.Install(nonComparableOverlay): %v", err)
+	}
+	_ = ncBundle.Registry.(interface{ ListAvailable() []mode.ModuleInfo }).ListAvailable()
+
+	// 3. Cyclic UnwrapModuleSources must terminate without hanging and still merge static.
+	cycA := &cyclicOverlay{}
+	cycB := &cyclicOverlay{next: cycA}
+	cycA.next = cycB
+	cycBundle, err := nodestdlib.Install(cycA, nil, nodestdlib.Options{
+		HostCaps: hostcap.None(),
+	})
+	if err != nil {
+		t.Fatalf("nodestdlib.Install(cyclicOverlay): %v", err)
+	}
+	cycAvail := cycBundle.Registry.(interface{ ListAvailable() []mode.ModuleInfo }).ListAvailable()
+	foundPath := false
+	for _, info := range cycAvail {
+		if nodestdlib.IsReservedInternalModule(info.Name) {
+			t.Fatalf("reserved internal module leaked into cyclic ListAvailable: %q", info.Name)
+		}
+		if info.Name == "path" {
+			foundPath = true
+		}
+	}
+	if !foundPath {
+		t.Fatalf("expected path in cyclic overlay ListAvailable")
+	}
+}

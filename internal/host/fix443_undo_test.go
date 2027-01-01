@@ -12,6 +12,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/pathguard"
+	"github.com/klarkxy/doro/mode"
 )
 
 func TestFix443_CheckRawUndoSymlinkAndUndoReceiptDiffStat(t *testing.T) {
@@ -84,5 +85,122 @@ func TestFix443_CheckRawUndoSymlinkAndUndoReceiptDiffStat(t *testing.T) {
 		if !errors.Is(err, filediff.ErrUndoConflict) {
 			t.Fatalf("CheckRawUndoSymlink did not reject NTFS junction swap at a.txt: %v", err)
 		}
+	}
+}
+
+func TestSessionUndoJS_RedactsReturnedPaths(t *testing.T) {
+	wsDir := t.TempDir()
+	const secret = "TOP_SECRET_TOKEN_789"
+	singleName := "single_" + secret + ".txt"
+	batchName := "batch_" + secret + ".txt"
+	singlePath := filepath.Join(wsDir, singleName)
+	batchPath := filepath.Join(wsDir, batchName)
+
+	if err := os.WriteFile(singlePath, []byte("s-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(batchPath, []byte("b-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	guard, err := pathguard.NewPathGuard([]string{wsDir}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := filediff.NewTracker(guard, nil)
+	tracker.CaptureBaselineOnce(singlePath, singleName, []byte("s-v1\n"), 0o600, true, filediff.GitStateNonGit)
+	if err := os.WriteFile(singlePath, []byte("s-v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tracker.RecordMutation(singlePath, singleName, "modified", []byte("s-v1\n"), []byte("s-v2\n"), "")
+
+	tracker.CaptureBaselineOnce(batchPath, batchName, []byte("b-v1\n"), 0o600, true, filediff.GitStateNonGit)
+	if err := os.WriteFile(batchPath, []byte("b-v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tracker.RecordMutation(batchPath, batchName, "modified", []byte("b-v1\n"), []byte("b-v2\n"), "")
+
+	ops := SessionFileOps{
+		Tracker:      tracker,
+		Guard:        guard,
+		BaseDir:      wsDir,
+		EffectiveCWD: wsDir,
+		Redact: func(s string) string {
+			return strings.ReplaceAll(s, secret, "[REDACTED]")
+		},
+	}
+
+	singleRes, err := SessionUndoJS(context.Background(), ops, []any{singleName})
+	if err != nil {
+		t.Fatalf("single SessionUndoJS failed: %v", err)
+	}
+	singleMap, ok := singleRes.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result from single SessionUndoJS, got %#v", singleRes)
+	}
+	gotSinglePath, _ := singleMap["path"].(string)
+	if strings.Contains(gotSinglePath, secret) || !strings.Contains(gotSinglePath, "[REDACTED]") {
+		t.Fatalf("single SessionUndoJS returned unredacted path: %q", gotSinglePath)
+	}
+
+	batchRes, err := SessionUndoJS(context.Background(), ops, nil)
+	if err != nil {
+		t.Fatalf("batch SessionUndoJS failed: %v", err)
+	}
+	batchMap, ok := batchRes.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map result from batch SessionUndoJS, got %#v", batchRes)
+	}
+	undone, _ := batchMap["undone"].([]any)
+	if len(undone) != 1 {
+		t.Fatalf("expected 1 undone entry in batch SessionUndoJS, got %#v", batchMap)
+	}
+	entry, _ := undone[0].(map[string]any)
+	gotBatchPath, _ := entry["path"].(string)
+	if strings.Contains(gotBatchPath, secret) || !strings.Contains(gotBatchPath, "[REDACTED]") {
+		t.Fatalf("batch SessionUndoJS returned unredacted path: %q", gotBatchPath)
+	}
+}
+
+func TestSessionDiffAndUndoJS_NilContextAndNilTracker(t *testing.T) {
+	// Nil context should not panic on either shared entry point.
+	var nilCtx context.Context
+	batchDiff, err := SessionDiffJS(nilCtx, SessionFileOps{}, nil)
+	if err != nil {
+		t.Fatalf("SessionDiffJS(nil, nil) failed: %v", err)
+	}
+	if list, ok := batchDiff.([]any); !ok || len(list) != 0 {
+		t.Fatalf("SessionDiffJS(nil, nil) = %#v, want empty []any", batchDiff)
+	}
+	singleDiff, err := SessionDiffJS(nilCtx, SessionFileOps{}, []any{"missing.txt"})
+	if err != nil || singleDiff != nil {
+		t.Fatalf("SessionDiffJS(nil, ['missing.txt']) = (%#v, %v), want (nil, nil)", singleDiff, err)
+	}
+
+	// Host shared core validates arguments before returning ErrUndoNotTracked on nil tracker.
+	if _, err := SessionUndoJS(nilCtx, SessionFileOps{}, []any{nil}); !errors.Is(err, mode.ErrInvalidArgument) {
+		t.Fatalf("SessionUndoJS(nil, [nil]) err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := SessionUndoJS(nilCtx, SessionFileOps{}, []any{"   "}); !errors.Is(err, mode.ErrInvalidArgument) {
+		t.Fatalf("SessionUndoJS(nil, ['   ']) err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := SessionUndoJS(nilCtx, SessionFileOps{}, []any{"a.txt"}); !errors.Is(err, filediff.ErrUndoNotTracked) {
+		t.Fatalf("SessionUndoJS(nil, ['a.txt']) err = %v, want ErrUndoNotTracked", err)
+	}
+
+	// Host shared core batch undo with nil tracker returns empty undone/conflicts.
+	batchUndo, err := SessionUndoJS(nilCtx, SessionFileOps{}, nil)
+	if err != nil {
+		t.Fatalf("SessionUndoJS(nil, nil) failed: %v", err)
+	}
+	m, ok := batchUndo.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map from batch SessionUndoJS, got %#v", batchUndo)
+	}
+	if undone, ok := m["undone"].([]any); !ok || len(undone) != 0 {
+		t.Fatalf("expected empty undone slice, got %#v", m["undone"])
+	}
+	if conflicts, ok := m["conflicts"].([]any); !ok || len(conflicts) != 0 {
+		t.Fatalf("expected empty conflicts slice, got %#v", m["conflicts"])
 	}
 }

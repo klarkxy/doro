@@ -86,6 +86,9 @@ func TestParseGitignoreAndMatchRules(t *testing.T) {
 
 func TestGitignoreNestedOverrideAndAncestorLoading(t *testing.T) {
 	ws := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = resolved
+	}
 	sub := filepath.Join(ws, "logs", "prod")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -149,6 +152,9 @@ func TestGitignoreCaseSensitivityByOS(t *testing.T) {
 
 func TestGitignoreMonorepoAncestorDiscovery(t *testing.T) {
 	repo := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = resolved
+	}
 	pkgDir := filepath.Join(repo, "packages", "app")
 	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
 		t.Fatalf("mkdir .git: %v", err)

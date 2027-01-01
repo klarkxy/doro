@@ -215,6 +215,9 @@ func TestEnumerationNativeLinkName(t *testing.T) {
 
 func TestEnumerationProbeFailureDoesNotClaimCompleteness(t *testing.T) {
 	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	w, err := newWorkspace(ApplyOptions{WorkDir: root, ConfineWorkDir: true})
 	if err != nil {
 		t.Fatal(err)

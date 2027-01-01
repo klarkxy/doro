@@ -540,7 +540,7 @@ func TestMargo442_dccc5baf_And_abe54404_CopyRawBytesAndMergedSecrets(t *testing.
 }
 
 func TestMargo442_490d1557_LstatDotAndWorkspaceRoot(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	sub := filepath.Join(dir, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)

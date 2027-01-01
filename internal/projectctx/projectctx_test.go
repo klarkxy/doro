@@ -12,6 +12,15 @@ import (
 	"github.com/klarkxy/doro/internal/pathguard"
 )
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return dir
+}
+
 func mustWriteFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -23,7 +32,7 @@ func mustWriteFile(t *testing.T, path, content string) {
 }
 
 func TestResolveGitRootSubdirAndCascadingAgents(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	userCfg := filepath.Join(base, "usercfg")
 	repo := filepath.Join(base, "repo")
 	sub := filepath.Join(repo, "pkg", "billing")
@@ -114,7 +123,7 @@ func TestResolveGitWorktreeFile(t *testing.T) {
 }
 
 func TestResolveNonGitAndMultiWorkspaceIsolation(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	projA := filepath.Join(base, "alpha")
 	projB := filepath.Join(base, "beta")
 
@@ -241,7 +250,7 @@ func TestResolveBlocksRelativeUserConfigAndOutOfBounds(t *testing.T) {
 }
 
 func TestResolveBlocksEscapingSymlinkOrJunction(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	outside := filepath.Join(base, "outside")
 	repo := filepath.Join(base, "repo")
 
@@ -304,7 +313,7 @@ func TestResolveBlocksEscapingSymlinkOrJunction(t *testing.T) {
 }
 
 func TestResolveBlocksNonUTF8AndProtectedAgents(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	repo := filepath.Join(base, "repo")
 	sub := filepath.Join(repo, "private")
 
@@ -425,7 +434,7 @@ func TestResolveUTF8MultibyteTruncationAndStaticTooling(t *testing.T) {
 }
 
 func TestReadGitBranchBlocksEscapingGitDirAndSymlinkHEAD(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	outside := filepath.Join(base, "outside-git")
 	ws := filepath.Join(base, "ws")
 	mustWriteFile(t, filepath.Join(outside, "HEAD"), "ref: refs/heads/leaked-outside-branch\n")
@@ -469,7 +478,7 @@ func TestReadGitBranchBlocksEscapingGitDirAndSymlinkHEAD(t *testing.T) {
 }
 
 func TestForSubdirDetectsSymlinkOrJunctionEscapeAndUsesAllGuardRoots(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	ws1 := filepath.Join(base, "ws1")
 	ws2 := filepath.Join(base, "ws2")
 	outside := filepath.Join(base, "outside")

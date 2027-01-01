@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,7 +102,7 @@ func TestCLIDebugLogAcrossModesAndVersionTag(t *testing.T) {
 	}
 
 	if !debuglog.Enabled {
-		if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(logPath); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("release build must not create %q (err=%v)", logPath, err)
 		}
 		return

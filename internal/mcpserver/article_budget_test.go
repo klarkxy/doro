@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -111,7 +113,7 @@ func TestMCPArticleRankingOutput(t *testing.T) {
 	}
 	data, err := os.ReadFile(logPath)
 	if !debuglog.Enabled {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("release build wrote diagnostics: %v", err)
 		}
 		return

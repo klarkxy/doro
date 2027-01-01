@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -126,7 +127,7 @@ func checks(ctx context.Context, bin *measuredBinary, profile bool) (result []Ch
 		if p.Name == "timeout" || p.Name == "cancel" {
 			before, err := os.ReadFile(filepath.Join(work, p.Name+".before"))
 			_, afterErr := os.Stat(filepath.Join(work, p.Name+".after"))
-			if err != nil || string(before) != "ready" || !os.IsNotExist(afterErr) {
+			if err != nil || string(before) != "ready" || !errors.Is(afterErr, fs.ErrNotExist) {
 				return nil, fmt.Errorf("%s: unexpected side effects", p.Name)
 			}
 			p.Counts = map[string]int{"writes_before": 1, "writes_after": 0}

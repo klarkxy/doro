@@ -535,7 +535,7 @@ func (w *workspace) fsWrite(ctx context.Context, args []any) (any, error) {
 			}
 			existingStreamVer = ver
 		}
-	} else if !os.IsNotExist(statErr) {
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
 		err := fmt.Errorf("cannot stat %q", displayPath)
 		rh.MarkFailed("io_error", err.Error(), nil)
 		return nil, err
@@ -896,7 +896,7 @@ func (w *workspace) fsEdit(ctx context.Context, args []any) (any, error) {
 
 	info, err := os.Stat(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("file not found: %q", displayPath)
 		} else {
 			err = fmt.Errorf("cannot stat %q", displayPath)
@@ -1133,7 +1133,7 @@ func (w *workspace) fsList(ctx context.Context, args []any) (any, error) {
 
 	info, err := os.Stat(absDir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("directory not found: %q", displayDir)
 		} else {
 			err = fmt.Errorf("cannot list %q", displayDir)

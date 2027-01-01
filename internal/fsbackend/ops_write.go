@@ -255,7 +255,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			}
 			existingVer = ver
 		}
-	} else if !os.IsNotExist(statErr) {
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
 		mapped := mapOSError(statErr, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 		return mapped
@@ -381,7 +381,7 @@ func (b *Backend) writeFile(ctx context.Context, syncCall bool, syscallName, raw
 			return conflict
 		}
 		perm = curInfo.Mode().Perm()
-	} else if os.IsNotExist(curErr) {
+	} else if errors.Is(curErr, fs.ErrNotExist) {
 		if existed {
 			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file deleted externally before write", filediff.ErrConcurrentModification)
 			rh.MarkFailed("conflict", conflict.Error(), nil)
@@ -783,7 +783,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 
 	info, lstatErr := os.Lstat(absPath)
 	if lstatErr != nil {
-		if os.IsNotExist(lstatErr) && opts.Force {
+		if errors.Is(lstatErr, fs.ErrNotExist) && opts.Force {
 			rh.MarkCompleted(nil, nil)
 			return nil
 		}
@@ -1252,7 +1252,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 		if linfo, lErr := root.Lstat(nf.rel); lErr == nil && linfo.IsDir() {
 			return failPartial(newFSError(CodeConflict, syscallName, nf.disp, "", "non-file entry replaced by directory during recursive rm", filediff.ErrConcurrentModification), nf.disp)
 		}
-		if err := root.Remove(nf.rel); err != nil && !os.IsNotExist(err) {
+		if err := root.Remove(nf.rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return failPartial(err, nf.disp)
 		}
 		deletedRecords = append(deletedRecords, deletedRec{disp: nf.disp})
@@ -1261,7 +1261,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	// task-removed directory with its original mode for anchored undo (#542).
 	for i := len(subDirs) - 1; i >= 0; i-- {
 		sd := subDirs[i]
-		if err := root.Remove(sd.rel); err != nil && !os.IsNotExist(err) {
+		if err := root.Remove(sd.rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return failPartial(err, safeDisplay)
 		}
 		if tracker != nil {
@@ -1279,7 +1279,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	if lErr != nil || !curRootInfo.IsDir() || !os.SameFile(info, curRootInfo) {
 		return failPartial(newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory identity changed before final removal", filediff.ErrConcurrentModification), safeDisplay)
 	}
-	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(absPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return failPartial(err, safeDisplay)
 	}
 	if tracker != nil {
@@ -1393,7 +1393,7 @@ func (b *Backend) mkdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 			}
 			break
 		}
-		if !os.IsNotExist(sErr) {
+		if !errors.Is(sErr, fs.ErrNotExist) {
 			mapped := mapOSError(sErr, syscallName, safeDisplay, "")
 			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 			return "", mapped
@@ -1419,7 +1419,7 @@ func (b *Backend) mkdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 			rh.MarkFailed("path_guard", mapped.Error(), nil)
 			return "", mapped
 		}
-		if err := os.Mkdir(seg, perm); err != nil && !os.IsExist(err) {
+		if err := os.Mkdir(seg, perm); err != nil && !errors.Is(err, fs.ErrExist) {
 			mapped := mapOSError(err, syscallName, segDisp, "")
 			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 			return "", mapped
@@ -1841,7 +1841,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 			dstPerm = dInfo.Mode().Perm()
 			dstTracked = true
 		}
-	} else if !os.IsNotExist(sErr) {
+	} else if !errors.Is(sErr, fs.ErrNotExist) {
 		mapped := mapOSError(sErr, syscallName, safeOld, safeNew)
 		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
 		return mapped
@@ -1944,7 +1944,7 @@ func (b *Backend) renameOp(ctx context.Context, syncCall bool, syscallName, oldR
 					return conflict
 				}
 			}
-		} else if os.IsNotExist(dErr) {
+		} else if errors.Is(dErr, fs.ErrNotExist) {
 			if dstInfo != nil {
 				conflict := newFSError(CodeConflict, syscallName, safeOld, safeNew, "destination disappeared before rename", filediff.ErrConcurrentModification)
 				rh.MarkFailed("conflict", conflict.Error(), nil)

@@ -3,6 +3,8 @@ package window
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +55,7 @@ func TestFix425_WindowConfigApprovalEnforcedOnSubmitAndExecute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit returned unexpected host error: %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked_submit.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked_submit.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("expected Submit fs.write to be blocked by ModeReadOnly, statErr=%v", statErr)
 	}
 
@@ -65,7 +67,7 @@ func TestFix425_WindowConfigApprovalEnforcedOnSubmitAndExecute(t *testing.T) {
 	if execRes.Status == string(mode.StatusCompleted) {
 		t.Fatalf("expected Window.ExecuteAgentTool fs.write to fail under ModeReadOnly, got completed")
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked_exec.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked_exec.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("expected ExecuteAgentTool fs.write to be blocked by ModeReadOnly, statErr=%v", statErr)
 	}
 }

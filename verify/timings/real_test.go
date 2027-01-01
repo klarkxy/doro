@@ -3,6 +3,7 @@ package timings
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,7 +71,7 @@ func testLogCleanup(t *testing.T, bin *measuredBinary) {
 					t.Fatalf("retry did not collect a fresh profile: %v", err)
 				}
 			}
-			if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+			if _, err := os.Stat(logPath); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("raw log survived: %v", err)
 			}
 		})
@@ -115,7 +116,7 @@ func TestRealStdio(t *testing.T) {
 			t.Fatalf("wrong receipt: %+v", m)
 		}
 		for _, path := range []string{ambient, filepath.Join(dir, "debug.jsonl")} {
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
+			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatal("unexpected raw log")
 			}
 		}

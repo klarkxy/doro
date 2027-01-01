@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -228,7 +229,7 @@ func TestConfinedLinkInspectionFailureWithAllowlist(t *testing.T) {
 	// Unix, including when tests run as root. Do not rely on chmod.
 	root := t.TempDir()
 	target := filepath.Join(strings.Repeat("d", 300), "value.private")
-	if _, err := os.Lstat(filepath.Join(root, target)); err == nil || os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(root, target)); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Skip("filesystem permits the long component")
 	}
 	if err := os.Symlink(target, filepath.Join(root, "second")); err != nil {

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/cli"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/mode"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,7 +54,7 @@ func TestIntegrationsPluginBundleConsistency(t *testing.T) {
 	}
 	for _, base := range []string{"integrations", "integrations/doro-plugin/skills"} {
 		old := filepath.Join(base, "doro-code-mode")
-		if _, err := os.Lstat(old); !os.IsNotExist(err) {
+		if _, err := os.Lstat(old); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("legacy Skill must be absent at %s (stat error: %v)", old, err)
 		}
 	}

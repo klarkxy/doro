@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -157,7 +158,7 @@ func TestWave2B_ApprovalEnforcementAndProjectContextPrompt(t *testing.T) {
 	if !sawAction {
 		t.Fatalf("App.ActionDecider was not invoked for fs.write under --approval mutating")
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("denied fs.write created blocked.txt on disk!")
 	}
 	if !strings.Contains(capturedSystem, "Always run go test") || !strings.Contains(capturedSystem, "advisory coding conventions") {

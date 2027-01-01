@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -835,7 +836,7 @@ func (s *WindowState) CD(ctx context.Context, rawDir string) (string, error) {
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("cd: directory not found: %q", displayPath)
 		}
 		return "", fmt.Errorf("cd: cannot access %q", displayPath)

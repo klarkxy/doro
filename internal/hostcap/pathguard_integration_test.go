@@ -2,7 +2,9 @@ package hostcap
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -576,7 +578,7 @@ func TestDanglingSymlinkWriteCannotBypassGuardrails(t *testing.T) {
 		if err == nil || res.Error == nil || !strings.Contains(res.Error.Message, tc.wantRule) {
 			t.Fatalf("dangling symlink %s bypassed %s! res=%+v err=%v", tc.code, tc.wantRule, res, err)
 		}
-		if _, statErr := os.Stat(tc.target); !os.IsNotExist(statErr) {
+		if _, statErr := os.Stat(tc.target); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("dangling symlink write created protected target %s!", tc.target)
 		}
 	}

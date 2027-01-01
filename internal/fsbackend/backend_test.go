@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,7 +72,7 @@ func TestBackend_HostCapsMatrix(t *testing.T) {
 	assertFSErrorCode(t, err, CodeEACCES)
 	err = bNone.WriteFile(context.Background(), "blocked.txt", []byte("x"), WriteFileOptions{})
 	assertFSErrorCode(t, err, CodeEACCES)
-	if _, statErr := os.Stat(filepath.Join(ws, "blocked.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "blocked.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("FSNone wrote file to disk!")
 	}
 
@@ -93,7 +94,7 @@ func TestBackend_HostCapsMatrix(t *testing.T) {
 	assertFSErrorCode(t, mkdirErr, CodeEROFS)
 	assertFSErrorCode(t, bRO.Rename(context.Background(), "hello.txt", "moved.txt"), CodeEROFS)
 	assertFSErrorCode(t, bRO.CopyFile(context.Background(), "hello.txt", "copy.txt", 0), CodeEROFS)
-	if _, statErr := os.Stat(filepath.Join(ws, "ro.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "ro.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("FSRead created ro.txt on disk!")
 	}
 
@@ -207,7 +208,7 @@ func TestBackend_SyncApprovalFailClosedNeverDeadlocks(t *testing.T) {
 	if !errors.Is(err, ErrSyncApprovalRequired) {
 		t.Fatalf("expected ErrSyncApprovalRequired unwrap, got %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(ws, "sync_blocked.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "sync_blocked.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("writeFileSync wrote to disk despite sync approval refusal!")
 	}
 	sum := col.Finalize(false)
@@ -258,7 +259,7 @@ func TestBackend_AsyncApprovalDenialAndAllow(t *testing.T) {
 
 	ctx1, col1 := receipts.Start(context.Background(), receipts.Options{})
 	assertFSErrorCode(t, b.WriteFile(ctx1, "denied.txt", []byte("nope"), WriteFileOptions{}), CodeEACCES)
-	if _, statErr := os.Stat(filepath.Join(ws, "denied.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "denied.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("denied WriteFile created file on disk!")
 	}
 	if sum := col1.Finalize(false); sum.Denied != 1 {
@@ -583,7 +584,7 @@ func TestBackend_Audit356_OversizedBaselineUndoNeverTruncates(t *testing.T) {
 	if _, err := tr.Undo(context.Background(), bigDelPath); !errors.Is(err, filediff.ErrUndoSnapshotTooLarge) {
 		t.Fatalf("expected ErrUndoSnapshotTooLarge on Undo of deleted oversized file, got %v", err)
 	}
-	if _, statErr := os.Stat(bigDelPath); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(bigDelPath); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("Undo unexpectedly recreated 0-byte big_del.txt!")
 	}
 }

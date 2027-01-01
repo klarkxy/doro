@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -325,7 +326,7 @@ func TestCountScopeArchives_ReadOnlyAndMatchesList(t *testing.T) {
 	if err != nil || existsC || countC != 0 {
 		t.Fatalf("CountScopeArchives(scopeC) = (%d, %t, %v), want (0, false, nil)", countC, existsC, err)
 	}
-	if _, statErr := os.Stat(host.ArchiveScopeDir(dir, scopeC.PhysicalNamespace)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(host.ArchiveScopeDir(dir, scopeC.PhysicalNamespace)); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("CountScopeArchives created scope directory for absent scope")
 	}
 }
@@ -1182,7 +1183,7 @@ func TestFileArchiveStore_LegacyExplicitScopeNamespaceIsolatedAndPruned(t *testi
 	if pruned < 2 {
 		t.Fatalf("expected PruneExpired to clean up both expired legacy archives, pruned=%d", pruned)
 	}
-	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacyFile); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("legacy ns_ archive was not pruned: stat err=%v", err)
 	}
 }

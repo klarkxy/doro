@@ -527,7 +527,7 @@ func (l *dirSourceLoader) load(root *os.Root, virtualPath string, read moduleRea
 // Extension probes can exceed the filesystem's component limit even
 // when the package directory itself is valid. Never retry on permission errors.
 func missingModuleCandidate(name string, err error) bool {
-	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENAMETOOLONG) {
 		return true
 	}
 	// NTFS also reports ERROR_INVALID_NAME for a component over 255 UTF-16 units.

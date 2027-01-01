@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -83,7 +84,7 @@ func TestTUIWave3_DispatchApprovalZeroSideEffectsAndDefaultYOLO(t *testing.T) {
 		}
 
 		// Denied write must have 0 side effects!
-		if _, err := os.Stat(filepath.Join(wsDir, "denied.txt")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(wsDir, "denied.txt")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("denied fs.write created denied.txt!")
 		}
 		// Allowed write succeeded!
@@ -172,7 +173,7 @@ func TestTUIWave3_DispatchApprovalZeroSideEffectsAndDefaultYOLO(t *testing.T) {
 		if code != ExitOK {
 			t.Fatalf("exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 		}
-		if _, err := os.Stat(filepath.Join(wsDir, "confirm_blocked.txt")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(wsDir, "confirm_blocked.txt")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("outer run_code approval bypassed dispatch-time confirmation and created confirm_blocked.txt!")
 		}
 		if !strings.Contains(stdout.String(), "[confirm action] fs.write -> confirm_blocked.txt") {
@@ -533,7 +534,7 @@ func TestTUIWave3_SetupFailsClosedOnNonTTYWithoutSecretReader(t *testing.T) {
 	if strings.Contains(stdout.String()+stderr.String(), leakedCandidate) {
 		t.Fatalf("API key leaked into stdout/stderr on non-TTY setup refusal!")
 	}
-	if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("failed non-TTY setup must not write ~/.doro/config.json")
 	}
 
@@ -682,7 +683,7 @@ func TestTUIWave3_PostResetWindowStateFileDiffsAndBGProcContinuity(t *testing.T)
 	}
 
 	// after_reset.txt was created in gen 2 and removed cleanly by `.undo after_reset.txt`!
-	if _, err := os.Stat(filepath.Join(wsDir, "after_reset.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wsDir, "after_reset.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected .undo after_reset.txt on gen 2 to remove created file")
 	}
 

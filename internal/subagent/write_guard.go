@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -52,7 +53,7 @@ func CaptureFilePrecondition(absPath string, allowedScope []string) (FilePrecond
 
 	linfo, err := os.Lstat(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return pre, nil
 		}
 		return FilePrecondition{}, err
@@ -61,7 +62,7 @@ func CaptureFilePrecondition(absPath string, allowedScope []string) (FilePrecond
 		// Follow symlink only if resolved canonical path was already checked by PathGuard.
 		info, statErr := os.Stat(absPath)
 		if statErr != nil {
-			if os.IsNotExist(statErr) {
+			if errors.Is(statErr, fs.ErrNotExist) {
 				return pre, nil
 			}
 			return FilePrecondition{}, statErr

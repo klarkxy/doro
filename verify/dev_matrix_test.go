@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -924,7 +926,7 @@ func devMatrix10DenyUnauthorizedAndZeroSecretLeaks(t *testing.T) {
 	if err := devfixture.VerifyCount(counterFile, 0); err != nil {
 		t.Fatalf("DEV-10 probe executed despite denial: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(repo.Dir, "denied_artifact.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(repo.Dir, "denied_artifact.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("DEV-10 denied_artifact.txt was unexpectedly created (stat err=%v)", err)
 	}
 	mcpJSON, _ := json.Marshal(pMCP)
@@ -1204,7 +1206,7 @@ func devMatrix12CleanEmptyHomeSetupAndFirstEdit(t *testing.T) {
 		t.Fatalf("DEV-12 secret leak detected: %v", err)
 	}
 	// Ensure no config/key artifact was written into the repo directory.
-	if _, err := os.Stat(wsCfg); !os.IsNotExist(err) {
+	if _, err := os.Stat(wsCfg); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("DEV-12 unexpected .doro.json left in repo")
 	}
 }

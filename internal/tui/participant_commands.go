@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/klarkxy/doro/internal/console"
 )
@@ -67,130 +66,6 @@ func (t *TUI) takeoverController() TakeoverController {
 		return tc
 	}
 	return nil
-}
-
-var ignoredTUIAtMentionTags = map[string]bool{
-	"param":                    true,
-	"returns":                  true,
-	"return":                   true,
-	"type":                     true,
-	"typedef":                  true,
-	"callback":                 true,
-	"template":                 true,
-	"deprecated":               true,
-	"todo":                     true,
-	"fixme":                    true,
-	"note":                     true,
-	"example":                  true,
-	"see":                      true,
-	"throws":                   true,
-	"throw":                    true,
-	"author":                   true,
-	"link":                     true,
-	"description":              true,
-	"desc":                     true,
-	"version":                  true,
-	"license":                  true,
-	"since":                    true,
-	"class":                    true,
-	"constructor":              true,
-	"property":                 true,
-	"prop":                     true,
-	"override":                 true,
-	"readonly":                 true,
-	"namespace":                true,
-	"extends":                  true,
-	"augments":                 true,
-	"implements":               true,
-	"private":                  true,
-	"public":                   true,
-	"protected":                true,
-	"internal":                 true,
-	"memberof":                 true,
-	"member":                   true,
-	"default":                  true,
-	"defaultvalue":             true,
-	"global":                   true,
-	"ignore":                   true,
-	"suppress":                 true,
-	"file":                     true,
-	"fileoverview":             true,
-	"module":                   true,
-	"exports":                  true,
-	"function":                 true,
-	"func":                     true,
-	"method":                   true,
-	"var":                      true,
-	"const":                    true,
-	"enum":                     true,
-	"interface":                true,
-	"mixin":                    true,
-	"mixes":                    true,
-	"borrows":                  true,
-	"fires":                    true,
-	"emits":                    true,
-	"listens":                  true,
-	"event":                    true,
-	"summary":                  true,
-	"async":                    true,
-	"generator":                true,
-	"yields":                   true,
-	"this":                     true,
-	"abstract":                 true,
-	"virtual":                  true,
-	"static":                   true,
-	"access":                   true,
-	"alias":                    true,
-	"lends":                    true,
-	"requires":                 true,
-	"tutorial":                 true,
-	"variation":                true,
-	"copyright":                true,
-	"preserve":                 true,
-	"ts-ignore":                true,
-	"ts-expect-error":          true,
-	"ts-nocheck":               true,
-	"ts-check":                 true,
-	"eslint-disable":           true,
-	"eslint-enable":            true,
-	"eslint-disable-next":      true,
-	"eslint-disable-line":      true,
-	"eslint-disable-next-line": true,
-	"jsx":                      true,
-	"jsxfrag":                  true,
-	"jsxruntime":               true,
-	"jsximportsource":          true,
-}
-
-func parseTUIAtMentionRaw(text string) (target, body string, ok bool) {
-	trimmed := strings.TrimSpace(text)
-	if !strings.HasPrefix(trimmed, "@") || len(trimmed) < 2 {
-		return "", text, false
-	}
-	rest := trimmed[1:]
-	end := 0
-	for i, r := range rest {
-		if unicode.IsSpace(r) {
-			break
-		}
-		end = i + len(string(r))
-	}
-	if end == 0 {
-		return "", text, false
-	}
-	candidate := strings.TrimRight(rest[:end], ":：,，")
-	if candidate == "" {
-		return "", text, false
-	}
-	for i, r := range candidate {
-		if i == 0 && !unicode.IsLetter(r) {
-			return "", text, false
-		}
-		if i > 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
-			return "", text, false
-		}
-	}
-	return candidate, strings.TrimSpace(rest[end:]), true
 }
 
 func (t *TUI) hasInvitedSecondParticipantLocked() bool {

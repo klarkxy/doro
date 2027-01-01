@@ -484,13 +484,26 @@ func (b *Backend) UnlinkSync(ctx context.Context, rawPath string) error {
 	return b.unlinkOp(ctx, true, "unlinkSync", rawPath)
 }
 
-func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawPath string) error {
+type preparedRemovalTarget struct {
+	absPath     string
+	safeDisplay string
+	rh          *receipts.Handle
+}
+
+func (b *Backend) prepareRemovalTarget(
+	ctx context.Context,
+	syncCall bool,
+	syscallName, rawPath, approvalDetail string,
+	recursivePreCheck bool,
+	conflictMsg string,
+	approvalArgParts ...string,
+) (context.Context, preparedRemovalTarget, error) {
 	ctx = b.withActiveCWD(ctx)
 	if err := validateRawPath(rawPath, syscallName); err != nil {
-		return err
+		return ctx, preparedRemovalTarget{}, err
 	}
 	if err := b.checkCapWrite(ctx, syscallName, rawPath, "", receipts.KindFSRemove); err != nil {
-		return err
+		return ctx, preparedRemovalTarget{}, err
 	}
 
 	absPath, displayPath, hops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
@@ -500,76 +513,95 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, safe); rh != nil {
 			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
 		}
-		return mapped
+		return ctx, preparedRemovalTarget{}, mapped
 	}
 	safeDisplay := b.redactText(ctx, displayPath)
+
+	// Enforce PathGuard and Approval BEFORE probing os.Lstat or returning EISDIR
+	// so protected or unapproved targets never leak existence or directory type.
 	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, safeDisplay)
 	if err := b.guard.CheckUnlinkTarget(absPath, rawPath); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
-		return mapped
+		return ctx, preparedRemovalTarget{}, mapped
 	}
 	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, absPath, displayPath, hops); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
-		return mapped
+		return ctx, preparedRemovalTarget{}, mapped
+	}
+	if recursivePreCheck {
+		if preInfo, lErr := os.Lstat(absPath); lErr == nil && preInfo.IsDir() {
+			if err := b.guard.CheckRemoveTree(ctx, absPath); err != nil {
+				mapped := mapOSError(err, syscallName, safeDisplay, "")
+				rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
+				return ctx, preparedRemovalTarget{}, mapped
+			}
+		}
 	}
 
+	hashParts := make([]string, 0, 1+len(approvalArgParts))
+	hashParts = append(hashParts, syscallName)
+	hashParts = append(hashParts, approvalArgParts...)
 	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
 		Kind:           approval.ActionFSDelete,
 		Mutating:       true,
 		OutOfWorkspace: b.isOutOfWorkspace(absPath),
 		Target:         safeDisplay,
-		Detail:         syscallName,
+		Detail:         approvalDetail,
 		ResolvedPath:   absPath,
-		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, syscallName),
+		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, hashParts...),
 	}, rh); err != nil {
-		return err
+		return ctx, preparedRemovalTarget{}, err
 	}
 
+	// Post-approval TOCTOU canonical target re-verification.
 	reAbs, reDisp, reHops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
 	if err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
-		return mapped
+		return ctx, preparedRemovalTarget{}, mapped
+	}
+	if err := b.guard.CheckUnlinkTarget(reAbs, rawPath); err != nil {
+		mapped := mapOSError(err, syscallName, safeDisplay, "")
+		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
+		return ctx, preparedRemovalTarget{}, mapped
 	}
 	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, reAbs, reDisp, reHops); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
 		rh.MarkFailed(receiptErrorCategory(mapped, "path_guard"), mapped.Error(), nil)
-		return mapped
+		return ctx, preparedRemovalTarget{}, mapped
 	}
 	if !sameResolvedPath(absPath, reAbs) {
-		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during unlink", filediff.ErrConcurrentModification)
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", conflictMsg, filediff.ErrConcurrentModification)
 		rh.MarkFailed("conflict", conflict.Error(), nil)
-		return conflict
+		return ctx, preparedRemovalTarget{}, conflict
 	}
 
-	unlock := b.lockPaths(absPath)
-	defer unlock()
+	return ctx, preparedRemovalTarget{
+		absPath:     absPath,
+		safeDisplay: safeDisplay,
+		rh:          rh,
+	}, nil
+}
 
-	// Coordinate cross-task / parent-vs-subagent unlink conflicts & side effects (#463).
-	var unlinkLease *approval.WriteLease
+func (b *Backend) removeSingleEntry(
+	ctx context.Context,
+	syscallName, opLabel, absPath, safeDisplay string,
+	info fs.FileInfo,
+	rh *receipts.Handle,
+) error {
+	// Coordinate cross-task / parent-vs-subagent removal conflicts & side effects (#463).
+	var removeLease *approval.WriteLease
 	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
 		var wgErr error
-		unlinkLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
+		removeLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
 		if wgErr != nil {
 			mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
 			rh.MarkFailed("conflict", mapped.Error(), nil)
 			return mapped
 		}
-		defer unlinkLease.Release()
-	}
-
-	info, lstatErr := os.Lstat(absPath)
-	if lstatErr != nil {
-		mapped := mapOSError(lstatErr, syscallName, safeDisplay, "")
-		rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-		return mapped
-	}
-	if info.IsDir() {
-		dirErr := newFSError(CodeEISDIR, syscallName, safeDisplay, "", "illegal operation on a directory", nil)
-		rh.MarkFailed("is_dir", dirErr.Error(), nil)
-		return dirErr
+		defer removeLease.Release()
 	}
 
 	tracker := b.activeTracker(ctx)
@@ -613,7 +645,7 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 		gitState = b.detectGitState(ctx, absPath)
 	}
 	if ctx.Err() != nil {
-		rh.MarkFailed("canceled", "context canceled before unlink", nil)
+		rh.MarkFailed("canceled", "context canceled before "+opLabel, nil)
 		return ctx.Err()
 	}
 
@@ -626,7 +658,7 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 		return mapped
 	}
 	if curInfo.IsDir() || !os.SameFile(info, curInfo) {
-		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file identity changed before unlink", filediff.ErrConcurrentModification)
+		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file identity changed before "+opLabel, filediff.ErrConcurrentModification)
 		rh.MarkFailed("conflict", conflict.Error(), nil)
 		return conflict
 	}
@@ -650,7 +682,7 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 			curVer = filediff.VersionOf(curRaw)
 		}
 		if curVer != oldVer {
-			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file changed on disk before unlink", filediff.ErrConcurrentModification)
+			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file changed on disk before "+opLabel, filediff.ErrConcurrentModification)
 			rh.MarkFailed("conflict", conflict.Error(), nil)
 			return conflict
 		}
@@ -682,11 +714,35 @@ func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawP
 			DiffID:     fd.ID,
 		}
 	}
-	if unlinkLease != nil {
-		unlinkLease.Commit("missing", "deleted")
+	if removeLease != nil {
+		removeLease.Commit("missing", "deleted")
 	}
 	rh.MarkCompleted(diffStat, nil)
 	return nil
+}
+
+func (b *Backend) unlinkOp(ctx context.Context, syncCall bool, syscallName, rawPath string) error {
+	ctx, target, err := b.prepareRemovalTarget(ctx, syncCall, syscallName, rawPath, syscallName, false, "target path changed during unlink")
+	if err != nil {
+		return err
+	}
+
+	unlock := b.lockPaths(target.absPath)
+	defer unlock()
+
+	info, lstatErr := os.Lstat(target.absPath)
+	if lstatErr != nil {
+		mapped := mapOSError(lstatErr, syscallName, target.safeDisplay, "")
+		target.rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
+		return mapped
+	}
+	if info.IsDir() {
+		dirErr := newFSError(CodeEISDIR, syscallName, target.safeDisplay, "", "illegal operation on a directory", nil)
+		target.rh.MarkFailed("is_dir", dirErr.Error(), nil)
+		return dirErr
+	}
+
+	return b.removeSingleEntry(ctx, syscallName, "unlink", target.absPath, target.safeDisplay, info, target.rh)
 }
 
 // Rm removes files or directories (with Force and Recursive support).
@@ -702,81 +758,14 @@ func (b *Backend) RmSync(ctx context.Context, rawPath string, opts RmOptions) er
 }
 
 func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath string, opts RmOptions, dirsOnly bool) error {
-	ctx = b.withActiveCWD(ctx)
-	if err := validateRawPath(rawPath, syscallName); err != nil {
-		return err
-	}
-	if err := b.checkCapWrite(ctx, syscallName, rawPath, "", receipts.KindFSRemove); err != nil {
-		return err
-	}
-
-	absPath, displayPath, hops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	recursiveArg := fmt.Sprintf("recursive=%t", opts.Recursive)
+	forceArg := fmt.Sprintf("force=%t", opts.Force)
+	approvalDetail := fmt.Sprintf("%s %s %s", syscallName, recursiveArg, forceArg)
+	ctx, target, err := b.prepareRemovalTarget(ctx, syncCall, syscallName, rawPath, approvalDetail, opts.Recursive, "target path changed during rm", recursiveArg, forceArg)
 	if err != nil {
-		safe := b.redactText(ctx, rawPath)
-		mapped := mapOSError(err, syscallName, safe, "")
-		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, safe); rh != nil {
-			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
-		}
-		return mapped
-	}
-	safeDisplay := b.redactText(ctx, displayPath)
-
-	// Enforce PathGuard and Approval BEFORE probing os.Lstat or returning EISDIR
-	// so protected or unapproved targets never leak existence or directory type.
-	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, safeDisplay)
-	if err := b.guard.CheckUnlinkTarget(absPath, rawPath); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkDenied("path_guard", mapped.Error())
-		return mapped
-	}
-	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, absPath, displayPath, hops); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkDenied("path_guard", mapped.Error())
-		return mapped
-	}
-	if opts.Recursive {
-		if preInfo, lErr := os.Lstat(absPath); lErr == nil && preInfo.IsDir() {
-			if err := b.guard.CheckRemoveTree(ctx, absPath); err != nil {
-				mapped := mapOSError(err, syscallName, safeDisplay, "")
-				rh.MarkDenied("path_guard", mapped.Error())
-				return mapped
-			}
-		}
-	}
-
-	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
-		Kind:           approval.ActionFSDelete,
-		Mutating:       true,
-		OutOfWorkspace: b.isOutOfWorkspace(absPath),
-		Target:         safeDisplay,
-		Detail:         fmt.Sprintf("%s recursive=%t force=%t", syscallName, opts.Recursive, opts.Force),
-		ResolvedPath:   absPath,
-		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, syscallName, fmt.Sprintf("recursive=%t", opts.Recursive), fmt.Sprintf("force=%t", opts.Force)),
-	}, rh); err != nil {
 		return err
 	}
-
-	reAbs, reDisp, reHops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
-	if err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed("path_guard", mapped.Error(), nil)
-		return mapped
-	}
-	if err := b.guard.CheckUnlinkTarget(reAbs, rawPath); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed("path_guard", mapped.Error(), nil)
-		return mapped
-	}
-	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, reAbs, reDisp, reHops); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed("path_guard", mapped.Error(), nil)
-		return mapped
-	}
-	if !sameResolvedPath(absPath, reAbs) {
-		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target path changed during rm", filediff.ErrConcurrentModification)
-		rh.MarkFailed("conflict", conflict.Error(), nil)
-		return conflict
-	}
+	absPath, safeDisplay, rh := target.absPath, target.safeDisplay, target.rh
 
 	unlock := b.lockPaths(absPath)
 	defer unlock()
@@ -799,127 +788,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 			rh.MarkFailed("not_dir", notDir.Error(), nil)
 			return notDir
 		}
-		var rmLease *approval.WriteLease
-		if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {
-			var wgErr error
-			rmLease, wgErr = wg.BeginWrite(owner, absPath, safeDisplay, "")
-			if wgErr != nil {
-				mapped := mapOSError(wgErr, syscallName, safeDisplay, "")
-				rh.MarkFailed("conflict", mapped.Error(), nil)
-				return mapped
-			}
-			defer rmLease.Release()
-		}
-		tracker := b.activeTracker(ctx)
-		var (
-			oldRaw       []byte
-			oldOversized bool
-			oldVer       string
-			gitState     filediff.GitState
-		)
-		isRegular := info.Mode().IsRegular()
-		if isRegular && tracker != nil {
-			if info.Size() <= b.maxFileBytes {
-				raw, rErr := os.ReadFile(absPath)
-				if rErr != nil {
-					mapped := mapOSError(rErr, syscallName, safeDisplay, "")
-					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-					return mapped
-				}
-				oldRaw = raw
-				oldVer = filediff.VersionOf(raw)
-				if err := tracker.CheckPrecondition(absPath, "", oldRaw, true); err != nil {
-					mapped := mapOSError(err, syscallName, safeDisplay, "")
-					rh.MarkFailed("conflict", mapped.Error(), nil)
-					return mapped
-				}
-			} else {
-				ver, vErr := computeStreamedFileVersion(absPath)
-				if vErr != nil {
-					mapped := mapOSError(vErr, syscallName, safeDisplay, "")
-					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-					return mapped
-				}
-				if err := tracker.CheckPreconditionVersion(absPath, "", ver); err != nil {
-					mapped := mapOSError(err, syscallName, safeDisplay, "")
-					rh.MarkFailed("conflict", mapped.Error(), nil)
-					return mapped
-				}
-				oldOversized = true
-				oldVer = ver
-			}
-			gitState = b.detectGitState(ctx, absPath)
-		}
-		if ctx.Err() != nil {
-			rh.MarkFailed("canceled", "context canceled before rm", nil)
-			return ctx.Err()
-		}
-		curInfo, curErr := os.Lstat(absPath)
-		if curErr != nil {
-			mapped := mapOSError(curErr, syscallName, safeDisplay, "")
-			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-			return mapped
-		}
-		if curInfo.IsDir() || !os.SameFile(info, curInfo) {
-			conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target file changed before rm", filediff.ErrConcurrentModification)
-			rh.MarkFailed("conflict", conflict.Error(), nil)
-			return conflict
-		}
-		if isRegular && tracker != nil {
-			var curVer string
-			if oldOversized {
-				v, vErr := computeStreamedFileVersion(absPath)
-				if vErr != nil {
-					mapped := mapOSError(vErr, syscallName, safeDisplay, "")
-					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-					return mapped
-				}
-				curVer = v
-			} else {
-				curRaw, rErr := os.ReadFile(absPath)
-				if rErr != nil {
-					mapped := mapOSError(rErr, syscallName, safeDisplay, "")
-					rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-					return mapped
-				}
-				curVer = filediff.VersionOf(curRaw)
-			}
-			if curVer != oldVer {
-				conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "file changed on disk before rm", filediff.ErrConcurrentModification)
-				rh.MarkFailed("conflict", conflict.Error(), nil)
-				return conflict
-			}
-			if oldOversized {
-				tracker.CaptureBaselineWithoutSnapshot(absPath, safeDisplay, oldVer, curInfo.Mode().Perm(), gitState)
-			} else {
-				tracker.CaptureBaselineOnce(absPath, safeDisplay, oldRaw, curInfo.Mode().Perm(), true, gitState)
-			}
-		}
-		rh.MarkStarted(nil)
-		if err := os.Remove(absPath); err != nil {
-			if isRegular && tracker != nil {
-				tracker.DiscardPendingBaseline(absPath)
-			}
-			mapped := mapOSError(err, syscallName, safeDisplay, "")
-			rh.MarkFailed(receiptErrorCategory(mapped, "io_error"), mapped.Error(), nil)
-			return mapped
-		}
-		var diffStat *receipts.DiffStat
-		if isRegular && tracker != nil {
-			fd := tracker.RecordMutation(absPath, safeDisplay, "deleted", oldRaw, nil, "")
-			diffStat = &receipts.DiffStat{
-				ChangeType: fd.ChangeType,
-				Additions:  fd.Additions,
-				Deletions:  fd.Deletions,
-				Binary:     fd.Binary,
-				DiffID:     fd.ID,
-			}
-		}
-		if rmLease != nil {
-			rmLease.Commit("missing", "deleted")
-		}
-		rh.MarkCompleted(diffStat, nil)
-		return nil
+		return b.removeSingleEntry(ctx, syscallName, "rm", absPath, safeDisplay, info, rh)
 	}
 
 	if !opts.Recursive {
@@ -930,7 +799,7 @@ func (b *Backend) rmOp(ctx context.Context, syncCall bool, syscallName, rawPath 
 	// Re-run CheckRemoveTree post-approval to close TOCTOU swaps inside the directory.
 	if err := b.guard.CheckRemoveTree(ctx, absPath); err != nil {
 		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkDenied("path_guard", mapped.Error())
+		rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
 		return mapped
 	}
 
@@ -1446,70 +1315,11 @@ func (b *Backend) rmdirOp(ctx context.Context, syncCall bool, syscallName, rawPa
 	if opts.Recursive {
 		return b.rmOp(ctx, syncCall, syscallName, rawPath, RmOptions{Recursive: true}, true)
 	}
-	ctx = b.withActiveCWD(ctx)
-	if err := validateRawPath(rawPath, syscallName); err != nil {
-		return err
-	}
-	if err := b.checkCapWrite(ctx, syscallName, rawPath, "", receipts.KindFSRemove); err != nil {
-		return err
-	}
-
-	absPath, displayPath, hops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
+	ctx, target, err := b.prepareRemovalTarget(ctx, syncCall, syscallName, rawPath, syscallName, false, "target directory changed during rmdir")
 	if err != nil {
-		safe := b.redactText(ctx, rawPath)
-		mapped := mapOSError(err, syscallName, safe, "")
-		if rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, safe); rh != nil {
-			rh.MarkDenied(receiptErrorCategory(mapped, "path_guard"), mapped.Error())
-		}
-		return mapped
-	}
-	safeDisplay := b.redactText(ctx, displayPath)
-	rh := receipts.FromContext(ctx).Attempt(receipts.KindFSRemove, true, safeDisplay)
-	if err := b.guard.CheckUnlinkTarget(absPath, rawPath); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkDenied("path_guard", mapped.Error())
-		return mapped
-	}
-	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, absPath, displayPath, hops); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkDenied("path_guard", mapped.Error())
-		return mapped
-	}
-
-	if err := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
-		Kind:           approval.ActionFSDelete,
-		Mutating:       true,
-		OutOfWorkspace: b.isOutOfWorkspace(absPath),
-		Target:         safeDisplay,
-		Detail:         syscallName,
-		ResolvedPath:   absPath,
-		ArgsHash:       approval.CanonicalArgsHash(approval.ActionFSDelete, absPath, syscallName),
-	}, rh); err != nil {
 		return err
 	}
-
-	// Post-approval TOCTOU canonical target re-verification.
-	reAbs, reDisp, reHops, err := b.guard.ResolveLeafPathWithHopsCtx(ctx, rawPath)
-	if err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed("path_guard", mapped.Error(), nil)
-		return mapped
-	}
-	if err := b.guard.CheckUnlinkTarget(reAbs, rawPath); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed("path_guard", mapped.Error(), nil)
-		return mapped
-	}
-	if err := b.guard.CheckOperationWithHops(pathguard.PathOpRemove, rawPath, reAbs, reDisp, reHops); err != nil {
-		mapped := mapOSError(err, syscallName, safeDisplay, "")
-		rh.MarkFailed("path_guard", mapped.Error(), nil)
-		return mapped
-	}
-	if !sameResolvedPath(absPath, reAbs) {
-		conflict := newFSError(CodeConflict, syscallName, safeDisplay, "", "target directory changed during rmdir", filediff.ErrConcurrentModification)
-		rh.MarkFailed("conflict", conflict.Error(), nil)
-		return conflict
-	}
+	absPath, safeDisplay, rh := target.absPath, target.safeDisplay, target.rh
 
 	var rmdirLease *approval.WriteLease
 	if wg, owner := approval.WriteGuardFromContext(ctx); wg != nil {

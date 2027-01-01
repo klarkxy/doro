@@ -2,6 +2,7 @@ package preview
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,5 +222,168 @@ func TestBinarySecretRedactionJSONPrecisionUTF8BoundaryAndWideCSV(t *testing.T) 
 	deepDoc, err := LoadFile(ws, "deep.json", nil)
 	if err != nil || deepDoc.ParseError != "" || deepDoc.Text != deepJSON {
 		t.Fatalf("deeply nested JSON mishandled: err=%v parseErr=%q len=%d", err, deepDoc.ParseError, len(deepDoc.Text))
+	}
+}
+
+func TestListDirSymlinksAndJunctions(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "ws")
+	outside := filepath.Join(base, "outside")
+	writeTestFile(t, filepath.Join(ws, "plain.txt"), []byte("plain"))
+	writeTestFile(t, filepath.Join(ws, "sub", "nested", "inner.txt"), []byte("inner"))
+	writeTestFile(t, filepath.Join(ws, ".git", "HEAD"), []byte("ref: refs/heads/main\n"))
+	writeTestFile(t, filepath.Join(outside, "secret.txt"), []byte("top-secret"))
+
+	hasSymlinks := true
+	trySymlink := func(target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			if runtime.GOOS == "windows" {
+				hasSymlinks = false
+				return
+			}
+			t.Fatalf("symlink %s -> %s: %v", link, target, err)
+		}
+	}
+
+	// Escaping file and directory symlinks.
+	trySymlink(filepath.Join(outside, "secret.txt"), filepath.Join(ws, "escape_file.txt"))
+	trySymlink(outside, filepath.Join(ws, "escape_dir"))
+
+	// Valid in-workspace file and directory symlinks.
+	trySymlink(filepath.Join(ws, "plain.txt"), filepath.Join(ws, "in_file_link.txt"))
+	trySymlink(filepath.Join(ws, "sub"), filepath.Join(ws, "in_dir_link"))
+
+	// Chained symlinks: one contained inside ws, one escaping outside ws.
+	trySymlink("in_file_link.txt", filepath.Join(ws, "chain_ok.txt"))
+	trySymlink("escape_file.txt", filepath.Join(ws, "chain_escape.txt"))
+
+	// Dangling symlink (both inside and outside).
+	trySymlink(filepath.Join(ws, "does_not_exist.txt"), filepath.Join(ws, "dangling_in.txt"))
+	trySymlink(filepath.Join(outside, "does_not_exist.txt"), filepath.Join(ws, "dangling_out.txt"))
+
+	// Nested directory symlinks (one valid, one escaping).
+	trySymlink(filepath.Join(ws, "plain.txt"), filepath.Join(ws, "sub", "nested", "valid_up.txt"))
+	trySymlink(filepath.Join(outside, "secret.txt"), filepath.Join(ws, "sub", "nested", "escape_nested.txt"))
+
+	// Windows NTFS junction tests (escaping and in-workspace).
+	junctionChecked := false
+	if runtime.GOOS == "windows" {
+		escapeJunc := filepath.Join(ws, "escape_junction")
+		inJunc := filepath.Join(ws, "in_junction")
+		if err := exec.Command("cmd", "/c", "mklink", "/J", escapeJunc, outside).Run(); err == nil {
+			if err := exec.Command("cmd", "/c", "mklink", "/J", inJunc, filepath.Join(ws, "sub")).Run(); err == nil {
+				junctionChecked = true
+			}
+		}
+	}
+
+	rootListing, err := ListDir(ws, ".")
+	if err != nil {
+		t.Fatalf("ListDir root: %v", err)
+	}
+	byName := make(map[string]DirEntry, len(rootListing.Entries))
+	for _, e := range rootListing.Entries {
+		byName[e.Name] = e
+	}
+
+	if _, ok := byName[".git"]; ok {
+		t.Fatal("ListDir leaked .git directory")
+	}
+	if e, ok := byName["plain.txt"]; !ok || e.Dir || e.Size != 5 {
+		t.Fatalf("missing or wrong plain.txt entry: %+v", e)
+	}
+	if e, ok := byName["sub"]; !ok || !e.Dir {
+		t.Fatalf("missing or wrong sub entry: %+v", e)
+	}
+
+	if hasSymlinks {
+		for _, forbidden := range []string{"escape_file.txt", "escape_dir", "chain_escape.txt", "dangling_in.txt", "dangling_out.txt"} {
+			if _, ok := byName[forbidden]; ok {
+				t.Errorf("ListDir leaked forbidden symlink entry %q", forbidden)
+			}
+		}
+		if e, ok := byName["in_file_link.txt"]; !ok || e.Dir || e.Size != 5 {
+			t.Errorf("expected valid in-workspace file symlink, got ok=%v entry=%+v", ok, e)
+		}
+		if e, ok := byName["in_dir_link"]; !ok || !e.Dir {
+			t.Errorf("expected valid in-workspace dir symlink, got ok=%v entry=%+v", ok, e)
+		}
+		if e, ok := byName["chain_ok.txt"]; !ok || e.Dir || e.Size != 5 {
+			t.Errorf("expected valid chained file symlink, got ok=%v entry=%+v", ok, e)
+		}
+
+		// Verify nested directory listing also filters escaping symlinks and keeps valid ones.
+		nestedListing, err := ListDir(ws, "sub/nested")
+		if err != nil {
+			t.Fatalf("ListDir sub/nested: %v", err)
+		}
+		nestedByName := make(map[string]DirEntry, len(nestedListing.Entries))
+		for _, e := range nestedListing.Entries {
+			nestedByName[e.Name] = e
+		}
+		if _, ok := nestedByName["escape_nested.txt"]; ok {
+			t.Errorf("ListDir(sub/nested) leaked escaping symlink")
+		}
+		if e, ok := nestedByName["inner.txt"]; !ok || e.Dir || e.RelPath != "sub/nested/inner.txt" {
+			t.Errorf("missing or wrong inner.txt: ok=%v entry=%+v", ok, e)
+		}
+		if e, ok := nestedByName["valid_up.txt"]; !ok || e.Dir || e.Size != 5 {
+			t.Errorf("missing or wrong valid_up.txt: ok=%v entry=%+v", ok, e)
+		}
+	}
+
+	if junctionChecked {
+		if _, ok := byName["escape_junction"]; ok {
+			t.Errorf("ListDir leaked escaping Windows NTFS junction")
+		}
+		if e, ok := byName["in_junction"]; !ok || !e.Dir {
+			t.Errorf("expected valid in-workspace Windows NTFS junction, got ok=%v entry=%+v", ok, e)
+		}
+	}
+}
+
+func BenchmarkListDir(b *testing.B) {
+	cases := []struct {
+		name  string
+		rel   string
+		count int
+	}{
+		{name: "root_50", rel: ".", count: 50},
+		{name: "root_200", rel: ".", count: 200},
+		{name: "root_600", rel: ".", count: 600},
+		{name: "nested3_50", rel: "a/b/c", count: 50},
+		{name: "nested3_200", rel: "a/b/c", count: 200},
+		{name: "nested3_600", rel: "a/b/c", count: 600},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			root := b.TempDir()
+			targetDir := root
+			if tc.rel != "." {
+				targetDir = filepath.Join(root, filepath.FromSlash(tc.rel))
+			}
+			if err := os.MkdirAll(targetDir, 0755); err != nil {
+				b.Fatal(err)
+			}
+			for i := range tc.count {
+				name := fmt.Sprintf("file_%04d.txt", i)
+				if err := os.WriteFile(filepath.Join(targetDir, name), []byte("hello"), 0644); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				listing, err := ListDir(root, tc.rel)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(listing.Entries) == 0 {
+					b.Fatal("empty listing")
+				}
+			}
+		})
 	}
 }

@@ -215,7 +215,10 @@ func TestAgent_ClosedInterruptChannelDoesNotCancelOrSpin(t *testing.T) {
 	interruptCh := make(chan struct{})
 	close(interruptCh)
 
-	app, stdout, stderr := newTestApp("", emptyEnv)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+	app := NewApp("v0.1.0-test", strings.NewReader(""), stdout, stderr)
+	app.Getenv = emptyEnv
 	app.AgentInterrupt = interruptCh
 	app.LLMClient = llm.NewMockClient(
 		func(ctx context.Context, req llm.Request, emit func(llm.Event) error) (llm.Response, error) {

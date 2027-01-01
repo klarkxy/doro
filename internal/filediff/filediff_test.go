@@ -957,12 +957,49 @@ func TestListChangesStatFastPathAndGranularityWindow(t *testing.T) {
 		t.Fatalf("aged same-size edit with changed mtime was not detected: %+v", live2)
 	}
 
-	// Force identical mtime back on the modified file: UndoExpected must NEVER skip ReadFile + SHA-256!
+	// Force identical mtime back on the modified file: ctime/ChangeTime still
+	// advances, so BOTH ListChanges/GetDiff and UndoExpected must detect drift!
 	if err := os.Chtimes(p2, st2.ModTime(), st2.ModTime()); err != nil {
 		t.Fatal(err)
 	}
+	if got2, ok := tr2.GetDiff(p2); !ok || !got2.ExternalDrift || got2.CanUndo {
+		t.Fatalf("GetDiff missed aged same-size edit with preserved mtime: ok=%v diff=%+v", ok, got2)
+	}
+	live2 = tr2.ListChanges()
+	if len(live2) != 1 || !live2[0].ExternalDrift || live2[0].CanUndo {
+		t.Fatalf("ListChanges missed aged same-size edit with preserved mtime: %+v", live2)
+	}
 	if _, err := tr2.UndoExpected(context.Background(), p2, d2.ID); !errors.Is(err, ErrUndoConflict) {
 		t.Fatalf("UndoExpected must always hash file and return ErrUndoConflict even with forged mtime, got %v", err)
+	}
+
+	// External same-size write racing between doro's write and RecordMutation must
+	// not capture a false stat fingerprint that hides drift after aging.
+	pRace := filepath.Join(ws, "race.txt")
+	if err := os.WriteFile(pRace, orig2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trRace := NewTracker(guard, nil)
+	nowRace := time.Now()
+	trRace.nowFunc = func() time.Time { return nowRace }
+	trRace.CaptureBaselineOnce(pRace, "race.txt", orig2, 0o644, true, GitStateNonGit)
+	if err := WriteFileAtomic(context.Background(), pRace, edit2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an external same-size write landing BEFORE RecordMutation runs.
+	if err := os.WriteFile(pRace, ext2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dRace := trRace.RecordMutation(pRace, "race.txt", "modified", orig2, edit2, VersionOf(edit2))
+	nowRace = time.Now().Add(10 * time.Second)
+	if gotRace, ok := trRace.GetDiff(pRace); !ok || !gotRace.ExternalDrift || gotRace.CanUndo {
+		t.Fatalf("GetDiff missed pre-RecordMutation same-size external write: ok=%v diff=%+v", ok, gotRace)
+	}
+	if liveRace := trRace.ListChanges(); len(liveRace) != 1 || !liveRace[0].ExternalDrift || liveRace[0].CanUndo {
+		t.Fatalf("ListChanges missed pre-RecordMutation same-size external write: %+v", liveRace)
+	}
+	if _, err := trRace.UndoExpected(context.Background(), pRace, dRace.ID); !errors.Is(err, ErrUndoConflict) {
+		t.Fatalf("UndoExpected expected ErrUndoConflict on pre-RecordMutation race, got %v", err)
 	}
 
 	// 3. Swapped symlink at file and swapped parent directory symlink must be rejected by both ListChanges and UndoExpected.
@@ -1064,6 +1101,8 @@ func TestListChangesMetadataAndStatFastPathAllocationBound(t *testing.T) {
 	// Measure bytes allocated per ListChangesMetadata call.
 	// Reading 200 x 64 KiB files would allocate > 12.8 MiB; zero-I/O metadata copy should allocate < 256 KiB.
 	metaRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			changes := tr.ListChangesMetadata()
 			if len(changes) != fileCount {
@@ -1071,6 +1110,9 @@ func TestListChangesMetadataAndStatFastPathAllocationBound(t *testing.T) {
 			}
 		}
 	})
+	if metaRes.AllocedBytesPerOp() <= 0 {
+		t.Fatalf("ListChangesMetadata AllocedBytesPerOp() = %d, want > 0 (b.ReportAllocs must be active)", metaRes.AllocedBytesPerOp())
+	}
 	if metaRes.AllocedBytesPerOp() > 256*1024 {
 		t.Fatalf("ListChangesMetadata allocated %d B/op (> 256 KiB); suspected regression to full-file disk reads", metaRes.AllocedBytesPerOp())
 	}
@@ -1078,6 +1120,8 @@ func TestListChangesMetadataAndStatFastPathAllocationBound(t *testing.T) {
 	// Measure bytes allocated per stat-guarded ListChanges call on 200 aged unchanged 64 KiB files.
 	// Reading all files would allocate > 12.8 MiB; stat-guarded fast path should allocate < 1 MiB.
 	liveRes := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			changes := tr.ListChanges()
 			if len(changes) != fileCount {
@@ -1085,6 +1129,9 @@ func TestListChangesMetadataAndStatFastPathAllocationBound(t *testing.T) {
 			}
 		}
 	})
+	if liveRes.AllocedBytesPerOp() <= 0 {
+		t.Fatalf("ListChanges (stat fast path) AllocedBytesPerOp() = %d, want > 0 (b.ReportAllocs must be active)", liveRes.AllocedBytesPerOp())
+	}
 	if liveRes.AllocedBytesPerOp() > 1024*1024 {
 		t.Fatalf("ListChanges (stat fast path) allocated %d B/op (> 1 MiB); suspected regression to full-file os.ReadFile", liveRes.AllocedBytesPerOp())
 	}

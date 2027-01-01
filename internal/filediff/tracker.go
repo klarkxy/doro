@@ -126,6 +126,7 @@ type trackedFile struct {
 	lastWrittenSize    int64
 	lastWrittenMode    fs.FileMode
 	lastWrittenMtime   time.Time
+	lastWrittenCtime   time.Time
 	lastWrittenAt      time.Time
 	diff               FileDiff
 }
@@ -476,16 +477,7 @@ func (t *Tracker) RecordMutation(absPath, displayPath, changeType string, oldRaw
 		}
 		tf.lastVersion = newVersion
 		t.lastReadVer[key] = newVersion
-		if lfi, err := os.Lstat(tf.absPath); err == nil && lfi.Mode().IsRegular() && lfi.Size() == int64(len(newRaw)) {
-			tf.hasWrittenStat = true
-			tf.lastWrittenInfo = lfi
-			tf.lastWrittenSize = lfi.Size()
-			tf.lastWrittenMode = lfi.Mode()
-			tf.lastWrittenMtime = lfi.ModTime()
-			tf.lastWrittenAt = t.now()
-		} else {
-			tf.clearWrittenStat()
-		}
+		t.captureWrittenStat(tf, newRaw)
 		if !tf.baselineExisted {
 			netChange = "created"
 		} else {
@@ -784,7 +776,7 @@ func (t *Tracker) UndoExpected(ctx context.Context, absPath, expectedID string) 
 
 	// Enforce symlink/reparse-point rejection and PathGuard re-validation BEFORE
 	// reading or mutating disk so a swapped symlink/junction can never escape.
-	target, err := t.validateUndoTargetLocked(tf, op)
+	target, err := t.validateUndoTargetLocked(tf, op, nil)
 	if err != nil {
 		return UndoResult{}, err
 	}
@@ -899,7 +891,47 @@ func (tf *trackedFile) clearWrittenStat() {
 	tf.lastWrittenSize = 0
 	tf.lastWrittenMode = 0
 	tf.lastWrittenMtime = time.Time{}
+	tf.lastWrittenCtime = time.Time{}
 	tf.lastWrittenAt = time.Time{}
+}
+
+func (t *Tracker) captureWrittenStat(tf *trackedFile, newRaw []byte) {
+	if tf == nil || len(newRaw) > t.maxSnapBytes {
+		tf.clearWrittenStat()
+		return
+	}
+	lfi1, err := os.Lstat(tf.absPath)
+	if err != nil || !lfi1.Mode().IsRegular() || lfi1.Size() != int64(len(newRaw)) {
+		tf.clearWrittenStat()
+		return
+	}
+	ctime1, ok := statChangeTime(tf.absPath, lfi1)
+	if !ok {
+		tf.clearWrittenStat()
+		return
+	}
+	diskRaw, err := os.ReadFile(tf.absPath)
+	if err != nil || !bytes.Equal(diskRaw, newRaw) {
+		tf.clearWrittenStat()
+		return
+	}
+	lfi2, err := os.Lstat(tf.absPath)
+	if err != nil || !lfi2.Mode().IsRegular() || lfi2.Size() != lfi1.Size() || lfi2.Mode() != lfi1.Mode() || !os.SameFile(lfi1, lfi2) || !lfi2.ModTime().Equal(lfi1.ModTime()) {
+		tf.clearWrittenStat()
+		return
+	}
+	ctime2, ok := statChangeTime(tf.absPath, lfi2)
+	if !ok || !ctime2.Equal(ctime1) {
+		tf.clearWrittenStat()
+		return
+	}
+	tf.hasWrittenStat = true
+	tf.lastWrittenInfo = lfi2
+	tf.lastWrittenSize = lfi2.Size()
+	tf.lastWrittenMode = lfi2.Mode()
+	tf.lastWrittenMtime = lfi2.ModTime()
+	tf.lastWrittenCtime = ctime2
+	tf.lastWrittenAt = t.now()
 }
 
 type dirEvalKey struct {
@@ -961,7 +993,7 @@ func (t *Tracker) applyLiveDrift(tf *trackedFile, removedDirs map[string]fs.File
 	if !tf.baselineExisted {
 		op = pathguard.PathOpRemove
 	}
-	lfi, lstatErr, err := t.validateLiveDriftTarget(tf, op, removedDirs, cache)
+	target, err := t.validateUndoTarget(tf, op, removedDirs, cache)
 	if err != nil {
 		d.ExternalDrift = true
 		d.CanUndo = false
@@ -974,7 +1006,7 @@ func (t *Tracker) applyLiveDrift(tf *trackedFile, removedDirs map[string]fs.File
 		d.UndoBlockedWhy = "file modified externally between edits; manual revert required to preserve user changes"
 		return d
 	}
-	if hasExternalDriftFast(tf, lfi, lstatErr, cache.now) {
+	if hasExternalDriftFast(tf, target.lfi, target.lstatErr, cache.now) {
 		d.ExternalDrift = true
 		d.CanUndo = false
 		d.UndoBlockedWhy = "file modified externally after doro's edit"
@@ -986,6 +1018,8 @@ type validatedUndoTarget struct {
 	anchorDir   string
 	missingDirs []string
 	dirPerms    []fs.FileMode
+	lfi         os.FileInfo
+	lstatErr    error
 }
 
 func evalLiveOrMissingDir(dir string, allowMissing bool) (liveDir, anchorDir string, missingSegs []string, err error) {
@@ -1029,76 +1063,17 @@ func evalLiveOrMissingDir(dir string, allowMissing bool) (liveDir, anchorDir str
 	}
 }
 
-func (t *Tracker) validateUndoTargetLocked(tf *trackedFile, op pathguard.PathOp) (validatedUndoTarget, error) {
-	// Re-resolve the live parent directory under the tracker lock so swapping a
-	// parent directory to a symlink/junction during approval can never redirect
-	// removal or write onto another directory's file. Missing ancestor
-	// directories are permitted ONLY when EVERY missing directory was explicitly
-	// removed by this task (RecordRemovedDir), never when a user moved/deleted a
-	// parent directory externally after a single-file delete.
-	allowMissingParent := tf.lastWrittenDeleted && op == pathguard.PathOpWrite && len(t.removedDirs) > 0
-	liveDir, anchorDir, missingSegs, dirErr := evalLiveOrMissingDir(filepath.Dir(tf.absPath), allowMissingParent)
-	if dirErr != nil {
-		return validatedUndoTarget{}, fmt.Errorf("%w: parent directory for %q is unavailable: %v", ErrUndoConflict, tf.displayPath, dirErr)
-	}
-	var dirPerms []fs.FileMode
-	if len(missingSegs) > 0 {
-		dirPerms = make([]fs.FileMode, len(missingSegs))
-		curDir := anchorDir
-		for i, seg := range missingSegs {
-			curDir = filepath.Join(curDir, seg)
-			perm, recorded := t.removedDirs[canonicalTrackKey(curDir)]
-			if !recorded {
-				return validatedUndoTarget{}, fmt.Errorf("%w: missing parent directory %q was not removed by this task", ErrUndoConflict, tf.displayPath)
-			}
-			if perm.Perm() == 0 {
-				perm = 0o700
-			}
-			dirPerms[i] = perm.Perm()
-		}
-	}
-	liveDirKey := canonicalTrackKey(liveDir)
-	if tf.canonicalDir != "" && liveDirKey != tf.canonicalDir {
-		return validatedUndoTarget{}, fmt.Errorf("%w: parent directory for %q was redirected", ErrUndoConflict, tf.displayPath)
-	}
-	liveAbs := filepath.Join(liveDir, filepath.Base(tf.absPath))
-	for _, checkPath := range []string{tf.absPath, liveAbs} {
-		if lfi, err := os.Lstat(checkPath); err == nil {
-			if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-				return validatedUndoTarget{}, fmt.Errorf("%w: refusing to undo symlink or reparse point %q", ErrUndoConflict, tf.displayPath)
-			}
-			if lfi.IsDir() {
-				return validatedUndoTarget{}, fmt.Errorf("%w: target replaced by directory %q", ErrUndoConflict, tf.displayPath)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return validatedUndoTarget{}, fmt.Errorf("%w: cannot inspect %q: %v", ErrUndoConflict, tf.displayPath, err)
-		}
-	}
-
-	if t.guard == nil {
-		return validatedUndoTarget{anchorDir: anchorDir, missingDirs: missingSegs, dirPerms: dirPerms}, nil
-	}
-	cwd := t.guard.PrimaryRoot()
-	if cwd == "" {
-		cwd = filepath.Dir(tf.absPath)
-	}
-	resolvedAbs, disp, hops, err := t.guard.ResolvePathFrom(cwd, tf.absPath, false)
-	if err != nil {
-		return validatedUndoTarget{}, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, err)
-	}
-	if canonicalTrackKey(resolvedAbs) != canonicalTrackKey(liveAbs) {
-		return validatedUndoTarget{}, fmt.Errorf("%w: target %q resolved away from tracked path", ErrUndoConflict, tf.displayPath)
-	}
-	if tf.canonicalDir != "" && canonicalTrackKey(filepath.Dir(resolvedAbs)) != tf.canonicalDir {
-		return validatedUndoTarget{}, fmt.Errorf("%w: parent directory for %q was redirected", ErrUndoConflict, tf.displayPath)
-	}
-	if err := t.guard.CheckOperationWithHops(op, tf.absPath, resolvedAbs, disp, hops); err != nil {
-		return validatedUndoTarget{}, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, err)
-	}
-	return validatedUndoTarget{anchorDir: anchorDir, missingDirs: missingSegs, dirPerms: dirPerms}, nil
+func (t *Tracker) validateUndoTargetLocked(tf *trackedFile, op pathguard.PathOp, cache *listDriftCache) (validatedUndoTarget, error) {
+	return t.validateUndoTarget(tf, op, t.removedDirs, cache)
 }
 
-func (t *Tracker) validateLiveDriftTarget(tf *trackedFile, op pathguard.PathOp, removedDirs map[string]fs.FileMode, cache *listDriftCache) (os.FileInfo, error, error) {
+func (t *Tracker) validateUndoTarget(tf *trackedFile, op pathguard.PathOp, removedDirs map[string]fs.FileMode, cache *listDriftCache) (validatedUndoTarget, error) {
+	// Re-resolve the live parent directory so swapping a parent directory to a
+	// symlink/junction can never redirect removal or write onto another
+	// directory's file. Missing ancestor directories are permitted ONLY when
+	// EVERY missing directory was explicitly removed by this task
+	// (RecordRemovedDir), never when a user moved/deleted a parent directory
+	// externally after a single-file delete.
 	dir := filepath.Dir(tf.absPath)
 	allowMissingParent := tf.lastWrittenDeleted && op == pathguard.PathOpWrite && len(removedDirs) > 0
 
@@ -1115,20 +1090,27 @@ func (t *Tracker) validateLiveDriftTarget(tf *trackedFile, op pathguard.PathOp, 
 		evalRes.liveDir, evalRes.anchorDir, evalRes.missingSegs, evalRes.err = evalLiveOrMissingDir(dir, allowMissingParent)
 	}
 	if evalRes.err != nil {
-		return nil, nil, fmt.Errorf("%w: parent directory for %q is unavailable: %v", ErrUndoConflict, tf.displayPath, evalRes.err)
+		return validatedUndoTarget{}, fmt.Errorf("%w: parent directory for %q is unavailable: %v", ErrUndoConflict, tf.displayPath, evalRes.err)
 	}
+	var dirPerms []fs.FileMode
 	if len(evalRes.missingSegs) > 0 {
+		dirPerms = make([]fs.FileMode, len(evalRes.missingSegs))
 		curDir := evalRes.anchorDir
-		for _, seg := range evalRes.missingSegs {
+		for i, seg := range evalRes.missingSegs {
 			curDir = filepath.Join(curDir, seg)
-			if _, recorded := removedDirs[canonicalTrackKey(curDir)]; !recorded {
-				return nil, nil, fmt.Errorf("%w: missing parent directory %q was not removed by this task", ErrUndoConflict, tf.displayPath)
+			perm, recorded := removedDirs[canonicalTrackKey(curDir)]
+			if !recorded {
+				return validatedUndoTarget{}, fmt.Errorf("%w: missing parent directory %q was not removed by this task", ErrUndoConflict, tf.displayPath)
 			}
+			if perm.Perm() == 0 {
+				perm = 0o700
+			}
+			dirPerms[i] = perm.Perm()
 		}
 	}
 	liveDirKey := canonicalTrackKey(evalRes.liveDir)
 	if tf.canonicalDir != "" && liveDirKey != tf.canonicalDir {
-		return nil, nil, fmt.Errorf("%w: parent directory for %q was redirected", ErrUndoConflict, tf.displayPath)
+		return validatedUndoTarget{}, fmt.Errorf("%w: parent directory for %q was redirected", ErrUndoConflict, tf.displayPath)
 	}
 	baseName := filepath.Base(tf.absPath)
 	liveAbs := filepath.Join(evalRes.liveDir, baseName)
@@ -1136,30 +1118,36 @@ func (t *Tracker) validateLiveDriftTarget(tf *trackedFile, op pathguard.PathOp, 
 	lfi, lstatErr := os.Lstat(tf.absPath)
 	if lstatErr == nil {
 		if lfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return nil, nil, fmt.Errorf("%w: refusing to undo symlink or reparse point %q", ErrUndoConflict, tf.displayPath)
+			return validatedUndoTarget{}, fmt.Errorf("%w: refusing to undo symlink or reparse point %q", ErrUndoConflict, tf.displayPath)
 		}
 		if lfi.IsDir() {
-			return nil, nil, fmt.Errorf("%w: target replaced by directory %q", ErrUndoConflict, tf.displayPath)
+			return validatedUndoTarget{}, fmt.Errorf("%w: target replaced by directory %q", ErrUndoConflict, tf.displayPath)
 		}
 	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return nil, nil, fmt.Errorf("%w: cannot inspect %q: %v", ErrUndoConflict, tf.displayPath, lstatErr)
+		return validatedUndoTarget{}, fmt.Errorf("%w: cannot inspect %q: %v", ErrUndoConflict, tf.displayPath, lstatErr)
 	}
 
 	if liveAbs != tf.absPath {
 		if liveLfi, err := os.Lstat(liveAbs); err == nil {
 			if liveLfi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-				return nil, nil, fmt.Errorf("%w: refusing to undo symlink or reparse point %q", ErrUndoConflict, tf.displayPath)
+				return validatedUndoTarget{}, fmt.Errorf("%w: refusing to undo symlink or reparse point %q", ErrUndoConflict, tf.displayPath)
 			}
 			if liveLfi.IsDir() {
-				return nil, nil, fmt.Errorf("%w: target replaced by directory %q", ErrUndoConflict, tf.displayPath)
+				return validatedUndoTarget{}, fmt.Errorf("%w: target replaced by directory %q", ErrUndoConflict, tf.displayPath)
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, nil, fmt.Errorf("%w: cannot inspect %q: %v", ErrUndoConflict, tf.displayPath, err)
+			return validatedUndoTarget{}, fmt.Errorf("%w: cannot inspect %q: %v", ErrUndoConflict, tf.displayPath, err)
 		}
 	}
 
 	if t.guard == nil {
-		return lfi, lstatErr, nil
+		return validatedUndoTarget{
+			anchorDir:   evalRes.anchorDir,
+			missingDirs: evalRes.missingSegs,
+			dirPerms:    dirPerms,
+			lfi:         lfi,
+			lstatErr:    lstatErr,
+		}, nil
 	}
 	cwd := t.guard.PrimaryRoot()
 	if cwd == "" {
@@ -1176,11 +1164,11 @@ func (t *Tracker) validateLiveDriftTarget(tf *trackedFile, op pathguard.PathOp, 
 			cache.guardDirs[gk] = gres
 		}
 		if gres.err != nil {
-			return nil, nil, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, gres.err)
+			return validatedUndoTarget{}, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, gres.err)
 		}
 		resolvedAbs = filepath.Join(gres.resolvedDir, baseName)
 		if lstatErr != nil && cache.isWorkspaceRoot(t.guard, resolvedAbs) {
-			return nil, nil, fmt.Errorf("filediff: undo blocked by PathGuard for %q: workspace root", tf.displayPath)
+			return validatedUndoTarget{}, fmt.Errorf("filediff: undo blocked by PathGuard for %q: workspace root", tf.displayPath)
 		}
 		disp = t.guard.DisplayPath(resolvedAbs, cwd)
 		hops = gres.hops
@@ -1188,26 +1176,32 @@ func (t *Tracker) validateLiveDriftTarget(tf *trackedFile, op pathguard.PathOp, 
 		var err error
 		resolvedAbs, disp, hops, err = t.guard.ResolvePathFrom(cwd, tf.absPath, false)
 		if err != nil {
-			return nil, nil, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, err)
+			return validatedUndoTarget{}, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, err)
 		}
 	}
 	if canonicalTrackKey(resolvedAbs) != canonicalTrackKey(liveAbs) {
-		return nil, nil, fmt.Errorf("%w: target %q resolved away from tracked path", ErrUndoConflict, tf.displayPath)
+		return validatedUndoTarget{}, fmt.Errorf("%w: target %q resolved away from tracked path", ErrUndoConflict, tf.displayPath)
 	}
 	if tf.canonicalDir != "" && canonicalTrackKey(filepath.Dir(resolvedAbs)) != tf.canonicalDir {
-		return nil, nil, fmt.Errorf("%w: parent directory for %q was redirected", ErrUndoConflict, tf.displayPath)
+		return validatedUndoTarget{}, fmt.Errorf("%w: parent directory for %q was redirected", ErrUndoConflict, tf.displayPath)
 	}
 	if err := t.guard.CheckOperationWithHops(op, tf.absPath, resolvedAbs, disp, hops); err != nil {
-		return nil, nil, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, err)
+		return validatedUndoTarget{}, fmt.Errorf("filediff: undo blocked by PathGuard for %q: %w", tf.displayPath, err)
 	}
-	return lfi, lstatErr, nil
+	return validatedUndoTarget{
+		anchorDir:   evalRes.anchorDir,
+		missingDirs: evalRes.missingSegs,
+		dirPerms:    dirPerms,
+		lfi:         lfi,
+		lstatErr:    lstatErr,
+	}, nil
 }
 
 func statMatchesWithoutRead(tf *trackedFile, lfi os.FileInfo, now time.Time) bool {
 	if !tf.hasWrittenStat || tf.lastWrittenInfo == nil || lfi == nil {
 		return false
 	}
-	if tf.lastWrittenAt.IsZero() || tf.lastWrittenMtime.IsZero() {
+	if tf.lastWrittenAt.IsZero() || tf.lastWrittenMtime.IsZero() || tf.lastWrittenCtime.IsZero() {
 		return false
 	}
 	if !lfi.Mode().IsRegular() {
@@ -1223,7 +1217,11 @@ func statMatchesWithoutRead(tf *trackedFile, lfi os.FileInfo, now time.Time) boo
 	if !mtime.Equal(tf.lastWrittenMtime) {
 		return false
 	}
-	if now.Sub(tf.lastWrittenAt) < statGranularityWindow || now.Sub(mtime) < statGranularityWindow {
+	ctime, ok := statChangeTime(tf.absPath, lfi)
+	if !ok || !ctime.Equal(tf.lastWrittenCtime) {
+		return false
+	}
+	if now.Sub(tf.lastWrittenAt) < statGranularityWindow || now.Sub(mtime) < statGranularityWindow || now.Sub(ctime) < statGranularityWindow {
 		return false
 	}
 	return true

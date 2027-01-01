@@ -941,12 +941,23 @@ func (m *Manager) Restart(ctx context.Context, id string, grace time.Duration, r
 		return Info{}, stopErr
 	}
 
-	spec := p.spec.clone()
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return Info{}, ErrManagerClosed
+	}
+
+	var spec StartSpec
 	if rebuildSpec != nil {
 		spec, err = rebuildSpec()
 		if err != nil {
 			return Info{}, err
 		}
+	} else {
+		p.mu.Lock()
+		spec = p.spec.clone()
+		p.mu.Unlock()
 	}
 	return m.Start(ctx, spec)
 }

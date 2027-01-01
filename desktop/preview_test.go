@@ -14,6 +14,21 @@ import (
 	"github.com/klarkxy/doro/desktop/internal/preview"
 )
 
+func waitPreviewDirLoaded(t *testing.T, tt *ui.Tester, a *workspace, p *sheet) {
+	t.Helper()
+	tt.Frame()
+	st := a.previewState(p)
+	deadline := time.Now().Add(5 * time.Second)
+	for st != nil && st.dirLoading && time.Now().Before(deadline) {
+		tt.Frame()
+		time.Sleep(time.Millisecond)
+	}
+	tt.Frame()
+	if st != nil && st.dirLoading {
+		t.Fatal("preview directory listing still loading")
+	}
+}
+
 func TestReadOnlyPreviewTableStaticHTMLRefreshPinAndFocus(t *testing.T) {
 	base := t.TempDir()
 	workDir := filepath.Join(base, "ws")
@@ -68,6 +83,7 @@ func TestReadOnlyPreviewTableStaticHTMLRefreshPinAndFocus(t *testing.T) {
 		t.Fatalf("open preview panel: %v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 	if err := tt.Click("预览文件 metrics.csv"); err != nil {
 		t.Fatalf("click metrics.csv: %v texts=%.600s", err, strings.Join(tt.Texts(), " | "))
 	}
@@ -246,6 +262,7 @@ func TestPreviewBreadcrumbsBrowserRedactionProjectRootAndLiveResults(t *testing.
 	// 1. Open Preview panel: browser filenames must be redacted.
 	a.openPreview()
 	tt.Advance(250 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 	joined := strings.Join(tt.Texts(), " | ")
 	if strings.Contains(joined, "secret-token") || !strings.Contains(joined, "[MASKED]-file.txt") {
 		t.Fatalf("browser leaked unredacted filename: %.800s", joined)
@@ -256,10 +273,12 @@ func TestPreviewBreadcrumbsBrowserRedactionProjectRootAndLiveResults(t *testing.
 		t.Fatalf("enter sub: %v", err)
 	}
 	tt.Advance(200 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 	if err := tt.Click("进入目录 sub/nested"); err != nil {
 		t.Fatalf("enter nested: %v", err)
 	}
 	tt.Advance(200 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 	if !tt.HasText("hello.txt") {
 		t.Fatalf("did not stay in nested directory: %.600s", strings.Join(tt.Texts(), " | "))
 	}
@@ -267,6 +286,7 @@ func TestPreviewBreadcrumbsBrowserRedactionProjectRootAndLiveResults(t *testing.
 		t.Fatalf("click root breadcrumb: %v", err)
 	}
 	tt.Advance(200 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 	if !tt.HasText("[MASKED]-file.txt") {
 		t.Fatalf("breadcrumb did not navigate back to root: %.600s", strings.Join(tt.Texts(), " | "))
 	}
@@ -411,7 +431,7 @@ func TestPreviewAsyncListDirDiscardsStaleResponses(t *testing.T) {
 	a.preview.bump()
 	tt.Frame()
 	waitCh(secondDone, "second ListDir completion")
-	tt.Advance(100 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 	if !tt.HasText("sub_new.txt") {
 		t.Fatalf("expected fresh sub directory listing: %.600s", strings.Join(tt.Texts(), " | "))
 	}
@@ -434,7 +454,7 @@ func TestPreviewAsyncListDirDiscardsStaleResponses(t *testing.T) {
 	a.preview.bump()
 	tt.Frame()
 	waitCh(refreshFreshDone, "fresh refresh completion")
-	tt.Advance(100 * time.Millisecond)
+	waitPreviewDirLoaded(t, tt, a, p)
 
 	close(releaseRefreshStale)
 	waitCh(refreshStaleFinished, "stale refresh exit")

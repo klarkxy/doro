@@ -1897,7 +1897,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		return
 	}
 	renderer := s.win.Renderer()
-	write := func(kind, label, text string) *row {
+	write := func(kind, label, text string, init ...func(*row)) *row {
 		if text == "" {
 			return nil
 		}
@@ -1907,6 +1907,11 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			text = console.StripANSI(text)
 		}
 		r := &row{id: s.number, kind: kind, caption: label, text: text}
+		for _, fn := range init {
+			if fn != nil {
+				fn(r)
+			}
+		}
 		s.beforeBusy(r)
 		return r
 	}
@@ -1943,20 +1948,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		s.beforeBusy(r)
 	case console.EventInput:
 		if ev.FloorDepth > 0 {
-			r := write("reply", "user", ev.Code)
-			if r != nil {
+			write("reply", "user", ev.Code, func(r *row) {
 				s.stampRowAttribution(r, ev, "user", console.ActorHuman, false)
 				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
 					r.parentEventID = s.activeHumanExec.eventID
 				}
-			}
+			})
 		}
 	case console.EventStreamRetry:
 		s.breakSpeakerSegment()
 		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
-			if r := write("note", "重试", "上一段输出未完成，正在重试。"); r != nil {
+			write("note", "重试", "上一段输出未完成，正在重试。", func(r *row) {
 				r.detached = true
-			}
+			})
 		}
 	case console.EventTurnEnd:
 		if end := ev.TurnEnd; end != nil {
@@ -1983,19 +1987,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 					s.stampRowAttribution(r, ev, defaultActor, console.ActorAgent, false)
 					s.beforeBusy(r)
 				} else {
-					if r := write("reply", caption, end.FinalText); r != nil {
+					write("reply", caption, end.FinalText, func(r *row) {
 						s.stampRowAttribution(r, ev, defaultActor, console.ActorAgent, false)
-					}
+					})
 				}
 			}
 			s.endStream()
 			s.breakSpeakerSegment()
 			if end.Error != "" {
 				safeErr := s.safeErrorMessage(end.Error)
-				if r := write("error", "错误", safeErr); r != nil {
+				write("error", "错误", safeErr, func(r *row) {
 					r.detached = true
 					r.canceled = end.StopReason == agent.StopCanceled
-				}
+				})
 				switch end.StopReason {
 				case agent.StopCanceled, agent.StopMaxTurns, agent.StopBudgetExhausted, agent.StopPermissionDenied:
 					// User cancellation, permission denial, or execution budgets are not model/network outages.
@@ -2005,9 +2009,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			} else if end.StopReason == agent.StopCompleted {
 				s.modelError.Set("")
 			}
-			if r := write("note", "提示", end.Notice); r != nil {
+			write("note", "提示", end.Notice, func(r *row) {
 				r.detached = true
-			}
+			})
 		} else {
 			s.breakSpeakerSegment()
 		}
@@ -2021,13 +2025,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if s.redact != nil {
 				qText = s.redact(qText)
 			}
-			r := write("note", caption, qText)
-			if r != nil {
+			write("note", caption, qText, func(r *row) {
 				s.stampRowAttribution(r, ev, strings.TrimSpace(ev.AskPrompt.FromActor), console.ActorAgent, false)
 				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
 					r.parentEventID = s.activeHumanExec.eventID
 				}
-			}
+			})
 		}
 	case console.EventActionApprovalReply:
 		if ev.ActionApprovalReply != nil && ev.ActionApprovalReply.Decision == approval.DenyOnce {
@@ -2036,15 +2039,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if reason != "" {
 				msg = fmt.Sprintf("已拒绝该宿主操作（%s）。", s.safeErrorMessage(reason))
 			}
-			r := write("note", "授权", msg)
-			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
-				r.parentEventID = s.activeHumanExec.eventID
-			}
+			write("note", "授权", msg, func(r *row) {
+				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+					r.parentEventID = s.activeHumanExec.eventID
+				}
+			})
 		}
 	case console.EventPermissionReply:
 		if ev.PermissionReply != nil && ev.PermissionReply.Decision == agent.PermissionDeny {
-			r := write("note", "授权", "已拒绝这次执行。")
-			if r != nil && ev.PermissionReply.CallID != "" {
+			canceledActiveExec := false
+			write("note", "授权", "已拒绝这次执行。", func(r *row) {
+				if ev.PermissionReply.CallID == "" {
+					return
+				}
 				r.callID = ev.PermissionReply.CallID
 				if st := s.activeExecs[r.callID]; st != nil {
 					r.parentEventID = st.eventID
@@ -2053,7 +2060,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 						st.duration = max(time.Since(st.startedAt), time.Millisecond)
 					}
 					delete(s.activeExecs, r.callID)
+					s.tailIncrementalOK = false
+					canceledActiveExec = true
 				}
+			})
+			if canceledActiveExec && s.traceRev != nil {
+				s.traceRev.Update(func(n int) int { return n + 1 })
 			}
 		}
 	case console.EventToolCallResult:
@@ -2123,16 +2135,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 				s.mergeFileDiffs(ev.FileDiffs)
 			}
 		}
-		attachMeta := func(r *row) *row {
-			if r == nil {
-				return nil
-			}
+		attachMeta := func(r *row) {
 			r.callID = callID
 			r.parentEventID = parentEventID
 			r.duration = dur
-			return r
 		}
-		attachMeta(write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false)))
+		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false), attachMeta)
 		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && !t.IsError && t.Error == nil
 		if t.HasResult && !duplicate {
 			label := "结果"
@@ -2141,51 +2149,52 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
-			r := attachMeta(write("result", label, s.resultText(text)))
-			if r != nil && !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
-				r.card = s.resultCard(t.Result)
-			}
-			if r != nil && (ev.TurnIndex > 0 || ev.ShowIndex > 0) {
-				r.turn = int64(ev.ShowIndex)
-				if ev.TurnIndex > 0 {
-					r.generation = s.generation.Peek()
+			write("result", label, s.resultText(text), attachMeta, func(r *row) {
+				if !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
+					r.card = s.resultCard(t.Result)
 				}
-				if hidden > 0 {
+				if ev.TurnIndex > 0 || ev.ShowIndex > 0 {
+					r.turn = int64(ev.ShowIndex)
 					if ev.TurnIndex > 0 {
-						opts.TurnIndex = 0
-						archived, _ := renderer.RenderResult(t.Result, opts)
-						r.archived = s.resultText(archived)
+						r.generation = s.generation.Peek()
 					}
-					opts.ShowIndex = 0
-					closed, _ := renderer.RenderResult(t.Result, opts)
-					r.closedText = s.resultText(closed)
+					if hidden > 0 {
+						if ev.TurnIndex > 0 {
+							opts.TurnIndex = 0
+							archived, _ := renderer.RenderResult(t.Result, opts)
+							r.archived = s.resultText(archived)
+						}
+						opts.ShowIndex = 0
+						closed, _ := renderer.RenderResult(t.Result, opts)
+						r.closedText = s.resultText(closed)
+					}
 				}
-			}
+			})
 		}
 		if e := t.Error; e != nil {
 			renderedErr := renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)
-			if r := attachMeta(write("error", "错误", s.safeErrorMessage(renderedErr))); r != nil {
+			write("error", "错误", s.safeErrorMessage(renderedErr), attachMeta, func(r *row) {
 				r.canceled = isCanceled
-			}
+			})
 			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" && (s.lastEnd == nil || s.lastEnd.StopReason != agent.StopCanceled) {
 				s.modelError.Set(s.safeErrorMessage(e.Message))
 			}
 		}
-		attachMeta(write("note", "提示", t.DisplayNotice()))
+		write("note", "提示", t.DisplayNotice(), attachMeta)
 	case console.EventBackgroundLogs:
 		if l := ev.BackgroundLogs; l != nil {
 			// Detached background logs carry no causal CallID and must never be
 			// folded into an unrelated execution step.
-			if r := write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true)); r != nil {
+			write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true), func(r *row) {
 				r.detached = true
 				s.stampRowAttribution(r, ev, "", console.ActorAgent, true)
-			}
+			})
 		}
 	case console.EventSystemNotice:
 		s.breakSpeakerSegment()
-		if r := write("note", "提示", strings.TrimSpace(ev.Notice)); r != nil {
+		write("note", "提示", strings.TrimSpace(ev.Notice), func(r *row) {
 			r.detached = true
-		}
+		})
 	}
 }
 func (s *sheet) commitTailMutation(oldRows, nextRows []*row, dirtyIdx int) {

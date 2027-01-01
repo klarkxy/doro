@@ -694,6 +694,109 @@ func TestIncrementalProjectionEquivalence(t *testing.T) {
 	assertProjectionMatchesFresh(t, p, "after direct rows.Set(nil)")
 }
 
+func TestPermissionDenyInvalidatesCachedTracePrefix(t *testing.T) {
+	a, _ := fixture(t)
+	p := a.active()
+
+	p.popTailKind("prompt")
+	p.append("question", "user", "run two steps and deny second")
+	p.append("busy", "", "")
+
+	// Step 1 starts and completes.
+	p.consume(console.WindowEvent{
+		Type:      console.EventToolCallStart,
+		Actor:     "doro",
+		Code:      "step1()",
+		Timestamp: time.Now().Add(-50 * time.Millisecond),
+		ToolCall:  &agent.ToolCallStartEvent{CallID: "deny-c1"},
+	})
+	p.consume(console.WindowEvent{
+		Type: console.EventToolCallResult,
+		ToolResult: &agent.ToolCallResultEvent{
+			CallID:    "deny-c1",
+			HasResult: true,
+			Result:    "ok",
+		},
+		Duration: 10 * time.Millisecond,
+	})
+
+	// Step 2 starts and remains running while waiting on permission.
+	p.consume(console.WindowEvent{
+		Type:      console.EventToolCallStart,
+		Actor:     "doro",
+		Code:      "step2()",
+		Timestamp: time.Now().Add(-25 * time.Millisecond),
+		ToolCall:  &agent.ToolCallStartEvent{CallID: "deny-c2"},
+	})
+
+	// Append a non-exec boundary row so the 2-step trace group moves into the
+	// cached prefix strictly before tailRowStart.
+	p.consume(console.WindowEvent{
+		Type:   console.EventSystemNotice,
+		Notice: "span boundary",
+	})
+
+	p.projectedItems()
+	assertProjectionMatchesFresh(t, p, "before permission deny")
+
+	var groupID string
+	for id := range p.cachedGroups {
+		groupID = id
+		break
+	}
+	if groupID == "" {
+		t.Fatal("expected a cached trace group before permission deny")
+	}
+	if p.tailRowStart <= 0 || p.tailRowStart >= len(p.rows.Peek()) {
+		t.Fatalf("expected tailRowStart inside rows after trace group, got tailRowStart=%d len=%d", p.tailRowStart, len(p.rows.Peek()))
+	}
+	beforeGroup := p.cachedGroups[groupID]
+	if beforeGroup.status != traceStatusRunning {
+		t.Fatalf("expected cached group status %q before deny, got %q", traceStatusRunning, beforeGroup.status)
+	}
+	if len(beforeGroup.canceledIndices) != 0 {
+		t.Fatalf("expected 0 canceled steps before deny, got %d", len(beforeGroup.canceledIndices))
+	}
+
+	revBefore := p.traceRev.Peek()
+
+	// Deny permission for the running step in the cached prefix.
+	p.consume(console.WindowEvent{
+		Type: console.EventPermissionReply,
+		PermissionReply: &agent.PermissionReplyEvent{
+			CallID:   "deny-c2",
+			Decision: agent.PermissionDeny,
+		},
+	})
+
+	if p.traceRev.Peek() <= revBefore {
+		t.Fatalf("expected traceRev to increment on PermissionDeny (before=%d, after=%d)", revBefore, p.traceRev.Peek())
+	}
+
+	p.projectedItems()
+	assertProjectionMatchesFresh(t, p, "after permission deny on cached prefix")
+
+	afterGroup := p.cachedGroups[groupID]
+	if afterGroup == nil {
+		t.Fatalf("expected trace group %q after permission deny", groupID)
+	}
+	if afterGroup.status != traceStatusCanceled {
+		t.Fatalf("expected group status %q after deny, got %q", traceStatusCanceled, afterGroup.status)
+	}
+	if len(afterGroup.canceledIndices) != 1 {
+		t.Fatalf("expected 1 canceled step after deny, got %d", len(afterGroup.canceledIndices))
+	}
+	if len(afterGroup.steps) < 2 {
+		t.Fatalf("expected at least 2 steps in trace group, got %d", len(afterGroup.steps))
+	}
+	if afterGroup.steps[1].status != traceStatusCanceled {
+		t.Fatalf("expected step 2 status %q after deny, got %q", traceStatusCanceled, afterGroup.steps[1].status)
+	}
+	if afterGroup.steps[1].duration <= 0 {
+		t.Fatalf("expected step 2 duration > 0 after deny, got %v", afterGroup.steps[1].duration)
+	}
+}
+
 func TestTailInsertionAmortizedReallocation(t *testing.T) {
 	const count = 1000
 	const maxReallocs = 25 // O(log N) growth; capacity clamping would cause ~1000 reallocations.

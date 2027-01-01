@@ -839,7 +839,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 			for _, hr := range snap.rows {
 				p.number++
 				hr.id = p.number
-				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+				p.appendRow(hr)
 			}
 			a.bumpSearchRevIfActive()
 		} else if len(rec.history) > 0 {
@@ -852,7 +852,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 			for _, hr := range histRows {
 				p.number++
 				hr.id = p.number
-				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+				p.appendRow(hr)
 			}
 			a.bumpSearchRevIfActive()
 		}

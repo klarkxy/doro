@@ -14,7 +14,7 @@ import (
 func TestHostBridgeStatusCWDDuringBootstrap(t *testing.T) {
 	for _, action := range []string{"reset", "wake"} {
 		t.Run(action, func(t *testing.T) {
-			root := t.TempDir()
+			root := host.ResolveWorkspaceDir(t.TempDir())
 			sub := filepath.Join(root, "sub")
 			if err := os.Mkdir(sub, 0700); err != nil {
 				t.Fatal(err)

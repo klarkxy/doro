@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/proctree"
 	"github.com/klarkxy/doro/mode"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -243,4 +244,70 @@ func TestMCPBridgeStdioHandshakeFailureRollbackTerminatesGrandchild(t *testing.T
 
 	hangGrandPID := waitForMCPGrandchildPID(t, hangPIDFile, 2*time.Second)
 	waitForMCPPIDExit(t, hangGrandPID, 3*time.Second)
+}
+
+func TestStdioProcessCloserFastFallbackWithoutActiveReader(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "mcp-noreader-grandchild.pid")
+	cmd := exec.Command(selfExe, "-test.run=^TestHelperMCPStdioServer$")
+	cmd.Env = append(os.Environ(),
+		"DORO_MCP_TEST_ROLE=server",
+		"DORO_MCP_TEST_MODE=hang_handshake",
+		"DORO_MCP_TEST_PID_FILE="+pidFile,
+	)
+
+	tree, err := proctree.Prepare(cmd, proctree.Options{})
+	if err != nil {
+		t.Fatalf("proctree.Prepare: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		tree.Close(false)
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = stdout.Close()
+		tree.Close(false)
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		tree.Close(false)
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := tree.AfterStart(); err != nil {
+		_ = stdin.Close()
+		tree.Close(true)
+		_ = cmd.Wait()
+		t.Fatalf("tree.AfterStart: %v", err)
+	}
+
+	grandPID := waitForMCPGrandchildPID(t, pidFile, 5*time.Second)
+	stdoutReader := &eofNotifyReader{
+		r:  stdout,
+		ch: make(chan struct{}),
+	}
+	closer := &stdioProcessCloser{
+		cmd:               cmd,
+		stdin:             stdin,
+		stdoutReader:      stdoutReader,
+		tree:              tree,
+		terminateDuration: 2 * time.Second,
+	}
+
+	start := time.Now()
+	if err := closer.Close(); err != nil {
+		t.Fatalf("closer.Close() returned error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 1*time.Second {
+		t.Fatalf("closer.Close() without active reader took %v, expected fast fallback (< 1s)", elapsed)
+	}
+	waitForMCPPIDExit(t, grandPID, 3*time.Second)
 }

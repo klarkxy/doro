@@ -232,3 +232,95 @@ func TestGUISafeHumanTakeoverRevokesApprovalsKeepsDraftAndNeverAutoDestroysVM(t 
 		t.Fatalf("already-computed JS variable `kept` lost after takeover: (%+v, %v)", check, err)
 	}
 }
+
+func TestGUIAtMentionPR463Disambiguation(t *testing.T) {
+	var doroCalls, noteCalls atomic.Int32
+
+	doroClient := guiDynamicMockClient{fn: func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		doroCalls.Add(1)
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "reply from doro"})
+		return llm.Response{Content: "reply from doro", StopReason: llm.StopReasonEndTurn}, nil
+	}}
+	noteClient := guiDynamicMockClient{fn: func(_ context.Context, _ llm.Request, emit func(llm.Event) error) (llm.Response, error) {
+		noteCalls.Add(1)
+		_ = emit(llm.Event{Type: llm.EventTextDelta, Text: "reply from note"})
+		return llm.Response{Content: "reply from note", StopReason: llm.StopReasonEndTurn}, nil
+	}}
+
+	a, tt := agentFixture(t, "mock", doroClient)
+	p := a.active()
+	tt.Frame()
+	if !p.ai.Peek() {
+		switchMode(t, tt, p, true)
+	}
+
+	// 1. Single-agent window: unknown @token and JSDoc @param pass through to doro.
+	p.draft.Set("@unknown hello")
+	a.submit(p)
+	waitIdle(t, tt, p)
+	if doroCalls.Load() != 1 || p.promptNotice.Peek() != "" {
+		t.Fatalf("single-agent @unknown did not pass through: doroCalls=%d notice=%q", doroCalls.Load(), p.promptNotice.Peek())
+	}
+
+	p.draft.Set("@param x number")
+	a.submit(p)
+	waitIdle(t, tt, p)
+	if doroCalls.Load() != 2 || p.promptNotice.Peek() != "" {
+		t.Fatalf("single-agent @param did not pass through: doroCalls=%d notice=%q", doroCalls.Load(), p.promptNotice.Peek())
+	}
+
+	// 2. Invite participant named after JSDoc tag `note` -> @note MUST route to `note` (#463).
+	if _, err := a.inviteParticipant(p, window.InviteParticipantOptions{
+		Name:         "note",
+		Model:        "other-model",
+		Provider:     "mock",
+		Client:       noteClient,
+		HistoryScope: window.HistoryScopeFromJoin,
+	}); err != nil {
+		t.Fatalf("inviteParticipant(note): %v", err)
+	}
+	tt.Frame()
+
+	p.draft.Set("@note check this")
+	a.submit(p)
+	waitIdle(t, tt, p)
+	if noteCalls.Load() != 1 || doroCalls.Load() != 2 {
+		t.Fatalf("invited @note misrouted: noteCalls=%d doroCalls=%d", noteCalls.Load(), doroCalls.Load())
+	}
+	if p.activeRecipient() != "doro" {
+		t.Fatalf("single-turn @note mutated default recipient to %q, want doro", p.activeRecipient())
+	}
+
+	// 3. Multi-participant window: unknown @missing MUST be blocked with draft preserved.
+	p.draft.Set("@missing hello")
+	a.submit(p)
+	tt.Frame()
+	if noteCalls.Load() != 1 || doroCalls.Load() != 2 || p.run.Peek() != nil {
+		t.Fatalf("unknown @missing was not blocked: noteCalls=%d doroCalls=%d run=%v", noteCalls.Load(), doroCalls.Load(), p.run.Peek())
+	}
+	if p.draft.String() != "@missing hello" {
+		t.Fatalf("blocked @missing lost draft: %q", p.draft.String())
+	}
+	if !strings.Contains(p.promptNotice.Peek(), "收件人 missing 当前不可用") || !strings.Contains(p.promptNotice.Peek(), "未自动改投其他收件人") {
+		t.Fatalf("unexpected notice for @missing: %q", p.promptNotice.Peek())
+	}
+
+	// 4. Departed participant named `note`: @note MUST still be blocked (not treated as ignored JSDoc tag).
+	if err := a.leaveParticipant(p, "note"); err != nil {
+		t.Fatalf("leaveParticipant(note): %v", err)
+	}
+	tt.Frame()
+
+	p.draft.Set("@note check after leave")
+	a.submit(p)
+	tt.Frame()
+	if noteCalls.Load() != 1 || doroCalls.Load() != 2 || p.run.Peek() != nil {
+		t.Fatalf("departed @note was not blocked: noteCalls=%d doroCalls=%d run=%v", noteCalls.Load(), doroCalls.Load(), p.run.Peek())
+	}
+	if p.draft.String() != "@note check after leave" {
+		t.Fatalf("blocked departed @note lost draft: %q", p.draft.String())
+	}
+	if !strings.Contains(p.promptNotice.Peek(), "收件人 note 当前不可用") || !strings.Contains(p.promptNotice.Peek(), "未自动改投其他收件人") {
+		t.Fatalf("unexpected notice for departed @note: %q", p.promptNotice.Peek())
+	}
+}

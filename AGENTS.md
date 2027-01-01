@@ -35,11 +35,13 @@ go vet -tags debug ./...
 (cd mode && go vet ./...)
 (cd desktop && go vet ./...)
 
-# 4. Tests with race detector
+# 4. Tests with race detector (on Windows, where -race requires CGO, run the non-race root command below)
 go test -race -count=1 ./...
 go test -tags debug -race -count=1 ./...
 (cd mode && go test -race -count=1 ./...)
 (cd desktop && go test -count=1 ./...)
+# Windows (without CGO / -race):
+go test -count=1 . ./examples/... ./internal/...
 ```
 
 ## Pre-Commit Hooks

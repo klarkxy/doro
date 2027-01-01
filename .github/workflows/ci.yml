@@ -255,3 +255,28 @@ jobs:
           name: doro-verify-evidence-${{ matrix.os }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/doro-verify-evidence.json
           if-no-files-found: warn
+
+  windows-root-tests:
+    name: windows-root-tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            mode/go.sum
+
+      - name: Vet root module
+        run: go vet ./...
+
+      - name: Vet root module (debug tag)
+        run: go vet -tags debug ./...
+
+      - name: Test root module packages (non-verify)
+        run: go test -count=1 -timeout 15m . ./examples/... ./internal/...

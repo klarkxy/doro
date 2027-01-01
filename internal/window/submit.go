@@ -197,21 +197,15 @@ func (w *Window) Submit(ctx context.Context, req console.SubmitRequest, emit fun
 }
 
 func (w *Window) resolveCommentTarget(commentText string) (*DoroParticipant, string, error) {
-	targetName, body, hasMention := "", "", false
-	if cand, candBody, ok := parseAtMentionCandidate(commentText); ok {
-		// Check active/departed participants BEFORE applying JSDoc ignore list
-		// so an invited participant named e.g. "note" or "type" is never silently
-		// rerouted to the default recipient (#463).
-		_, isActive := w.Participant(cand)
-		if isActive || w.WasInvitedParticipant(cand) {
-			targetName, body, hasMention = cand, candBody, true
-		} else if !ignoredAtMentionTags[strings.ToLower(cand)] && w.HasInvitedParticipants() {
-			// In multi-participant windows, unknown @name fails clearly without misrouting.
-			// In single-Agent windows (no invited/departed participants), forward as ordinary comment.
-			targetName, body, hasMention = cand, candBody, true
-		}
-	}
-	if hasMention {
+	mention := console.ResolveAtMention(commentText, console.AtMentionLookup{
+		IsKnownParticipant: func(name string) bool {
+			_, isActive := w.Participant(name)
+			return isActive || w.WasInvitedParticipant(name)
+		},
+		HasInvitedParticipants: w.HasInvitedParticipants,
+	})
+	if mention.HasMention {
+		targetName, body := mention.Target, mention.Body
 		if strings.TrimSpace(body) == "" {
 			return nil, "", fmt.Errorf("%w: @%s 需要附带提问内容，未转发给其他参与者", mode.ErrInvalidArgument, targetName)
 		}

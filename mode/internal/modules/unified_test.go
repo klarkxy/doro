@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -1120,5 +1121,213 @@ func TestResolveUnified_LockedPackageNestedManifestAndRelativeAliasIsolation(t *
 		}); ResolveErrorCode(err) != CodeModuleNotFound {
 			t.Fatalf("stale ReferrerPkgRoot=%q -> root-only = (%+v, %v), want ERR_MODULE_NOT_FOUND", staleRoot, mLeak, err)
 		}
+	}
+}
+
+func TestResolveUnified_BuiltinsHandling(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+
+	t.Run("default nil builtins", func(t *testing.T) {
+		for _, spec := range []string{"fs", "path", "stream/promises"} {
+			m, err := ResolveUnified(reg, ResolveRequest{Specifier: spec, Mode: ModeRequire})
+			if err != nil || m.Format != FormatBuiltin || m.BuiltinName != spec || m.CanonicalURL != "node:"+spec {
+				t.Fatalf("bare builtin %q = (%+v, %v)", spec, m, err)
+			}
+			mNode, err := ResolveUnified(reg, ResolveRequest{Specifier: "node:" + spec, Mode: ModeImport})
+			if err != nil || mNode.Format != FormatBuiltin || mNode.BuiltinName != spec || mNode.CanonicalURL != "node:"+spec {
+				t.Fatalf("node: builtin %q = (%+v, %v)", spec, mNode, err)
+			}
+		}
+
+		for _, schemeOnly := range []string{"sea", "sqlite", "test"} {
+			mNode, err := ResolveUnified(reg, ResolveRequest{Specifier: "node:" + schemeOnly, Mode: ModeImport})
+			if err != nil || mNode.Format != FormatBuiltin || mNode.BuiltinName != schemeOnly || mNode.CanonicalURL != "node:"+schemeOnly {
+				t.Fatalf("scheme-only node:%s = (%+v, %v)", schemeOnly, mNode, err)
+			}
+			if mBare, err := ResolveUnified(reg, ResolveRequest{Specifier: schemeOnly, Mode: ModeImport}); ResolveErrorCode(err) != CodeModuleNotFound {
+				t.Fatalf("bare scheme-only %q = (%+v, %v), want ERR_MODULE_NOT_FOUND", schemeOnly, mBare, err)
+			}
+		}
+	})
+
+	t.Run("explicit empty builtins disables all matching", func(t *testing.T) {
+		empty := []string{}
+		for _, spec := range []string{"fs", "node:fs", "node:test", "path"} {
+			if m, err := ResolveUnified(reg, ResolveRequest{
+				Specifier: spec,
+				Mode:      ModeImport,
+				Builtins:  empty,
+			}); ResolveErrorCode(err) != CodeModuleNotFound {
+				t.Fatalf("empty builtins %q = (%+v, %v), want ERR_MODULE_NOT_FOUND", spec, m, err)
+			}
+		}
+	})
+
+	t.Run("custom builtins normalization", func(t *testing.T) {
+		custom := []string{"  node:custom_mod  ", "  ", "node:", "my_builtin"}
+		for _, tc := range []struct {
+			spec string
+			want string
+		}{
+			{spec: "custom_mod", want: "custom_mod"},
+			{spec: "node:custom_mod", want: "custom_mod"},
+			{spec: "my_builtin", want: "my_builtin"},
+			{spec: "node:my_builtin", want: "my_builtin"},
+		} {
+			m, err := ResolveUnified(reg, ResolveRequest{
+				Specifier: tc.spec,
+				Mode:      ModeImport,
+				Builtins:  custom,
+			})
+			if err != nil || m.Format != FormatBuiltin || m.BuiltinName != tc.want || m.CanonicalURL != "node:"+tc.want {
+				t.Fatalf("custom builtin %q = (%+v, %v), want %q", tc.spec, m, err, tc.want)
+			}
+		}
+		// Unlisted default built-ins must not match when custom list is supplied.
+		for _, spec := range []string{"fs", "node:fs", "node:test"} {
+			if m, err := ResolveUnified(reg, ResolveRequest{
+				Specifier: spec,
+				Mode:      ModeImport,
+				Builtins:  custom,
+			}); ResolveErrorCode(err) != CodeModuleNotFound {
+				t.Fatalf("unlisted builtin %q with custom list = (%+v, %v), want ERR_MODULE_NOT_FOUND", spec, m, err)
+			}
+		}
+	})
+}
+
+func TestResolveUnified_ConcurrentDefaultBuiltins(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("concurrent-pkg", map[string]string{
+		"package.json": `{"name":"concurrent-pkg","main":"./index.js"}`,
+		"index.js":     `module.exports = 1;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const goroutines = 16
+	const iterations = 100
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range iterations {
+				switch (id + i) % 4 {
+				case 0:
+					m, err := ResolveUnified(reg, ResolveRequest{Specifier: "fs", Mode: ModeRequire})
+					if err != nil || m.BuiltinName != "fs" {
+						errCh <- errors.New("bare fs resolution failed")
+						return
+					}
+				case 1:
+					m, err := ResolveUnified(reg, ResolveRequest{Specifier: "node:test", Mode: ModeImport})
+					if err != nil || m.BuiltinName != "test" {
+						errCh <- errors.New("node:test resolution failed")
+						return
+					}
+				case 2:
+					if _, err := ResolveUnified(reg, ResolveRequest{Specifier: "fs", Mode: ModeRequire, Builtins: []string{}}); ResolveErrorCode(err) != CodeModuleNotFound {
+						errCh <- errors.New("empty builtins should not match fs")
+						return
+					}
+				case 3:
+					m, err := ResolveUnified(reg, ResolveRequest{Specifier: "concurrent-pkg", Mode: ModeRequire})
+					if err != nil || m.VirtualPath != "/node_modules/concurrent-pkg/index.js" {
+						errCh <- errors.New("concurrent-pkg resolution failed")
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestResolveUnified_DefaultBuiltinsNoMapRebuildAllocs(t *testing.T) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("alloc-pkg", map[string]string{
+		"package.json": `{"name":"alloc-pkg","exports":"./index.js"}`,
+		"index.js":     `export const ok = true;`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqDefault := ResolveRequest{
+		Specifier: "alloc-pkg",
+		Mode:      ModeImport,
+	}
+	reqEmpty := ResolveRequest{
+		Specifier: "alloc-pkg",
+		Mode:      ModeImport,
+		Builtins:  []string{},
+	}
+
+	defaultAllocs := testing.AllocsPerRun(100, func() {
+		m, err := ResolveUnified(reg, reqDefault)
+		if err != nil || m == nil {
+			t.Fatalf("ResolveUnified default failed: %v", err)
+		}
+	})
+	emptyAllocs := testing.AllocsPerRun(100, func() {
+		m, err := ResolveUnified(reg, reqEmpty)
+		if err != nil || m == nil {
+			t.Fatalf("ResolveUnified empty failed: %v", err)
+		}
+	})
+
+	if defaultAllocs > emptyAllocs {
+		t.Fatalf("default Builtins allocated %.1f allocs/op vs %.1f for empty Builtins; default built-in maps must be precomputed and reused", defaultAllocs, emptyAllocs)
+	}
+}
+
+func BenchmarkResolveUnified(b *testing.B) {
+	reg := NewStaticRegistry(nil)
+	if err := reg.RegisterPackage("bench-pkg", map[string]string{
+		"package.json": `{"name":"bench-pkg","type":"module","exports":{".":{"import":"./index.js","require":"./index.cjs"}}}`,
+		"index.js":     `export const x = 1;`,
+		"index.cjs":    `exports.x = 1;`,
+	}); err != nil {
+		b.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		req  ResolveRequest
+	}{
+		{
+			name: "DefaultBuiltinBare",
+			req:  ResolveRequest{Specifier: "fs", Mode: ModeRequire},
+		},
+		{
+			name: "DefaultBuiltinNodeScheme",
+			req:  ResolveRequest{Specifier: "node:test", Mode: ModeImport},
+		},
+		{
+			name: "DefaultPackageESM",
+			req:  ResolveRequest{Specifier: "bench-pkg", Mode: ModeImport},
+		},
+		{
+			name: "EmptyBuiltinsPackageESM",
+			req:  ResolveRequest{Specifier: "bench-pkg", Mode: ModeImport, Builtins: []string{}},
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				m, err := ResolveUnified(reg, tc.req)
+				if err != nil || m == nil {
+					b.Fatalf("ResolveUnified(%s) failed: %v", tc.name, err)
+				}
+			}
+		})
 	}
 }

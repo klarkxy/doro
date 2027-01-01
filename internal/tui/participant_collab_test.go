@@ -290,3 +290,82 @@ func TestTUISafeTakeoverPreservesDraftAndNeverForceUnlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestTUIAtMentionPR463Disambiguation(t *testing.T) {
+	backend := newMockCollabBackend()
+	var terminal, stdout, stderr bytes.Buffer
+
+	pilot := &auto.Pilot{Text: []string{
+		// Switch to AI mode while only doro is present (single-agent session).
+		keys.CtrlUnderbar,
+		// 1. Unknown @token and JSDoc @param pass through as ordinary AI prompts.
+		"@unknown hello", keys.Enter,
+		"@param x number", keys.Enter,
+		// 2. Invite participant named after JSDoc tag `note` -> @note resolves to `note`.
+		".invite note model=other-model provider=mock", keys.Enter,
+		"@note check this", keys.Enter,
+		// 3. Unknown @missing in multi-participant session is rejected without misrouting; draft kept.
+		"@missing hello", keys.Enter,
+		// Clear draft, remove `note`, and verify departed @note is still rejected (not ignored as JSDoc tag).
+		keys.CtrlU, ".leave note", keys.Enter,
+		"@note after leave", keys.Enter,
+		// Clear draft and send normal prompt to doro to finish cleanly.
+		keys.CtrlU, "final doro prompt", keys.Enter,
+	}}
+	ed := NewReadlineEditor(ReadlineConfig{Writer: &terminal, Tty: pilot, Color: false})
+	defer ed.Close()
+
+	ui := New(Config{
+		Backend:  backend,
+		Editor:   ed,
+		HasModel: true,
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+	})
+	defer ui.Close()
+
+	code1, cls1, err := ui.readSubmission(t.Context(), 0)
+	if err != nil {
+		t.Fatalf("readSubmission 1 (@unknown single-agent): %v", err)
+	}
+	if cls1.CommentText != "@unknown hello" || code1 != "// @unknown hello" {
+		t.Fatalf("single-agent @unknown = (%q, %+v), want passthrough", code1, cls1)
+	}
+
+	code2, cls2, err := ui.readSubmission(t.Context(), 0)
+	if err != nil {
+		t.Fatalf("readSubmission 2 (@param single-agent): %v", err)
+	}
+	if cls2.CommentText != "@param x number" || code2 != "// @param x number" {
+		t.Fatalf("single-agent @param = (%q, %+v), want passthrough", code2, cls2)
+	}
+
+	code3, cls3, err := ui.readSubmission(t.Context(), 0)
+	if err != nil {
+		t.Fatalf("readSubmission 3 (@note invited): %v", err)
+	}
+	if ui.ActiveRecipient() != "doro" {
+		t.Fatalf("single-turn @note mutated default recipient to %q, want doro", ui.ActiveRecipient())
+	}
+	if cls3.CommentText != "@note check this" || code3 != "// @note check this" {
+		t.Fatalf("invited @note = (%q, %+v), want @note check this", code3, cls3)
+	}
+
+	code4, cls4, err := ui.readSubmission(t.Context(), 0)
+	if err != nil {
+		t.Fatalf("readSubmission 4 (final doro prompt): %v", err)
+	}
+	if cls4.CommentText != "final doro prompt" || code4 != "// final doro prompt" {
+		t.Fatalf("final submission = (%q, %+v), want final doro prompt", code4, cls4)
+	}
+
+	out := console.StripANSI(stdout.String())
+	for _, want := range []string{
+		"收件人 missing 当前不可用（未邀请该参与者），未自动改投其他收件人，草稿已保留。",
+		"收件人 note 当前不可用（已退出会话），未自动改投其他收件人，草稿已保留。",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("TUI output missing %q:\n%s", want, out)
+		}
+	}
+}

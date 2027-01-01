@@ -112,6 +112,10 @@ func ResolveWithinWorkspace(rootDir, target string) (resolvedPath, relSlash stri
 	if err != nil {
 		return "", "", err
 	}
+	return resolveWithinResolvedRoot(realRoot, target)
+}
+
+func resolveWithinResolvedRoot(realRoot, target string) (resolvedPath, relSlash string, err error) {
 	if target == "" || target == "." || target == "./" {
 		return realRoot, ".", nil
 	}

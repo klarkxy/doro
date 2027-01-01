@@ -351,33 +351,45 @@ func runAgentTurnWithInterrupt(
 		doneCh <- agentTurnOutcome{res: res, err: err}
 	}()
 
-	select {
-	case out := <-doneCh:
-		return out.res, out.err
-	case <-interruptCh:
-		turnCancel()
-		// First Ctrl+C requests a soft interrupt; a second Ctrl+C while still unwinding
-		// escalates to closing the session window.
+	for {
 		select {
 		case out := <-doneCh:
 			return out.res, out.err
-		case <-interruptCh:
-			if onHardInterrupt != nil {
-				onHardInterrupt()
+		case _, ok := <-interruptCh:
+			if !ok {
+				interruptCh = nil
+				continue
 			}
-			out := <-doneCh
-			return out.res, out.err
+			turnCancel()
+			// First Ctrl+C requests a soft interrupt; a second Ctrl+C while still unwinding
+			// escalates to closing the session window.
+			for {
+				select {
+				case out := <-doneCh:
+					return out.res, out.err
+				case _, ok := <-interruptCh:
+					if !ok {
+						interruptCh = nil
+						continue
+					}
+					if onHardInterrupt != nil {
+						onHardInterrupt()
+					}
+					out := <-doneCh
+					return out.res, out.err
+				case <-rootCtx.Done():
+					if onHardInterrupt != nil {
+						onHardInterrupt()
+					}
+					out := <-doneCh
+					return out.res, out.err
+				}
+			}
 		case <-rootCtx.Done():
-			if onHardInterrupt != nil {
-				onHardInterrupt()
-			}
+			turnCancel()
 			out := <-doneCh
 			return out.res, out.err
 		}
-	case <-rootCtx.Done():
-		turnCancel()
-		out := <-doneCh
-		return out.res, out.err
 	}
 }
 

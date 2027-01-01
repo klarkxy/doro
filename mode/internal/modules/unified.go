@@ -282,6 +282,33 @@ var nodeSchemeOnlyBuiltins = map[string]struct{}{
 	"test":   {},
 }
 
+// defaultBareBuiltinSet and defaultSchemeBuiltinSet are read-only sets
+// precomputed once at package load so ResolveUnified can reuse them without
+// per-call map allocations when req.Builtins == nil. Never mutate these maps.
+var (
+	defaultBareBuiltinSet   = newDefaultBareBuiltinSet()
+	defaultSchemeBuiltinSet = newDefaultSchemeBuiltinSet()
+)
+
+func newDefaultBareBuiltinSet() map[string]bool {
+	m := make(map[string]bool, len(defaultBareNodeBuiltins))
+	for _, b := range defaultBareNodeBuiltins {
+		m[b] = true
+	}
+	return m
+}
+
+func newDefaultSchemeBuiltinSet() map[string]bool {
+	m := make(map[string]bool, len(defaultBareNodeBuiltins)+len(nodeSchemeOnlyBuiltins))
+	for _, b := range defaultBareNodeBuiltins {
+		m[b] = true
+	}
+	for b := range nodeSchemeOnlyBuiltins {
+		m[b] = true
+	}
+	return m
+}
+
 // DefaultNodeBuiltins returns a copy of the canonical Node.js built-in module names
 // that match both "node:<name>" and bare "<name>" specifiers.
 func DefaultNodeBuiltins() []string {
@@ -375,24 +402,20 @@ func ResolveUnified(reg Registry, req ResolveRequest) (*ResolvedModule, error) {
 		}
 	}
 
-	bareBuiltins := make(map[string]bool)
-	schemeBuiltins := make(map[string]bool)
+	var bareBuiltins, schemeBuiltins map[string]bool
 	if req.Builtins == nil {
-		for _, b := range defaultBareNodeBuiltins {
-			bareBuiltins[b] = true
-			schemeBuiltins[b] = true
-		}
-		for b := range nodeSchemeOnlyBuiltins {
-			schemeBuiltins[b] = true
-		}
-	} else {
+		bareBuiltins = defaultBareBuiltinSet
+		schemeBuiltins = defaultSchemeBuiltinSet
+	} else if len(req.Builtins) > 0 {
+		custom := make(map[string]bool, len(req.Builtins))
 		for _, b := range req.Builtins {
 			norm := strings.TrimPrefix(strings.TrimSpace(b), "node:")
 			if norm != "" {
-				bareBuiltins[norm] = true
-				schemeBuiltins[norm] = true
+				custom[norm] = true
 			}
 		}
+		bareBuiltins = custom
+		schemeBuiltins = custom
 	}
 
 	r := &unifiedResolver{

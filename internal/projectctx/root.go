@@ -390,7 +390,7 @@ func evalPathWithJunctions(absPath string) (resolved string, hasLink bool, err e
 				if hops > maxHops {
 					return "", true, os.ErrInvalid
 				}
-				target, rerr := readLinkClean(next)
+				target, rerr := pathguard.ReadLinkClean(next)
 				if rerr != nil {
 					return "", true, rerr
 				}
@@ -412,28 +412,6 @@ func evalPathWithJunctions(absPath string) (resolved string, hasLink bool, err e
 			return walked, hasLink, nil
 		}
 	}
-}
-
-func readLinkClean(linkPath string) (string, error) {
-	target, err := os.Readlink(linkPath)
-	if err != nil {
-		return "", err
-	}
-	if runtime.GOOS != "windows" {
-		return target, nil
-	}
-	for _, prefix := range []string{`\??\`, `\\?\`} {
-		if strings.HasPrefix(target, prefix) {
-			rest := target[len(prefix):]
-			if strings.HasPrefix(strings.ToUpper(rest), `UNC\`) {
-				target = `\\` + rest[4:]
-			} else {
-				target = rest
-			}
-			break
-		}
-	}
-	return target, nil
 }
 
 func fallbackWorkRoot(roots []string) string {

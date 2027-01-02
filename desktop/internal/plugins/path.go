@@ -7,7 +7,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/klarkxy/doro/desktop/internal/safepath"
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 // Containment errors returned when a plugin path escapes its package root.
@@ -18,16 +18,16 @@ var (
 
 // ResolvePluginRoot returns the canonical absolute filesystem root of a plugin directory.
 func ResolvePluginRoot(dir string) (string, error) {
-	realRoot, err := safepath.ResolveRoot(dir)
+	realRoot, err := pathguard.ResolveRoot(dir)
 	if err != nil {
-		var re *safepath.RootError
+		var re *pathguard.RootError
 		if errors.As(err, &re) {
 			switch re.Stage {
-			case safepath.RootStageEmpty:
+			case pathguard.RootStageEmpty:
 				return "", ErrInvalidRelPath
-			case safepath.RootStageAbs, safepath.RootStageEvalSymlinks, safepath.RootStageStat:
+			case pathguard.RootStageAbs, pathguard.RootStageEvalSymlinks, pathguard.RootStageStat:
 				return "", re.Cause
-			case safepath.RootStageNotDir:
+			case pathguard.RootStageNotDir:
 				return "", fmt.Errorf("plugin root %q is not a directory", dir)
 			}
 		}
@@ -46,7 +46,7 @@ func ContainPath(rootDir, rel string, requireDotSlash bool) (string, error) {
 	if requireDotSlash && !strings.HasPrefix(rel, "./") {
 		return "", fmt.Errorf("%w: must begin with './': %q", ErrInvalidRelPath, rel)
 	}
-	if safepath.IsAbsoluteOrDrivePath(rel) {
+	if pathguard.IsAbsoluteOrDrivePath(rel) {
 		return "", fmt.Errorf("%w: absolute path %q", ErrPathOutsideRoot, rel)
 	}
 	norm := strings.ReplaceAll(rel, "\\", "/")
@@ -67,7 +67,7 @@ func ContainPath(rootDir, rel string, requireDotSlash bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := safepath.WalkContained(realRoot, cleanSlash)
+	resolved, err := pathguard.WalkContained(realRoot, cleanSlash)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrPathOutsideRoot, err)
 	}
@@ -120,7 +120,7 @@ func ContainPluginRootExpr(rootDir, expr string, allowBareCommand bool) (string,
 		return ContainPath(rootDir, expr, true)
 	}
 	// Reject explicit traversal or absolute paths in package command/cwd fields.
-	if strings.HasPrefix(expr, "../") || expr == ".." || safepath.IsAbsoluteOrDrivePath(expr) {
+	if strings.HasPrefix(expr, "../") || expr == ".." || pathguard.IsAbsoluteOrDrivePath(expr) {
 		return "", fmt.Errorf("%w: %q", ErrPathOutsideRoot, expr)
 	}
 	if allowBareCommand && !strings.ContainsAny(expr, "/\\") {

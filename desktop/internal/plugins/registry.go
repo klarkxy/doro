@@ -96,20 +96,6 @@ func (r *CommandRegistry) Count() int {
 	return len(r.cmds)
 }
 
-// ListForPlugin returns all active command specs registered by pluginID, sorted by ID.
-func (r *CommandRegistry) ListForPlugin(pluginID string) []CommandSpec {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	var out []CommandSpec
-	for _, c := range r.cmds {
-		if c.PluginID == pluginID {
-			out = append(out, c.Spec)
-		}
-	}
-	slices.SortFunc(out, func(a, b CommandSpec) int { return strings.Compare(a.ID, b.ID) })
-	return out
-}
-
 // PersistedPlugin records user lifecycle choices across app restarts.
 type PersistedPlugin struct {
 	Enabled  bool `json:"enabled"`

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -77,11 +76,7 @@ func previewRelPathForTarget(root, absPath string) (string, bool) {
 }
 
 func normalizeAbsPathKey(p string) string {
-	clean := evalPathResolvingParent(p)
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(clean)
-	}
-	return clean
+	return foldPathKey(evalPathResolvingParent(p))
 }
 
 func (s *sheet) diffPreviewRoot() string {

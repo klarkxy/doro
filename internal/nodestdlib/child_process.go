@@ -1009,11 +1009,22 @@ func executeChildProcess(
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	var timedOut atomic.Bool
+	const (
+		timeoutPending   int32 = 0
+		timeoutFired     int32 = 1
+		timeoutCompleted int32 = 2
+	)
+	var timeoutState atomic.Int32
+	var activeTree atomic.Pointer[proctree.Handle]
 	var timeoutTimer *time.Timer
 	if timeout > 0 {
 		timeoutTimer = time.AfterFunc(timeout, func() {
-			timedOut.Store(true)
+			if !timeoutState.CompareAndSwap(timeoutPending, timeoutFired) {
+				return
+			}
+			if t := activeTree.Load(); t != nil {
+				_ = t.Kill()
+			}
 			cancelRun()
 		})
 		defer timeoutTimer.Stop()
@@ -1086,6 +1097,9 @@ func executeChildProcess(
 	var overflowed atomic.Bool
 	onOverflow := func() {
 		overflowed.Store(true)
+		if t := activeTree.Load(); t != nil {
+			_ = t.Kill()
+		}
 		cancelRun()
 	}
 	stdoutW := newOverflowCancelWriter(scrubber, maxOutput, onOverflow)
@@ -1139,27 +1153,33 @@ func executeChildProcess(
 			"errMsg":    errMsg,
 		}, nil
 	}
+	activeTree.Store(tree)
+	if timeoutState.Load() == timeoutFired || overflowed.Load() {
+		_ = tree.Kill()
+	}
 	if handleID > 0 {
 		handles.attachTree(handleID, tree)
 	}
 
 	waitErr := cmd.Wait()
-	// Mark the process group leader reaped immediately and release OS handles
-	// without signaling -pid after Wait has returned (all interruption paths
-	// already invoked tree.Kill() via cmd.Cancel or handles.kill() before Wait).
-	tree.Close(false)
 	if timeoutTimer != nil {
 		timeoutTimer.Stop()
 	}
+	timeoutState.CompareAndSwap(timeoutPending, timeoutCompleted)
+	// Mark the process group leader reaped immediately on Unix so concurrent
+	// interruption callbacks cannot signal a recycled PGID (no-op on Windows,
+	// where Job Objects are kernel handles closed via CloseAfterWait below).
+	tree.MarkReaped()
 
 	killedByHandle, killSig := false, ""
 	if handleID > 0 {
 		killedByHandle, killSig = handles.killState(handleID)
 	}
-	didTimeout := timedOut.Load()
+	didTimeout := timeoutState.Load() == timeoutFired
 	didOverflow := overflowed.Load()
 	parentCanceled := ctx.Err() != nil
 	interrupted := didTimeout || didOverflow || killedByHandle || parentCanceled
+	tree.CloseAfterWait(interrupted)
 
 	stdoutBytes, stdoutTrunc := stdoutW.Finalize(interrupted)
 	stderrBytes, stderrTrunc := stderrW.Finalize(interrupted)

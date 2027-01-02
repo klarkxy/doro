@@ -15,7 +15,8 @@ import (
 // TestHelperProcTreeParent spawns a sleeping grandchild (inheriting stdout) and
 // writes the grandchild PID to DORO_PROCTREE_PID_FILE before sleeping.
 func TestHelperProcTreeParent(t *testing.T) {
-	if os.Getenv("DORO_PROCTREE_HELPER_ROLE") != "parent" {
+	role := os.Getenv("DORO_PROCTREE_HELPER_ROLE")
+	if role != "parent" && role != "parent_exit_immediately" {
 		return
 	}
 	pidFile := os.Getenv("DORO_PROCTREE_PID_FILE")
@@ -25,8 +26,10 @@ func TestHelperProcTreeParent(t *testing.T) {
 	}
 	grand := exec.Command(selfExe, "-test.run=^TestHelperProcTreeGrandchild$")
 	grand.Env = append(os.Environ(), "DORO_PROCTREE_HELPER_ROLE=grandchild")
-	grand.Stdout = os.Stdout
-	grand.Stderr = os.Stderr
+	if role == "parent" {
+		grand.Stdout = os.Stdout
+		grand.Stderr = os.Stderr
+	}
 	if err := grand.Start(); err != nil {
 		os.Exit(3)
 	}
@@ -36,6 +39,9 @@ func TestHelperProcTreeParent(t *testing.T) {
 	}
 	if err := os.Rename(tmp, pidFile); err != nil {
 		os.Exit(5)
+	}
+	if role == "parent_exit_immediately" {
+		os.Exit(0)
 	}
 	time.Sleep(30 * time.Second)
 	os.Exit(0)
@@ -225,6 +231,37 @@ func TestMarkReapedGuardsSubsequentSignals(t *testing.T) {
 		}
 		if elapsed := time.Since(stopStart); elapsed >= 500*time.Millisecond {
 			t.Errorf("Stop after MarkReaped with nil doneCh took %v, expected immediate return", elapsed)
+		}
+	}
+}
+
+func TestCloseAfterWait(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	for _, killTree := range []bool{false, true} {
+		cmd := exec.Command(selfExe, "-test.run=^TestHelperProcTreeGrandchild$")
+		tree, err := Prepare(cmd, Options{})
+		if err != nil {
+			t.Fatalf("Prepare(killTree=%v): %v", killTree, err)
+		}
+		if err := cmd.Start(); err != nil {
+			tree.Close(false)
+			t.Fatalf("cmd.Start(killTree=%v): %v", killTree, err)
+		}
+		if err := tree.AfterStart(); err != nil {
+			tree.Close(true)
+			_ = cmd.Wait()
+			t.Fatalf("AfterStart(killTree=%v): %v", killTree, err)
+		}
+		if err := cmd.Wait(); err != nil {
+			tree.CloseAfterWait(false)
+			t.Fatalf("cmd.Wait(killTree=%v): %v", killTree, err)
+		}
+		tree.CloseAfterWait(killTree)
+		if err := tree.Kill(); err != nil {
+			t.Errorf("Kill after CloseAfterWait(%v): %v", killTree, err)
 		}
 	}
 }

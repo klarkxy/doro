@@ -287,7 +287,7 @@ func (c *stdioProcessCloser) closeTree() error {
 		forcedStop = true
 		_ = c.tree.Kill()
 		if !waitFor(doneCh, td) {
-			c.tree.Close(false)
+			c.tree.Close(true)
 			if stopErr != nil {
 				return stopErr
 			}

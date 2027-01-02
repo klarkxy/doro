@@ -135,3 +135,47 @@ func TestWindowsConcurrentKillAndClose(t *testing.T) {
 	_ = cmd.Wait()
 	tree.Close(false)
 }
+
+func TestWindowsCloseAfterWaitTerminatesSurvivingDescendant(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "surviving-grandchild.pid")
+	cmd := exec.Command(selfExe, "-test.run=^TestHelperProcTreeParent$")
+	cmd.Env = append(os.Environ(),
+		"DORO_PROCTREE_HELPER_ROLE=parent_exit_immediately",
+		"DORO_PROCTREE_PID_FILE="+pidFile,
+	)
+
+	tree, err := Prepare(cmd, Options{})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		tree.Close(false)
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := tree.AfterStart(); err != nil {
+		tree.Close(true)
+		_ = cmd.Wait()
+		t.Fatalf("AfterStart: %v", err)
+	}
+
+	// Wait for the parent to spawn the grandchild and exit normally while the
+	// grandchild remains alive inside the Windows Job Object.
+	if err := cmd.Wait(); err != nil {
+		tree.CloseAfterWait(true)
+		t.Fatalf("cmd.Wait: %v", err)
+	}
+	grandPID := waitForPIDFile(t, pidFile, 5*time.Second)
+	if !testPIDAlive(grandPID) {
+		tree.CloseAfterWait(true)
+		t.Fatalf("expected grandchild pid %d to still be alive after parent exit", grandPID)
+	}
+
+	// CloseAfterWait(true) must terminate the Job Object instead of clearing
+	// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+	tree.CloseAfterWait(true)
+	waitForPIDExit(t, grandPID, 3*time.Second)
+}

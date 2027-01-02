@@ -316,3 +316,12 @@ func (h *Handle) Close(killTree bool) {
 		_ = windows.CloseHandle(job)
 	}
 }
+
+// CloseAfterWait releases the Windows Job Object handle after cmd.Wait has
+// returned. Unlike Unix PGIDs, a Windows Job Object is a kernel handle with no
+// PID-reuse risk, so when killTree is true it terminates any surviving
+// descendants in the job before closing the handle; when killTree is false it
+// clears JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before closing.
+func (h *Handle) CloseAfterWait(killTree bool) {
+	h.Close(killTree)
+}

@@ -10,12 +10,22 @@ import (
 	"unicode/utf8"
 )
 
+// offsetPiece maps a contiguous range of output bytes in Stream's fallback
+// multi-pass reducer back to original raw byte offsets without allocating
+// per-byte []int slices.
+type offsetPiece struct {
+	outEnd   int // exclusive byte offset in current text
+	rawStart int // >= 0: 1-to-1 copy from raw[rawStart..rawEnd); < 0: indivisible mask
+	rawEnd   int // raw byte count at outEnd-1, or -1 if ending inside an earlier mask
+}
+
 // A raw boundary is safe to commit only if every ordered ReplaceAll pass
 // can also stop there. Keep original bytes, never intermediate masks, for
 // the next read: new registrations can change the order of the passes.
 type Stream struct {
-	ends, work []int
-	suppress   bool
+	pieces, workPieces []offsetPiece
+	matches            []rawMatch
+	suppress           bool
 }
 
 // Writer receives committed redacted output from Stream.WriteWindow.
@@ -31,15 +41,93 @@ func replacement(secret string, preserveLines bool) string {
 	return SecretMask
 }
 
-// An empty index denotes an unchanged input. Otherwise ends[i] is the raw
-// byte count at the end of output byte i, or -1 inside an indivisible mask.
-func (r *Stream) copyEnds(start, end int) {
-	if len(r.ends) > 0 {
-		r.work = append(r.work, r.ends[start:end]...)
+func pieceStart(pieces []offsetPiece, idx int) int {
+	if idx == 0 {
+		return 0
+	}
+	return pieces[idx-1].outEnd
+}
+
+func (r *Stream) copyPieces(cur *int, workOutLen *int, start, end int) {
+	if start >= end {
 		return
 	}
-	for i := start; i < end; i++ {
-		r.work = append(r.work, i+1)
+	for *cur < len(r.pieces) && r.pieces[*cur].outEnd <= start {
+		*cur++
+	}
+	pos := start
+	for pos < end && *cur < len(r.pieces) {
+		p := r.pieces[*cur]
+		pStart := pieceStart(r.pieces, *cur)
+		segStart := max(pos, pStart)
+		segEnd := min(end, p.outEnd)
+		segLen := segEnd - segStart
+		*workOutLen += segLen
+		if p.rawStart >= 0 {
+			rStart := p.rawStart + (segStart - pStart)
+			rEnd := rStart + segLen
+			if n := len(r.workPieces); n > 0 && r.workPieces[n-1].rawStart >= 0 && r.workPieces[n-1].rawEnd == rStart {
+				r.workPieces[n-1].outEnd = *workOutLen
+				r.workPieces[n-1].rawEnd = rEnd
+			} else {
+				r.workPieces = append(r.workPieces, offsetPiece{
+					outEnd:   *workOutLen,
+					rawStart: rStart,
+					rawEnd:   rEnd,
+				})
+			}
+		} else {
+			rEnd := -1
+			if segEnd == p.outEnd {
+				rEnd = p.rawEnd
+			}
+			r.workPieces = append(r.workPieces, offsetPiece{
+				outEnd:   *workOutLen,
+				rawStart: -1,
+				rawEnd:   rEnd,
+			})
+		}
+		pos = segEnd
+		if pos == p.outEnd {
+			*cur++
+		}
+	}
+}
+
+func (r *Stream) rawEndAt(cur *int, idx int) int {
+	for *cur < len(r.pieces) && r.pieces[*cur].outEnd <= idx {
+		*cur++
+	}
+	if *cur >= len(r.pieces) {
+		return -1
+	}
+	p := r.pieces[*cur]
+	if p.rawStart >= 0 {
+		return p.rawStart + (idx - pieceStart(r.pieces, *cur)) + 1
+	}
+	if idx == p.outEnd-1 {
+		return p.rawEnd
+	}
+	return -1
+}
+
+func (r *Stream) clipPieces(newLen int) {
+	for len(r.pieces) > 0 {
+		last := len(r.pieces) - 1
+		pStart := pieceStart(r.pieces, last)
+		if pStart >= newLen {
+			r.pieces = r.pieces[:last]
+			continue
+		}
+		if r.pieces[last].outEnd > newLen {
+			if r.pieces[last].rawStart >= 0 {
+				r.pieces[last].rawEnd = r.pieces[last].rawStart + (newLen - pStart)
+			} else {
+				r.pieces[last].rawEnd = -1
+			}
+			r.pieces[last].outEnd = newLen
+		}
+		break
 	}
 }
 
@@ -48,41 +136,83 @@ func (r *Stream) copyEnds(start, end int) {
 func (r *Stream) stablePass(text, secret string, preserveLines bool) string {
 	at := strings.Index(text, secret)
 	if at < 0 {
-		return text[:max(0, len(text)-len(secret)+1)]
+		newLen := max(0, len(text)-len(secret)+1)
+		r.clipPieces(newLen)
+		return text[:newLen]
 	}
 	mask := replacement(secret, preserveLines)
-	r.work = slices.Grow(r.work[:0], len(text))
+	r.workPieces = r.workPieces[:0]
 	var out strings.Builder
 	out.Grow(len(text))
 	start := 0
+	cur := 0
+	workOutLen := 0
 	for at >= 0 {
 		end := start + at
 		out.WriteString(text[start:end])
-		r.copyEnds(start, end)
+		r.copyPieces(&cur, &workOutLen, start, end)
 		out.WriteString(mask)
-		for i := 1; i < len(mask); i++ {
-			r.work = append(r.work, -1)
-		}
 		start = end + len(secret)
-		r.copyEnds(start-1, start)
+		rEnd := r.rawEndAt(&cur, start-1)
+		workOutLen += len(mask)
+		r.workPieces = append(r.workPieces, offsetPiece{
+			outEnd:   workOutLen,
+			rawStart: -1,
+			rawEnd:   rEnd,
+		})
 		at = strings.Index(text[start:], secret)
 	}
 	end := max(start, len(text)-len(secret)+1)
 	out.WriteString(text[start:end])
-	r.copyEnds(start, end)
-	r.ends, r.work = r.work, r.ends
+	r.copyPieces(&cur, &workOutLen, start, end)
+	r.pieces, r.workPieces = r.workPieces, r.pieces
 	return out.String()
+}
+
+func alignDisjointStreamCut(raw []byte, matches []rawMatch, cut int) int {
+	for cut > 0 {
+		// Ensure cut does not land inside any match span.
+		adjusted := false
+		for i := len(matches) - 1; i >= 0; i-- {
+			m := matches[i]
+			if m.start >= cut {
+				continue
+			}
+			if cut < m.end {
+				cut = m.start
+				adjusted = true
+				break
+			}
+			if cut == m.end {
+				if utf8.RuneStart(raw[cut]) || len(TruncateUTF8Bytes(raw, cut)) == cut {
+					return cut
+				}
+				cut = m.start
+				adjusted = true
+				break
+			}
+			break
+		}
+		if adjusted {
+			continue
+		}
+		if utf8.RuneStart(raw[cut]) || len(TruncateUTF8Bytes(raw, cut)) == cut {
+			return cut
+		}
+		cut--
+	}
+	return 0
 }
 
 // WriteWindow returns the number of original bytes consumed. Hold a raw
 // suffix for hard cutoffs as well as the dependencies of later passes.
 func (r *Stream) WriteWindow(dst Writer, raw []byte, s *SecretScrubber, preserveLines bool) int {
-	vals, patterns := s.snapshot()
-	if len(vals) == 0 {
+	vals, _, wm := s.snapshotWithMatcher()
+	if len(vals) == 0 || wm == nil {
 		_, _ = dst.Write(raw)
 		return len(raw)
 	}
-	keep := len(vals[0])
+	keep := wm.maxLen
 	if len(raw) <= keep {
 		return 0
 	}
@@ -90,36 +220,91 @@ func (r *Stream) WriteWindow(dst Writer, raw []byte, s *SecretScrubber, preserve
 		_, _ = dst.WriteString(replacement(string(raw), preserveLines))
 		return len(raw)
 	}
-	// The common no-match case needs neither strings nor an offset index.
-	reserve := keep
-	matched := false
-	for _, pattern := range patterns {
-		reserve += len(pattern) - 1
-		if !matched && bytes.Contains(raw, pattern) {
-			matched = true
-		}
-	}
-	if !matched {
+	reserve := wm.reserve
+
+	// Single-pass multi-pattern scan over raw bytes (no string conversion).
+	matches, overlapped := wm.findAllBytes(raw, r.matches)
+	r.matches = matches
+	if len(matches) == 0 {
 		chunk := TruncateUTF8Bytes(raw, len(raw)-reserve)
 		_, _ = dst.Write(chunk)
 		return len(chunk)
 	}
-	r.ends = r.ends[:0]
+
+	// Single-pass zero-allocation fast path when no secret contains '*' and
+	// all matches in raw are pairwise disjoint: sequential longest-first
+	// ReplaceAll is mathematically identical to direct in-order substitution.
+	if !overlapped && !wm.hasStar {
+		limit := len(raw) - keep
+		plainLimit := max(0, len(raw)-reserve)
+		capLimit := limit
+		lastCommittedEnd := 0
+		for _, m := range matches {
+			if m.start >= limit {
+				break
+			}
+			if m.end > limit {
+				capLimit = m.start
+				break
+			}
+			lastCommittedEnd = m.end
+		}
+		cut := alignDisjointStreamCut(raw, matches, min(capLimit, max(lastCommittedEnd, plainLimit)))
+		if cut > 0 {
+			pos := 0
+			for _, m := range matches {
+				if m.start >= cut {
+					break
+				}
+				if m.start > pos {
+					_, _ = dst.Write(raw[pos:m.start])
+				}
+				_, _ = dst.WriteString(wm.maskFor(m.patIdx, preserveLines))
+				pos = m.end
+			}
+			if pos < cut {
+				_, _ = dst.Write(raw[pos:cut])
+			}
+			return cut
+		}
+		if len(raw) > max(256<<10, 2*reserve) {
+			r.suppress = true
+			_, _ = dst.WriteString(replacement(string(raw), preserveLines))
+			return len(raw)
+		}
+		return 0
+	}
+
+	// Exact ordered multi-pass fallback using compact interval piece tracking
+	// for overlapping or '*'-containing secrets.
 	text := string(raw[:len(raw)-keep])
+	r.pieces = append(r.pieces[:0], offsetPiece{
+		outEnd:   len(text),
+		rawStart: 0,
+		rawEnd:   len(text),
+	})
 	for _, secret := range vals {
 		text = r.stablePass(text, secret, preserveLines)
 		if len(text) == 0 {
 			break
 		}
 	}
-	for cut := len(text); cut > 0; cut-- {
-		used := cut
-		if len(r.ends) > 0 {
-			used = r.ends[cut-1]
+	for i := len(r.pieces) - 1; i >= 0; i-- {
+		p := r.pieces[i]
+		pStart := pieceStart(r.pieces, i)
+		if p.rawStart < 0 {
+			if used := p.rawEnd; used > 0 && (utf8.RuneStart(raw[used]) || len(TruncateUTF8Bytes(raw, used)) == used) {
+				_, _ = dst.WriteString(text[:p.outEnd])
+				return used
+			}
+			continue
 		}
-		if used > 0 && (utf8.RuneStart(raw[used]) || len(TruncateUTF8Bytes(raw, used)) == used) {
-			_, _ = dst.WriteString(text[:cut])
-			return used
+		for cut := p.outEnd; cut > pStart; cut-- {
+			used := p.rawStart + (cut - pStart)
+			if used > 0 && (utf8.RuneStart(raw[used]) || len(TruncateUTF8Bytes(raw, used)) == used) {
+				_, _ = dst.WriteString(text[:cut])
+				return used
+			}
 		}
 	}
 	// Literals containing the replacement token can interlock arbitrarily
@@ -141,8 +326,9 @@ func (r *Stream) Finish(text string, s *SecretScrubber, preserveLines, truncated
 // only as a precaution at a hard cutoff. Locate the partial suffix before
 // a shorter match can erase it, then carry its boundary through each pass.
 func (r *Stream) FinishWithTail(text string, s *SecretScrubber, preserveLines, truncated bool) (string, int) {
-	vals, _ := s.snapshot()
+	vals, _, wm := s.snapshotWithMatcher()
 	if r.suppress {
+		*r = Stream{}
 		if text == "" {
 			return "", 0
 		}
@@ -152,13 +338,18 @@ func (r *Stream) FinishWithTail(text string, s *SecretScrubber, preserveLines, t
 		}
 		return mask, 0
 	}
+	if !truncated {
+		*r = Stream{}
+		if len(vals) == 0 {
+			return text, 0
+		}
+		return redactLiteralsWithMatcher(text, wm, vals, preserveLines), 0
+	}
 	raw := text
 	var confirmed string
 	cut := -1
-	if truncated {
-		if start := trailingPrefixStart(text, vals); start < len(text) {
-			cut = start
-		}
+	if start := trailingPrefixStart(text, vals); start < len(text) {
+		cut = start
 	}
 	for i, secret := range vals {
 		if !strings.Contains(text, secret) {
@@ -283,7 +474,7 @@ func (r *StreamRedactor) Write(p []byte) (int, error) {
 
 	// Process large writes in bounded chunks so ordinary multi-MiB payloads
 	// stream smoothly without tripping the pending-cascade safety cap.
-	vals, patterns := r.scrubber.snapshot()
+	vals, _, wm := r.scrubber.snapshotWithMatcher()
 	chunkSize := streamWriteChunkSize
 	if len(vals) > 0 && 2*len(vals[0]) > chunkSize {
 		chunkSize = 2 * len(vals[0])
@@ -295,7 +486,7 @@ func (r *StreamRedactor) Write(p []byte) (int, error) {
 		part := p[:take]
 		p = p[take:]
 
-		if err := r.ingestChunkLocked(part, vals, patterns); err != nil {
+		if err := r.ingestChunkLocked(part, vals, wm); err != nil {
 			return written, err
 		}
 		written += take
@@ -309,7 +500,7 @@ func (r *StreamRedactor) Write(p []byte) (int, error) {
 		// Refresh snapshot between chunks in case another goroutine registered
 		// new secrets mid-write.
 		if len(p) > 0 {
-			vals, patterns = r.scrubber.snapshot()
+			vals, _, wm = r.scrubber.snapshotWithMatcher()
 		}
 	}
 	return written, nil
@@ -379,12 +570,12 @@ func (r *StreamRedactor) BytesEmitted() int {
 	return n
 }
 
-func (r *StreamRedactor) ingestChunkLocked(part []byte, vals []string, patterns [][]byte) error {
+func (r *StreamRedactor) ingestChunkLocked(part []byte, vals []string, wm *multiMatcher) error {
 	r.pending = append(r.pending, part...)
 
 	// Fast path when no secrets are registered: emit all complete UTF-8 bytes
 	// while retaining at most an incomplete trailing UTF-8 sequence (<= 3 bytes).
-	if len(vals) == 0 {
+	if len(vals) == 0 || wm == nil {
 		complete := TruncateUTF8Bytes(r.pending, len(r.pending))
 		if len(complete) == 0 {
 			return nil
@@ -400,21 +591,13 @@ func (r *StreamRedactor) ingestChunkLocked(part []byte, vals []string, patterns 
 		return nil
 	}
 
-	maxLen := len(vals[0])
+	maxLen := wm.maxLen
 	if len(r.pending) <= maxLen {
 		return nil
 	}
 
-	hasStar := hasStarSecret(vals)
-	matched := false
-	for _, pat := range patterns {
-		if bytes.Contains(r.pending, pat) {
-			matched = true
-			break
-		}
-	}
-
-	if !matched {
+	hasStar := wm.hasStar
+	if !wm.containsAnyBytes(r.pending) {
 		limit := len(r.pending) - maxLen
 		if hasStar {
 			limit = pullBackForLeftCascade(r.pending, limit, vals, maxLen)
@@ -439,7 +622,7 @@ func (r *StreamRedactor) ingestChunkLocked(part []byte, vals []string, patterns 
 	// One or more secrets matched inside pending. Run fixed-point overlapping
 	// redaction tracking exact raw spans for every resulting mask.
 	raw := string(r.pending)
-	spans, failClosed := redactRawSpans(raw, vals, r.preserveLines, false)
+	spans, failClosed := redactRawSpans(raw, wm, vals, r.preserveLines, false)
 	if failClosed {
 		return r.enterSuppressLocked()
 	}
@@ -478,12 +661,12 @@ func (r *StreamRedactor) flushLocked(truncated bool) error {
 	raw := string(r.pending)
 	r.pending = nil
 
-	vals, _ := r.scrubber.snapshot()
+	vals, _, wm := r.scrubber.snapshotWithMatcher()
 	if len(vals) == 0 {
 		return r.emitPlainLocked(raw)
 	}
 
-	spans, failClosed := redactRawSpans(raw, vals, r.preserveLines, truncated)
+	spans, failClosed := redactRawSpans(raw, wm, vals, r.preserveLines, truncated)
 	if failClosed {
 		return r.enterSuppressLocked()
 	}
@@ -662,8 +845,8 @@ func (r *StreamRedactor) emitSpansUpToLocked(raw string, spans []rawMaskSpan, cu
 // iterating to fixed point whenever any secret contains "*" (so replacements
 // cannot reform another secret). Returns failClosed=true if cascade passes
 // exceed streamMaxCascadePasses.
-func redactRawSpans(raw string, vals []string, preserveLines, truncated bool) ([]rawMaskSpan, bool) {
-	spans := findMergedMatchSpans(raw, vals)
+func redactRawSpans(raw string, wm *multiMatcher, vals []string, preserveLines, truncated bool) ([]rawMaskSpan, bool) {
+	spans := findMergedSpans(raw, wm, vals)
 	if truncated {
 		if cut := trailingPrefixStart(raw, vals); cut < len(raw) {
 			spans = mergeAdditionalSpan(spans, rawMaskSpan{start: cut, end: len(raw)})
@@ -672,7 +855,7 @@ func redactRawSpans(raw string, vals []string, preserveLines, truncated bool) ([
 	if len(spans) == 0 {
 		return nil, false
 	}
-	if !hasStarSecret(vals) {
+	if wm == nil || !wm.hasStar {
 		return spans, false
 	}
 
@@ -680,7 +863,7 @@ func redactRawSpans(raw string, vals []string, preserveLines, truncated bool) ([
 	// subsequent fixed-point passes map matches back to exact original raw spans.
 	cur, rawStart, rawEnd := renderWithRawMap(raw, spans, preserveLines)
 	for pass := 0; ; pass++ {
-		nextSpans := findMergedMatchSpans(cur, vals)
+		nextSpans := findMergedSpans(cur, wm, vals)
 		if len(nextSpans) == 0 && truncated {
 			// Also check post-replacement trailing partial prefixes (e.g.
 			// "AAAAAAAA" -> "***" forming prefix "***SUPER_SE" of "***SUPER_SECRET").
@@ -708,60 +891,6 @@ func redactRawSpans(raw string, vals []string, preserveLines, truncated bool) ([
 		cur, rawStart, rawEnd = renderWithRawMap(raw, spans, preserveLines)
 	}
 	return spans, false
-}
-
-// findMergedMatchSpans locates every occurrence of vals in text and merges
-// overlapping (non-adjacent) intervals into sorted disjoint spans.
-// Adjacent matches remain distinct spans so back-to-back secrets preserve
-// distinct masks (matching RedactOverlapping).
-func findMergedMatchSpans(text string, vals []string) []rawMaskSpan {
-	if text == "" || len(vals) == 0 {
-		return nil
-	}
-	var small [8]int
-	next := small[:]
-	if len(vals) > len(small) {
-		next = make([]int, len(vals))
-	}
-	next = next[:len(vals)]
-	find := func(i, off int) {
-		at := strings.Index(text[off:], vals[i])
-		if at < 0 {
-			next[i] = len(text)
-		} else {
-			next[i] = off + at
-		}
-	}
-	for i := range vals {
-		find(i, 0)
-	}
-
-	var spans []rawMaskSpan
-	for {
-		start, index := len(text), -1
-		for i, at := range next {
-			if at < start {
-				start, index = at, i
-			}
-		}
-		if index < 0 {
-			break
-		}
-		key := vals[index]
-		off := start + len(key)
-		window := text[start : off+min(len(key)-1, len(text)-off)]
-		end := off + strings.LastIndex(window, key)
-		find(index, off)
-
-		if len(spans) > 0 && start < spans[len(spans)-1].end {
-			if end > spans[len(spans)-1].end {
-				spans[len(spans)-1].end = end
-			}
-		} else {
-			spans = append(spans, rawMaskSpan{start: start, end: end})
-		}
-	}
-	return spans
 }
 
 func mergeAdditionalSpan(spans []rawMaskSpan, extra rawMaskSpan) []rawMaskSpan {
@@ -823,15 +952,6 @@ func renderWithRawMap(raw string, spans []rawMaskSpan, preserveLines bool) (stri
 		rawEnd = append(rawEnd, i+1)
 	}
 	return sb.String(), rawStart, rawEnd
-}
-
-func hasStarSecret(vals []string) bool {
-	for _, v := range vals {
-		if strings.ContainsRune(v, '*') {
-			return true
-		}
-	}
-	return false
 }
 
 // computeSafeRawCut returns the largest raw byte offset <= len(pending)-maxLen

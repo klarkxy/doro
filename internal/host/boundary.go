@@ -471,12 +471,6 @@ func (b ArchiveBoundary) canonicalDigestNormalized() [sha256.Size]byte {
 	return out
 }
 
-// Fingerprint returns a stable, opaque 16-hex-character digest of the normalized boundary.
-func (b ArchiveBoundary) Fingerprint() string {
-	sum := b.canonicalDigest()
-	return hex.EncodeToString(sum[:])[:16]
-}
-
 // ArchiveScope holds the resolved logical grouping namespace, opaque boundary
 // digest, and final physical namespace used by ArchiveStore and host.Manager.
 type ArchiveScope struct {

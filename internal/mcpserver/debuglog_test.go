@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -47,7 +49,7 @@ func TestMCPHostCallProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !debuglog.Enabled {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("release must not write debug data: %v", err)
 		}
 		return
@@ -137,7 +139,7 @@ func TestMCPDebugRecorderFollowsBuildTag(t *testing.T) {
 	_ = rec.Close()
 
 	if !debuglog.Enabled {
-		if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(logPath); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("release build must not write %q (err=%v)", logPath, err)
 		}
 		return

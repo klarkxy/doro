@@ -6,7 +6,7 @@ import (
 	"io"
 	"math"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -964,7 +964,7 @@ func inspectObject(obj map[string]any, depth int, theme Theme, maxDepth, maxArr,
 	for k := range obj {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	limit := len(keys)
 	more := 0

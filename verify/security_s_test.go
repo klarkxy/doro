@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -594,13 +595,13 @@ func TestVerify_S03(t *testing.T) {
 	if !sawDenialInHistory.Load() {
 		t.Fatalf("expected denial ToolResult feedback in model conversation history")
 	}
-	if _, err := os.Stat(filepath.Join(wsDir, "blocked1.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wsDir, "blocked1.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("denied call 1 unexpectedly wrote blocked1.txt")
 	}
 	if raw, err := os.ReadFile(filepath.Join(wsDir, "allowed.txt")); err != nil || string(raw) != "YES" {
 		t.Fatalf("approved call 2 did not write allowed.txt: err=%v raw=%q", err, string(raw))
 	}
-	if _, err := os.Stat(filepath.Join(wsDir, "blocked2.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wsDir, "blocked2.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("denied call 3 unexpectedly wrote blocked2.txt (approval must not be persistent)")
 	}
 
@@ -1028,7 +1029,7 @@ func TestVerify_S06(t *testing.T) {
 	if !reflect.DeepEqual(rArgs.Value, wantArgs) {
 		t.Fatalf("no-shell argv = %#v, want %#v", rArgs.Value, wantArgs)
 	}
-	if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(markerFile); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("shell metacharacter argument executed shell redirection and created %s", markerFile)
 	}
 
@@ -1057,7 +1058,7 @@ func TestVerify_S06(t *testing.T) {
 		if rInj.Status == mode.StatusCompleted || rInj.Error == nil || !strings.Contains(rInj.Error.Message, hostcap.ErrBatchMetacharRejected.Error()) {
 			t.Fatalf("expected .cmd metacharacter rejection, got res=%+v", rInj)
 		}
-		if _, err := os.Stat(batMarker); !os.IsNotExist(err) {
+		if _, err := os.Stat(batMarker); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("injected .cmd created marker %s", batMarker)
 		}
 	}

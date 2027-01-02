@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"runtime"
 	"strings"
 	"syscall"
@@ -260,11 +259,11 @@ func mapOSError(err error, syscallName, displayPath, displayDest string) *FSErro
 		return newFSError(CodeEACCES, syscallName, displayPath, displayDest, approval.ErrNoChannel.Error(), err)
 	case errors.Is(err, approval.ErrDenied):
 		return newFSError(CodeEACCES, syscallName, displayPath, displayDest, approval.ErrDenied.Error(), err)
-	case errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err):
+	case errors.Is(err, fs.ErrNotExist):
 		return newFSError(CodeENOENT, syscallName, displayPath, displayDest, "no such file or directory", err)
-	case errors.Is(err, fs.ErrExist) || os.IsExist(err):
+	case errors.Is(err, fs.ErrExist):
 		return newFSError(CodeEEXIST, syscallName, displayPath, displayDest, "file already exists", err)
-	case errors.Is(err, fs.ErrPermission) || os.IsPermission(err):
+	case errors.Is(err, fs.ErrPermission):
 		return newFSError(CodeEACCES, syscallName, displayPath, displayDest, "permission denied", err)
 	}
 

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -457,7 +459,7 @@ func TestWave3_DispatchTimePerActionApprovalDenyAndAllowOnce(t *testing.T) {
 	waitIdle(t, tt, p)
 	tt.Advance(200 * time.Millisecond)
 
-	if _, err := os.Stat(filepath.Join(wsDir, "blocked.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wsDir, "blocked.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("denied fs.write created blocked.txt on disk!")
 	}
 	if !tt.HasText("1 拒绝") {
@@ -489,7 +491,7 @@ func TestWave3_DispatchTimePerActionApprovalDenyAndAllowOnce(t *testing.T) {
 		t.Fatalf("click deny second action: %v", err)
 	}
 	waitIdle(t, tt, p)
-	if _, err := os.Stat(filepath.Join(wsDir, "second.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wsDir, "second.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Allow Once leaked to second mutating action!")
 	}
 }

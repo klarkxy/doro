@@ -49,6 +49,27 @@ func TestValidateRestoredDirectory_DefenseInDepthAndTrailingSpace(t *testing.T) 
 	}
 }
 
+func TestValidateRestoredDirectory_WrappedErrNotExist(t *testing.T) {
+	ws := ResolveWorkspaceDir(t.TempDir())
+	pg, err := pathguard.NewPathGuard([]string{ws}, true, pathguard.PathGuardConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build an uncleaned path with a missing segment followed by ".." so
+	// PathGuard.ResolveNativePath returns fmt.Errorf("...: %w", fs.ErrNotExist).
+	sep := string(filepath.Separator)
+	candidate := ws + sep + "missing" + sep + ".." + sep + "sub"
+
+	resolved, reason, ok := validateRestoredDirectory(pg, candidate)
+	if ok || resolved != "" {
+		t.Fatalf("expected invalid directory for %q, got resolved=%q reason=%q ok=%t", candidate, resolved, reason, ok)
+	}
+	if reason != "directory no longer exists" {
+		t.Fatalf("validateRestoredDirectory(%q) reason = %q, want %q", candidate, reason, "directory no longer exists")
+	}
+}
+
 func TestArchiveBoundary_CanonicalDigestNormalizedPreservesTrailingSpace(t *testing.T) {
 	// Directly verify canonicalDigestNormalized hashes already-normalized paths
 	// without re-running Normalize() or stripping trailing spaces on any OS.

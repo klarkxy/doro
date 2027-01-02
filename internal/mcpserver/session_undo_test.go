@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,7 +118,7 @@ func TestMCPSessionUndoParityAndFailClosed(t *testing.T) {
 		if m["batchUndoneAction"] != "removed_created_file" {
 			t.Fatalf("batch undo did not delete created.txt: %#v", m)
 		}
-		if _, err := os.Stat(filepath.Join(wsDir, "created.txt")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(wsDir, "created.txt")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("expected created.txt deleted by batch session.undo(), stat err=%v", err)
 		}
 		diskBytes, err := os.ReadFile(targetPath)

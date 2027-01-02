@@ -5,6 +5,7 @@ package hostcap
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -95,7 +96,7 @@ func TestTraversalAllowlistedTargetInspectionFailure(t *testing.T) {
 	}
 	// An overlong component fails inspection even when running as root.
 	target := strings.Repeat("d", 300) + "/visible"
-	if _, err := os.Lstat(filepath.Join(root, target)); err == nil || os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(root, target)); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Skip("filesystem permits the long component")
 	}
 	if err := os.Symlink(target, filepath.Join(root, "hop.private")); err != nil {
@@ -206,7 +207,7 @@ func TestTraversalLinkCoverageWithParentSteps(t *testing.T) {
 				unknown.SourceWarnings[0].Source != "fs.grep" || unknown.SourceWarnings[0].NextOffset != 0 {
 				t.Fatalf("unknown coverage: %+v", unknown)
 			}
-			if _, err := os.Lstat(filepath.Join(root, long)); err != nil && !os.IsNotExist(err) {
+			if _, err := os.Lstat(filepath.Join(root, long)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				probe := submitFS(t, s, `
 					const page = await fs.glob("prob*");
 					return !page.length && !page.complete && page.truncated === null && page.nextOffset === null;

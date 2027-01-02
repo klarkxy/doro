@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -137,7 +138,7 @@ func TestVerify_T01(t *testing.T) {
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("config.json perm=%#o want 0600", info.Mode().Perm())
 	}
-	if _, err := os.Stat(filepath.Join(wsWiz, ".doro.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(wsWiz, ".doro.json")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("wizard must never write workspace .doro.json")
 	}
 	rawCfg, err := os.ReadFile(cfgPath)

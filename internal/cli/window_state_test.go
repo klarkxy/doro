@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,7 +40,7 @@ func TestWindowCLI_CWDSurvivesReset(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "sub", "before.js")); err != nil {
 		t.Errorf("session.save should use the directory at dispatch: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "before.js")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "before.js")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("session.save unexpectedly used later cwd: %v", err)
 	}
 }
@@ -77,7 +79,7 @@ func TestWindowCLIPreservesTrailingSpace(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "data ", "record.js")); err != nil {
 		t.Error(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "data", "record.js")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "data", "record.js")); !errors.Is(err, fs.ErrNotExist) {
 		t.Error("save used trimmed directory")
 	}
 }

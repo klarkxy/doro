@@ -358,7 +358,7 @@ func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName,
 		safe := b.redactText(ctx, rawPath)
 		// Preserve capability, approval, and PathGuard denials; only convert
 		// genuine path-resolution ENOENT when throwIfNoEntry is false (e.g. existsSync).
-		if !errors.Is(err, pathguard.ErrPathGuardDenied) && (errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err)) &&
+		if !errors.Is(err, pathguard.ErrPathGuardDenied) && errors.Is(err, fs.ErrNotExist) &&
 			opts.ThrowIfNoEntry != nil && !*opts.ThrowIfNoEntry {
 			rh := receipts.FromContext(ctx).Attempt(receipts.KindFSStat, false, safe)
 			if appErr := b.checkApproval(ctx, syncCall, syscallName, "", approval.Action{
@@ -402,7 +402,7 @@ func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName,
 	// during interactive approval from redirecting stat/lstat outside workspace.
 	reAbs, reDisp, reHops, err := resolveStatTarget()
 	if err != nil {
-		if !errors.Is(err, pathguard.ErrPathGuardDenied) && (errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err)) &&
+		if !errors.Is(err, pathguard.ErrPathGuardDenied) && errors.Is(err, fs.ErrNotExist) &&
 			opts.ThrowIfNoEntry != nil && !*opts.ThrowIfNoEntry {
 			rh.MarkStarted(nil)
 			rh.MarkCompleted(nil, nil)
@@ -431,7 +431,7 @@ func (b *Backend) statOp(ctx context.Context, syncCall, lstat bool, syscallName,
 		info, err = os.Stat(absPath)
 	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			if opts.ThrowIfNoEntry != nil && !*opts.ThrowIfNoEntry {
 				rh.MarkCompleted(nil, nil)
 				return Stats{}, false, nil
@@ -978,7 +978,7 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 				continue
 			}
 			if _, err := os.Stat(plan.walkRoot); err != nil {
-				if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+				if errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
 				walkFail = err
@@ -993,7 +993,7 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 
 		info, err := os.Stat(plan.walkRoot)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			walkFail = err
@@ -1012,7 +1012,7 @@ func (b *Backend) globOp(ctx context.Context, syncCall bool, syscallName string,
 				if cur != plan.walkRoot && b.guard.IsSensitiveForTraversal(cur) {
 					return filepath.SkipDir
 				}
-				if errors.Is(err, fs.ErrNotExist) || os.IsNotExist(err) {
+				if errors.Is(err, fs.ErrNotExist) {
 					return nil
 				}
 				return err

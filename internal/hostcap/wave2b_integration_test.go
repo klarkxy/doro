@@ -3,6 +3,7 @@ package hostcap
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -172,7 +173,7 @@ func TestWave2B_ApprovalDispatchNonBypassable(t *testing.T) {
 	if !strings.Contains(m["w2Err"].(string), "denied") {
 		t.Fatalf("expected w2.txt denial, got %q", m["w2Err"])
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "w2.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "w2.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("denied fs.write created w2.txt on disk! err=%v", statErr)
 	}
 	if got, err := os.ReadFile(filepath.Join(wsDir, "w1.txt")); err != nil || string(got) != "ok-1" {
@@ -235,7 +236,7 @@ func TestWave2B_ApprovalDispatchNonBypassable(t *testing.T) {
 	if !strings.Contains(resNoChan.Value.(string), "no interactive confirmation channel") {
 		t.Fatalf("expected ErrNoChannel message, got %q", resNoChan.Value)
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "w3.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "w3.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("ErrNoChannel write created w3.txt on disk!")
 	}
 }
@@ -382,7 +383,7 @@ func TestWave2B_SafeFileOpsDiffAndUndo(t *testing.T) {
 	if !strings.Contains(strings.ToLower(m["binErr"].(string)), "binary") {
 		t.Fatalf("expected binary file error, got %q", m["binErr"])
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "dryonly.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "dryonly.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("dryRun fs.write created dryonly.txt on disk!")
 	}
 

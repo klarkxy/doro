@@ -2,6 +2,15 @@ version: "2"
 
 linters:
   default: standard
+  enable:
+    - forbidigo
+  settings:
+    forbidigo:
+      forbid:
+        - pattern: ^os\.Is(NotExist|Exist|Permission)$
+          msg: "use errors.Is(err, fs.ErrNotExist / fs.ErrExist / fs.ErrPermission) instead"
+        - pattern: ^sort\.(Strings|Ints|Float64s|Slice|SliceStable)$
+          msg: "use slices.Sort / slices.SortFunc / slices.SortStableFunc instead"
   exclusions:
     presets:
       - std-error-handling

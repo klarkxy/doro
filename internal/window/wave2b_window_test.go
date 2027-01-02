@@ -3,7 +3,9 @@ package window
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -298,7 +300,7 @@ func TestWave2B_SessionUndoApprovalSaveAndReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("denied save Submit: %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked.js")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "blocked.js")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("denied session.save wrote blocked.js to disk!")
 	}
 	if saveDeniedEv.Receipts == nil || saveDeniedEv.Receipts.Denied != 1 {
@@ -616,7 +618,7 @@ func TestWave2B_HostBridgeRealBuildWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session.undo failed on HostBridge: %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "hello.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "hello.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("expected hello.txt to be removed by session.undo, statErr=%v", statErr)
 	}
 }

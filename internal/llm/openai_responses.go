@@ -2,13 +2,14 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -955,14 +956,19 @@ func (r *openAIResponsesSSEInspector) orderedItems() []*responsesItemState {
 func (r *openAIResponsesSSEInspector) orderedItemsLocked() []*responsesItemState {
 	out := make([]*responsesItemState, len(r.items))
 	copy(out, r.items)
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].hasOutputIndex != out[j].hasOutputIndex {
-			return out[i].hasOutputIndex
+	slices.SortFunc(out, func(a, b *responsesItemState) int {
+		if a.hasOutputIndex != b.hasOutputIndex {
+			if a.hasOutputIndex {
+				return -1
+			}
+			return 1
 		}
-		if out[i].hasOutputIndex && out[i].outputIndex != out[j].outputIndex {
-			return out[i].outputIndex < out[j].outputIndex
+		if a.hasOutputIndex {
+			if c := cmp.Compare(a.outputIndex, b.outputIndex); c != 0 {
+				return c
+			}
 		}
-		return out[i].seq < out[j].seq
+		return cmp.Compare(a.seq, b.seq)
 	})
 	return out
 }

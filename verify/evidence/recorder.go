@@ -1,12 +1,13 @@
 package evidence
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -211,14 +212,12 @@ func (r *Recorder) Records() []Record {
 	r.mu.Lock()
 	out := append([]Record(nil), r.records...)
 	r.mu.Unlock()
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].ID != out[j].ID {
-			return out[i].ID < out[j].ID
-		}
-		if out[i].Layer != out[j].Layer {
-			return out[i].Layer < out[j].Layer
-		}
-		return out[i].RunIndex < out[j].RunIndex
+	slices.SortStableFunc(out, func(a, b Record) int {
+		return cmp.Or(
+			cmp.Compare(a.ID, b.ID),
+			cmp.Compare(a.Layer, b.Layer),
+			cmp.Compare(a.RunIndex, b.RunIndex),
+		)
 	})
 	return out
 }

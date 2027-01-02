@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -798,7 +800,7 @@ return {
 				t.Fatalf("repl --cap %s expected typeof session.save === undefined, got found=%v probe=%+v stdout=%q stderr=%q",
 					capArg, found, probe, outD, errD)
 			}
-			if _, statErr := os.Stat(filepath.Join(wsDeny, "blocked.js")); !os.IsNotExist(statErr) {
+			if _, statErr := os.Stat(filepath.Join(wsDeny, "blocked.js")); !errors.Is(statErr, fs.ErrNotExist) {
 				t.Fatalf("repl --cap %s unexpectedly created blocked.js", capArg)
 			}
 		}

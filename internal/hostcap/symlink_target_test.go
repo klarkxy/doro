@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -86,7 +87,7 @@ func TestSymlinkTargetParent(t *testing.T) {
 				t.Fatal(err)
 			}
 			check(filepath.Join(root, "real", "new", "file"), "created")
-			if _, err := os.Stat(filepath.Join(root, "new")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(root, "new")); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("created a directory at the wrong location: %v", err)
 			}
 			for link, want := range map[string]error{"invalid": syscall.ENOTDIR, "missing": os.ErrNotExist} {

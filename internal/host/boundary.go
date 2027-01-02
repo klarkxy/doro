@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -622,7 +623,7 @@ func validateRestoredDirectory(pg *pathguard.PathGuard, candidate string) (resol
 		if errors.Is(err, pathguard.ErrPathGuardDenied) {
 			return "", "blocked by workspace confinement or path guardrail", false
 		}
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", "directory no longer exists", false
 		}
 		return "", "directory is not accessible", false
@@ -632,7 +633,7 @@ func validateRestoredDirectory(pg *pathguard.PathGuard, candidate string) (resol
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return "", "directory no longer exists", false
 		}
 		return "", "directory is not accessible", false

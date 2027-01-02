@@ -2,6 +2,7 @@ package host
 
 import (
 	"cmp"
+	"encoding/json"
 	"os"
 	"slices"
 	"time"
@@ -61,6 +62,7 @@ type cachedSessionEntry struct {
 	size            int64
 	modTime         time.Time
 	boundaryVersion int
+	pruneArchivedAt time.Time
 	session         PersistedSession
 	lastUsed        uint64
 }
@@ -227,17 +229,31 @@ func (s *FileArchiveStore) indexDropScope(scopeDir string) {
 	s.indexMu.Unlock()
 }
 
-func (s *FileArchiveStore) indexRecordSave(scopeDir, fileName, fullPath string, env diskArchiveEnvelope, fileInfo os.FileInfo, fErr error, dirInfo os.FileInfo, dErr error, rootInfo os.FileInfo, rErr error) {
+func (s *FileArchiveStore) indexRecordSave(
+	scopeDir, fileName, fullPath string,
+	env diskArchiveEnvelope,
+	expectedSize int64,
+	fileInfo os.FileInfo, fErr error,
+	preDirInfo os.FileInfo, preDirErr error,
+	dirInfo os.FileInfo, dErr error,
+	preRootInfo os.FileInfo, preRootErr error,
+	rootInfo os.FileInfo, rErr error,
+) {
+	wallNow := time.Now()
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
 
 	s.idx.gen++
 	s.evictSessionCacheKeyLocked(sessionCacheKey{scopeDir: scopeDir, fileName: fileName})
 
-	if fErr != nil || fileInfo == nil || !fileInfo.Mode().IsRegular() {
+	// Guard against a concurrent cross-process overwrite between rename and Lstat.
+	if fErr != nil || fileInfo == nil || !fileInfo.Mode().IsRegular() || fileInfo.Size() != expectedSize {
 		if sc := s.idx.scopes[scopeDir]; sc != nil {
 			sc.complete = false
 			delete(sc.files, fileName)
+		}
+		if s.idx.root.complete {
+			s.idx.root.complete = false
 		}
 		return
 	}
@@ -271,37 +287,48 @@ func (s *FileArchiveStore) indexRecordSave(scopeDir, fileName, fullPath string, 
 	sc.files[fileName] = meta
 
 	if sc.complete {
-		if dErr == nil && dirInfo != nil {
+		// Only stamp the new dirModTime if the directory had not already diverged
+		// (and was not in the racy mtime window) prior to our Save; otherwise mark
+		// incomplete so externally dropped files are never masked.
+		if dErr == nil && dirInfo != nil &&
+			preDirErr == nil && preDirInfo != nil &&
+			sc.dirModTime.Equal(preDirInfo.ModTime()) &&
+			!isRacyModTime(preDirInfo.ModTime(), wallNow) {
 			sc.dirModTime = dirInfo.ModTime()
 		} else {
 			sc.complete = false
 		}
 		// Fast incremental update when replacing/inserting without invalidating minPruneArchived.
-		if prev == nil && !sc.hasWholeSecMod && meta.modTime.Nanosecond() != 0 {
-			sc.recordFileModTime(meta.modTime)
-			if !meta.pruneArchivedAt.IsZero() && (sc.minPruneArchived.IsZero() || meta.pruneArchivedAt.Before(sc.minPruneArchived)) {
-				sc.minPruneArchived = meta.pruneArchivedAt
-			}
-			if meta.sessionID != "" && isArchiveFileName(fileName) {
-				if sc.bySessionID == nil {
-					sc.bySessionID = make(map[string][]string)
+		if sc.complete {
+			if prev == nil && !sc.hasWholeSecMod && meta.modTime.Nanosecond() != 0 {
+				sc.recordFileModTime(meta.modTime)
+				if !meta.pruneArchivedAt.IsZero() && (sc.minPruneArchived.IsZero() || meta.pruneArchivedAt.Before(sc.minPruneArchived)) {
+					sc.minPruneArchived = meta.pruneArchivedAt
 				}
-				names := append(sc.bySessionID[meta.sessionID], fileName)
-				if len(names) > 1 {
-					slices.SortFunc(names, func(a, b string) int {
-						return cmp.Compare(sc.files[a].key.Name, sc.files[b].key.Name)
-					})
+				if meta.sessionID != "" && isArchiveFileName(fileName) {
+					if sc.bySessionID == nil {
+						sc.bySessionID = make(map[string][]string)
+					}
+					names := append(sc.bySessionID[meta.sessionID], fileName)
+					if len(names) > 1 {
+						slices.SortFunc(names, func(a, b string) int {
+							return cmp.Compare(sc.files[a].key.Name, sc.files[b].key.Name)
+						})
+					}
+					sc.bySessionID[meta.sessionID] = names
 				}
-				sc.bySessionID[meta.sessionID] = names
+			} else {
+				sc.rebuildDerived()
 			}
-		} else {
-			sc.rebuildDerived()
 		}
 	}
 
 	if s.idx.root.complete {
 		if pos, ok := slices.BinarySearch(s.idx.root.scopeDirs, scopeDir); !ok {
-			if rErr == nil && rootInfo != nil {
+			if rErr == nil && rootInfo != nil &&
+				preRootErr == nil && preRootInfo != nil &&
+				s.idx.root.dirModTime.Equal(preRootInfo.ModTime()) &&
+				!isRacyModTime(preRootInfo.ModTime(), wallNow) {
 				s.idx.root.scopeDirs = slices.Insert(s.idx.root.scopeDirs, pos, scopeDir)
 				s.idx.root.dirModTime = rootInfo.ModTime()
 			} else {
@@ -311,7 +338,14 @@ func (s *FileArchiveStore) indexRecordSave(scopeDir, fileName, fullPath string, 
 	}
 }
 
-func (s *FileArchiveStore) indexRecordDelete(scopeDir, fileName string, dirInfo os.FileInfo, dErr error, rootInfo os.FileInfo, rErr error) {
+func (s *FileArchiveStore) indexRecordDelete(
+	scopeDir, fileName string,
+	preDirInfo os.FileInfo, preDirErr error,
+	dirInfo os.FileInfo, dErr error,
+	preRootInfo os.FileInfo, preRootErr error,
+	rootInfo os.FileInfo, rErr error,
+) {
+	wallNow := time.Now()
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
 
@@ -323,7 +357,10 @@ func (s *FileArchiveStore) indexRecordDelete(scopeDir, fileName string, dirInfo 
 			delete(s.idx.scopes, scopeDir)
 		}
 		if s.idx.root.complete {
-			if rErr == nil && rootInfo != nil {
+			if rErr == nil && rootInfo != nil &&
+				preRootErr == nil && preRootInfo != nil &&
+				s.idx.root.dirModTime.Equal(preRootInfo.ModTime()) &&
+				!isRacyModTime(preRootInfo.ModTime(), wallNow) {
 				if pos, ok := slices.BinarySearch(s.idx.root.scopeDirs, scopeDir); ok {
 					s.idx.root.scopeDirs = slices.Delete(s.idx.root.scopeDirs, pos, pos+1)
 				}
@@ -341,8 +378,14 @@ func (s *FileArchiveStore) indexRecordDelete(scopeDir, fileName string, dirInfo 
 	}
 	delete(sc.files, fileName)
 	if sc.complete {
-		sc.dirModTime = dirInfo.ModTime()
-		sc.rebuildDerived()
+		if preDirErr == nil && preDirInfo != nil &&
+			sc.dirModTime.Equal(preDirInfo.ModTime()) &&
+			!isRacyModTime(preDirInfo.ModTime(), wallNow) {
+			sc.dirModTime = dirInfo.ModTime()
+			sc.rebuildDerived()
+		} else {
+			sc.complete = false
+		}
 	}
 }
 
@@ -405,7 +448,7 @@ func (s *FileArchiveStore) getCachedSession(scopeDir, fileName string, size int6
 	return nil, false
 }
 
-func (s *FileArchiveStore) putCachedSession(scopeDir, fileName string, size int64, modTime time.Time, boundaryVersion int, session PersistedSession, startGen uint64) {
+func (s *FileArchiveStore) putCachedSession(scopeDir, fileName string, size int64, modTime time.Time, boundaryVersion int, pruneArchivedAt time.Time, session PersistedSession, startGen uint64) {
 	if size <= 0 || size > maxCachedSessionBytes/2 {
 		return
 	}
@@ -430,6 +473,7 @@ func (s *FileArchiveStore) putCachedSession(scopeDir, fileName string, size int6
 		size:            size,
 		modTime:         modTime,
 		boundaryVersion: boundaryVersion,
+		pruneArchivedAt: pruneArchivedAt,
 		session:         cp,
 		lastUsed:        s.idx.sessionCacheTick,
 	}
@@ -470,18 +514,76 @@ func (s *FileArchiveStore) evictOldestSessionCacheLocked() bool {
 	return true
 }
 
+func cloneAnyMapExact(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAnyExact(v)
+	}
+	return out
+}
+
+func cloneAnyExact(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneAnyMapExact(val)
+	case map[string]string:
+		if val == nil {
+			return nil
+		}
+		out := make(map[string]string, len(val))
+		for k, s := range val {
+			out[k] = s
+		}
+		return out
+	case []any:
+		if val == nil {
+			return nil
+		}
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = cloneAnyExact(elem)
+		}
+		return out
+	case []string:
+		if val == nil {
+			return nil
+		}
+		return append([]string{}, val...)
+	default:
+		return v
+	}
+}
+
 func clonePersistedSession(in PersistedSession) PersistedSession {
 	cp := in
-	cp.Env = cloneStringMap(in.Env)
-	if len(in.UnsetEnv) > 0 {
-		cp.UnsetEnv = slices.Clone(in.UnsetEnv)
+	if in.Env != nil {
+		cp.Env = make(map[string]string, len(in.Env))
+		for k, v := range in.Env {
+			cp.Env[k] = v
+		}
 	}
-	if len(in.History) > 0 {
-		cp.History = slices.Clone(in.History)
+	if in.UnsetEnv != nil {
+		cp.UnsetEnv = append([]string{}, in.UnsetEnv...)
+	}
+	if in.History != nil {
+		cp.History = append([]TurnRecord{}, in.History...)
 	}
 	cp.Archive = *cloneArchiveRecord(&in.Archive)
-	if len(in.TouchedFiles) > 0 {
-		cp.TouchedFiles = slices.Clone(in.TouchedFiles)
+	if in.Archive.Bindings != nil && len(in.Archive.Bindings) == 0 {
+		cp.Archive.Bindings = []BindingSummary{}
+	}
+	if in.Archive.FilteredEnvKeys != nil && len(in.Archive.FilteredEnvKeys) == 0 {
+		cp.Archive.FilteredEnvKeys = []string{}
+	}
+	if in.Archive.Snapshots != nil && len(in.Archive.Snapshots) == 0 {
+		cp.Archive.Snapshots = map[string]json.RawMessage{}
+	}
+	cp.Archive.Extra = cloneAnyMapExact(in.Archive.Extra)
+	if in.TouchedFiles != nil {
+		cp.TouchedFiles = append([]PersistedFileState{}, in.TouchedFiles...)
 	}
 	return cp
 }

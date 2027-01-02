@@ -3,8 +3,10 @@ package secrets
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"unicode/utf8"
 )
 
@@ -139,6 +141,32 @@ func TestMultiMatcherAndStreamEquivalence(t *testing.T) {
 					t.Fatalf("RedactOverlapping leaked %q in %q", sec, ov)
 				}
 			}
+			var srFull, srOneByte bytes.Buffer
+			rFull := NewStreamRedactor(&srFull, s, StreamRedactorOptions{})
+			if _, err := rFull.WriteString(tc.input); err != nil {
+				t.Fatalf("StreamRedactor full write: %v", err)
+			}
+			if err := rFull.Close(); err != nil {
+				t.Fatalf("StreamRedactor full close: %v", err)
+			}
+			r1 := NewStreamRedactor(&srOneByte, s, StreamRedactorOptions{})
+			if _, err := io.Copy(r1, iotest.OneByteReader(strings.NewReader(tc.input))); err != nil {
+				t.Fatalf("StreamRedactor 1-byte copy: %v", err)
+			}
+			if err := r1.Close(); err != nil {
+				t.Fatalf("StreamRedactor 1-byte close: %v", err)
+			}
+			if srOneByte.String() != srFull.String() {
+				t.Fatalf("StreamRedactor 1-byte = %q, want full %q", srOneByte.String(), srFull.String())
+			}
+			if !utf8.ValidString(srOneByte.String()) {
+				t.Fatalf("StreamRedactor produced invalid UTF-8: %q", srOneByte.String())
+			}
+			for _, sec := range tc.secrets {
+				if strings.Contains(srOneByte.String(), sec) {
+					t.Fatalf("StreamRedactor leaked %q in %q", sec, srOneByte.String())
+				}
+			}
 		})
 	}
 }
@@ -173,5 +201,45 @@ func TestMultiMatcherFiftySecretsAndZeroSecrets(t *testing.T) {
 	}
 	if got := runStreamChunked(text, 128, s, false); got != want {
 		t.Fatalf("50-secret Stream mismatch")
+	}
+}
+
+func TestStreamDisjointRespectsReserveOnDynamicRegistration(t *testing.T) {
+	// Regression (#18): a short secret matching near the end of raw must NOT be
+	// committed past len(raw)-reserve, so a longer secret containing it registered
+	// mid-stream still masks the full longer secret without leaking its tail.
+	s := NewSecretScrubber("12345678")
+	var st Stream
+	var out strings.Builder
+	chunk1 := []byte("12345678abcdefghi") // len=17, keep=8, reserve=15 -> plainLimit=2
+	pending := append([]byte(nil), chunk1...)
+	used := st.WriteWindow(&out, pending, s, false)
+	pending = pending[:copy(pending, pending[used:])]
+
+	// Dynamically register a longer secret that extends the first match.
+	s.AddValue("12345678abcdefghijkl")
+	pending = append(pending, []byte("jkl\n")...)
+	used = st.WriteWindow(&out, pending, s, false)
+	pending = pending[:copy(pending, pending[used:])]
+	if len(pending) > 0 {
+		out.WriteString(st.Finish(string(pending), s, false, false))
+	}
+	if out.String() != "***\n" {
+		t.Fatalf("dynamic longer secret leaked tail: got %q, want %q", out.String(), "***\n")
+	}
+}
+
+func TestMultiMatcherDenseOverlapEarlyBailout(t *testing.T) {
+	// Regression (#16/#17): dense overlapping matches must bail out immediately
+	// without allocating O(N*K) rawMatch entries and still redact accurately.
+	s := NewSecretScrubber("AAAAAAAA", "AAAAAAAAA", "AAAAAAAAAA")
+	input := strings.Repeat("A", 8192)
+	vals, _ := s.snapshot()
+	want := naiveRedactSequential(input, vals, false)
+	if got := s.Redact(input); got != want {
+		t.Fatalf("dense overlap Redact mismatch: len=%d want=%d", len(got), len(want))
+	}
+	if got := runStreamChunked(input, 512, s, false); got != want {
+		t.Fatalf("dense overlap Stream mismatch: len=%d want=%d", len(got), len(want))
 	}
 }

@@ -306,22 +306,6 @@ func matchComparatorSet(set []comparator, v Version) bool {
 	return false
 }
 
-// MaxSatisfying selects the highest version in versions that matches range r.
-func MaxSatisfying(versions []Version, r *Range) (Version, bool) {
-	var best Version
-	found := false
-	for _, v := range versions {
-		if !r.Match(v) {
-			continue
-		}
-		if !found || CompareVersions(v, best) > 0 {
-			best = v
-			found = true
-		}
-	}
-	return best, found
-}
-
 // MaxSatisfyingStrings parses rangeExpr and selects the highest valid version string matching it.
 func MaxSatisfyingStrings(versionStrings []string, rangeExpr string) (string, bool, error) {
 	r, err := ParseRange(rangeExpr)

@@ -176,21 +176,6 @@ func (r *Recorder) Record(rec Record) {
 	r.mu.Unlock()
 }
 
-// HasRecord reports whether at least one record matching (id, layer, runIndex, entry)
-// has already been recorded. When entry is empty, any entry matches.
-func (r *Recorder) HasRecord(id string, layer Layer, runIndex int, entry string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, rec := range r.records {
-		if rec.ID == id && rec.Layer == layer && rec.RunIndex == runIndex {
-			if entry == "" || rec.Env.Entry == entry {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // HasFailedRecord reports whether at least one non-pass failure/blocked/unverified
 // record matching (id, layer, runIndex, entry) has already been recorded.
 func (r *Recorder) HasFailedRecord(id string, layer Layer, runIndex int, entry string) bool {

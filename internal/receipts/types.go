@@ -72,18 +72,6 @@ const (
 	KindSessionSave Kind = "session.save"
 )
 
-// IsMutatingDefault reports whether k may produce external side effects by default.
-func (k Kind) IsMutatingDefault() bool {
-	switch k {
-	case KindFSWrite, KindFSEdit, KindFSRemove,
-		KindExecRun, KindExecStart, KindExecStop, KindExecRestart,
-		KindMCPCall, KindSessionSave:
-		return true
-	default:
-		return false
-	}
-}
-
 // DiffStat summarizes the bounded diff impact of a file mutation without
 // embedding file contents or full patch bodies.
 type DiffStat struct {

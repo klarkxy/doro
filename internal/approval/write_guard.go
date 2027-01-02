@@ -204,23 +204,6 @@ func (g *WriteGuard) recordReadLocked(owner, key, version string) {
 	reads[key] = version
 }
 
-// CheckConflict performs a non-mutating conflict check for owner against absPath
-// and optional expectedVersion (e.g., before committing an approval).
-func (g *WriteGuard) CheckConflict(owner, absPath, displayPath, expectedVersion string) error {
-	if g == nil || strings.TrimSpace(absPath) == "" {
-		return nil
-	}
-	owner = normalizeWriteOwner(owner)
-	key := CanonicalWriteKey(absPath)
-	disp := displayPath
-	if disp == "" {
-		disp = filepath.ToSlash(absPath)
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.checkConflictLocked(owner, key, disp, strings.TrimSpace(expectedVersion))
-}
-
 // RecordApprovedBaseline atomically verifies there is no write conflict against
 // expectedVersion and records expectedVersion as owner's observed read baseline
 // under a single lock so any concurrent write committing between approval and

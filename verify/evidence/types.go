@@ -8,10 +8,7 @@
 //     and private model reasoning are stripped before persistence.
 package evidence
 
-import (
-	"encoding/json"
-	"time"
-)
+import "time"
 
 // Layer identifies the verification layer for a recorded test execution.
 type Layer string
@@ -194,9 +191,4 @@ type Report struct {
 	Attribution        map[AttributionCategory]int `json:"attribution_counts,omitempty"`
 	Deferred           []DeferredSpec              `json:"deferred_specs"`
 	Records            []Record                    `json:"records"`
-}
-
-// MarshalJSONCompact returns indented sanitized JSON for a Report.
-func (r Report) MarshalJSONIndented() ([]byte, error) {
-	return json.MarshalIndent(r, "", "  ")
 }

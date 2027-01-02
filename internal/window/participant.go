@@ -549,18 +549,6 @@ func isJSIdentString(name string) bool {
 	return true
 }
 
-// ParseAtMention inspects a user prompt for a leading single-turn `@<name> <msg>`
-// participant address (without modifying the default recipient).
-// Standard JSDoc/linter tags (such as `@param`, `@returns`, `@ts-ignore`) are
-// ignored so ordinary comments remain untouched.
-func ParseAtMention(text string) (target, body string, hasMention bool) {
-	candidate, msg, ok := console.ParseAtMentionCandidate(text)
-	if !ok || console.IsIgnoredAtMentionTag(candidate) {
-		return "", text, false
-	}
-	return candidate, msg, true
-}
-
 func normalizeHistoryScope(scope HistoryScope) (HistoryScope, error) {
 	switch HistoryScope(strings.ToLower(strings.TrimSpace(string(scope)))) {
 	case "", HistoryScopeFromJoin:

@@ -10,9 +10,8 @@ import (
 	"github.com/klarkxy/doro/internal/subagent"
 )
 
-// SubagentProvider may be implemented by a TUI Backend (such as
-// window.SubagentBridge.WrapBackend) so `.tasks` / `.task <id>` dot-commands
-// inspect and control subagents without changing tui.Config.
+// SubagentProvider may be implemented by a TUI Backend so `.tasks` / `.task <id>`
+// dot-commands inspect and control subagents without changing tui.Config.
 type SubagentProvider interface {
 	SubagentManager() *subagent.Manager
 }
@@ -372,12 +371,4 @@ func FormatSubagentResult(res subagent.TaskResult, floorDepth int, theme console
 	}
 	fmt.Fprintf(&b, "%s  %v", indent, res.Value)
 	return b.String()
-}
-
-// FormatSubagentEventNotice renders a compact, non-intrusive status line for a
-// subagent lifecycle update (used by TUI hosts when reporting background status
-// without disturbing active user input or main-window `_`/`_n`).
-func FormatSubagentEventNotice(ev subagent.TaskEvent, theme console.Theme) string {
-	s := ev.Snapshot
-	return wrapTheme(theme, theme.SystemNotice, fmt.Sprintf("subagent %s [%s] %s (use .task %s to inspect)", s.ID, s.Status, s.Title, s.ID))
 }

@@ -294,74 +294,13 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 
 	var interruptedExec <-chan struct{}
 	value, err := sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: u.Name()}, func(floorCtx context.Context) (any, error) {
-		depth := sess.FloorDepth() - 1
-		if depth < 1 {
-			depth = 1
-		}
-		var (
-			frameID       uint64
-			parentTurnSeq int64
-		)
-		if top, ok := sess.FloorTop(); ok {
-			frameID = top.FrameID
-			parentTurnSeq = top.ParentTurnSeq
-		}
-		// BorrowFloor can detach this callback during the read. Capture the
-		// owning submit and tool together while this borrow is still live.
-		submission := w.submission(floorCtx)
-		var cancel context.CancelFunc
-		tool, _ := floorCtx.Value(toolKey{}).(toolOrigin)
-		if tool.done != nil {
-			select {
-			case <-tool.done:
-				tool = toolOrigin{}
-			default:
-			}
-		}
-		if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
-			tool = toolOrigin{}
-		}
-		parentOrigin := w.currentExecOrigin(floorCtx)
-		parentEventID := tool.eventID
-		if parentEventID == "" {
-			parentEventID = parentOrigin.eventID
-		}
-		if parentTurnSeq == 0 {
-			if tool.turnSeq > 0 {
-				parentTurnSeq = tool.turnSeq
-			} else {
-				parentTurnSeq = parentOrigin.turnSeq
-			}
-		}
-		var emit func(console.WindowEvent) error
-		if submission.Number != 0 {
-			w.activeMu.RLock()
-			if w.activeSubmitID == submission.Number && w.activeExitRequested {
-				w.activeMu.RUnlock()
-				return nil, mode.ErrClosed
-			}
-			if w.activeSubmitID == submission.Number {
-				cancel, emit = w.activeCancel, w.activeEmit
-			} else {
-				// A direct Session.Submit can use context.WithoutCancel on a
-				// prior prompt. Its fresh floor must not inherit that routing.
-				submission.Number = 0
-				if w.activeExitRequested {
-					tool = toolOrigin{}
-				}
-			}
-			w.activeMu.RUnlock()
-		}
-		if err := floorCtx.Err(); err != nil {
+		bf, err := w.prepareBorrowFloor(sess, floorCtx)
+		if err != nil {
 			return nil, err
 		}
-		// The application may retain or reuse the public callback context.
-		// Strip private routing credentials, including during result delivery
-		// before the enclosing Submit returns. The request carries its identity.
-		replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
-		replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
-		replyCtx = context.WithValue(replyCtx, execOriginKey{}, nil)
-		replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
+		depth, frameID, parentTurnSeq := bf.depth, bf.frameID, bf.parentTurnSeq
+		submission, tool, parentOrigin := bf.submission, bf.tool, bf.parentOrigin
+		parentEventID, cancel, emit, replyCtx := bf.parentEventID, bf.cancel, bf.emit, bf.replyCtx
 		fromActorKind := parentOrigin.actorKind
 		if fromActorKind == console.ActorUnknown && fromActor != "" {
 			if fromActor == w.user.Name() {
@@ -613,23 +552,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 		}
 
 		valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && subErr == nil && hasNumberedResult(res)
-
-		var toolErr *agent.ToolError
-		if res.Error != nil {
-			toolErr = &agent.ToolError{
-				Status:   string(res.Error.Status),
-				Message:  res.Error.Message,
-				Filename: res.Error.Filename,
-				Line:     res.Error.Line,
-				Column:   res.Error.Column,
-				Stack:    res.Error.Stack,
-			}
-		} else if subErr != nil {
-			toolErr = &agent.ToolError{
-				Status:  string(res.Status),
-				Message: subErr.Error(),
-			}
-		}
+		toolErr := toolErrorFromModeResult(res, subErr)
 
 		notice := res.AppendSourceNotice("")
 		warnings := agent.BackgroundWarningsFrom(res)
@@ -708,25 +631,7 @@ func (w *Window) askUser(ctx context.Context, u *UserParticipant, question strin
 				TurnIndex:     turnIdx,
 				ShowIndex:     int(seq),
 				SourceCode:    reply.RawInput,
-				ToolResult: &agent.ToolCallResultEvent{
-					BackgroundWarnings: warnings,
-
-					Status:        string(res.Status),
-					IsError:       toolErr != nil,
-					HasResult:     res.HasResult,
-					Result:        res.Value,
-					Preview:       res.Preview,
-					Truncated:     res.Truncated,
-					IsNull:        res.IsNull,
-					IsUndefined:   res.IsUndefined,
-					Logs:          res.Logs,
-					LogsTruncated: res.LogsTruncated,
-					LogsDropped:   res.LogsDropped,
-					StatePartial:  res.StatePartial,
-					SessionClosed: res.SessionClosed || sess.Closed(),
-					Error:         toolErr,
-					Notice:        notice,
-				},
+				ToolResult:    newToolCallResultEvent(res, toolErr, warnings, notice, res.SessionClosed || sess.Closed()),
 			})
 		}
 
@@ -809,4 +714,100 @@ func (w *Window) interruptDirect(ctx context.Context, sess *mode.Session) {
 	if !w.closed && current == sess && ctx.Err() == nil {
 		sess.InterruptAll()
 	}
+}
+
+type borrowFloorContext struct {
+	depth         int
+	frameID       uint64
+	parentTurnSeq int64
+	submission    console.SubmissionID
+	tool          toolOrigin
+	parentOrigin  execOrigin
+	parentEventID string
+	cancel        context.CancelFunc
+	emit          func(console.WindowEvent) error
+	replyCtx      context.Context
+}
+
+func (w *Window) prepareBorrowFloor(sess *mode.Session, floorCtx context.Context) (borrowFloorContext, error) {
+	depth := sess.FloorDepth() - 1
+	if depth < 1 {
+		depth = 1
+	}
+	var (
+		frameID       uint64
+		parentTurnSeq int64
+	)
+	if top, ok := sess.FloorTop(); ok {
+		frameID = top.FrameID
+		parentTurnSeq = top.ParentTurnSeq
+	}
+	// BorrowFloor can detach this callback during the read. Capture the
+	// owning submit and tool together while this borrow is still live.
+	submission := w.submission(floorCtx)
+	var cancel context.CancelFunc
+	tool, _ := floorCtx.Value(toolKey{}).(toolOrigin)
+	if tool.done != nil {
+		select {
+		case <-tool.done:
+			tool = toolOrigin{}
+		default:
+		}
+	}
+	if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
+		tool = toolOrigin{}
+	}
+	parentOrigin := w.currentExecOrigin(floorCtx)
+	parentEventID := tool.eventID
+	if parentEventID == "" {
+		parentEventID = parentOrigin.eventID
+	}
+	if parentTurnSeq == 0 {
+		if tool.turnSeq > 0 {
+			parentTurnSeq = tool.turnSeq
+		} else {
+			parentTurnSeq = parentOrigin.turnSeq
+		}
+	}
+	var emit func(console.WindowEvent) error
+	if submission.Number != 0 {
+		w.activeMu.RLock()
+		if w.activeSubmitID == submission.Number && w.activeExitRequested {
+			w.activeMu.RUnlock()
+			return borrowFloorContext{}, mode.ErrClosed
+		}
+		if w.activeSubmitID == submission.Number {
+			cancel, emit = w.activeCancel, w.activeEmit
+		} else {
+			// A direct Session.Submit can use context.WithoutCancel on a
+			// prior prompt. Its fresh floor must not inherit that routing.
+			submission.Number = 0
+			if w.activeExitRequested {
+				tool = toolOrigin{}
+			}
+		}
+		w.activeMu.RUnlock()
+	}
+	if err := floorCtx.Err(); err != nil {
+		return borrowFloorContext{}, err
+	}
+	// The application may retain or reuse the public callback context.
+	// Strip private routing credentials, including during result delivery
+	// before the enclosing Submit returns. The request carries its identity.
+	replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
+	replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
+	replyCtx = context.WithValue(replyCtx, execOriginKey{}, nil)
+	replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
+	return borrowFloorContext{
+		depth:         depth,
+		frameID:       frameID,
+		parentTurnSeq: parentTurnSeq,
+		submission:    submission,
+		tool:          tool,
+		parentOrigin:  parentOrigin,
+		parentEventID: parentEventID,
+		cancel:        cancel,
+		emit:          emit,
+		replyCtx:      replyCtx,
+	}, nil
 }

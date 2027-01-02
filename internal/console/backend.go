@@ -23,11 +23,6 @@ func (h ActionApprovalHandler) DecideAction(ctx context.Context, act approval.Ac
 	return h(ctx, act)
 }
 
-// SecretInputHandler captures a protected non-echoing secret answer for
-// `user.ask(question, { secret: true })` (#412). Implementations MUST NEVER
-// echo the plaintext answer into scrollback or persist it to transcript history.
-type SecretInputHandler func(ctx context.Context, req AskPromptEvent) (string, error)
-
 // ErrInterrupted reports a cancelled interactive answer.
 var ErrInterrupted = errors.New("tui: input interrupted")
 

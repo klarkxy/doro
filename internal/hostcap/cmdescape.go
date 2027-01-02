@@ -12,12 +12,6 @@ import (
 // against cmd.exe command injection (CVE-2024-24576 / BatBadBut).
 var ErrBatchMetacharRejected = capstate.ErrBatchMetacharRejected
 
-// IsWindowsBatchCommand reports whether cmdName or its resolved executable path
-// targets a Windows .cmd or .bat batch script.
-func IsWindowsBatchCommand(cmdName, resolvedPath string) bool {
-	return capstate.IsWindowsBatchCommand(cmdName, resolvedPath)
-}
-
 // ValidateBatchArgs inspects arguments destined for a Windows .cmd/.bat script
 // and rejects any argument containing cmd.exe metacharacters or control bytes.
 func ValidateBatchArgs(cmdName, resolvedPath string, args []string) error {

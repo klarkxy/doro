@@ -11,12 +11,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/mode"
 )
 
 func TestHostCapsAll9CombinationsModulesAndGlobalsMatrix(t *testing.T) {
 	ctx := context.Background()
-	combos := CanonicalCombinations()
+	combos := capstate.CanonicalCombinations()
 	if len(combos) != 9 {
 		t.Fatalf("expected 9 canonical combinations, got %d", len(combos))
 	}

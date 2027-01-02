@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/klarkxy/doro/internal/acp"
 	"github.com/klarkxy/doro/internal/agent"
@@ -59,31 +58,13 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 	registerCommonFlags(fs, &common, &capsFlag)
 
 	var (
-		modelFlag         string
-		baseURLFlag       string
-		protocolFlag      string
-		effortFlag        string
-		contextWindowFlag int
-		maxTokens         int
-		maxSteps          int
-		maxToolCalls      int
-		maxDuration       time.Duration
-		maxTokensBudget   int64
-		confirmFlag       bool
-		sysPromptFlags    systemPromptFlags
+		modelFlags     modelRunFlags
+		confirmFlag    bool
+		sysPromptFlags systemPromptFlags
 	)
 	fs.BoolVar(&common.AllowNested, "allow-nested", false, "explicitly allow starting doro acp when DORO_NESTED=1 is detected")
 	fs.StringVar(&common.ConfigPath, "config", "", "path to JSON model configuration file")
-	fs.StringVar(&modelFlag, "model", "", "override model name")
-	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
-	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | openai-responses | auto)")
-	fs.StringVar(&effortFlag, "effort", "", "override reasoning effort (default | off | minimal | low | medium | high | xhigh)")
-	fs.IntVar(&contextWindowFlag, "context-window", 0, "override model context window in tokens")
-	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
-	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
-	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
-	fs.DurationVar(&maxDuration, "max-duration", 0, "optional maximum wall-clock duration per turn (0 = unlimited)")
-	fs.Int64Var(&maxTokensBudget, "max-tokens-budget", 0, "optional maximum cumulative token budget per turn (0 = unlimited)")
+	modelFlags.register(fs)
 	fs.BoolVar(&confirmFlag, "confirm", false, "require per-call ACP session/request_permission approval before run_code")
 	sysPromptFlags.register(fs)
 
@@ -104,33 +85,9 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 		return nil, nil, 2
 	}
-	if maxTokens < 0 {
-		fmt.Fprintf(a.stderr(), "acp: --max-tokens must be >= 0 (got %d)\n", maxTokens)
-		return nil, nil, 2
-	}
-	if contextWindowFlag < 0 {
-		fmt.Fprintf(a.stderr(), "acp: --context-window must be >= 0 (got %d)\n", contextWindowFlag)
-		return nil, nil, 2
-	}
-	parsedEffort, err := llm.ParseReasoningEffort(effortFlag)
+	parsedEffort, err := modelFlags.validate()
 	if err != nil {
 		fmt.Fprintf(a.stderr(), "acp: %v\n", err)
-		return nil, nil, 2
-	}
-	if maxSteps < 0 {
-		fmt.Fprintf(a.stderr(), "acp: --max-steps must be >= 0 (got %d)\n", maxSteps)
-		return nil, nil, 2
-	}
-	if maxToolCalls < 0 {
-		fmt.Fprintf(a.stderr(), "acp: --max-tool-calls must be >= 0 (got %d)\n", maxToolCalls)
-		return nil, nil, 2
-	}
-	if maxDuration < 0 {
-		fmt.Fprintf(a.stderr(), "acp: --max-duration must be >= 0 (got %s)\n", maxDuration)
-		return nil, nil, 2
-	}
-	if maxTokensBudget < 0 {
-		fmt.Fprintf(a.stderr(), "acp: --max-tokens-budget must be >= 0 (got %d)\n", maxTokensBudget)
 		return nil, nil, 2
 	}
 	if err := sysPromptFlags.validateSyntax(); err != nil {
@@ -183,52 +140,20 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 	}
 
 	// 3. Resolve model configuration (or allow injected LLMClient in tests/embedders).
-	modelCfg, err := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath:           common.ConfigPath,
-		WorkDir:              explicitCLIWD,
-		WorkDirs:             common.EffectiveWorkDirs(""),
-		FallbackWorkDir:      effectiveWD,
-		Getenv:               a.getenv,
-		Protocol:             protocolFlag,
-		BaseURL:              baseURLFlag,
-		Model:                modelFlag,
-		MaxTokens:            maxTokens,
-		Effort:               string(parsedEffort),
-		ContextWindow:        contextWindowFlag,
-		SkipEffortValidation: a.LLMClient != nil,
-	})
+	modelCfg, err := ResolveModelConfigWithOptions(modelFlags.modelConfigOptions(
+		common, explicitCLIWD, effectiveWD, a.getenv, parsedEffort, a.LLMClient != nil,
+	))
 	if err != nil {
 		if a.LLMClient == nil || (!errors.Is(err, ErrModelConfigMissing) && !errors.Is(err, os.ErrNotExist)) {
 			fmt.Fprintf(a.stderr(), "acp: %v\n", err)
 			return nil, nil, 2
 		}
 		if errors.Is(err, os.ErrNotExist) {
-			modelCfg = ModelConfig{}
-			if envErr := applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag))); envErr != nil {
+			var envErr error
+			modelCfg, envErr = modelFlags.fallbackInjectedModelConfig(a.getenv, parsedEffort)
+			if envErr != nil {
 				fmt.Fprintf(a.stderr(), "acp: %v\n", envErr)
 				return nil, nil, 2
-			}
-			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
-				modelCfg.Protocol = v
-				modelCfg.Provider = v
-			}
-			if v := strings.TrimSpace(modelFlag); v != "" {
-				modelCfg.Model = v
-			}
-			if v := strings.TrimSpace(baseURLFlag); v != "" {
-				modelCfg.BaseURL = v
-			}
-			if maxTokens > 0 {
-				modelCfg.MaxTokens = maxTokens
-				modelCfg.CLIMaxTokens = maxTokens
-			}
-			if parsedEffort != "" {
-				modelCfg.Effort = parsedEffort
-				modelCfg.CLIEffort = parsedEffort
-			}
-			if contextWindowFlag > 0 {
-				modelCfg.ContextWindow = contextWindowFlag
-				modelCfg.CLIContextWindow = contextWindowFlag
 			}
 		}
 		modelCfg.Source = "injected"
@@ -714,10 +639,10 @@ func (a *App) buildACPServer(ctx context.Context, args []string) (*acp.Server, f
 		System:                systemPrompt,
 		MaxTokens:             resolvedMaxTokens,
 		Effort:                resolvedEffort,
-		MaxSteps:              maxSteps,
-		MaxToolCalls:          maxToolCalls,
-		MaxDuration:           maxDuration,
-		MaxTotalTokens:        maxTokensBudget,
+		MaxSteps:              modelFlags.maxSteps,
+		MaxToolCalls:          modelFlags.maxToolCalls,
+		MaxDuration:           modelFlags.maxDuration,
+		MaxTotalTokens:        modelFlags.maxTokensBudget,
 		ToolTimeout:           common.Timeout,
 		Capabilities:          resolvedCaps,
 		Compat:                resolvedCompat,

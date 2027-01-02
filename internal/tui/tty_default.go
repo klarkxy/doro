@@ -44,12 +44,6 @@ func (tt *standardTty) fd() int {
 	return int(tt.devTty.Fd())
 }
 
-func (tt *standardTty) SetOnPrefix(f func(string)) (original func(string)) {
-	original = tt.OnPrefix
-	tt.OnPrefix = f
-	return
-}
-
 func (tt *standardTty) IsOpen() bool {
 	return tt.devTty != nil
 }

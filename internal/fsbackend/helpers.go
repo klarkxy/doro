@@ -88,13 +88,6 @@ type GrepOptions struct {
 	MaxOutputByte int   // optional test override (<=0 uses DefaultGrepMaxOutputByte)
 }
 
-// GrepContextLine represents one line in a merged context hunk.
-type GrepContextLine struct {
-	Line  int    `json:"line"`
-	Text  string `json:"text"`
-	Match bool   `json:"match"`
-}
-
 // GrepResult reports bounded, secret-redacted search results plus honest truncation metadata.
 type GrepResult struct {
 	Mode            string `json:"mode"`

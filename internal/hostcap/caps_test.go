@@ -5,10 +5,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/klarkxy/doro/internal/hostcap/capstate"
 )
 
 func TestHostCapsCanonicalCombinations(t *testing.T) {
-	combos := CanonicalCombinations()
+	combos := capstate.CanonicalCombinations()
 	if len(combos) != 9 {
 		t.Fatalf("len(CanonicalCombinations()) = %d, want 9", len(combos))
 	}

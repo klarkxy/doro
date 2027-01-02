@@ -6,13 +6,12 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/bgproc"
+	"github.com/klarkxy/doro/internal/envutil"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -70,17 +69,9 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 			return nil, fmt.Errorf("%w: exec.start opts must be an object", mode.ErrInvalidArgument)
 		}
 		if v, exists := opts["cwd"]; exists && v != nil {
-			cwdStr, ok := v.(string)
-			if !ok {
-				return nil, fmt.Errorf("%w: exec.start opts.cwd must be a string", mode.ErrInvalidArgument)
-			}
-			resolvedCwd, displayCwd, err := w.guard.ResolvePathCtx(ctx, cwdStr, true)
+			resolvedCwd, err := w.resolveExecCWD(ctx, v, "exec.start")
 			if err != nil {
 				return nil, err
-			}
-			fi, err := os.Stat(resolvedCwd)
-			if err != nil || !fi.IsDir() {
-				return nil, fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
 			}
 			cwdAbs = resolvedCwd
 		}
@@ -139,44 +130,15 @@ func (w *workspace) execStart(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
-	execTarget := cmdName
-	if resolvedCmd != "" {
-		execTarget = resolvedCmd
-	}
-
-	cmdBase := commandBasename(cmdName)
-	rh := receipts.FromContext(ctx).Attempt(receipts.KindExecStart, true, cmdBase)
-	if err := w.checkApproval(ctx, approval.Action{
-		Kind:           approval.ActionExecStart,
-		Mutating:       true,
-		OutOfWorkspace: w.isOutOfWorkspace(cwdAbs),
-		Target:         cmdBase,
-		Detail:         formatExecApprovalDetail(w.safeDisplayExecTarget(ctx, execTarget), cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
-		SecretEnvNames: secretEnvNames,
-		BoundaryNote:   execBoundaryNote,
-	}, rh); err != nil {
+	execTarget, _, cmdBase, rh, err := w.prepareExecTarget(
+		ctx, "exec.start", receipts.KindExecStart, approval.ActionExecStart,
+		cmdName, cmdArgs, cwdAbs, childState, secretEnvNames, scrubber,
+	)
+	if err != nil {
 		return nil, err
 	}
 
-	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
-		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
-		safeCmd := scrubber.RedactOverlapping(cmdName)
-		msg := scrubber.RedactOverlapping(notFoundErr.Error())
-		rh.MarkFailed("not_found", msg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
-		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
-			return nil, fmt.Errorf("exec.start %q failed: %s (hint: %s)", safeCmd, msg, hint)
-		}
-		return nil, fmt.Errorf("exec.start %q failed: %s", safeCmd, msg)
-	}
-	if runtime.GOOS == "windows" {
-		if err := ValidateBatchArgs(cmdName, execTarget, cmdArgs); err != nil {
-			rh.MarkDenied("invalid_argument", err.Error())
-			return nil, err
-		}
-	}
-
-	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
+	windowEnv := envutil.PreserveInheritedNestingEnv(childState.Environ(), state.Environ())
 	childEnv := injectSecretEnv(scrubber.ScrubEnv(w.childEnv(windowEnv)), secretValues, state.CaseFold())
 
 	rh.MarkStarted(&receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})

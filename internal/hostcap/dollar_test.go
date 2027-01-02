@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/mode"
 )
 
@@ -230,10 +231,10 @@ func TestResolveCommandPathRejectsRelativeDotPATHHijack(t *testing.T) {
 
 func TestWindowsBatchMetacharacterRejection(t *testing.T) {
 	// Pure cross-platform validation unit tests.
-	if !IsWindowsBatchCommand("tool.cmd", "") || !IsWindowsBatchCommand("foo", `C:\bin\foo.BAT`) {
+	if !capstate.IsWindowsBatchCommand("tool.cmd", "") || !capstate.IsWindowsBatchCommand("foo", `C:\bin\foo.BAT`) {
 		t.Fatalf("expected .cmd/.bat detection")
 	}
-	if IsWindowsBatchCommand("git", "/usr/bin/git") || IsWindowsBatchCommand("cmd", `C:\Windows\System32\cmd.exe`) {
+	if capstate.IsWindowsBatchCommand("git", "/usr/bin/git") || capstate.IsWindowsBatchCommand("cmd", `C:\Windows\System32\cmd.exe`) {
 		t.Fatalf("non-batch executables must not be flagged as batch scripts")
 	}
 

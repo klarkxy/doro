@@ -16,7 +16,6 @@ import (
 	"github.com/klarkxy/doro/internal/catalog"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/filediff"
-	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -290,35 +289,6 @@ func (t *TUI) ActiveRecipient() string {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
 	return console.NormalizeRecipient(t.recipient)
-}
-
-// SetRecipient switches the active AI recipient after validating availability.
-// Invalid/unavailable recipients return an error without rerouting or touching drafts.
-func (t *TUI) SetRecipient(name string) error {
-	target := strings.TrimSpace(name)
-	t.inputMu.Lock()
-	defer t.inputMu.Unlock()
-	if ok, reason := t.validateRecipientLocked(target); !ok {
-		return fmt.Errorf("recipient %q unavailable: %s", target, reason)
-	}
-	t.recipient = target
-	if pc := t.participantController(); pc != nil {
-		_ = pc.SetDefaultRecipient(target)
-	}
-	return nil
-}
-
-// ModeDraft returns the preserved draft text and cursor for the given mode ("JS"/"AI")
-// and recipient (ignored for JS).
-func (t *TUI) ModeDraft(mode, recipient string) (string, int) {
-	t.inputMu.Lock()
-	defer t.inputMu.Unlock()
-	m := inputMode(strings.ToUpper(strings.TrimSpace(mode)))
-	st, ok := t.modeDrafts[draftSlotKey(m, recipient)]
-	if !ok {
-		return "", -1
-	}
-	return st.text, st.cursor
 }
 
 func draftSlotKey(mode inputMode, recipient string) string {
@@ -770,19 +740,6 @@ func (t *TUI) snapshotActiveDraft() {
 			t.draftMu.Unlock()
 		}
 	}
-}
-
-// EmitReconcileReport renders a disk/archive reconciliation notice cleanly
-// through the active EventConsumer (respecting NO_COLOR / PlainMode).
-func (t *TUI) EmitReconcileReport(rep *host.ReconcileReport) error {
-	msg := FormatReconcileReport(rep)
-	if msg == "" {
-		return nil
-	}
-	return t.consumer.Consume(console.WindowEvent{
-		Type:   console.EventSystemNotice,
-		Notice: msg,
-	})
 }
 
 func (t *TUI) currentDiffs() []filediff.FileDiff {

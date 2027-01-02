@@ -49,15 +49,182 @@ const (
 	maxTurnCacheCodeBytes = 64 * 1024
 )
 
-type turnCacheKey struct {
-	filename string
-	userCode string
-}
-
 var (
 	turnCacheMu sync.RWMutex
-	turnCache   = make(map[turnCacheKey]*RewrittenProgram)
+	turnCache   = make(map[string]*RewrittenProgram)
 )
+
+func countBytecodeFunctions(fn *bytecode.Function) int {
+	if fn == nil {
+		return 0
+	}
+	n := 1
+	for _, child := range fn.Children {
+		n += countBytecodeFunctions(child)
+	}
+	return n
+}
+
+// cloneBytecodeWithFilename shallow-copies a compiled *bytecode.Function tree
+// so stack traces and Error.stack report filename while sharing immutable code,
+// constants, handlers, and line tables. Uses contiguous slabs to minimize allocs.
+func cloneBytecodeWithFilename(fn *bytecode.Function, filename string) *bytecode.Function {
+	if fn == nil {
+		return nil
+	}
+	total := countBytecodeFunctions(fn)
+	fns := make([]bytecode.Function, total)
+	srcs := make([]bytecode.SourceInfo, total)
+	var kids []*bytecode.Function
+	if total > 1 {
+		kids = make([]*bytecode.Function, total-1)
+	}
+	fnIdx, srcIdx, kidIdx := 0, 0, 0
+	var clone func(*bytecode.Function) *bytecode.Function
+	clone = func(orig *bytecode.Function) *bytecode.Function {
+		if orig == nil {
+			return nil
+		}
+		cp := &fns[fnIdx]
+		fnIdx++
+		*cp = *orig
+		if orig.Source != nil {
+			src := &srcs[srcIdx]
+			srcIdx++
+			*src = *orig.Source
+			src.Name = filename
+			cp.Source = src
+		}
+		if len(orig.Children) > 0 {
+			start := kidIdx
+			kidIdx += len(orig.Children)
+			cp.Children = kids[start:kidIdx:kidIdx]
+			for i, child := range orig.Children {
+				cp.Children[i] = clone(child)
+			}
+		}
+		return cp
+	}
+	return clone(fn)
+}
+
+// canRewriteTurnInPlace reports whether a parsed turn needs zero top-level
+// text rewrites (no hoisted imports, no top-level declarations, no nested var
+// or bare return) and ends with an auto-returnable expression statement. When
+// true, mutating the final ExprStmt into a ReturnStmt in place avoids a second
+// syntax.ParseScript pass entirely.
+func canRewriteTurnInPlace(fnLit *syntax.Function, hoistedImports []extractedImport) (int, bool) {
+	if len(hoistedImports) > 0 || fnLit == nil || fnLit.Body == nil {
+		return -1, false
+	}
+	body := fnLit.Body.Body
+	lastMeaningful := -1
+	for i := len(body) - 1; i >= 0; i-- {
+		if _, isEmpty := body[i].(*syntax.EmptyStmt); !isEmpty {
+			lastMeaningful = i
+			break
+		}
+	}
+	if lastMeaningful < 0 {
+		return -1, false
+	}
+	startIdx := 0
+	for startIdx < len(body) && startIdx < lastMeaningful {
+		es, ok := body[startIdx].(*syntax.ExprStmt)
+		if !ok {
+			break
+		}
+		if _, isStr := es.X.(*syntax.StringLit); !isStr {
+			break
+		}
+		startIdx++
+	}
+	lastExpr, ok := body[lastMeaningful].(*syntax.ExprStmt)
+	if !ok {
+		return -1, false
+	}
+	if _, isAssign := lastExpr.X.(*syntax.AssignExpr); isAssign {
+		return -1, false
+	}
+	// A lone string literal like `"use strict"` was parsed as a directive
+	// prologue in wrapped source, whereas rewriteTopLevel wraps it in
+	// `return ("use strict");` keeping the function sloppy. Fall back to text
+	// rewrite for lone string literals.
+	if lastMeaningful == 0 {
+		if _, isStr := lastExpr.X.(*syntax.StringLit); isStr {
+			return -1, false
+		}
+	}
+	for i := startIdx; i < len(body); i++ {
+		switch s := body[i].(type) {
+		case *syntax.FuncDecl, *syntax.ClassDecl, *syntax.VarDecl:
+			return -1, false
+		default:
+			if stmtNeedsTopLevelRewrite(s) {
+				return -1, false
+			}
+		}
+	}
+	return lastMeaningful, true
+}
+
+func stmtNeedsTopLevelRewrite(stmt syntax.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *syntax.BlockStmt:
+		if s == nil {
+			return false
+		}
+		for _, child := range s.Body {
+			if stmtNeedsTopLevelRewrite(child) {
+				return true
+			}
+		}
+	case *syntax.ReturnStmt:
+		if s.Result == nil {
+			return true
+		}
+	case *syntax.VarDecl:
+		if s.Kind == syntax.DeclVar {
+			return true
+		}
+	case *syntax.IfStmt:
+		return stmtNeedsTopLevelRewrite(s.Then) || stmtNeedsTopLevelRewrite(s.Else)
+	case *syntax.ForStmt:
+		if vd, ok := s.Init.(*syntax.VarDecl); ok && vd.Kind == syntax.DeclVar {
+			return true
+		}
+		return stmtNeedsTopLevelRewrite(s.Body)
+	case *syntax.ForInOfStmt:
+		if vd, ok := s.Left.(*syntax.VarDecl); ok && vd.Kind == syntax.DeclVar {
+			return true
+		}
+		return stmtNeedsTopLevelRewrite(s.Body)
+	case *syntax.WhileStmt:
+		return stmtNeedsTopLevelRewrite(s.Body)
+	case *syntax.DoWhileStmt:
+		return stmtNeedsTopLevelRewrite(s.Body)
+	case *syntax.SwitchStmt:
+		for _, c := range s.Cases {
+			for _, child := range c.Body {
+				if stmtNeedsTopLevelRewrite(child) {
+					return true
+				}
+			}
+		}
+	case *syntax.TryStmt:
+		return (s.Block != nil && stmtNeedsTopLevelRewrite(s.Block)) ||
+			(s.Handler != nil && stmtNeedsTopLevelRewrite(s.Handler)) ||
+			(s.Finalizer != nil && stmtNeedsTopLevelRewrite(s.Finalizer))
+	case *syntax.WithStmt:
+		return stmtNeedsTopLevelRewrite(s.Body)
+	case *syntax.LabeledStmt:
+		return stmtNeedsTopLevelRewrite(s.Body)
+	}
+	return false
+}
 
 // CompileTurn parses, validates, rewrites, and compiles one user submission.
 // Syntax and early static errors are returned before any runtime execution occurs.
@@ -65,19 +232,22 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 	if filename == "" {
 		filename = "<turn>"
 	}
-	cacheable := len(userCode) <= maxTurnCacheCodeBytes &&
-		(filename == "turn-1.js" || filename == "<turn>" ||
-			filename == "<bootstrap-1>" || filename == "<bootstrap-2>" ||
-			filename == "<bootstrap-3>" || filename == "<bootstrap-4>")
-	var key turnCacheKey
+	cacheable := len(userCode) <= maxTurnCacheCodeBytes
 	if cacheable {
-		key = turnCacheKey{filename: filename, userCode: userCode}
 		turnCacheMu.RLock()
-		if cached, ok := turnCache[key]; ok {
-			turnCacheMu.RUnlock()
-			return cached, nil
-		}
+		cached, ok := turnCache[userCode]
 		turnCacheMu.RUnlock()
+		if ok {
+			if cached.Filename == filename {
+				return cached, nil
+			}
+			return &RewrittenProgram{
+				Code:      cloneBytecodeWithFilename(cached.Code, filename),
+				Filename:  filename,
+				UserCode:  cached.UserCode,
+				LineCount: cached.LineCount,
+			}, nil
+		}
 	}
 
 	userLineCount := countUserLines(userCode)
@@ -146,48 +316,60 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		}
 	}
 
-	rewritten, impGuardIdent, impSpan := rewriteTopLevel(wrapped, userCode, fnLit, hoistedImports)
+	var targetParsed *syntax.Script
+	if lastIdx, ok := canRewriteTurnInPlace(fnLit, hoistedImports); ok {
+		lastExpr := fnLit.Body.Body[lastIdx].(*syntax.ExprStmt)
+		fnLit.Body.Body[lastIdx] = &syntax.ReturnStmt{
+			Span:   lastExpr.Span,
+			Result: lastExpr.X,
+		}
+		wrapASTWithAwaitGuard(parsed, exprStmt, fnLit, "", syntax.Span{}, "")
+		targetParsed = parsed
+	} else {
+		rewritten, impGuardIdent, impSpan := rewriteTopLevel(wrapped, userCode, fnLit, hoistedImports)
 
-	rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
-	if err != nil {
-		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
-		if looksLikeESM(userCode) {
-			ev.Message += turnESMHint
+		rewrittenParsed, err := syntax.ParseScript(filename, rewritten, syntax.Options{})
+		if err != nil {
+			ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
+			if looksLikeESM(userCode) {
+				ev.Message += turnESMHint
+			}
+			return nil, ev
 		}
-		return nil, ev
-	}
-	if len(rewrittenParsed.Body) != 1 {
-		return nil, &EvalError{
-			Kind:     ErrKindSyntax,
-			Message:  "unexpected rewritten top-level structure",
-			Filename: filename,
-			Line:     1,
-			Column:   1,
+		if len(rewrittenParsed.Body) != 1 {
+			return nil, &EvalError{
+				Kind:     ErrKindSyntax,
+				Message:  "unexpected rewritten top-level structure",
+				Filename: filename,
+				Line:     1,
+				Column:   1,
+			}
 		}
-	}
-	rewrittenExprStmt, ok := rewrittenParsed.Body[0].(*syntax.ExprStmt)
-	if !ok {
-		return nil, &EvalError{
-			Kind:     ErrKindSyntax,
-			Message:  "unexpected rewritten top-level expression",
-			Filename: filename,
-			Line:     1,
-			Column:   1,
+		rewrittenExprStmt, ok := rewrittenParsed.Body[0].(*syntax.ExprStmt)
+		if !ok {
+			return nil, &EvalError{
+				Kind:     ErrKindSyntax,
+				Message:  "unexpected rewritten top-level expression",
+				Filename: filename,
+				Line:     1,
+				Column:   1,
+			}
 		}
-	}
-	rewrittenFnLit, ok := rewrittenExprStmt.X.(*syntax.Function)
-	if !ok || !rewrittenFnLit.IsAsync || rewrittenFnLit.IsGenerator || rewrittenFnLit.IsArrow || rewrittenFnLit.Body == nil {
-		return nil, &EvalError{
-			Kind:     ErrKindSyntax,
-			Message:  "unexpected rewritten turn wrapper",
-			Filename: filename,
-			Line:     1,
-			Column:   1,
+		rewrittenFnLit, ok := rewrittenExprStmt.X.(*syntax.Function)
+		if !ok || !rewrittenFnLit.IsAsync || rewrittenFnLit.IsGenerator || rewrittenFnLit.IsArrow || rewrittenFnLit.Body == nil {
+			return nil, &EvalError{
+				Kind:     ErrKindSyntax,
+				Message:  "unexpected rewritten turn wrapper",
+				Filename: filename,
+				Line:     1,
+				Column:   1,
+			}
 		}
+		wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit, impGuardIdent, impSpan, "")
+		targetParsed = rewrittenParsed
 	}
-	wrapASTWithAwaitGuard(rewrittenParsed, rewrittenExprStmt, rewrittenFnLit, impGuardIdent, impSpan, "")
 
-	compiled, err := compiler.CompileScript(rewrittenParsed)
+	compiled, err := compiler.CompileScript(targetParsed)
 	if err != nil {
 		ev := mapSyntaxErrorWithPrefix(filename, userLineCount, 0, err)
 		if looksLikeESM(userCode) {
@@ -207,7 +389,7 @@ func CompileTurn(filename, userCode string) (*RewrittenProgram, error) {
 		if len(turnCache) >= maxTurnCacheEntries {
 			clear(turnCache)
 		}
-		turnCache[key] = res
+		turnCache[userCode] = res
 		turnCacheMu.Unlock()
 	}
 	return res, nil

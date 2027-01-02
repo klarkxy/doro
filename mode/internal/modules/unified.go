@@ -204,7 +204,7 @@ type ResolveRequest struct {
 	PackageContext *PackageContext
 
 	// Builtins optionally overrides the recognized Node.js built-in module names
-	// (without "node:" prefix). When nil, DefaultNodeBuiltins() is used.
+	// (without "node:" prefix). When nil, the default Node.js built-in set is used.
 	// Pass an explicit empty slice ([]string{}) to disable built-in matching.
 	Builtins []string
 }
@@ -309,12 +309,6 @@ func newDefaultSchemeBuiltinSet() map[string]bool {
 	return m
 }
 
-// DefaultNodeBuiltins returns a copy of the canonical Node.js built-in module names
-// that match both "node:<name>" and bare "<name>" specifiers.
-func DefaultNodeBuiltins() []string {
-	return slices.Clone(defaultBareNodeBuiltins)
-}
-
 // CanonicalVirtualURL converts a virtual POSIX module path into its canonical
 // doro-pkg:// URL identity, percent-encoding URL-reserved characters (such as
 // '#', '?', '%', and spaces) while preserving '/' path separators.
@@ -358,14 +352,15 @@ func isWithinVirtualRoot(p, root string) bool {
 const maxImportChainDepth = 16
 
 type unifiedResolver struct {
-	reg            Registry
-	mode           ResolveMode
-	condSet        map[string]bool
-	pkgCtx         *PackageContext
-	pkgByRoot      map[string]*PackageInstance
-	bareBuiltins   map[string]bool
-	schemeBuiltins map[string]bool
-	pkgCache       map[string]*parsedPkgJSON
+	reg                     Registry
+	mode                    ResolveMode
+	condSet                 map[string]bool
+	pkgCtx                  *PackageContext
+	pkgByRoot               map[string]*PackageInstance
+	bareBuiltins            map[string]bool
+	schemeBuiltins          map[string]bool
+	pkgCache                map[string]*parsedPkgJSON
+	skipExtensionlessDirect bool
 }
 
 type parsedPkgJSON struct {
@@ -383,6 +378,10 @@ type parsedPkgJSON struct {
 // purely in virtual space against reg and optional PackageContext, never probing
 // the host OS filesystem or performing network I/O.
 func ResolveUnified(reg Registry, req ResolveRequest) (*ResolvedModule, error) {
+	return resolveUnified(reg, req, false)
+}
+
+func resolveUnified(reg Registry, req ResolveRequest, skipExtensionlessDirect bool) (*ResolvedModule, error) {
 	mode := req.Mode
 	if mode == "" {
 		mode = ModeRequire
@@ -419,13 +418,14 @@ func ResolveUnified(reg Registry, req ResolveRequest) (*ResolvedModule, error) {
 	}
 
 	r := &unifiedResolver{
-		reg:            reg,
-		mode:           mode,
-		condSet:        condSet,
-		pkgCtx:         req.PackageContext,
-		bareBuiltins:   bareBuiltins,
-		schemeBuiltins: schemeBuiltins,
-		pkgCache:       make(map[string]*parsedPkgJSON),
+		reg:                     reg,
+		mode:                    mode,
+		condSet:                 condSet,
+		pkgCtx:                  req.PackageContext,
+		bareBuiltins:            bareBuiltins,
+		schemeBuiltins:          schemeBuiltins,
+		pkgCache:                make(map[string]*parsedPkgJSON),
+		skipExtensionlessDirect: skipExtensionlessDirect,
 	}
 	if req.PackageContext != nil && len(req.PackageContext.Packages) > 0 {
 		r.pkgByRoot = make(map[string]*PackageInstance, len(req.PackageContext.Packages))
@@ -650,6 +650,13 @@ func (r *unifiedResolver) loadParsedPackageJSON(dir string) *parsedPkgJSON {
 	}
 
 	pkgPath := path.Join(cleanDir, "package.json")
+	if view, _ := r.reg.(*StaticRegistry); view != nil && view.probeManifests != nil {
+		if src := view.sources[pkgPath]; src != nil {
+			res = view.scanParsedManifest(pkgPath, src)
+			r.pkgCache[cleanDir] = res
+			return res
+		}
+	}
 	raw, err := r.reg.LoadSource(pkgPath)
 	if err != nil {
 		if errors.Is(err, ErrModuleNotFound) {
@@ -661,15 +668,20 @@ func (r *unifiedResolver) loadParsedPackageJSON(dir string) *parsedPkgJSON {
 		return res
 	}
 
+	res = parseUnifiedPackageJSON(pkgPath, raw)
+	r.pkgCache[cleanDir] = res
+	return res
+}
+
+func parseUnifiedPackageJSON(pkgPath string, raw []byte) *parsedPkgJSON {
+	res := &parsedPkgJSON{}
 	val, err := parseOrderedJSON(raw)
 	if err != nil {
 		res.err = newResolveError(CodeInvalidPackageConfig, ErrInvalidPackageConfig, pkgPath, "", fmt.Sprintf("invalid %s: %v", pkgPath, err))
-		r.pkgCache[cleanDir] = res
 		return res
 	}
 	if val.Kind != jsonObject {
 		res.err = newResolveError(CodeInvalidPackageConfig, ErrInvalidPackageConfig, pkgPath, "", fmt.Sprintf("invalid %s: root must be a JSON object", pkgPath))
-		r.pkgCache[cleanDir] = res
 		return res
 	}
 
@@ -684,7 +696,23 @@ func (r *unifiedResolver) loadParsedPackageJSON(dir string) *parsedPkgJSON {
 	if imp, ok := val.get("imports"); ok {
 		res.imports = imp
 	}
-	r.pkgCache[cleanDir] = res
+	return res
+}
+
+// The discovery view snapshots immutable registrations. Charge and parse
+// each memory manifest once, including malformed parents and offline rechecks.
+func (view *StaticRegistry) scanParsedManifest(pkgPath string, src *registeredSource) *parsedPkgJSON {
+	if hit, ok := view.probeManifests[src]; ok {
+		return hit
+	}
+	budget, limited := view.loader.(manifestBudget)
+	if limited && !budget.ChargeManifest(len(src.data)) {
+		res := &parsedPkgJSON{err: ErrModuleLimitExceeded}
+		view.probeManifests[src] = res
+		return res
+	}
+	res := parseUnifiedPackageJSON(pkgPath, src.data)
+	view.probeManifests[src] = res
 	return res
 }
 
@@ -1486,7 +1514,7 @@ func (r *unifiedResolver) resolveDirectSingleFile(targetPath, pkgRoot, pkgName, 
 	}
 	var deferredDenied error
 	ext := strings.ToLower(path.Ext(targetPath))
-	if ext == "" {
+	if ext == "" && !r.skipExtensionlessDirect {
 		// Allow extensionless single-file bare packages while deferring directory-level
 		// ErrModuleAccessDenied so allowed extensioned siblings or package/index.js
 		// entries inside a protected directory can still resolve.

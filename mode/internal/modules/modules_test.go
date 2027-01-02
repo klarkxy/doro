@@ -45,9 +45,9 @@ func TestResolveOriginOnlyForOptedInFiles(t *testing.T) {
 	})
 	check := func(reg Registry, want string) {
 		t.Helper()
-		mod, err := Resolve(reg, "", "", "demo")
+		mod, err := resolveRequireCJS(reg, "", "", "demo")
 		if err != nil || mod.Origin != want {
-			t.Fatalf("Resolve(demo) = %+v, %v, want origin %q", mod, err, want)
+			t.Fatalf("resolveRequireCJS(demo) = %+v, %v, want origin %q", mod, err, want)
 		}
 	}
 	check(NewStaticRegistry(load), "")
@@ -79,7 +79,7 @@ func TestResolveHonorsEmbeddedRegistryOverride(t *testing.T) {
 		}
 		return nil, ErrModuleNotFound
 	})})
-	mod, err := Resolve(legacyRegistry{base}, "", "", "demo")
+	mod, err := resolveRequireCJS(legacyRegistry{base}, "", "", "demo")
 	if err != nil || string(mod.Source) != "legacy" || mod.Origin != "" {
 		t.Fatalf("embedded LoadSource override lost: %+v, %v", mod, err)
 	}
@@ -224,8 +224,8 @@ func TestResolveTypedNilStaticRegistry(t *testing.T) {
 	// A host with no presets can pass a nil *StaticRegistry through Registry.
 	var reg *StaticRegistry
 	for _, spec := range []string{"fs", "pkg/subpath", "./missing"} {
-		if got, err := Resolve(reg, "", "", spec); got != nil || !errors.Is(err, ErrModuleNotFound) {
-			t.Errorf("Resolve(%q) = (%v, %v), want (nil, ErrModuleNotFound)", spec, got, err)
+		if got, err := resolveRequireCJS(reg, "", "", spec); got != nil || !errors.Is(err, ErrModuleNotFound) {
+			t.Errorf("resolveRequireCJS(%q) = (%v, %v), want (nil, ErrModuleNotFound)", spec, got, err)
 		}
 	}
 }
@@ -279,51 +279,51 @@ func TestResolve_ForbiddenPathsAndPackageExports(t *testing.T) {
 		"mod\x00evil",
 	}
 	for _, spec := range forbidden {
-		if _, err := Resolve(reg, "", "", spec); !errors.Is(err, ErrInvalidSpecifier) {
-			t.Errorf("Resolve(%q) err = %v, want ErrInvalidSpecifier", spec, err)
+		if _, err := resolveRequireCJS(reg, "", "", spec); !errors.Is(err, ErrInvalidSpecifier) {
+			t.Errorf("resolveRequireCJS(%q) err = %v, want ErrInvalidSpecifier", spec, err)
 		}
 	}
 
 	// Relative traversal escaping a package root must be rejected.
-	if _, err := Resolve(reg, "/node_modules/exp-pkg/cjs/index.cjs", "/node_modules/exp-pkg", "../../@acme/util/lib/entry.js"); !errors.Is(err, ErrInvalidSpecifier) {
+	if _, err := resolveRequireCJS(reg, "/node_modules/exp-pkg/cjs/index.cjs", "/node_modules/exp-pkg", "../../@acme/util/lib/entry.js"); !errors.Is(err, ErrInvalidSpecifier) {
 		t.Fatalf("package escape err = %v, want ErrInvalidSpecifier", err)
 	}
 
 	// 2. package.json "exports" resolution (conditional "require", subpath, wildcard, blocked, private, esm-only).
-	if m, err := Resolve(reg, "", "", "exp-pkg"); err != nil || m.ID != "/node_modules/exp-pkg/cjs/index.cjs" {
-		t.Fatalf("Resolve(exp-pkg) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "exp-pkg"); err != nil || m.ID != "/node_modules/exp-pkg/cjs/index.cjs" {
+		t.Fatalf("resolveRequireCJS(exp-pkg) = (%+v, %v)", m, err)
 	}
-	if m, err := Resolve(reg, "", "", "exp-pkg/sub"); err != nil || m.ID != "/node_modules/exp-pkg/cjs/sub.js" {
-		t.Fatalf("Resolve(exp-pkg/sub) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "exp-pkg/sub"); err != nil || m.ID != "/node_modules/exp-pkg/cjs/sub.js" {
+		t.Fatalf("resolveRequireCJS(exp-pkg/sub) = (%+v, %v)", m, err)
 	}
-	if m, err := Resolve(reg, "", "", "exp-pkg/wild/a"); err != nil || m.ID != "/node_modules/exp-pkg/cjs/wild/a.js" {
-		t.Fatalf("Resolve(exp-pkg/wild/a) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "exp-pkg/wild/a"); err != nil || m.ID != "/node_modules/exp-pkg/cjs/wild/a.js" {
+		t.Fatalf("resolveRequireCJS(exp-pkg/wild/a) = (%+v, %v)", m, err)
 	}
 	for _, unexported := range []string{"exp-pkg/blocked", "exp-pkg/cjs/private", "exp-pkg/esm-only"} {
-		if _, err := Resolve(reg, "", "", unexported); !errors.Is(err, ErrSubpathNotExported) {
-			t.Errorf("Resolve(%q) err = %v, want ErrSubpathNotExported", unexported, err)
+		if _, err := resolveRequireCJS(reg, "", "", unexported); !errors.Is(err, ErrSubpathNotExported) {
+			t.Errorf("resolveRequireCJS(%q) err = %v, want ErrSubpathNotExported", unexported, err)
 		}
 	}
 
 	// 3. "type": "module" rejects .js but allows .cjs.
-	if _, err := Resolve(reg, "", "", "esm-pkg"); !errors.Is(err, ErrUnsupportedFormat) {
-		t.Fatalf("Resolve(esm-pkg) err = %v, want ErrUnsupportedFormat", err)
+	if _, err := resolveRequireCJS(reg, "", "", "esm-pkg"); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("resolveRequireCJS(esm-pkg) err = %v, want ErrUnsupportedFormat", err)
 	}
-	if m, err := Resolve(reg, "", "", "esm-pkg/compat.cjs"); err != nil || m.ID != "/node_modules/esm-pkg/compat.cjs" {
-		t.Fatalf("Resolve(esm-pkg/compat.cjs) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "esm-pkg/compat.cjs"); err != nil || m.ID != "/node_modules/esm-pkg/compat.cjs" {
+		t.Fatalf("resolveRequireCJS(esm-pkg/compat.cjs) = (%+v, %v)", m, err)
 	}
 
 	// 4. Scoped package + main without extension + JSON module.
-	if m, err := Resolve(reg, "", "", "@acme/util"); err != nil || m.ID != "/node_modules/@acme/util/lib/entry.js" {
-		t.Fatalf("Resolve(@acme/util) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "@acme/util"); err != nil || m.ID != "/node_modules/@acme/util/lib/entry.js" {
+		t.Fatalf("resolveRequireCJS(@acme/util) = (%+v, %v)", m, err)
 	}
-	if m, err := Resolve(reg, "", "", "@acme/util/data"); err != nil || m.Kind != KindJSON || m.ID != "/node_modules/@acme/util/data.json" {
-		t.Fatalf("Resolve(@acme/util/data) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "@acme/util/data"); err != nil || m.Kind != KindJSON || m.ID != "/node_modules/@acme/util/data.json" {
+		t.Fatalf("resolveRequireCJS(@acme/util/data) = (%+v, %v)", m, err)
 	}
 
 	// 5. Node built-in scheme rejected cleanly.
-	if _, err := Resolve(reg, "", "", "node:fs"); !errors.Is(err, ErrModuleNotFound) {
-		t.Fatalf("Resolve(node:fs) err = %v, want ErrModuleNotFound", err)
+	if _, err := resolveRequireCJS(reg, "", "", "node:fs"); !errors.Is(err, ErrModuleNotFound) {
+		t.Fatalf("resolveRequireCJS(node:fs) err = %v, want ErrModuleNotFound", err)
 	}
 }
 
@@ -340,14 +340,14 @@ func TestResolve_SelfReferentialAndCyclicSubdirMainNoStackOverflow(t *testing.T)
 		t.Fatalf("RegisterPackage self-main: %v", err)
 	}
 
-	if m, err := Resolve(reg, "", "", "self-main"); err != nil || m.ID != "/node_modules/self-main/index.js" {
-		t.Fatalf("Resolve(self-main) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "self-main"); err != nil || m.ID != "/node_modules/self-main/index.js" {
+		t.Fatalf("resolveRequireCJS(self-main) = (%+v, %v)", m, err)
 	}
-	if m, err := Resolve(reg, "", "", "self-main/sub"); err != nil || m.ID != "/node_modules/self-main/sub/index.js" {
-		t.Fatalf("Resolve(self-main/sub) = (%+v, %v)", m, err)
+	if m, err := resolveRequireCJS(reg, "", "", "self-main/sub"); err != nil || m.ID != "/node_modules/self-main/sub/index.js" {
+		t.Fatalf("resolveRequireCJS(self-main/sub) = (%+v, %v)", m, err)
 	}
-	if _, err := Resolve(reg, "", "", "self-main/a"); !errors.Is(err, ErrModuleNotFound) {
-		t.Fatalf("Resolve(self-main/a cyclic main) err = %v, want ErrModuleNotFound", err)
+	if _, err := resolveRequireCJS(reg, "", "", "self-main/a"); !errors.Is(err, ErrModuleNotFound) {
+		t.Fatalf("resolveRequireCJS(self-main/a cyclic main) err = %v, want ErrModuleNotFound", err)
 	}
 }
 
@@ -372,60 +372,60 @@ func TestResolve_FlatSingleFileModulesAndRootPackageJSON(t *testing.T) {
 
 	// 1. Root-level relative require("./cyc_a") -> PackageRoot == "/", sibling require("./cyc_b") works
 	//    without failing loadPackageJSON("/") on "//package.json", and "../outside" is rejected.
-	mRootA, err := Resolve(reg, "", "", "./cyc_a")
+	mRootA, err := resolveRequireCJS(reg, "", "", "./cyc_a")
 	if err != nil || mRootA.ID != "/cyc_a.js" || mRootA.PackageRoot != "/" {
-		t.Fatalf("Resolve(./cyc_a) = (%+v, %v)", mRootA, err)
+		t.Fatalf("resolveRequireCJS(./cyc_a) = (%+v, %v)", mRootA, err)
 	}
-	mRootB, err := Resolve(reg, mRootA.ID, mRootA.PackageRoot, "./cyc_b")
+	mRootB, err := resolveRequireCJS(reg, mRootA.ID, mRootA.PackageRoot, "./cyc_b")
 	if err != nil || mRootB.ID != "/cyc_b.js" || mRootB.PackageRoot != "/" {
-		t.Fatalf("Resolve(./cyc_b from /cyc_a.js) = (%+v, %v)", mRootB, err)
+		t.Fatalf("resolveRequireCJS(./cyc_b from /cyc_a.js) = (%+v, %v)", mRootB, err)
 	}
-	if _, err := Resolve(reg, mRootA.ID, mRootA.PackageRoot, "../outside"); !errors.Is(err, ErrInvalidSpecifier) {
-		t.Fatalf("Resolve(../outside from /cyc_a.js) err = %v, want ErrInvalidSpecifier", err)
+	if _, err := resolveRequireCJS(reg, mRootA.ID, mRootA.PackageRoot, "../outside"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("resolveRequireCJS(../outside from /cyc_a.js) err = %v, want ErrInvalidSpecifier", err)
 	}
 
 	// 2. Flat single-file module under /node_modules/ via bare require("cyc_a") sets PackageRoot = "/node_modules".
-	mFlatA, err := Resolve(reg, "", "", "cyc_a")
+	mFlatA, err := resolveRequireCJS(reg, "", "", "cyc_a")
 	if err != nil || mFlatA.ID != "/node_modules/cyc_a.js" || mFlatA.PackageRoot != "/node_modules" {
-		t.Fatalf("Resolve(cyc_a) = (%+v, %v)", mFlatA, err)
+		t.Fatalf("resolveRequireCJS(cyc_a) = (%+v, %v)", mFlatA, err)
 	}
-	mFlatB, err := Resolve(reg, mFlatA.ID, mFlatA.PackageRoot, "./cyc_b")
+	mFlatB, err := resolveRequireCJS(reg, mFlatA.ID, mFlatA.PackageRoot, "./cyc_b")
 	if err != nil || mFlatB.ID != "/node_modules/cyc_b.js" || mFlatB.PackageRoot != "/node_modules" {
-		t.Fatalf("Resolve(./cyc_b from /node_modules/cyc_a.js) = (%+v, %v)", mFlatB, err)
+		t.Fatalf("resolveRequireCJS(./cyc_b from /node_modules/cyc_a.js) = (%+v, %v)", mFlatB, err)
 	}
 	// Escaping /node_modules via "../outside" must still be rejected!
-	if _, err := Resolve(reg, mFlatA.ID, mFlatA.PackageRoot, "../outside"); !errors.Is(err, ErrInvalidSpecifier) {
-		t.Fatalf("Resolve(../outside from /node_modules/cyc_a.js) err = %v, want ErrInvalidSpecifier", err)
+	if _, err := resolveRequireCJS(reg, mFlatA.ID, mFlatA.PackageRoot, "../outside"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("resolveRequireCJS(../outside from /node_modules/cyc_a.js) err = %v, want ErrInvalidSpecifier", err)
 	}
 
 	// 3. Scoped flat single-file module under /node_modules/@scope/ confines to "/node_modules/@scope".
-	mScopedA, err := Resolve(reg, "", "", "@scope/a")
+	mScopedA, err := resolveRequireCJS(reg, "", "", "@scope/a")
 	if err != nil || mScopedA.ID != "/node_modules/@scope/a.js" || mScopedA.PackageRoot != "/node_modules/@scope" {
-		t.Fatalf("Resolve(@scope/a) = (%+v, %v)", mScopedA, err)
+		t.Fatalf("resolveRequireCJS(@scope/a) = (%+v, %v)", mScopedA, err)
 	}
-	mScopedB, err := Resolve(reg, mScopedA.ID, mScopedA.PackageRoot, "./b")
+	mScopedB, err := resolveRequireCJS(reg, mScopedA.ID, mScopedA.PackageRoot, "./b")
 	if err != nil || mScopedB.ID != "/node_modules/@scope/b.js" || mScopedB.PackageRoot != "/node_modules/@scope" {
-		t.Fatalf("Resolve(./b from @scope/a.js) = (%+v, %v)", mScopedB, err)
+		t.Fatalf("resolveRequireCJS(./b from @scope/a.js) = (%+v, %v)", mScopedB, err)
 	}
-	if _, err := Resolve(reg, mScopedA.ID, mScopedA.PackageRoot, "../cyc_a"); !errors.Is(err, ErrInvalidSpecifier) {
-		t.Fatalf("Resolve(../cyc_a from @scope/a.js) err = %v, want ErrInvalidSpecifier", err)
+	if _, err := resolveRequireCJS(reg, mScopedA.ID, mScopedA.PackageRoot, "../cyc_a"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("resolveRequireCJS(../cyc_a from @scope/a.js) err = %v, want ErrInvalidSpecifier", err)
 	}
 
 	// 4. Directory package /node_modules/dir/index.js keeps PackageRoot = "/node_modules/dir" and blocks "../cyc_a".
-	mDir, err := Resolve(reg, "", "", "dir")
+	mDir, err := resolveRequireCJS(reg, "", "", "dir")
 	if err != nil || mDir.ID != "/node_modules/dir/index.js" || mDir.PackageRoot != "/node_modules/dir" {
-		t.Fatalf("Resolve(dir) = (%+v, %v)", mDir, err)
+		t.Fatalf("resolveRequireCJS(dir) = (%+v, %v)", mDir, err)
 	}
-	if _, err := Resolve(reg, mDir.ID, mDir.PackageRoot, "../cyc_a"); !errors.Is(err, ErrInvalidSpecifier) {
-		t.Fatalf("Resolve(../cyc_a from /node_modules/dir/index.js) err = %v, want ErrInvalidSpecifier", err)
+	if _, err := resolveRequireCJS(reg, mDir.ID, mDir.PackageRoot, "../cyc_a"); !errors.Is(err, ErrInvalidSpecifier) {
+		t.Fatalf("resolveRequireCJS(../cyc_a from /node_modules/dir/index.js) err = %v, want ErrInvalidSpecifier", err)
 	}
 
 	// 5. Root "." resolution resolves /index.js cleanly without "//index.js" error.
 	if err := reg.RegisterSource("/index.js", []byte(`exports.root = true;`)); err != nil {
 		t.Fatalf("RegisterSource(/index.js): %v", err)
 	}
-	if mIdx, err := Resolve(reg, "", "", "."); err != nil || mIdx.ID != "/index.js" || mIdx.PackageRoot != "/" {
-		t.Fatalf("Resolve(.) = (%+v, %v)", mIdx, err)
+	if mIdx, err := resolveRequireCJS(reg, "", "", "."); err != nil || mIdx.ID != "/index.js" || mIdx.PackageRoot != "/" {
+		t.Fatalf("resolveRequireCJS(.) = (%+v, %v)", mIdx, err)
 	}
 }
 
@@ -505,9 +505,9 @@ func TestResolve_PackageExportsNodeCondition(t *testing.T) {
 	}
 
 	// uuid@8 must pick ./dist/index.js, NOT ./dist/esm-browser/index.js.
-	mUUID, err := Resolve(reg, "", "", "uuid")
+	mUUID, err := resolveRequireCJS(reg, "", "", "uuid")
 	if err != nil || mUUID.ID != "/node_modules/uuid/dist/index.js" {
-		t.Fatalf("Resolve(uuid) = (%+v, %v), want /node_modules/uuid/dist/index.js", mUUID, err)
+		t.Fatalf("resolveRequireCJS(uuid) = (%+v, %v), want /node_modules/uuid/dist/index.js", mUUID, err)
 	}
 
 	cases := []struct {
@@ -520,15 +520,15 @@ func TestResolve_PackageExportsNodeCondition(t *testing.T) {
 		{"cond-order/node-esm-fallback", "/node_modules/cond-order/def.js"},
 	}
 	for _, tc := range cases {
-		m, err := Resolve(reg, "", "", tc.spec)
+		m, err := resolveRequireCJS(reg, "", "", tc.spec)
 		if err != nil || m.ID != tc.wantID {
-			t.Errorf("Resolve(%q) = (%+v, %v), want ID %q", tc.spec, m, err, tc.wantID)
+			t.Errorf("resolveRequireCJS(%q) = (%+v, %v), want ID %q", tc.spec, m, err, tc.wantID)
 		}
 	}
 
 	for _, blocked := range []string{"cond-order/node-esm-only", "cond-order/node-blocked"} {
-		if _, err := Resolve(reg, "", "", blocked); !errors.Is(err, ErrSubpathNotExported) {
-			t.Errorf("Resolve(%q) err = %v, want ErrSubpathNotExported", blocked, err)
+		if _, err := resolveRequireCJS(reg, "", "", blocked); !errors.Is(err, ErrSubpathNotExported) {
+			t.Errorf("resolveRequireCJS(%q) err = %v, want ErrSubpathNotExported", blocked, err)
 		}
 	}
 }

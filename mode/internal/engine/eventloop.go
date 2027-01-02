@@ -156,6 +156,9 @@ type EventLoop struct {
 	jobActive            atomic.Bool
 	inTimer              bool
 	depthBiasApplied     bool
+	depth0State          moejsengine.CallState
+	depth1State          moejsengine.CallState
+	depthBiasCache       map[int]moejsengine.CallState
 	execScope            asyncScope
 	asyncStack           []asyncScopeFrame
 	sharedBatch          bool
@@ -219,11 +222,21 @@ func NewEventLoop(cfg EventLoopConfig) *EventLoop {
 		_ = setProp(realm, errCtor, "stackTraceLimit", moejs.Int(moejsengine.MaxCallDepth))
 	}
 
+	// Capture clean CallState snapshots at depth 0 and depth 1 before starting
+	// the loop goroutine so callWithDepthLimitBonus can bias callDepth in O(1).
+	depth0State := realm.CallState()
+	_ = realm.EnterCall()
+	depth1State := realm.CallState()
+	realm.ExitCall()
+
 	l := &EventLoop{
 		vm:                 vm,
 		realm:              realm,
 		maxCallStackSize:   maxStack,
 		memoryLimit:        cfg.MemoryLimit,
+		depth0State:        depth0State,
+		depth1State:        depth1State,
+		depthBiasCache:     make(map[int]moejsengine.CallState, 4),
 		timers:             make(map[int64]*timerEntry),
 		liveScopes:         make(map[int64]*hostLifetime),
 		canceledScopes:     make(map[int64]struct{}),
@@ -402,6 +415,47 @@ func (l *EventLoop) callWithDepthLimitBonus(extra int, fn func() (moejs.Value, e
 	if bias > avail {
 		bias = avail
 	}
+
+	// Fast O(1) path using CallState snapshots when at a clean top-level frame
+	// boundary (sp == 0, nframes == 0, depth in {0, 1}). Restoring to depth >= 1
+	// touches only callDepth/sp/nframes with zero side effects on mem or jobs.
+	curCS := l.realm.CallState()
+	if curCS == l.depth1State || curCS == l.depth0State {
+		targetDepth := curDepth + bias
+		biasedCS, ok := l.depthBiasCache[targetDepth]
+		if ok {
+			l.realm.RestoreCallState(biasedCS)
+		} else {
+			added := 0
+			for range bias {
+				if err := l.realm.EnterCall(); err != nil {
+					break
+				}
+				added++
+			}
+			biasedCS = l.realm.CallState()
+			if added == bias {
+				l.depthBiasCache[targetDepth] = biasedCS
+			}
+			bias = added
+		}
+		l.depthBiasApplied = true
+		defer func() {
+			l.depthBiasApplied = false
+			if l.realm.CallState() == biasedCS {
+				l.realm.RestoreCallState(l.depth1State)
+				if curDepth == 0 {
+					l.realm.ExitCall()
+				}
+			} else {
+				for range bias {
+					l.realm.ExitCall()
+				}
+			}
+		}()
+		return fn()
+	}
+
 	added := 0
 	for range bias {
 		if err := l.realm.EnterCall(); err != nil {
@@ -1120,11 +1174,6 @@ func (l *EventLoop) RunWithScope(scope int64, fn func(*moejs.Runtime)) bool {
 			fn(vm)
 		})
 	})
-}
-
-// BeginInterrupt registers an interrupt token for scope with cause.
-func (l *EventLoop) BeginInterrupt(scope int64, cause error) uint64 {
-	return l.BeginInterruptForScope(scope, cause)
 }
 
 // BeginInterruptForScope registers an interrupt token and calls vm.Interrupt(v) only when

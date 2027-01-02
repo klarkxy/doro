@@ -191,7 +191,7 @@ func (r *Runtime) buildResult(vm *moejs.Runtime, v moejs.Value) (res ExecResult)
 	if objectProto == nil {
 		objectProto = realm.ObjectPrototype
 	}
-	p := resultSampler{rt: r, vm: vm, scope: scope, visiting: make(map[*moejs.Object]struct{})}
+	p := resultSampler{rt: r, vm: vm, scope: scope}
 	st := jsonResultState{
 		realm:          realm,
 		sampler:        &p,
@@ -199,7 +199,6 @@ func (r *Runtime) buildResult(vm *moejs.Runtime, v moejs.Value) (res ExecResult)
 		objectProto:    objectProto,
 		maxBytes:       maxBytes,
 		samplePreviews: r.samplePreviews,
-		visiting:       p.visiting,
 	}
 	val, ok := st.convert(v, 0)
 	if st.interrupted {
@@ -258,7 +257,10 @@ type jsonResultState struct {
 	interrupted    bool
 	tryMixed       bool
 	needsMarshal   bool
-	visiting       map[*moejs.Object]struct{}
+}
+
+func (s *jsonResultState) ensureVisiting() map[*moejs.Object]struct{} {
+	return s.sampler.ensureVisiting()
 }
 
 func (s *jsonResultState) addBytes(n int) bool {
@@ -342,33 +344,30 @@ func (s *jsonResultState) convert(v moejs.Value, depth int) (any, bool) {
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return nil, false
 		}
-		exported := exportJSNumber(f)
-		switch num := exported.(type) {
-		case int64:
+		if math.Trunc(f) == f && f >= float64(MinSafeInteger) && f <= float64(MaxSafeInteger) && !(f == 0 && math.Signbit(f)) {
+			num := int64(f)
 			if !s.addBytes(integerBytes(num)) {
 				return nil, false
 			}
-			return num, true
-		case float64:
-			s.needsMarshal = true
-			// Preflight must not reject an exact-fit JSON result before
-			// marshal. In the ranges where 'g' uses exponents, its width
-			// can differ in either direction from encoding/json's.
-			if a := math.Abs(num); s.samplePreviews && (a < 1e-4 || a >= 1e6) {
-				encoded, _ := json.Marshal(num) // finite by the check above
-				// Correct overestimates without abandoning a snapshot
-				// that the original preflight could finish. A longer JSON
-				// spelling is charged by the mandatory marshal above, so
-				// overflow can reuse the first reads of getters and proxies.
-				return num, s.addBytes(min(floatBytes(num), len(encoded)))
-			}
-			if !s.addBytes(floatBytes(num)) {
-				return nil, false
-			}
-			return num, true
-		default:
+			return boxInt64(num), true
+		}
+		s.needsMarshal = true
+		// Preflight must not reject an exact-fit JSON result before
+		// marshal. In the ranges where 'g' uses exponents, its width
+		// can differ in either direction from encoding/json's.
+		if a := math.Abs(f); s.samplePreviews && (a < 1e-4 || a >= 1e6) {
+			var buf [32]byte
+			encodedLen := len(appendJSONFloat(buf[:0], f))
+			// Correct overestimates without abandoning a snapshot
+			// that the original preflight could finish. A longer JSON
+			// spelling is charged by the mandatory marshal above, so
+			// overflow can reuse the first reads of getters and proxies.
+			return f, s.addBytes(min(floatBytes(f), encodedLen))
+		}
+		if !s.addBytes(floatBytes(f)) {
 			return nil, false
 		}
+		return f, true
 	case moejsengine.TypeObject:
 		return s.convertObject(v.AsObject(), depth)
 	default:
@@ -394,25 +393,37 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 		return nil, false
 	}
 
-	isArr, err := s.realm.IsArray(objVal(obj))
-	if err != nil {
-		return nil, false
+	cls := obj.Class()
+	isProxy := cls == moejsengine.ClassProxy
+	isArr := cls == moejsengine.ClassArray
+	if isProxy {
+		var err error
+		isArr, err = s.realm.IsArray(objVal(obj))
+		if err != nil {
+			return nil, false
+		}
 	}
 	if isArr {
-		if _, seen := s.visiting[obj]; seen {
+		if _, seen := s.sampler.visiting[obj]; seen {
 			return nil, false
 		}
 		if !s.addBytes(2) {
 			return nil, false
 		}
-		lenVal, err := previewGetPropErr(s.realm, obj, "length")
-		if err != nil {
-			if isInterruptedErr(err) {
-				s.interrupted = true
+		dense := cls == moejsengine.ClassArray && obj.IsDenseArray()
+		var rawLen int64
+		if dense {
+			rawLen = int64(obj.ArrayLength())
+		} else {
+			lenVal, err := previewGetPropErr(s.realm, obj, "length")
+			if err != nil {
+				if isInterruptedErr(err) {
+					s.interrupted = true
+				}
+				return nil, false
 			}
-			return nil, false
+			rawLen = valueToInteger(lenVal)
 		}
-		rawLen := valueToInteger(lenVal)
 		if rawLen < 0 {
 			return nil, false
 		}
@@ -427,32 +438,91 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 			return nil, false
 		}
 
-		s.visiting[obj] = struct{}{}
-		defer delete(s.visiting, obj)
+		var elems []moejs.Value
+		if dense {
+			elems = obj.Elements()
+		}
+		needFieldNumberKey := s.samplePreviews && s.sampler.rt.redact != nil
 
-		arr := make([]any, 0, min(n, 256))
+		visited := false
+		defer func() {
+			if visited {
+				delete(s.sampler.visiting, obj)
+			}
+		}()
+
+		capHint := n
+		if !s.samplePreviews {
+			if budgetCap := max(0, (s.maxBytes-s.usedBytes+1)/2); capHint > budgetCap {
+				capHint = budgetCap
+			}
+		}
+		smallIntOnce.Do(initSmallIntStrings)
+		arr := make([]any, 0, capHint)
 		for i := range n {
 			if s.samplePreviews {
 				s.usedBytes--
 			} else if i > 0 && !s.addBytes(1) {
 				return nil, false
 			}
-			key := strconv.Itoa(i)
-			elemVal, err := previewGetPropErr(s.realm, obj, key)
-			if err != nil {
-				if isInterruptedErr(err) {
-					s.interrupted = true
+			var elemVal moejs.Value
+			var err error
+			if elems != nil && i < len(elems) && !elems[i].IsHole() {
+				elemVal = elems[i]
+			} else {
+				elemVal, err = obj.GetIndex(s.realm, uint32(i))
+				if err != nil {
+					if isInterruptedErr(err) {
+						s.interrupted = true
+					}
+					return nil, false
 				}
-				return nil, false
 			}
-			elem, ok := s.convertField(obj, key, elemVal, depth+1)
+			// Fast inline path for finite integer numbers in dense arrays.
+			if !needFieldNumberKey && elemVal.IsNumber() {
+				f := elemVal.AsNumber()
+				if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f &&
+					f >= float64(MinSafeInteger) && f <= float64(MaxSafeInteger) && !(f == 0 && math.Signbit(f)) {
+					num := int64(f)
+					if !s.addBytes(integerBytes(num)) {
+						s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, hasStopped: true, stoppedAt: strconv.Itoa(i), value: elemVal})
+						return nil, false
+					}
+					if num >= 0 && num < smallIntTableLimit {
+						arr = append(arr, smallIntAny[num])
+					} else {
+						arr = append(arr, num)
+					}
+					continue
+				}
+			}
+			isObjElem := elemVal.IsObject()
+			if isObjElem && !visited {
+				s.ensureVisiting()[obj] = struct{}{}
+				visited = true
+			}
+			var elem any
+			var ok bool
+			if needFieldNumberKey && elemVal.IsNumber() {
+				elem, ok = s.convertField(obj, strconv.Itoa(i), elemVal, depth+1)
+			} else {
+				elem, ok = s.convert(elemVal, depth+1)
+			}
 			if !ok {
 				if s.interrupted {
 					return nil, false
 				}
 				s.checkMixedArray(elemVal, i, n)
-				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, hasStopped: true, stoppedAt: key, value: elemVal})
+				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, hasStopped: true, stoppedAt: strconv.Itoa(i), value: elemVal})
 				return nil, false
+			}
+			if isObjElem && elems != nil {
+				// Nested getters or proxies could have mutated the outer array.
+				if obj.IsDenseArray() {
+					elems = obj.Elements()
+				} else {
+					elems = nil
+				}
 			}
 			arr = append(arr, elem)
 		}
@@ -462,57 +532,134 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 	if !isPlainPreviewObject(obj, s.objectProto) {
 		return nil, false
 	}
-	if _, seen := s.visiting[obj]; seen {
+	if _, seen := s.sampler.visiting[obj]; seen {
 		return nil, false
 	}
 	if !s.addBytes(2) {
 		return nil, false
 	}
 
-	s.visiting[obj] = struct{}{}
-	defer delete(s.visiting, obj)
+	visiting := s.ensureVisiting()
+	visiting[obj] = struct{}{}
+	defer delete(visiting, obj)
 
-	keys, err := previewObjectKeys(s.realm, obj)
+	rawKeys, err := previewObjectRawKeys(s.realm, obj)
 	if err != nil {
 		if isInterruptedErr(err) {
 			s.interrupted = true
 		}
 		return nil, false
 	}
-	if !isJSProxy(obj) && s.sampler != nil {
+
+	// Fast path for non-sampled plain objects: avoid allocating a separate keys
+	// slice and avoid re-interning string keys back to PropertyKey.
+	if !s.samplePreviews {
+		out := make(map[string]any, min(len(rawKeys), max(0, (s.maxBytes-s.usedBytes)/4)))
+		var keysForAmbig []string
+		idx := 0
+		for _, rk := range rawKeys {
+			k, ok := propKeyToString(rk)
+			if !ok {
+				continue
+			}
+			if !isProxy && s.sampler != nil && strings.ContainsRune(k, '\ufffd') {
+				if keysForAmbig == nil {
+					keysForAmbig = make([]string, 0, len(rawKeys))
+					for _, raw := range rawKeys {
+						if name, nameOK := propKeyToString(raw); nameOK {
+							keysForAmbig = append(keysForAmbig, name)
+						}
+					}
+				}
+				if s.sampler.ambiguousKey(obj, k, keysForAmbig) {
+					return nil, false
+				}
+			}
+			if !s.addKey(k, idx) {
+				return nil, false
+			}
+			idx++
+			var propVal moejs.Value
+			if !isProxy {
+				if v, own := obj.GetOwnDataValue(rk); own {
+					propVal = v
+				} else {
+					propVal, err = obj.GetProp(s.realm, rk)
+					if err != nil {
+						if isInterruptedErr(err) {
+							s.interrupted = true
+						}
+						return nil, false
+					}
+				}
+			} else {
+				propVal, err = obj.GetProp(s.realm, rk)
+				if err != nil {
+					if isInterruptedErr(err) {
+						s.interrupted = true
+					}
+					return nil, false
+				}
+			}
+			val, convOK := s.convert(propVal, depth+1)
+			if !convOK {
+				return nil, false
+			}
+			out[k] = val
+		}
+		return out, true
+	}
+
+	keys := make([]string, 0, len(rawKeys))
+	strRawKeys := make([]moejsengine.PropertyKey, 0, len(rawKeys))
+	for _, rk := range rawKeys {
+		if name, ok := propKeyToString(rk); ok {
+			keys = append(keys, name)
+			strRawKeys = append(strRawKeys, rk)
+		}
+	}
+	if !isProxy && s.sampler != nil {
 		for _, k := range keys {
 			if s.sampler.ambiguousKey(obj, k, keys) {
-				if s.samplePreviews {
-					s.oversized = true
-				}
+				s.oversized = true
 				return nil, false
 			}
 		}
 	}
-	if s.samplePreviews {
-		// Reserve every key and a one-digit value before reading any
-		// properties. The same reservation survives recursive conversion.
-		for i, k := range keys {
-			if !s.addBytes(1) || !s.addKey(k, i) {
-				return nil, false
-			}
+	// Reserve every key and a one-digit value before reading any
+	// properties. The same reservation survives recursive conversion.
+	for i, k := range keys {
+		if !s.addBytes(1) || !s.addKey(k, i) {
+			return nil, false
 		}
 	}
 	// A result with many keys can exceed the byte budget after just
 	// a few properties. Avoid reserving a full map before we know.
 	out := make(map[string]any, min(len(keys), max(0, (s.maxBytes-s.usedBytes)/4)))
 	for i, k := range keys {
-		if s.samplePreviews {
-			s.usedBytes--
-		} else if !s.addKey(k, i) {
-			return nil, false
-		}
-		propVal, err := previewGetPropErr(s.realm, obj, k)
-		if err != nil {
-			if isInterruptedErr(err) {
-				s.interrupted = true
+		s.usedBytes--
+		rk := strRawKeys[i]
+		var propVal moejs.Value
+		if !isProxy {
+			if v, own := obj.GetOwnDataValue(rk); own {
+				propVal = v
+			} else {
+				propVal, err = obj.GetProp(s.realm, rk)
+				if err != nil {
+					if isInterruptedErr(err) {
+						s.interrupted = true
+					}
+					return nil, false
+				}
 			}
-			return nil, false
+		} else {
+			propVal, err = obj.GetProp(s.realm, rk)
+			if err != nil {
+				if isInterruptedErr(err) {
+					s.interrupted = true
+				}
+				return nil, false
+			}
 		}
 		val, ok := s.convertField(obj, k, propVal, depth+1)
 		if !ok {
@@ -524,7 +671,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 		}
 		out[k] = val
 	}
-	if s.samplePreviews && len(keys) != 0 {
+	if len(keys) != 0 {
 		s.sampler.rememberKeys(out, keys)
 	}
 	return out, true
@@ -577,7 +724,13 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 			s.needsMarshal = true
 		}
 		return masked
-	case int64, float64:
+	case int64:
+		smallIntOnce.Do(initSmallIntStrings)
+		if masked, changed, _ := redactInt64(x, redact, nil); changed {
+			s.needsMarshal = true
+			return masked
+		}
+	case float64:
 		if masked := redactNumber(x, redact); masked != x {
 			s.needsMarshal = true
 			return masked
@@ -588,11 +741,28 @@ func (s *jsonResultState) redactValue(v any, redact func(string) string) any {
 			return masked
 		}
 	case []any:
+		smallIntOnce.Do(initSmallIntStrings)
+		hasScope := s.scope != nil
 		for i, elem := range x {
-			if s.scope.previewCanceled() {
+			if hasScope && s.scope.previewCanceled() {
 				return nil
 			}
-			x[i] = s.redactValue(elem, redact)
+			switch ev := elem.(type) {
+			case int64:
+				if masked, changed, _ := redactInt64(ev, redact, nil); changed {
+					s.needsMarshal = true
+					x[i] = masked
+				}
+			case string:
+				if masked := redact(ev); masked != ev {
+					s.needsMarshal = true
+					x[i] = masked
+				}
+			case bool, nil:
+				// Booleans and null are never redacted.
+			default:
+				x[i] = s.redactValue(elem, redact)
+			}
 		}
 	case map[string]any:
 		var small [8]string
@@ -941,8 +1111,9 @@ func (f *previewFormatter) writeObject(obj *moejs.Object, depth int) {
 		return
 	}
 
-	f.visiting[obj] = struct{}{}
-	defer delete(f.visiting, obj)
+	visiting := f.ensureVisiting()
+	visiting[obj] = struct{}{}
+	defer delete(visiting, obj)
 
 	prefix := ""
 	if obj.Class() != moejsengine.ClassObject || !isPlainSnapshotObject(obj, objectProto) {
@@ -1069,8 +1240,9 @@ func (f *previewFormatter) writeTypedArray(obj *moejs.Object, depth int) {
 		f.writeStr("[" + name + "]")
 		return
 	}
-	f.visiting[obj] = struct{}{}
-	defer delete(f.visiting, obj)
+	visiting := f.ensureVisiting()
+	visiting[obj] = struct{}{}
+	defer delete(visiting, obj)
 
 	elems, ok := obj.TypedArrayElements()
 	if !ok {
@@ -1143,8 +1315,9 @@ func (f *previewFormatter) writeArray(obj *moejs.Object, depth int) {
 		return
 	}
 
-	f.visiting[obj] = struct{}{}
-	defer delete(f.visiting, obj)
+	visiting := f.ensureVisiting()
+	visiting[obj] = struct{}{}
+	defer delete(visiting, obj)
 
 	var rawLen int64
 	if f.rt.samplePreviews {
@@ -1230,8 +1403,9 @@ func (f *previewFormatter) writeCollection(obj *moejs.Object, depth int, isMap b
 		return
 	}
 
-	f.visiting[obj] = struct{}{}
-	defer delete(f.visiting, obj)
+	visiting := f.ensureVisiting()
+	visiting[obj] = struct{}{}
+	defer delete(visiting, obj)
 	f.writeStr(" { ")
 	count := 0
 	cb := makeHostFunc(realm, "previewEach", 2, func(_ *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {

@@ -596,7 +596,7 @@ func redactLiteralsWithMatcher(text string, wm *multiMatcher, vals []string, pre
 	if wm != nil {
 		var small [16]rawMatch
 		matches, overlapped := wm.findAllString(text, small[:0])
-		if len(matches) == 0 {
+		if !overlapped && len(matches) == 0 {
 			return text
 		}
 		if !overlapped && !wm.hasStar {

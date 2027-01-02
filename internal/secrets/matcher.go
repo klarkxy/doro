@@ -152,43 +152,10 @@ func (m *multiMatcher) containsAnyBytes(raw []byte) bool {
 	return false
 }
 
-func (m *multiMatcher) containsAnyString(text string) bool {
-	if m == nil || len(text) < m.minLen {
-		return false
-	}
-	if !m.useWM {
-		for _, v := range m.vals {
-			if strings.Contains(text, v) {
-				return true
-			}
-		}
-		return false
-	}
-	n := len(text)
-	wmLen := m.minLen
-	shift := &m.shift
-	pos := wmLen - 1
-	for pos < n {
-		h := (uint16(text[pos-1]&0x7F) << 7) | uint16(text[pos]&0x7F)
-		if s := shift[h]; s > 0 {
-			pos += int(s)
-			continue
-		}
-		start := pos - (wmLen - 1)
-		p4 := uint32(text[start]) | uint32(text[start+1])<<8 | uint32(text[start+2])<<16 | uint32(text[start+3])<<24
-		for _, cand := range m.buckets[h] {
-			if cand.prefix4 == p4 && start+len(cand.patStr) <= n && text[start:start+len(cand.patStr)] == cand.patStr {
-				return true
-			}
-		}
-		pos++
-	}
-	return false
-}
-
 // findAllBytes scans raw in a single pass and appends all matches to dst[:0].
-// overlapped is true if any two matches share at least one byte (or multiple
-// patterns match at the same starting offset).
+// If any two matches share at least one byte (or multiple patterns match at
+// the same starting offset), findAllBytes stops immediately and returns
+// (nil, true) so dense overlapping inputs never allocate O(N*K) match slices.
 // For single-pattern matchers, matches are collected left-to-right non-overlapping
 // (matching strings.ReplaceAll semantics directly).
 func (m *multiMatcher) findAllBytes(raw []byte, dst []rawMatch) (matches []rawMatch, overlapped bool) {
@@ -233,17 +200,15 @@ func (m *multiMatcher) findAllBytes(raw []byte, dst []rawMatch) (matches []rawMa
 			if cand.prefix4 == p4 && start+len(cand.pat) <= n && bytes.Equal(raw[start:start+len(cand.pat)], cand.pat) {
 				end := start + len(cand.pat)
 				if start < maxEnd {
-					overlapped = true
+					return nil, true
 				}
-				if end > maxEnd {
-					maxEnd = end
-				}
+				maxEnd = end
 				matches = append(matches, rawMatch{start: start, end: end, patIdx: cand.idx})
 			}
 		}
 		pos++
 	}
-	return matches, overlapped
+	return matches, false
 }
 
 // findAllString is the string counterpart of findAllBytes (zero []byte copy).
@@ -288,17 +253,15 @@ func (m *multiMatcher) findAllString(text string, dst []rawMatch) (matches []raw
 			if cand.prefix4 == p4 && start+len(cand.patStr) <= n && text[start:start+len(cand.patStr)] == cand.patStr {
 				end := start + len(cand.patStr)
 				if start < maxEnd {
-					overlapped = true
+					return nil, true
 				}
-				if end > maxEnd {
-					maxEnd = end
-				}
+				maxEnd = end
 				matches = append(matches, rawMatch{start: start, end: end, patIdx: cand.idx})
 			}
 		}
 		pos++
 	}
-	return matches, overlapped
+	return matches, false
 }
 
 // findMergedSpans locates every occurrence of patterns in text and merges

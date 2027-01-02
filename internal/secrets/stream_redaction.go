@@ -223,56 +223,69 @@ func (r *Stream) WriteWindow(dst Writer, raw []byte, s *SecretScrubber, preserve
 	reserve := wm.reserve
 
 	// Single-pass multi-pattern scan over raw bytes (no string conversion).
-	matches, overlapped := wm.findAllBytes(raw, r.matches)
-	r.matches = matches
-	if len(matches) == 0 {
-		chunk := TruncateUTF8Bytes(raw, len(raw)-reserve)
-		_, _ = dst.Write(chunk)
-		return len(chunk)
-	}
-
-	// Single-pass zero-allocation fast path when no secret contains '*' and
-	// all matches in raw are pairwise disjoint: sequential longest-first
-	// ReplaceAll is mathematically identical to direct in-order substitution.
-	if !overlapped && !wm.hasStar {
-		limit := len(raw) - keep
-		plainLimit := max(0, len(raw)-reserve)
-		capLimit := limit
-		lastCommittedEnd := 0
-		for _, m := range matches {
-			if m.start >= limit {
-				break
-			}
-			if m.end > limit {
-				capLimit = m.start
-				break
-			}
-			lastCommittedEnd = m.end
+	// For '*'-containing scrubbers we only need a quick hit check before
+	// delegating to the exact ordered multi-pass reducer.
+	if wm.hasStar {
+		if !wm.containsAnyBytes(raw) {
+			chunk := TruncateUTF8Bytes(raw, len(raw)-reserve)
+			_, _ = dst.Write(chunk)
+			return len(chunk)
 		}
-		cut := alignDisjointStreamCut(raw, matches, min(capLimit, max(lastCommittedEnd, plainLimit)))
-		if cut > 0 {
-			pos := 0
+	} else {
+		matches, overlapped := wm.findAllBytes(raw, r.matches)
+		if !overlapped && cap(matches) <= 4096 {
+			r.matches = matches
+		} else {
+			r.matches = nil
+		}
+		if !overlapped && len(matches) == 0 {
+			chunk := TruncateUTF8Bytes(raw, len(raw)-reserve)
+			_, _ = dst.Write(chunk)
+			return len(chunk)
+		}
+
+		// Single-pass zero-allocation fast path when no secret contains '*' and
+		// all matches in raw are pairwise disjoint: sequential longest-first
+		// ReplaceAll is mathematically identical to direct in-order substitution.
+		// Never commit past len(raw)-reserve so dynamic mid-stream secret
+		// registrations always retain sufficient raw lookahead.
+		if !overlapped {
+			plainLimit := max(0, len(raw)-reserve)
+			capLimit := plainLimit
 			for _, m := range matches {
-				if m.start >= cut {
+				if m.start >= plainLimit {
 					break
 				}
-				if m.start > pos {
-					_, _ = dst.Write(raw[pos:m.start])
+				if m.end > plainLimit {
+					capLimit = m.start
+					break
 				}
-				_, _ = dst.WriteString(wm.maskFor(m.patIdx, preserveLines))
-				pos = m.end
 			}
-			if pos < cut {
-				_, _ = dst.Write(raw[pos:cut])
+			cut := alignDisjointStreamCut(raw, matches, capLimit)
+			if cut > 0 {
+				pos := 0
+				for _, m := range matches {
+					if m.start >= cut {
+						break
+					}
+					if m.start > pos {
+						_, _ = dst.Write(raw[pos:m.start])
+					}
+					_, _ = dst.WriteString(wm.maskFor(m.patIdx, preserveLines))
+					pos = m.end
+				}
+				if pos < cut {
+					_, _ = dst.Write(raw[pos:cut])
+				}
+				return cut
 			}
-			return cut
+			if len(raw) > max(256<<10, 2*reserve) {
+				r.suppress = true
+				_, _ = dst.WriteString(replacement(string(raw), preserveLines))
+				return len(raw)
+			}
+			return 0
 		}
-		if len(raw) > max(256<<10, 2*reserve) {
-			r.suppress = true
-			_, _ = dst.WriteString(replacement(string(raw), preserveLines))
-			return len(raw)
-		}
-		return 0
 	}
 
 	// Exact ordered multi-pass fallback using compact interval piece tracking

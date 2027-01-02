@@ -84,18 +84,20 @@ func (s *FileArchiveStore) removeIfUnchanged(path string, original os.FileInfo, 
 		!original.ModTime().Equal(current.ModTime()) || original.Size() != current.Size() {
 		return false, nil
 	}
+	scopePath := filepath.Dir(path)
+	preDirInfo, preDirErr := os.Stat(scopePath)
+	preRootInfo, preRootErr := os.Stat(s.dir)
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
-	scopePath := filepath.Dir(path)
 	if cleanupDir {
 		removeDirIfEmpty(scopePath)
 	}
 	dirInfo, dErr := os.Stat(scopePath)
 	rootInfo, rErr := os.Stat(s.dir)
-	s.indexRecordDelete(filepath.Base(scopePath), filepath.Base(path), dirInfo, dErr, rootInfo, rErr)
+	s.indexRecordDelete(filepath.Base(scopePath), filepath.Base(path), preDirInfo, preDirErr, dirInfo, dErr, preRootInfo, preRootErr, rootInfo, rErr)
 	return true, nil
 }

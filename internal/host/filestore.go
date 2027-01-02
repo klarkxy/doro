@@ -404,23 +404,31 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 	}
 
 	scopePath, filePath := s.pathsForKey(key)
+	scopeDir := filepath.Base(scopePath)
+	preDirInfo, preDirErr := os.Stat(scopePath)
+	var preRootInfo os.FileInfo
+	var preRootErr error
+	needRootStat := s.needsRootStatOnSave(scopeDir)
+	if needRootStat {
+		preRootInfo, preRootErr = os.Stat(s.dir)
+	}
 	if err := os.MkdirAll(scopePath, archiveDirPerm); err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("host: create archive dir: %w", err)
 	}
-	if err := writeFileAtomic(scopePath, filePath, payload.Bytes()); err != nil {
+	payloadBytes := payload.Bytes()
+	if err := writeFileAtomic(scopePath, filePath, payloadBytes); err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("host: write archive %q: %w", key, err)
 	}
-	scopeDir := filepath.Base(scopePath)
 	fileInfo, fErr := os.Lstat(filePath)
 	dirInfo, dErr := os.Stat(scopePath)
 	var rootInfo os.FileInfo
 	var rErr error
-	if s.needsRootStatOnSave(scopeDir) {
+	if needRootStat {
 		rootInfo, rErr = os.Stat(s.dir)
 	}
-	s.indexRecordSave(scopeDir, filepath.Base(filePath), filePath, env, fileInfo, fErr, dirInfo, dErr, rootInfo, rErr)
+	s.indexRecordSave(scopeDir, filepath.Base(filePath), filePath, env, int64(len(payloadBytes)), fileInfo, fErr, preDirInfo, preDirErr, dirInfo, dErr, preRootInfo, preRootErr, rootInfo, rErr)
 
 	shouldPrune := false
 	if s.retention > 0 && s.autoPruneInterval > 0 {
@@ -535,13 +543,15 @@ func (s *FileArchiveStore) Delete(ctx context.Context, key SessionKey) error {
 	defer s.mu.Unlock()
 
 	scopePath, filePath := s.pathsForKey(key)
+	preDirInfo, preDirErr := os.Stat(scopePath)
+	preRootInfo, preRootErr := os.Stat(s.dir)
 	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("host: delete archive %q: %w", key, err)
 	}
 	removeDirIfEmpty(scopePath)
 	dirInfo, dErr := os.Stat(scopePath)
 	rootInfo, rErr := os.Stat(s.dir)
-	s.indexRecordDelete(filepath.Base(scopePath), filepath.Base(filePath), dirInfo, dErr, rootInfo, rErr)
+	s.indexRecordDelete(filepath.Base(scopePath), filepath.Base(filePath), preDirInfo, preDirErr, dirInfo, dErr, preRootInfo, preRootErr, rootInfo, rErr)
 	return nil
 }
 
@@ -676,9 +686,9 @@ func (s *FileArchiveStore) listArchiveScopeDirs() ([]string, error) {
 	return dirs, nil
 }
 
-func (s *FileArchiveStore) tryListScopeFromIndex(scopePath, scopeDir string, wantNamespace *string, dirModTime, wallNow, now time.Time) ([]PersistedSession, bool) {
+func (s *FileArchiveStore) tryListScopeFromIndex(ctx context.Context, scopePath, scopeDir string, wantNamespace *string, dirModTime, wallNow, now time.Time) ([]PersistedSession, bool, error) {
 	if isRacyModTime(dirModTime, wallNow) {
-		return nil, false
+		return nil, false, nil
 	}
 	type cachedItem struct {
 		fullPath string
@@ -691,7 +701,7 @@ func (s *FileArchiveStore) tryListScopeFromIndex(scopePath, scopeDir string, wan
 	sc := s.idx.scopes[scopeDir]
 	if sc == nil || !sc.complete || sc.headerOnlyCount > 0 || !sc.dirModTime.Equal(dirModTime) || sc.isAnyFileRacy(wallNow) {
 		s.indexMu.RUnlock()
-		return nil, false
+		return nil, false, nil
 	}
 	items := make([]cachedItem, 0, len(sc.files))
 	for fileName, m := range sc.files {
@@ -701,10 +711,12 @@ func (s *FileArchiveStore) tryListScopeFromIndex(scopePath, scopeDir string, wan
 		if s.isExpired(m.archivedAt, now) {
 			// Expired file needs on-disk cleanup via removeIfUnchanged.
 			s.indexMu.RUnlock()
-			return nil, false
+			return nil, false, nil
 		}
 		if !m.valid {
-			continue
+			// Preserve cold listScope parity for v1 archives with filename/key mismatch.
+			s.indexMu.RUnlock()
+			return nil, false, nil
 		}
 		if wantNamespace != nil && m.key.Namespace != *wantNamespace {
 			continue
@@ -715,7 +727,7 @@ func (s *FileArchiveStore) tryListScopeFromIndex(scopePath, scopeDir string, wan
 		ce := s.idx.sessionCache[sessionCacheKey{scopeDir: scopeDir, fileName: fileName}]
 		if ce == nil || ce.size != m.size || !ce.modTime.Equal(m.modTime) {
 			s.indexMu.RUnlock()
-			return nil, false
+			return nil, false, nil
 		}
 		fp := m.fullPath
 		if fp == "" {
@@ -732,11 +744,14 @@ func (s *FileArchiveStore) tryListScopeFromIndex(scopePath, scopeDir string, wan
 
 	out := make([]PersistedSession, 0, len(items))
 	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		linfo, err := os.Lstat(it.fullPath)
 		if err != nil || !linfo.Mode().IsRegular() ||
 			linfo.Size() != it.size || !linfo.ModTime().Equal(it.modTime) ||
 			isRacyModTime(linfo.ModTime(), wallNow) {
-			return nil, false
+			return nil, false, nil
 		}
 		out = append(out, clonePersistedSession(it.entry.session))
 	}
@@ -748,7 +763,7 @@ func (s *FileArchiveStore) tryListScopeFromIndex(scopePath, scopeDir string, wan
 	slices.SortFunc(out, func(a, b PersistedSession) int {
 		return cmp.Compare(a.Key.Name, b.Key.Name)
 	})
-	return out, true
+	return out, true, nil
 }
 
 func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, wantNamespace *string) ([]PersistedSession, error) {
@@ -764,7 +779,9 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 
 	wallNow := time.Now()
 	now := s.clock()
-	if cached, ok := s.tryListScopeFromIndex(scopePath, scopeDir, wantNamespace, dirInfo.ModTime(), wallNow, now); ok {
+	if cached, ok, err := s.tryListScopeFromIndex(ctx, scopePath, scopeDir, wantNamespace, dirInfo.ModTime(), wallNow, now); err != nil {
+		return nil, err
+	} else if ok {
 		return cached, nil
 	}
 
@@ -807,7 +824,7 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 						version:         ArchiveSchemaVersion,
 						boundaryVersion: ce.boundaryVersion,
 						archivedAt:      ce.session.Archive.ArchivedAt,
-						pruneArchivedAt: ce.session.Archive.ArchivedAt,
+						pruneArchivedAt: ce.pruneArchivedAt,
 					}
 					if normKey.Validate() == nil && archiveBoundaryMatches(normKey.Namespace, ce.boundaryVersion) && sessionFileName(normKey.Name) == name {
 						meta.valid = true
@@ -845,6 +862,8 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 		if s.isExpired(env.Session.Archive.ArchivedAt, now) {
 			if removed, _ := s.removeIfUnchanged(fullPath, fileInfo, false); removed {
 				removedAny = true
+			} else {
+				complete = false
 			}
 			continue
 		}
@@ -868,7 +887,7 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 			meta.key = normKey
 		}
 		newFiles[name] = meta
-		s.putCachedSession(scopeDir, name, fileInfo.Size(), fileInfo.ModTime(), env.BoundaryVersion, env.Session, startGen)
+		s.putCachedSession(scopeDir, name, fileInfo.Size(), fileInfo.ModTime(), env.BoundaryVersion, pruneAt, env.Session, startGen)
 
 		if wantNamespace != nil && normKey.Namespace != *wantNamespace {
 			continue

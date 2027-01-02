@@ -436,10 +436,6 @@ func (b ArchiveBoundary) Normalize() ArchiveBoundary {
 	}
 }
 
-func (b ArchiveBoundary) canonicalDigest() [sha256.Size]byte {
-	return b.Normalize().canonicalDigestNormalized()
-}
-
 func (b ArchiveBoundary) canonicalDigestNormalized() [sha256.Size]byte {
 	h := sha256.New()
 	writeLenPrefixed(h, "doro-archive-boundary")

@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -179,7 +180,7 @@ func TestFileArchiveIndexExternalModificationsAndInvalidation(t *testing.T) {
 	if err != nil || pruned != 2 {
 		t.Fatalf("PruneExpired after clock advance = (%d, %v), want (2, nil)", pruned, err)
 	}
-	if _, err := os.Stat(scopePath); !os.IsNotExist(err) {
+	if _, err := os.Stat(scopePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected empty scope dir removed after pruning all entries, stat err=%v", err)
 	}
 }
@@ -288,5 +289,128 @@ func TestFileArchiveIndexConcurrentOperations(t *testing.T) {
 	// Verify root dir exists and is cleanable.
 	if _, err := os.Stat(filepath.Join(dir, scopeDirName(ns))); err != nil {
 		t.Fatalf("scope dir stat: %v", err)
+	}
+}
+
+func TestFileArchiveIndexMargoRegressions(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store, err := NewFileArchiveStore(FileArchiveStoreConfig{
+		Dir:       dir,
+		Retention: 2 * time.Hour,
+		Clock:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns = "margo-reg"
+	keyA := SessionKey{Namespace: ns, Name: "a"}
+	keyB := SessionKey{Namespace: ns, Name: "b"}
+	keyExt := SessionKey{Namespace: ns, Name: "ext"}
+
+	// Seed keyA directly on disk with a non-nil empty nested map in Archive.Extra (#6).
+	scopePath, pathA := store.pathsForKey(keyA)
+	if err := os.MkdirAll(scopePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawA, err := json.Marshal(diskArchiveEnvelope{
+		Version:    ArchiveSchemaVersion,
+		ArchivedAt: now,
+		Session: PersistedSession{
+			SessionID: "id-a",
+			Key:       keyA,
+			Archive: ArchiveRecord{
+				ArchivedAt: now,
+				Extra:      map[string]any{"nested": map[string]any{}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathA, rawA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldWall := time.Now().Add(-2 * time.Second)
+	_ = os.Chtimes(pathA, oldWall, oldWall)
+	_ = os.Chtimes(scopePath, oldWall, oldWall)
+	_ = os.Chtimes(dir, oldWall, oldWall)
+
+	// Warm both lookup and list caches.
+	if items, err := store.List(ctx, ns); err != nil || len(items) != 1 {
+		t.Fatalf("warm List = (%d, %v)", len(items), err)
+	}
+	// Second List hits cache: verify non-nil empty nested map preserved (#6).
+	items, err := store.List(ctx, ns)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("cached List = (%d, %v)", len(items), err)
+	}
+	nested, ok := items[0].Archive.Extra["nested"].(map[string]any)
+	if !ok || nested == nil {
+		t.Fatalf("cached List lost non-nil empty nested map in Archive.Extra: %#v", items[0].Archive.Extra)
+	}
+
+	// External file drop followed immediately by a local Save must NOT mask the external file (#5).
+	_, pathExt := store.pathsForKey(keyExt)
+	envExt := diskArchiveEnvelope{
+		Version:    ArchiveSchemaVersion,
+		ArchivedAt: now,
+		Session: PersistedSession{
+			SessionID: "id-ext-before-save",
+			Key:       keyExt,
+			Archive:   ArchiveRecord{ArchivedAt: now},
+		},
+	}
+	rawExt, err := json.Marshal(envExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(scopePath, pathExt, rawExt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Save(ctx, PersistedSession{
+		SessionID: "id-b",
+		Key:       keyB,
+		Archive:   ArchiveRecord{ArchivedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Age timestamps past racy window so LookupSessionID would trust a wrongly-stamped index.
+	_, pathB := store.pathsForKey(keyB)
+	oldWall2 := time.Now().Add(-1500 * time.Millisecond)
+	for _, p := range []string{pathA, pathB, pathExt, scopePath, dir} {
+		_ = os.Chtimes(p, oldWall2, oldWall2)
+	}
+	if got, found, err := store.LookupSessionID(ctx, ns, "id-ext-before-save"); err != nil || !found || got != keyExt {
+		t.Fatalf("local Save masked externally dropped archive: (%+v, %v, %v)", got, found, err)
+	}
+
+	// Cross-namespace file dropped in scopeDir must not leak via LookupSessionID even after ListAll (#8).
+	crossPath := filepath.Join(scopePath, sessionFileName("cross"))
+	envCross := diskArchiveEnvelope{
+		Version:    ArchiveSchemaVersion,
+		ArchivedAt: now,
+		Session: PersistedSession{
+			SessionID: "id-cross-ns",
+			Key:       SessionKey{Namespace: "other-ns", Name: "cross"},
+			Archive:   ArchiveRecord{ArchivedAt: now},
+		},
+	}
+	rawCross, err := json.Marshal(envCross)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(crossPath, rawCross, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldWall3 := time.Now().Add(-1 * time.Second)
+	_ = os.Chtimes(crossPath, oldWall3, oldWall3)
+	_ = os.Chtimes(scopePath, oldWall3, oldWall3)
+	if _, err := store.ListAll(ctx); err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	if got, found, err := store.LookupSessionID(ctx, ns, "id-cross-ns"); err != nil || found {
+		t.Fatalf("LookupSessionID leaked cross-namespace archive after ListAll: (%+v, %v, %v)", got, found, err)
 	}
 }

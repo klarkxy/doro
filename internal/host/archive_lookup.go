@@ -65,7 +65,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 	now := s.clock()
 
 	// Fast path: validate scope directory mtime against our in-memory metadata index.
-	if key, found, handled := s.tryLookupFromIndex(dir, scopeDir, id, dirInfo.ModTime(), wallNow, now); handled {
+	if key, found, handled := s.tryLookupFromIndex(dir, ns, scopeDir, id, dirInfo.ModTime(), wallNow, now); handled {
 		return key, found, nil
 	}
 
@@ -73,7 +73,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 	return s.syncAndLookupSessionID(ctx, ns, scopeDir, dir, dirInfo.ModTime(), id, wallNow, now)
 }
 
-func (s *FileArchiveStore) tryLookupFromIndex(dir, scopeDir, id string, dirModTime, wallNow, now time.Time) (SessionKey, bool, bool) {
+func (s *FileArchiveStore) tryLookupFromIndex(dir, ns, scopeDir, id string, dirModTime, wallNow, now time.Time) (SessionKey, bool, bool) {
 	if isRacyModTime(dirModTime, wallNow) {
 		return SessionKey{}, false, false
 	}
@@ -97,6 +97,9 @@ func (s *FileArchiveStore) tryLookupFromIndex(dir, scopeDir, id string, dirModTi
 	}
 	for _, fn := range names {
 		if m := sc.files[fn]; m != nil {
+			if m.key.Namespace != ns || !archiveBoundaryMatches(ns, m.boundaryVersion) {
+				continue
+			}
 			fp := m.fullPath
 			if fp == "" {
 				fp = filepath.Join(dir, fn)

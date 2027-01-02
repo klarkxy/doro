@@ -666,7 +666,7 @@ func projectDocumentItemsInto(
 			// Keep the preceding tail span boundary intact when emitting the final
 			// trailing "busy" or "prompt" indicator, because subsequent tail
 			// insertions place new rows immediately before that indicator.
-			if !(i == len(rows) && isTrailingIndicatorRow(r)) {
+			if i != len(rows) || !isTrailingIndicatorRow(r) {
 				tailRowStart = i
 				tailItemStart = len(items)
 				tailFailureStart = len(failures)

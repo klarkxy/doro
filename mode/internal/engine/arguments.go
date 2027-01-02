@@ -186,17 +186,101 @@ func extractJSArgs(vm *moejs.Runtime, objectProto *moejs.Object, rawArgs []moejs
 	if len(rawArgs) == 0 {
 		return []any{}, nil
 	}
+	norm := limits.normalize()
+	// Fast path for primitive-only arguments: avoids jsExtractState / valuePath
+	// setup and boxes small safe integers without heap allocation.
+	hasObject := false
+	for _, a := range rawArgs {
+		if a.IsObject() {
+			hasObject = true
+			break
+		}
+	}
+	if !hasObject {
+		out := make([]any, len(rawArgs))
+		usedBytes := 0
+		maxBytes := norm.MaxBytes
+		for i, arg := range rawArgs {
+			switch arg.Type() {
+			case moejsengine.TypeNumber:
+				num := arg.AsNumber()
+				if math.IsNaN(num) || math.IsInf(num, 0) {
+					goto slowPath
+				}
+				if math.Trunc(num) == num {
+					const maxUnsafeIntFloat = float64(int64(1) << 53)
+					if num >= maxUnsafeIntFloat || num <= -maxUnsafeIntFloat || num > float64(MaxSafeInteger) || num < float64(MinSafeInteger) {
+						goto slowPath
+					}
+					iv := int64(num)
+					if iv > MaxSafeInteger || iv < MinSafeInteger || float64(iv) != num {
+						goto slowPath
+					}
+					cost := integerBytes(iv)
+					if maxBytes >= 0 && usedBytes > maxBytes-cost {
+						goto slowPath
+					}
+					usedBytes += cost
+					out[i] = boxInt64(iv)
+				} else {
+					cost := floatBytes(num)
+					if maxBytes >= 0 && usedBytes > maxBytes-cost {
+						goto slowPath
+					}
+					usedBytes += cost
+					out[i] = num
+				}
+			case moejsengine.TypeString:
+				jsStr := arg.AsString()
+				if maxBytes >= 0 {
+					minBytes := jsStr.Len() + 2
+					if minBytes < 0 || usedBytes > maxBytes-minBytes {
+						goto slowPath
+					}
+				}
+				str := jsStr.GoString()
+				cost := len(str) + 2
+				if maxBytes >= 0 && usedBytes > maxBytes-cost {
+					goto slowPath
+				}
+				usedBytes += cost
+				out[i] = str
+			case moejsengine.TypeBoolean:
+				b := arg.AsBool()
+				cost := 5
+				if b {
+					cost = 4
+				}
+				if maxBytes >= 0 && usedBytes > maxBytes-cost {
+					goto slowPath
+				}
+				usedBytes += cost
+				out[i] = b
+			case moejsengine.TypeNull:
+				if maxBytes >= 0 && usedBytes > maxBytes-4 {
+					goto slowPath
+				}
+				usedBytes += 4
+				out[i] = nil
+			default:
+				goto slowPath
+			}
+		}
+		return out, nil
+	}
+
+slowPath:
 	realm := vm.Realm()
 	if objectProto == nil {
 		objectProto = realm.ObjectPrototype
 	}
-	st := &jsExtractState{
+	st := jsExtractState{
 		realm:       realm,
 		objectProto: objectProto,
-		limits:      limits.normalize(),
-		visiting:    make(map[*moejs.Object]struct{}),
+		limits:      norm,
 	}
-	root := rootValuePath("arg")
+	var pathBuf [64]byte
+	root := append(valuePath(pathBuf[:0]), "arg"...)
 	out := make([]any, len(rawArgs))
 	for i, arg := range rawArgs {
 		val, err := st.extract(arg, 0, root.index(i))
@@ -206,6 +290,13 @@ func extractJSArgs(vm *moejs.Runtime, objectProto *moejs.Object, rawArgs []moejs
 		out[i] = val
 	}
 	return out, nil
+}
+
+func (s *jsExtractState) ensureVisiting() map[*moejs.Object]struct{} {
+	if s.visiting == nil {
+		s.visiting = make(map[*moejs.Object]struct{})
+	}
+	return s.visiting
 }
 
 func (s *jsExtractState) extract(v moejs.Value, depth int, path valuePath) (any, error) {
@@ -330,8 +421,9 @@ func (s *jsExtractState) extractObject(obj *moejs.Object, depth int, path valueP
 		if _, seen := s.visiting[obj]; seen {
 			return nil, s.fail(ErrUnsupportedType, path, "circular reference detected in array argument")
 		}
-		s.visiting[obj] = struct{}{}
-		defer delete(s.visiting, obj)
+		visiting := s.ensureVisiting()
+		visiting[obj] = struct{}{}
+		defer delete(visiting, obj)
 
 		rawLen := int64(obj.ArrayLength())
 		if rawLen < 0 || (s.limits.MaxBytes > 0 && rawLen > int64(s.limits.MaxBytes)) {
@@ -382,8 +474,9 @@ func (s *jsExtractState) extractObject(obj *moejs.Object, depth int, path valueP
 		if _, seen := s.visiting[obj]; seen {
 			return nil, s.fail(ErrUnsupportedType, path, "circular reference detected in object argument")
 		}
-		s.visiting[obj] = struct{}{}
-		defer delete(s.visiting, obj)
+		visiting := s.ensureVisiting()
+		visiting[obj] = struct{}{}
+		defer delete(visiting, obj)
 
 		keys := obj.OwnEnumerableStringKeys()
 		res := make(map[string]any, len(keys))

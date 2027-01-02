@@ -20,6 +20,12 @@ import (
 // event loop to stop and clear an interrupt before reporting EvalError.Stuck = true.
 const DefaultInterruptGrace = 150 * time.Millisecond
 
+var closedChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // hostLifetime stays reachable through pending callbacks after unregisterScope.
 // A failed turn still delivers rejections, but cannot start more host work.
 type hostLifetime struct {
@@ -260,6 +266,8 @@ type Runtime struct {
 	defFn                moejs.Value
 	varFn                moejs.Value
 	noResSym             moejs.Value
+	awaitGuard           moejs.Value
+	publicAwaitGuard     moejs.Value
 	wrapAsyncIterFn      *moejs.Object
 	commitLiveImportsFn  *moejs.Object
 	listSlotsFn          *moejs.Object
@@ -288,8 +296,11 @@ type Runtime struct {
 	goErrorProto         *moejs.Object
 	rangeErrorCtor       *moejs.Object
 	promiseCtor          *moejs.Object
+	promiseProto         *moejs.Object
 	promiseResolve       *moejs.Object
 	promiseThen          *moejs.Object
+	thenKey              moejsengine.PropertyKey
+	constructorKey       moejsengine.PropertyKey
 	origEvalFn           *moejs.Object
 	observeAwait         *moejs.Object
 	forwardRecordFn      *moejs.Object
@@ -916,10 +927,13 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		if evalVal := getGlobal(realm, "eval"); isCallable(evalVal) {
 			r.origEvalFn = evalVal.AsObject()
 		}
+		r.thenKey = realm.KeyFromGoString("then")
+		r.constructorKey = realm.KeyFromGoString("constructor")
 		if promCtor := getGlobal(realm, "Promise"); promCtor.IsObject() {
 			r.promiseCtor = promCtor.AsObject()
 			if protoVal, ok := safeGetProp(realm, r.promiseCtor, "prototype"); ok && protoVal.IsObject() {
-				if thenVal, ok := safeGetProp(realm, protoVal.AsObject(), "then"); ok && isCallable(thenVal) {
+				r.promiseProto = protoVal.AsObject()
+				if thenVal, ok := safeGetProp(realm, r.promiseProto, "then"); ok && isCallable(thenVal) {
 					r.promiseThen = thenVal.AsObject()
 				}
 			}
@@ -1022,8 +1036,10 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 		r.wrapAsyncIterFn = getCallable("wrapAsyncIter")
 		r.commitLiveImportsFn = getCallable("commitLiveImports")
+		r.awaitGuard = r.makeAwaitGuard(vm)
+		r.publicAwaitGuard = r.makePublicAwaitGuard(vm)
 		// One immutable, non-enumerable VM property exposing ONLY the isolated public await guard.
-		if err := defineDataProp(realm, realm.Global, awaitGuardName, r.makePublicAwaitGuard(vm), false, false, false); err != nil {
+		if err := defineDataProp(realm, realm.Global, awaitGuardName, r.publicAwaitGuard, false, false, false); err != nil {
 			initErr <- err
 			return
 		}
@@ -1103,6 +1119,8 @@ func (r *Runtime) collectLiveRoots(add func(moejs.Value)) {
 	add(r.defFn)
 	add(r.varFn)
 	add(r.noResSym)
+	add(r.awaitGuard)
+	add(r.publicAwaitGuard)
 	for _, o := range []*moejs.Object{
 		r.wrapAsyncIterFn, r.commitLiveImportsFn, r.listSlotsFn, r.restoreSlotFn, r.recordResultFn,
 		r.autoUnderscoreFn, r.recordErrorFn, r.listHistoryFn, r.safeOwnMemberFn,
@@ -1482,16 +1500,42 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		}
 	}
 
-	stopWatch := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-ctx.Done():
+	var waitWatch func()
+	if ctx.Done() != nil {
+		var watchMu sync.Mutex
+		var watchDone chan struct{}
+		stopWatch := context.AfterFunc(ctx, func() {
+			watchMu.Lock()
+			ch := watchDone
+			watchMu.Unlock()
+			defer func() {
+				if ch != nil {
+					close(ch)
+					return
+				}
+				watchMu.Lock()
+				if watchDone != nil {
+					close(watchDone)
+				} else {
+					watchDone = closedChan
+				}
+				watchMu.Unlock()
+			}()
 			scope.beginInterrupt(ctx.Err())
-		case <-stopWatch:
+		})
+		waitWatch = func() {
+			if stopWatch() {
+				return
+			}
+			watchMu.Lock()
+			if watchDone == nil {
+				watchDone = make(chan struct{})
+			}
+			ch := watchDone
+			watchMu.Unlock()
+			<-ch
 		}
-	}()
+	}
 
 	scheduled := r.loop.RunWithScope(scopeID, func(vm *moejs.Runtime) {
 		realm := vm.Realm()
@@ -1623,7 +1667,11 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			})
 			return
 		}
-		fnVal, err := callObj(realm, factoryVal.AsObject(), moejs.Undefined(), r.makeAwaitGuard(vm))
+		awaitGuard := r.awaitGuard
+		if awaitGuard.IsUndefined() {
+			awaitGuard = r.makeAwaitGuard(vm)
+		}
+		fnVal, err := callObj(realm, factoryVal.AsObject(), moejs.Undefined(), awaitGuard)
 		if err != nil {
 			_ = r.loop.releaseJobsIsolated(0, err)
 			commitRuntimeError(err)
@@ -1650,9 +1698,13 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return
 		}
 		started.Store(true)
+		pubGuard := r.publicAwaitGuard
+		if pubGuard.IsUndefined() {
+			pubGuard = r.makePublicAwaitGuard(vm)
+		}
 		retVal, callErr = r.loop.callWithDepthLimit(func() (moejs.Value, error) {
 			return realm.CallObject(fnVal.AsObject(), moejs.Undefined(), []moejs.Value{
-				objVal(jsInputs), r.defFn, r.varFn, r.noResSym, r.makePublicAwaitGuard(vm),
+				objVal(jsInputs), r.defFn, r.varFn, r.noResSym, pubGuard,
 			})
 		})
 		// Drain microtasks queued by synchronous turn execution BEFORE attaching
@@ -1775,6 +1827,67 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 			return
 		}
 		pObj := retVal.AsObject()
+		// Fast path: when the async turn wrapper returns an already-settled
+		// ordinary native Promise with unmodified Promise.prototype.then,
+		// constructor, and [Symbol.species] (and no active module reload),
+		// deliver the settled outcome directly without allocating JS reaction
+		// closures or running an extra microtask drain.
+		if pObj.Class() == moejsengine.ClassPromise &&
+			(r.modLoader == nil || r.modLoader.reload == nil) &&
+			r.promiseProto != nil && r.loop.patchedPromiseThen != nil &&
+			pObj.Proto() == r.promiseProto &&
+			!pObj.HasOwnProperty(r.thenKey) && !pObj.HasOwnProperty(r.constructorKey) {
+			if state, settledVal, ok := pObj.PromiseResult(); ok && state != moejs.PromisePending {
+				thenProp, hasProtoThen := r.promiseProto.GetOwnDataValue(r.thenKey)
+				ctorProp, hasProtoCtor := r.promiseProto.GetOwnDataValue(r.constructorKey)
+				if hasProtoThen && thenProp.IsObject() && thenProp.AsObject() == r.loop.patchedPromiseThen &&
+					hasProtoCtor && r.isBuiltinPromiseCtor(ctorProp) &&
+					r.isStandardPromiseSpecies() {
+					if state == moejs.PromiseFulfilled {
+						// Hold jobs across sendResult -> finish so getter-queued
+						// microtasks drain AFTER _ / _N are bound (matching the
+						// microtask-callback path).
+						realm.HoldJobs()
+						r.loop.withAsyncScope(turnScope, func() {
+							sendResult(settledVal)
+						})
+						if drainErr := r.loop.releaseJobsIsolated(0, nil); drainErr != nil {
+							if intErr, ok := drainErr.(*moejs.InterruptedError); ok {
+								if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
+									r.loop.ClearInterruptIfActive()
+									return
+								}
+							}
+							r.loop.withAsyncScope(turnScope, func() { commitRuntimeError(drainErr) })
+						}
+						return
+					}
+					if state == moejs.PromiseRejected {
+						delete(r.rejectionTracker, pObj)
+						realm.HoldJobs()
+						r.loop.withAsyncScope(turnScope, func() {
+							guardOutcomePanic(func() {
+								mapped := attachSeq(r.mapRejectedReason(filename, settledVal))
+								if scope.exitRequested.Load() || scope.aborted.Load() {
+									return
+								}
+								finish(settledVal, outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
+							})
+						})
+						if drainErr := r.loop.releaseJobsIsolated(0, nil); drainErr != nil {
+							if intErr, ok := drainErr.(*moejs.InterruptedError); ok {
+								if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
+									r.loop.ClearInterruptIfActive()
+									return
+								}
+							}
+							r.loop.withAsyncScope(turnScope, func() { commitRuntimeError(drainErr) })
+						}
+						return
+					}
+				}
+			}
+		}
 		var thenVal moejs.Value
 		var hasThen bool
 		_, thenPropDrainErr := r.loop.runBracketed(func() error {
@@ -1871,8 +1984,9 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 	})
 
 	if !scheduled {
-		close(stopWatch)
-		<-watchDone
+		if waitWatch != nil {
+			waitWatch()
+		}
 		if tok := getInterruptTok(); tok != 0 {
 			r.loop.EndInterrupt(tok, 0)
 		}
@@ -1934,13 +2048,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 
 	select {
 	case out := <-doneCh:
-		close(stopWatch)
-		<-watchDone
+		if waitWatch != nil {
+			waitWatch()
+		}
 		return finalizeOutcome(out)
 
 	case cause := <-interruptCh:
-		close(stopWatch)
-		<-watchDone
+		if waitWatch != nil {
+			waitWatch()
+		}
 		tok := getInterruptTok()
 		select {
 		case out := <-doneCh:
@@ -1967,16 +2083,18 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 		return ExecResult{TurnSeq: seq}, ev
 
 	case <-r.baseCtx.Done():
-		close(stopWatch)
-		<-watchDone
+		if waitWatch != nil {
+			waitWatch()
+		}
 		if tok := getInterruptTok(); tok != 0 {
 			r.loop.EndInterrupt(tok, 0)
 		}
 		return ExecResult{TurnSeq: seq}, ErrRuntimeClosed
 
 	case <-r.loop.doneCh:
-		close(stopWatch)
-		<-watchDone
+		if waitWatch != nil {
+			waitWatch()
+		}
 		if tok := getInterruptTok(); tok != 0 {
 			r.loop.EndInterrupt(tok, 0)
 		}

@@ -398,10 +398,86 @@ func toProcessInt32(v any) (int, error) {
 	}
 }
 
+const jsSharedProcessHelpers = `
+function _doroMakeHrtime(getNs) {
+  const fn = function hrtime(prev) {
+    const ns = BigInt(getNs());
+    let sec = Number(ns / 1000000000n);
+    let rem = Number(ns % 1000000000n);
+    if (Array.isArray(prev) && prev.length >= 2) {
+      sec -= prev[0];
+      rem -= prev[1];
+      if (rem < 0) {
+        sec -= 1;
+        rem += 1e9;
+      }
+    }
+    return [sec, rem];
+  };
+  fn.bigint = function bigint() {
+    return BigInt(getNs());
+  };
+  return fn;
+}
+function _doroMakeStdStream(EventEmitterCtor, writeStdFn, fd, streamName) {
+  const s = new EventEmitterCtor();
+  s.fd = fd;
+  s.isTTY = false;
+  s.columns = undefined;
+  s.rows = undefined;
+  s.write = function write(chunk, enc, cb) {
+    let fn = cb;
+    if (typeof enc === "function") {
+      fn = enc;
+      enc = undefined;
+    }
+    let text;
+    if (typeof chunk === "string") text = chunk;
+    else if (chunk instanceof Uint8Array) text = new TextDecoder("utf-8").decode(chunk);
+    else if (ArrayBuffer.isView(chunk)) {
+      text = new TextDecoder("utf-8").decode(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    } else text = String(chunk);
+    const res = typeof writeStdFn === "function"
+      ? writeStdFn(streamName, text)
+      : { text: text, handled: false, truncated: false };
+    if (!res.handled && res.text) {
+      const out = res.text.endsWith("\r\n")
+        ? res.text.slice(0, -2)
+        : (res.text.endsWith("\n") ? res.text.slice(0, -1) : res.text);
+      if (streamName === "stderr") {
+        if (typeof console !== "undefined" && typeof console.error === "function") console.error(out);
+      } else {
+        if (typeof console !== "undefined" && typeof console.log === "function") console.log(out);
+      }
+    }
+    if (typeof fn === "function") queueMicrotask(fn);
+    return !res.truncated;
+  };
+  s.end = function end(chunk, enc, cb) {
+    let fn = cb;
+    let data = chunk;
+    if (typeof chunk === "function") {
+      fn = chunk;
+      data = undefined;
+      enc = undefined;
+    } else if (typeof enc === "function") {
+      fn = enc;
+      enc = undefined;
+    }
+    if (data !== undefined && data !== null) {
+      s.write(data, enc);
+    }
+    if (typeof fn === "function") queueMicrotask(fn);
+    return this;
+  };
+  return s;
+}
+`
+
 const processJS = `"use strict";
 const host = require("doro/internal/nodestdlib/process");
 const EventEmitter = require("events");
-
+` + jsSharedProcessHelpers + `
 function makeCapDenied(msg) {
   const err = new Error(msg);
   err.code = "ERR_DORO_CAPABILITY_DENIED";
@@ -513,24 +589,7 @@ proc.nextTick = function nextTick(callback) {
   });
 };
 
-function hrtime(prev) {
-  const ns = BigInt(host.hrtimeNs());
-  let sec = Number(ns / 1000000000n);
-  let rem = Number(ns % 1000000000n);
-  if (Array.isArray(prev) && prev.length >= 2) {
-    sec -= prev[0];
-    rem -= prev[1];
-    if (rem < 0) {
-      sec -= 1;
-      rem += 1e9;
-    }
-  }
-  return [sec, rem];
-}
-hrtime.bigint = function bigint() {
-  return BigInt(host.hrtimeNs());
-};
-proc.hrtime = hrtime;
+proc.hrtime = _doroMakeHrtime(function () { return host.hrtimeNs(); });
 
 proc.emitWarning = function emitWarning(warning, typeOrOpts, code) {
   let err;
@@ -569,66 +628,8 @@ proc.exit = function exit(code) {
   host.exit(resolved | 0);
 };
 
-function decodeStdChunk(chunk, enc) {
-  if (typeof chunk === "string") return chunk;
-  if (chunk instanceof Uint8Array) return new TextDecoder("utf-8").decode(chunk);
-  if (ArrayBuffer.isView(chunk)) {
-    return new TextDecoder("utf-8").decode(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-  }
-  return String(chunk);
-}
-
-function makeStdStream(fd, streamName) {
-  const s = new EventEmitter();
-  s.fd = fd;
-  s.isTTY = false;
-  s.columns = undefined;
-  s.rows = undefined;
-  s.write = function write(chunk, enc, cb) {
-    let fn = cb;
-    if (typeof enc === "function") {
-      fn = enc;
-      enc = undefined;
-    }
-    const text = decodeStdChunk(chunk, enc);
-    const res = typeof host.writeStd === "function"
-      ? host.writeStd(streamName, text)
-      : { text: text, handled: false, truncated: false };
-    if (!res.handled && res.text) {
-      const out = res.text.endsWith("\r\n")
-        ? res.text.slice(0, -2)
-        : (res.text.endsWith("\n") ? res.text.slice(0, -1) : res.text);
-      if (streamName === "stderr") {
-        if (typeof console !== "undefined" && typeof console.error === "function") console.error(out);
-      } else {
-        if (typeof console !== "undefined" && typeof console.log === "function") console.log(out);
-      }
-    }
-    if (typeof fn === "function") queueMicrotask(fn);
-    return !res.truncated;
-  };
-  s.end = function end(chunk, enc, cb) {
-    let fn = cb;
-    let data = chunk;
-    if (typeof chunk === "function") {
-      fn = chunk;
-      data = undefined;
-      enc = undefined;
-    } else if (typeof enc === "function") {
-      fn = enc;
-      enc = undefined;
-    }
-    if (data !== undefined && data !== null) {
-      s.write(data, enc);
-    }
-    if (typeof fn === "function") queueMicrotask(fn);
-    return this;
-  };
-  return s;
-}
-
-proc.stdout = makeStdStream(1, "stdout");
-proc.stderr = makeStdStream(2, "stderr");
+proc.stdout = _doroMakeStdStream(EventEmitter, host.writeStd, 1, "stdout");
+proc.stderr = _doroMakeStdStream(EventEmitter, host.writeStd, 2, "stderr");
 const stdinStream = new EventEmitter();
 stdinStream.fd = 0;
 stdinStream.isTTY = false;

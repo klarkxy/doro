@@ -396,63 +396,12 @@ func (w *Window) askViewJS(ctx context.Context, args []any) (any, error) {
 		target = "__doro_view_alt__"
 	}
 	return sess.BorrowFloor(ctx, mode.BorrowOptions{TargetActor: target}, func(floorCtx context.Context) (any, error) {
-		depth := sess.FloorDepth() - 1
-		if depth < 1 {
-			depth = 1
-		}
-		var (
-			frameID       uint64
-			parentTurnSeq int64
-		)
-		if top, ok := sess.FloorTop(); ok {
-			frameID = top.FrameID
-			parentTurnSeq = top.ParentTurnSeq
-		}
-		submission := w.submission(floorCtx)
-		tool, _ := floorCtx.Value(toolKey{}).(toolOrigin)
-		if tool.done != nil {
-			select {
-			case <-tool.done:
-				tool = toolOrigin{}
-			default:
-			}
-		}
-		if tool.window != w.id || (tool.root != 0 && tool.root != submission.Number) {
-			tool = toolOrigin{}
-		}
-		parentOrigin := w.currentExecOrigin(floorCtx)
-		parentEventID := tool.eventID
-		if parentEventID == "" {
-			parentEventID = parentOrigin.eventID
-		}
-		if parentTurnSeq == 0 {
-			if tool.turnSeq > 0 {
-				parentTurnSeq = tool.turnSeq
-			} else {
-				parentTurnSeq = parentOrigin.turnSeq
-			}
-		}
-		if submission.Number != 0 {
-			w.activeMu.RLock()
-			if w.activeSubmitID == submission.Number && w.activeExitRequested {
-				w.activeMu.RUnlock()
-				return nil, mode.ErrClosed
-			}
-			if w.activeSubmitID != submission.Number {
-				submission.Number = 0
-				if w.activeExitRequested {
-					tool = toolOrigin{}
-				}
-			}
-			w.activeMu.RUnlock()
-		}
-		if err := floorCtx.Err(); err != nil {
+		bf, err := w.prepareBorrowFloor(sess, floorCtx)
+		if err != nil {
 			return nil, err
 		}
-		replyCtx := context.WithValue(floorCtx, submissionKey{}, nil)
-		replyCtx = context.WithValue(replyCtx, toolKey{}, nil)
-		replyCtx = context.WithValue(replyCtx, execOriginKey{}, nil)
-		replyCtx = context.WithValue(replyCtx, agentInterruptKey{window: w.id}, nil)
+		depth, frameID, parentTurnSeq := bf.depth, bf.frameID, bf.parentTurnSeq
+		submission, tool, parentEventID, replyCtx := bf.submission, bf.tool, bf.parentEventID, bf.replyCtx
 
 		req := ViewRequest{
 			Submission:    submission,

@@ -732,22 +732,6 @@ func (s *WindowState) CloseResources() error {
 	return errors.Join(errs...)
 }
 
-// RecordBGSecretNames associates secret env var names with a background process ID.
-func (s *WindowState) RecordBGSecretNames(id string, names []string) {
-	if s == nil {
-		return
-	}
-	s.bgSecrets.Record(id, names)
-}
-
-// GetBGSecretNames returns secret env var names associated with a background process ID.
-func (s *WindowState) GetBGSecretNames(id string) []string {
-	if s == nil {
-		return nil
-	}
-	return s.bgSecrets.Get(id)
-}
-
 // CloneForChild freezes cwd/env into an isolated child WindowState snapshot.
 func (s *WindowState) CloneForChild(bgMgr *bgproc.Manager, bgSec *BGSecretStore) *WindowState {
 	s.mu.RLock()

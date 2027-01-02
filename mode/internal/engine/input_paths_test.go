@@ -103,7 +103,7 @@ func TestNativeDocsReleaseDeletedNestedExports(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	resolved, err := modules.Resolve(reg, "", "", "tools")
+	resolved, err := modules.ResolveUnified(reg, modules.ResolveRequest{Specifier: "tools", Mode: modules.ModeRequire})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/MoeForge/moejs"
 	moejsengine "github.com/MoeForge/moejs/engine"
@@ -309,12 +311,20 @@ func sampleText(m maskedText, room int) string {
 	return takeJSONText(m.first, (budget-3)/2, false) + "…" + takeJSONText(m.last, (budget-3)/2, true)
 }
 
+func (p *resultSampler) ensureVisiting() map[*moejs.Object]struct{} {
+	if p.visiting == nil {
+		p.visiting = make(map[*moejs.Object]struct{})
+	}
+	return p.visiting
+}
+
 func (p *resultSampler) container(obj *moejs.Object, room, depth int) any {
 	if _, seen := p.visiting[obj]; seen || depth >= maxPreviewDepth || isJSProxy(obj) {
 		return "…"
 	}
-	p.visiting[obj] = struct{}{}
-	defer delete(p.visiting, obj)
+	visiting := p.ensureVisiting()
+	visiting[obj] = struct{}{}
+	defer delete(visiting, obj)
 	if prefix, ok := p.prefixes[obj]; ok {
 		if prefix.items != nil {
 			return p.array(obj, prefix.total, room, depth)
@@ -583,6 +593,112 @@ func (p *resultSampler) detached(value any, room, depth int) any {
 	return "…"
 }
 
+const smallIntTableLimit = 10000
+
+var (
+	smallIntOnce sync.Once
+	smallIntBuf  string
+	smallIntOffs [smallIntTableLimit + 1]uint32
+	smallIntVals [smallIntTableLimit]int64
+	smallIntAny  [smallIntTableLimit]any
+)
+
+func initSmallIntStrings() {
+	var b strings.Builder
+	b.Grow(smallIntTableLimit * 4)
+	var tmp [16]byte
+	for i := range smallIntTableLimit {
+		smallIntOffs[i] = uint32(b.Len())
+		b.Write(strconv.AppendInt(tmp[:0], int64(i), 10))
+		smallIntVals[i] = int64(i)
+		smallIntAny[i] = smallIntVals[i]
+	}
+	smallIntOffs[smallIntTableLimit] = uint32(b.Len())
+	smallIntBuf = b.String()
+}
+
+func boxInt64(n int64) any {
+	if n >= 0 && n < smallIntTableLimit {
+		smallIntOnce.Do(initSmallIntStrings)
+		return smallIntAny[n]
+	}
+	return n
+}
+
+// redactInt64 redacts an int64 without boxing into any or invoking efaceeq.
+// Returns (masked, true, false) when replaced, ("", false, false) when unchanged,
+// or ("", false, true) when canceled.
+func redactInt64(n int64, redact func(string) string, canceled func() bool) (string, bool, bool) {
+	var raw string
+	if n >= 0 && n < smallIntTableLimit {
+		raw = smallIntBuf[smallIntOffs[n]:smallIntOffs[n+1]]
+	} else {
+		raw = strconv.FormatInt(n, 10)
+	}
+	masked := redact(raw)
+	if canceled != nil && canceled() {
+		return "", false, true
+	}
+	changed := masked != raw
+	// For integers strictly within (-1e6, 1e6), float64(n) is exact and both
+	// 'f' and 'g' produce the exact same decimal spelling as raw.
+	if n <= -1_000_000 || n >= 1_000_000 {
+		number := float64(n)
+		var buf [32]byte
+		formats := []byte{'g'}
+		if n < MinSafeInteger || n > MaxSafeInteger {
+			formats = []byte{'f', 'g'}
+		}
+		var prevBuf [32]byte
+		prev := append(prevBuf[:0], raw...)
+		for _, format := range formats {
+			if canceled != nil && canceled() {
+				return "", false, true
+			}
+			altBytes := strconv.AppendFloat(buf[:0], number, format, -1, 64)
+			if !bytes.Equal(altBytes, prev) && string(altBytes) != raw {
+				text := string(altBytes)
+				if alt := redact(text); alt != text {
+					if canceled != nil && canceled() {
+						return "", false, true
+					}
+					if changed && masked != alt {
+						return "***", true, false
+					}
+					masked, changed = alt, true
+				}
+			}
+			prev = append(prevBuf[:0], altBytes...)
+		}
+	}
+	if changed {
+		if strings.ContainsAny(masked, "0123456789") {
+			return "***", true, false
+		}
+		return masked, true, false
+	}
+	return "", false, false
+}
+
+// appendJSONFloat formats a finite float64 identically to encoding/json.Marshal.
+func appendJSONFloat(dst []byte, f float64) []byte {
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	dst = strconv.AppendFloat(dst, f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		// Match encoding/json: clean up e-09 to e-9.
+		n := len(dst)
+		if n >= 4 && dst[n-4] == 'e' && dst[n-3] == '-' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst
+}
+
 // A registered literal may also be the JSON spelling of a number. Keep
 // its numeric type unless the configured redactor actually replaced it.
 func redactNumber(value any, redact func(string) string) any {
@@ -593,57 +709,71 @@ func redactNumberWhile(value any, redact func(string) string, canceled func() bo
 	if canceled != nil && canceled() {
 		return nil
 	}
-	encoded, err := json.Marshal(value)
-	if err == nil {
-		raw := string(encoded)
+	switch n := value.(type) {
+	case int64:
+		smallIntOnce.Do(initSmallIntStrings)
+		masked, changed, isCanceled := redactInt64(n, redact, canceled)
+		if isCanceled {
+			return nil
+		}
+		if changed {
+			return masked
+		}
+		return value
+
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return value
+		}
+		var rawBuf [32]byte
+		rawBytes := appendJSONFloat(rawBuf[:0], n)
+		raw := string(rawBytes)
 		masked := redact(raw)
 		if canceled != nil && canceled() {
 			return nil
 		}
 		changed := masked != raw
-		// JSON, JS, Go display and native tree controls do not use the
-		// same exponent thresholds. Check the alternate spellings before
-		// a numeric literal reaches any transcript, preview or clipboard.
-		var number float64
-		switch n := value.(type) {
-		case float64:
-			number = n
-		case int64:
-			number = float64(n)
-		default:
-			return value
-		}
-		previous := raw
-		for _, format := range []byte{'f', 'g'} {
-			if canceled != nil && canceled() {
-				return nil
+		abs := math.Abs(n)
+		// For 0 or [1e-4, 1e6), JSON, 'f', and 'g' all produce identical spellings.
+		if abs != 0 && (abs < 1e-4 || abs >= 1e6) {
+			formats := []byte{'f', 'g'}
+			// In [1e-6, 1e21), JSON uses 'f', so 'f' is identical to raw.
+			if abs >= 1e-6 && abs < 1e21 {
+				formats = []byte{'g'}
 			}
-			text := strconv.FormatFloat(number, format, -1, 64)
-			if text != raw && text != previous {
-				if alt := redact(text); alt != text {
-					if canceled != nil && canceled() {
-						return nil
-					}
-					// A shorter literal may occur inside the other spelling.
-					// Never return the exposed prefix of a partly masked number.
-					if changed && masked != alt {
-						return "***"
-					}
-					masked, changed = alt, true
+			var altBuf, prevBuf [32]byte
+			prev := append(prevBuf[:0], rawBytes...)
+			for _, format := range formats {
+				if canceled != nil && canceled() {
+					return nil
 				}
+				altBytes := strconv.AppendFloat(altBuf[:0], n, format, -1, 64)
+				if !bytes.Equal(altBytes, rawBytes) && !bytes.Equal(altBytes, prev) {
+					text := string(altBytes)
+					if alt := redact(text); alt != text {
+						if canceled != nil && canceled() {
+							return nil
+						}
+						if changed && masked != alt {
+							return "***"
+						}
+						masked, changed = alt, true
+					}
+				}
+				prev = append(prevBuf[:0], altBytes...)
 			}
-			previous = text
 		}
 		if changed {
-			// A partially replaced numeric spelling can retain digits of
-			// an overlapping secret. Preserve only nonnumeric masks.
 			if strings.ContainsAny(masked, "0123456789") {
 				return "***"
 			}
 			return masked
 		}
+		return value
+
+	default:
+		return value
 	}
-	return value
 }
 
 func (p *resultSampler) number(field previewField, value any) any {

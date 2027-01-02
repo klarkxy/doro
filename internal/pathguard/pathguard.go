@@ -1230,7 +1230,7 @@ walk:
 				return "", nil, fmt.Errorf("%w: path %q exceeded maximum symlink depth (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 			}
 			hopPaths = append(hopPaths, next)
-			target, rlErr := readLinkClean(next)
+			target, rlErr := ReadLinkClean(next)
 			if rlErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink (rule: builtin:confine-workdir)", ErrPathGuardDenied, rawPath)
 			}
@@ -1332,7 +1332,7 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 				return "", nil, fmt.Errorf("%w: path %q exceeded maximum symlink depth", ErrPathGuardDenied, rawPath)
 			}
 			hopPaths = append(hopPaths, next)
-			target, rlErr := readLinkClean(next)
+			target, rlErr := ReadLinkClean(next)
 			if rlErr != nil {
 				return "", nil, fmt.Errorf("%w: path %q is an unresolvable symlink", ErrPathGuardDenied, rawPath)
 			}
@@ -1455,7 +1455,9 @@ func splitLinkTarget(dir, target string) (prefix, guardPath string, tail []strin
 	return guardPath, guardPath, suffix
 }
 
-func readLinkClean(linkPath string) (string, error) {
+// ReadLinkClean reads a symlink or Windows NTFS junction target and strips
+// NT object manager / extended-length prefixes (\??\ or \\?\) on Windows.
+func ReadLinkClean(linkPath string) (string, error) {
 	target, err := os.Readlink(linkPath)
 	if err != nil {
 		return "", err

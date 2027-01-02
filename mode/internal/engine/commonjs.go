@@ -786,7 +786,11 @@ func (m *moduleLoader) loadJS(vm *moejs.Runtime, resolved *modules.ResolvedModul
 	if !isCallable(fnVal) {
 		return moejs.Undefined(), &moejs.Exception{Value: objVal(m.rt.newGoError(vm, fmt.Errorf("invalid module factory for %q", resolved.ID)))}
 	}
-	fnVal, err = callObj(rlm, fnVal.AsObject(), moejs.Undefined(), m.rt.makeAwaitGuard(vm))
+	awaitGuard := m.rt.awaitGuard
+	if awaitGuard.IsUndefined() {
+		awaitGuard = m.rt.makeAwaitGuard(vm)
+	}
+	fnVal, err = callObj(rlm, fnVal.AsObject(), moejs.Undefined(), awaitGuard)
 	if err != nil {
 		return moejs.Undefined(), err
 	}

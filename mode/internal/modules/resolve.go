@@ -1,8 +1,6 @@
 package modules
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -29,8 +27,7 @@ type ResolvedModule struct {
 	Native       *NativeModule
 	registration *registeredSource
 
-	// Unified #430 resolution metadata (populated by ResolveUnified and when
-	// applicable by Resolve).
+	// Unified #430 resolution metadata populated by ResolveUnified.
 	CanonicalURL   string
 	VirtualPath    string
 	Format         ModuleFormat
@@ -40,57 +37,28 @@ type ResolvedModule struct {
 	BuiltinName    string
 }
 
-type packageJSON struct {
-	Name    string          `json:"name"`
-	Type    string          `json:"type"`
-	Main    string          `json:"main"`
-	Exports json.RawMessage `json:"exports"`
-}
+var (
+	cjsProbeExts  = []string{".js", ".cjs", ".json"}
+	cjsIndexFiles = []string{"index.js", "index.cjs", "index.json"}
+)
 
-// Resolve resolves specifier relative to a calling module (fromID, fromPkgRoot)
-// strictly within virtual space managed by reg, never touching the host OS filesystem.
-func Resolve(reg Registry, fromID, fromPkgRoot, specifier string) (*ResolvedModule, error) {
-	spec := strings.TrimSpace(specifier)
-	if spec == "" {
-		return nil, fmt.Errorf("%w: empty module specifier", ErrInvalidSpecifier)
-	}
-	if err := validateSpecifierSyntax(spec); err != nil {
+// resolveRequireCJS resolves a CommonJS-only require target via ResolveUnified
+// (without built-in module interception) and rejects ESM targets with ErrUnsupportedFormat.
+func resolveRequireCJS(reg Registry, fromID, fromPkgRoot, specifier string) (*ResolvedModule, error) {
+	mod, err := resolveUnified(reg, ResolveRequest{
+		Specifier:       specifier,
+		Referrer:        fromID,
+		ReferrerPkgRoot: fromPkgRoot,
+		Mode:            ModeRequire,
+		Builtins:        []string{},
+	}, true)
+	if err != nil {
 		return nil, err
 	}
-	if reg == nil {
-		return nil, fmt.Errorf("%w: %q", ErrModuleNotFound, spec)
+	if mod.Format == FormatESM {
+		return nil, fmt.Errorf("%w: %q is an ESM module (CommonJS only)", ErrUnsupportedFormat, mod.ID)
 	}
-
-	if isRelativeSpecifier(spec) {
-		return resolveRelative(reg, fromID, fromPkgRoot, spec)
-	}
-	return resolveBare(reg, fromPkgRoot, spec)
-}
-
-func validateSpecifierSyntax(spec string) error {
-	if strings.ContainsRune(spec, '\x00') {
-		return fmt.Errorf("%w: specifier contains NUL byte", ErrInvalidSpecifier)
-	}
-	if strings.Contains(spec, `\`) {
-		return fmt.Errorf("%w: backslashes and Windows paths are not allowed (%q)", ErrInvalidSpecifier, spec)
-	}
-	if hasDrivePrefix(spec) {
-		return fmt.Errorf("%w: host drive paths are not allowed (%q)", ErrInvalidSpecifier, spec)
-	}
-	if strings.HasPrefix(spec, "//") {
-		return fmt.Errorf("%w: UNC/network paths are not allowed (%q)", ErrInvalidSpecifier, spec)
-	}
-	if strings.HasPrefix(spec, "/") {
-		return fmt.Errorf("%w: absolute filesystem paths are not allowed (%q)", ErrInvalidSpecifier, spec)
-	}
-	if idx := strings.IndexByte(spec, ':'); idx > 0 {
-		scheme := strings.ToLower(spec[:idx])
-		if scheme == "node" {
-			return fmt.Errorf("%w: Node.js built-in %q is not provided by host", ErrModuleNotFound, spec)
-		}
-		return fmt.Errorf("%w: URL/scheme specifiers are not allowed (%q)", ErrInvalidSpecifier, spec)
-	}
-	return nil
+	return mod, nil
 }
 
 func hasDrivePrefix(s string) bool {
@@ -151,107 +119,16 @@ func joinWithinRoot(root, fromDir, rel string) (string, error) {
 	return root + "/" + strings.Join(stack, "/"), nil
 }
 
-func resolveRelative(reg Registry, fromID, fromPkgRoot, spec string) (*ResolvedModule, error) {
-	root := fromPkgRoot
-	fromDir := "/"
-	if fromID != "" {
-		fromDir = path.Dir(fromID)
-	}
-	if root == "" {
-		root = "/"
-	}
-
-	target, err := joinWithinRoot(root, fromDir, spec)
-	if err != nil {
-		return nil, err
-	}
-
-	isESMDefault := false
-	if pkg, ok, pErr := loadPackageJSON(reg, root); pErr != nil {
-		return nil, pErr
-	} else if ok && pkg.Type == "module" {
-		isESMDefault = true
-	}
-
-	mod, err := resolveFileOrDir(reg, target, root, isESMDefault, nil)
-	if err != nil {
-		if errors.Is(err, ErrModuleNotFound) {
-			return nil, fmt.Errorf("%w: %q", ErrModuleNotFound, spec)
-		}
-		return nil, err
-	}
-	return mod, nil
-}
-
-func resolveBare(reg Registry, fromPkgRoot, spec string) (*ResolvedModule, error) {
-	pkgName, subpath, err := parseBareSpecifier(spec)
-	if err != nil {
-		return nil, err
-	}
-
-	// Host-registered native modules take precedence for exact registered names.
-	if mod, ok := reg.LookupNative(spec); ok {
-		canonical := "native:" + mod.Name
-		return &ResolvedModule{
-			Kind:         KindNative,
-			ID:           canonical,
-			CanonicalURL: canonical,
-			Format:       FormatNative,
-			Native:       mod,
-		}, nil
-	}
-
-	searchDirs := nodeModulesSearchDirs(fromPkgRoot, pkgName)
-	for _, pkgDir := range searchDirs {
-		mod, err := resolvePackageDir(reg, pkgDir, pkgName, subpath)
-		if err == nil {
-			return mod, nil
-		}
-		if errors.Is(err, ErrModuleNotFound) {
-			continue
-		}
-		return nil, err
-	}
-
-	return nil, fmt.Errorf("%w: %q", ErrModuleNotFound, spec)
-}
-
 // ValidCatalogName checks only syntax. It must not read package sources.
 func ValidCatalogName(name string) bool {
 	if name == "" || !utf8.ValidString(name) || strings.Contains(name, ":") ||
+		strings.HasSuffix(name, "/") ||
 		strings.TrimSpace(name) != name || strings.IndexFunc(name, unicode.IsControl) >= 0 ||
-		validateSpecifierSyntax(name) != nil || isRelativeSpecifier(name) {
+		validateUnifiedSpecifierSyntax(name, "") != nil || isRelativeSpecifier(name) {
 		return false
 	}
-	_, _, err := parseBareSpecifier(name)
+	_, _, err := parseUnifiedBareSpecifier(name, "")
 	return err == nil
-}
-
-func parseBareSpecifier(spec string) (pkgName, subpath string, err error) {
-	if strings.HasSuffix(spec, "/") {
-		return "", "", fmt.Errorf("%w: trailing slash in module specifier %q", ErrInvalidSpecifier, spec)
-	}
-	parts := strings.Split(spec, "/")
-	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
-			return "", "", fmt.Errorf("%w: malformed module specifier %q", ErrInvalidSpecifier, spec)
-		}
-	}
-	if strings.HasPrefix(parts[0], "@") {
-		if len(parts) < 2 || len(parts[0]) <= 1 {
-			return "", "", fmt.Errorf("%w: incomplete scoped package %q", ErrInvalidSpecifier, spec)
-		}
-		pkgName = parts[0] + "/" + parts[1]
-		if len(parts) > 2 {
-			subpath = strings.Join(parts[2:], "/")
-		}
-		return pkgName, subpath, nil
-	}
-	pkgName = parts[0]
-	if len(parts) > 1 {
-		subpath = strings.Join(parts[1:], "/")
-	}
-	return pkgName, subpath, nil
 }
 
 func nodeModulesSearchDirs(fromPkgRoot, pkgName string) []string {
@@ -277,222 +154,6 @@ func nodeModulesSearchDirs(fromPkgRoot, pkgName string) []string {
 	return dirs
 }
 
-func resolvePackageDir(reg Registry, pkgDir, pkgName, subpath string) (*ResolvedModule, error) {
-	pkg, hasPkgJSON, err := loadPackageJSON(reg, pkgDir)
-	if err != nil {
-		return nil, err
-	}
-
-	isESMDefault := hasPkgJSON && pkg.Type == "module"
-
-	if hasPkgJSON {
-		if trimmedExports := strings.TrimSpace(string(pkg.Exports)); trimmedExports != "" && trimmedExports != "null" {
-			subpathKey := "."
-			if subpath != "" {
-				subpathKey = "./" + subpath
-			}
-			targetRel, err := resolvePackageExports(pkg.Exports, subpathKey)
-			if err != nil {
-				return nil, fmt.Errorf("%w: package %q subpath %q (%v)", ErrSubpathNotExported, pkgName, subpathKey, err)
-			}
-			if !strings.HasPrefix(targetRel, "./") {
-				return nil, fmt.Errorf("%w: invalid exports target %q in package %q", ErrInvalidSpecifier, targetRel, pkgName)
-			}
-			targetPath, err := joinWithinRoot(pkgDir, pkgDir, targetRel)
-			if err != nil {
-				return nil, fmt.Errorf("%w: exports target %q escapes package %q", ErrInvalidSpecifier, targetRel, pkgName)
-			}
-			return loadExactFile(reg, targetPath, pkgDir, isESMDefault)
-		}
-	}
-
-	if subpath != "" {
-		targetPath, err := joinWithinRoot(pkgDir, pkgDir, subpath)
-		if err != nil {
-			return nil, err
-		}
-		return resolveFileOrDir(reg, targetPath, pkgDir, isESMDefault, nil)
-	}
-
-	if hasPkgJSON && strings.TrimSpace(pkg.Main) != "" {
-		mainTarget, err := joinWithinRoot(pkgDir, pkgDir, strings.TrimSpace(pkg.Main))
-		if err != nil {
-			return nil, fmt.Errorf("%w: package %q main %q escapes package root", ErrInvalidSpecifier, pkgName, pkg.Main)
-		}
-		if mainTarget != pkgDir {
-			visited := map[string]struct{}{pkgDir: {}}
-			mod, err := resolveFileOrDir(reg, mainTarget, pkgDir, isESMDefault, visited)
-			if err == nil || !errors.Is(err, ErrModuleNotFound) {
-				return mod, err
-			}
-		}
-	}
-
-	// Fallback: direct file <pkgDir>[.{js,cjs,json}] or directory <pkgDir>/index.{js,cjs,json}.
-	// A direct single-file module (e.g. /node_modules/cyc_a.js) lives inside path.Dir(pkgDir)
-	// rather than inside a package directory <pkgDir>/, so its PackageRoot must be path.Dir(mod.ID)
-	// (e.g. "/node_modules") to permit sibling relative requires like require("./cyc_b") while
-	// still confining traversal strictly inside that virtual directory.
-	mod, err := resolveDirectFile(reg, pkgDir, path.Dir(pkgDir))
-	if err == nil || !errors.Is(err, ErrModuleNotFound) {
-		return mod, err
-	}
-	return resolveDirIndex(reg, pkgDir, pkgDir, isESMDefault)
-}
-
-type scannedManifest struct {
-	pkg *packageJSON
-	err error
-}
-
-func loadPackageJSON(reg Registry, pkgDir string) (*packageJSON, bool, error) {
-	pkgPath := path.Join(pkgDir, "package.json")
-	if view, _ := reg.(*StaticRegistry); view != nil && view.probeManifests != nil {
-		if src := view.sources[pkgPath]; src != nil {
-			return view.scanManifest(pkgPath, src)
-		}
-	}
-	raw, err := reg.LoadSource(pkgPath)
-	if err != nil {
-		if errors.Is(err, ErrModuleNotFound) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	pkg, err := parsePackageJSON(pkgPath, raw)
-	return pkg, err == nil, err
-}
-
-// The discovery view snapshots immutable registrations. Charge and parse
-// each memory manifest once, including malformed parents and offline rechecks.
-func (view *StaticRegistry) scanManifest(pkgPath string, src *registeredSource) (*packageJSON, bool, error) {
-	if hit, ok := view.probeManifests[src]; ok {
-		return hit.pkg, hit.err == nil, hit.err
-	}
-	budget, limited := view.loader.(manifestBudget)
-	if limited && !budget.ChargeManifest(len(src.data)) {
-		return nil, false, ErrModuleLimitExceeded
-	}
-	pkg, err := parsePackageJSON(pkgPath, src.data)
-	view.probeManifests[src] = scannedManifest{pkg, err}
-	return pkg, err == nil, err
-}
-
-func parsePackageJSON(pkgPath string, raw []byte) (*packageJSON, error) {
-	var pkg packageJSON
-	if err := json.Unmarshal(raw, &pkg); err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", pkgPath, err)
-	}
-	return &pkg, nil
-}
-
-var (
-	cjsProbeExts  = []string{".js", ".cjs", ".json"}
-	cjsIndexFiles = []string{"index.js", "index.cjs", "index.json"}
-)
-
-func resolveDirectFile(reg Registry, targetPath, pkgRoot string) (*ResolvedModule, error) {
-	if extErr := checkUnsupportedExt(targetPath); extErr != nil {
-		return nil, extErr
-	}
-
-	var candidates []string
-	switch path.Ext(targetPath) {
-	case ".js", ".cjs", ".json":
-		candidates = append(candidates, targetPath)
-	}
-	for _, ext := range cjsProbeExts {
-		candidates = append(candidates, targetPath+ext)
-	}
-
-	for _, cand := range candidates {
-		mod, err := loadExactFile(reg, cand, pkgRoot, false)
-		if err != nil {
-			if errors.Is(err, ErrModuleNotFound) {
-				continue
-			}
-			return nil, err
-		}
-		ext := strings.ToLower(path.Ext(cand))
-		if ext == ".js" || ext == "" {
-			if dirPkg, ok, pErr := loadPackageJSON(reg, pkgRoot); pErr != nil {
-				return nil, pErr
-			} else if ok && dirPkg.Type == "module" {
-				return nil, fmt.Errorf("%w: %q is treated as ESM by package.json \"type\":\"module\" (CommonJS only)", ErrUnsupportedFormat, cand)
-			}
-		}
-		return mod, nil
-	}
-	return nil, ErrModuleNotFound
-}
-
-func resolveDirIndex(reg Registry, targetPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
-	for _, idx := range cjsIndexFiles {
-		mod, err := loadExactFile(reg, path.Join(targetPath, idx), pkgRoot, isESMDefault)
-		if err == nil || !errors.Is(err, ErrModuleNotFound) {
-			return mod, err
-		}
-	}
-	return nil, ErrModuleNotFound
-}
-
-func resolveFileOrDir(reg Registry, targetPath, pkgRoot string, isESMDefault bool, visited map[string]struct{}) (*ResolvedModule, error) {
-	if extErr := checkUnsupportedExt(targetPath); extErr != nil {
-		return nil, extErr
-	}
-
-	if targetPath != "/" {
-		// 1. Exact file when extension is explicitly supported.
-		switch path.Ext(targetPath) {
-		case ".js", ".cjs", ".json":
-			mod, err := loadExactFile(reg, targetPath, pkgRoot, isESMDefault)
-			if err == nil || !errors.Is(err, ErrModuleNotFound) {
-				return mod, err
-			}
-		}
-
-		// 2. Append extensions: .js, .cjs, .json.
-		for _, ext := range cjsProbeExts {
-			mod, err := loadExactFile(reg, targetPath+ext, pkgRoot, isESMDefault)
-			if err == nil || !errors.Is(err, ErrModuleNotFound) {
-				return mod, err
-			}
-		}
-	}
-
-	// 3. Directory package.json "main" (for nested subdirs inside a package) or index.{js,cjs,json}.
-	if targetPath != pkgRoot {
-		if subPkg, ok, err := loadPackageJSON(reg, targetPath); err != nil {
-			return nil, err
-		} else if ok && strings.TrimSpace(subPkg.Main) != "" {
-			subMain, err := joinWithinRoot(pkgRoot, targetPath, strings.TrimSpace(subPkg.Main))
-			if err != nil {
-				return nil, err
-			}
-			if visited == nil {
-				visited = make(map[string]struct{})
-			}
-			visited[targetPath] = struct{}{}
-			if _, seen := visited[subMain]; !seen {
-				visited[subMain] = struct{}{}
-				subESM := isESMDefault
-				switch subPkg.Type {
-				case "module":
-					subESM = true
-				case "commonjs":
-					subESM = false
-				}
-				mod, err := resolveFileOrDir(reg, subMain, pkgRoot, subESM, visited)
-				if err == nil || !errors.Is(err, ErrModuleNotFound) {
-					return mod, err
-				}
-			}
-		}
-	}
-
-	return resolveDirIndex(reg, targetPath, pkgRoot, isESMDefault)
-}
-
 func checkUnsupportedExt(p string) error {
 	switch strings.ToLower(path.Ext(p)) {
 	case ".mjs":
@@ -513,64 +174,4 @@ func moduleSourceRegistry(reg Registry) Registry {
 		return false
 	})
 	return last
-}
-
-func loadExactFile(reg Registry, virtualPath, pkgRoot string, isESMDefault bool) (*ResolvedModule, error) {
-	if extErr := checkUnsupportedExt(virtualPath); extErr != nil {
-		return nil, extErr
-	}
-
-	reg = moduleSourceRegistry(reg)
-	mod := &ResolvedModule{
-		ID:           virtualPath,
-		VirtualPath:  virtualPath,
-		CanonicalURL: CanonicalVirtualURL(virtualPath),
-		PackageRoot:  pkgRoot,
-	}
-	var err error
-	if sr, ok := reg.(*StaticRegistry); ok {
-		mod.Source, mod.Origin, err = sr.loadSourceWithOrigin(virtualPath, mod)
-	} else {
-		mod.Source, mod.Origin, err = LoadSourceWithOrigin(reg, virtualPath)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	ext := strings.ToLower(path.Ext(virtualPath))
-	switch ext {
-	case ".json":
-		mod.Kind = KindJSON
-		mod.Format = FormatJSON
-	case ".cjs":
-		mod.Kind = KindJS
-		mod.Format = FormatCJS
-	case ".js", "":
-		if isESMDefault {
-			return nil, fmt.Errorf("%w: %q is treated as ESM by package.json \"type\":\"module\" (CommonJS only)", ErrUnsupportedFormat, virtualPath)
-		}
-		mod.Kind = KindJS
-		mod.Format = FormatCJS
-	default:
-		return nil, fmt.Errorf("%w: unsupported extension %q on %q", ErrUnsupportedFormat, ext, virtualPath)
-	}
-	return mod, nil
-}
-
-// resolvePackageExports resolves Node.js package.json "exports" for CommonJS
-// using exact JSON key declaration order over active conditions ["node", "require", "default"].
-func resolvePackageExports(raw json.RawMessage, subpathKey string) (string, error) {
-	parsed, err := parseOrderedJSON(raw)
-	if err != nil {
-		return "", fmt.Errorf("malformed exports field: %w", err)
-	}
-	r := &unifiedResolver{
-		mode: ModeRequire,
-		condSet: map[string]bool{
-			"node":    true,
-			"require": true,
-			"default": true,
-		},
-	}
-	return r.resolvePackageExportsOrdered(parsed, subpathKey, "", subpathKey, "")
 }

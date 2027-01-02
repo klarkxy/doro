@@ -196,13 +196,6 @@ func lineLimitCoverage(secrets *secrets.SecretScrubber) readCoverage {
 	return scanClipped
 }
 
-// A line range is the requested input. Ending at endLine isn't a
-// truncation. The byte or scan limit can cut through a line, so the
-// returned byte count is not a safe offset into the original file.
-func readResult(path, content string, coverage readCoverage) any {
-	return readResultWithVersion(path, content, "", coverage)
-}
-
 func readResultWithVersion(path, content, version string, coverage readCoverage) any {
 	truncated := coverage != readComplete
 	res := map[string]any{"path": path, "content": content, "bytes": int64(len(content)), "truncated": truncated}
@@ -234,10 +227,6 @@ func boundedReadLimit(maxBytes, lookahead int) int64 {
 
 // sizeHint is a preallocation hint from stat, never an input bound. The
 // file may have changed since stat or may report a size of zero despite data.
-func readBoundedCoverage(ctx context.Context, r io.Reader, maxBytes int, scrubber *secrets.SecretScrubber, sizeHint int64) (string, readCoverage, error) {
-	return readBoundedCoverageLive(ctx, r, maxBytes, newLiveSecretScrubber(scrubber), sizeHint)
-}
-
 func readBoundedCoverageLive(ctx context.Context, r io.Reader, maxBytes int, live *liveSecretScrubber, sizeHint int64) (string, readCoverage, error) {
 	if err := ctx.Err(); err != nil {
 		return "", readComplete, err
@@ -302,10 +291,6 @@ func readBoundedCoverageLive(ctx context.Context, r io.Reader, maxBytes int, liv
 		return out.String(), readUnverified, nil
 	}
 	return out.String(), readComplete, nil
-}
-
-func readRangeCoverage(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, scrubber *secrets.SecretScrubber, sizeHint int64) (string, readCoverage, error) {
-	return readRangeCoverageLive(ctx, r, startLine, endLine, maxBytes, numbered, newLiveSecretScrubber(scrubber), sizeHint)
 }
 
 func readRangeCoverageLive(ctx context.Context, r io.Reader, startLine, endLine, maxBytes int, numbered bool, live *liveSecretScrubber, sizeHint int64) (string, readCoverage, error) {

@@ -397,13 +397,6 @@ func (r *Renderer) renderCodeBlock(actor string, floorDepth int, code string, tu
 	return b.String(), folded
 }
 
-// WriteCodeBlock writes RenderCodeBlock followed by a newline to the Renderer's output.
-func (r *Renderer) WriteCodeBlock(actor string, floorDepth int, code string, turnIndex int, isHuman bool) (int, error) {
-	rendered, folded := r.RenderCodeBlock(actor, floorDepth, code, turnIndex, isHuman)
-	_, err := io.WriteString(r.out, rendered+"\n")
-	return folded, err
-}
-
 // RenderAgentComment formats Agent commentary lines with Agent comment styling
 // and FloorDepth indentation (no output prefix).
 func (r *Renderer) RenderAgentComment(floorDepth int, text string) string {

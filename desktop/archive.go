@@ -18,6 +18,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/klarkxy/doro/desktop/internal/deepview"
+	"github.com/klarkxy/doro/desktop/internal/preview"
 	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/mode"
@@ -958,17 +959,6 @@ func (a *workspace) reopenClosedAsNew(windowID string) error {
 	return a.addSheetInProject(p.projectID)
 }
 
-func formatBytes(n int) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
-	default:
-		return fmt.Sprintf("%d B", n)
-	}
-}
-
 func (a *workspace) archivedView(p *sheet) {
 	ui.Column().Style(flex, s.Width(s.Fill), s.Padding(24), s.Gap(14)).Hidden(func() bool { return a.current.Get() != p.id }).Children(func() {
 		ui.ScrollView().Style(flex, s.Gap(14)).Children(func() {
@@ -1102,7 +1092,7 @@ func (a *workspace) archivedView(p *sheet) {
 							if b.IsConst {
 								kind = "const"
 							}
-							label := fmt.Sprintf("%s  (%s · %s · %s)", b.Name, kind, b.Type, formatBytes(b.SizeBytes))
+							label := fmt.Sprintf("%s  (%s · %s · %s)", b.Name, kind, b.Type, preview.FormatBytes(int64(b.SizeBytes)))
 							ui.Checkbox(sig, label)
 						}
 					}
@@ -1239,7 +1229,7 @@ func (a *workspace) inlineRecoveryBanner(p *sheet) {
 									continue
 								}
 								sig := rec.selected[b.Name]
-								ui.Checkbox(sig, fmt.Sprintf("%s (%s · %s)", b.Name, b.Type, formatBytes(b.SizeBytes)))
+								ui.Checkbox(sig, fmt.Sprintf("%s (%s · %s)", b.Name, b.Type, preview.FormatBytes(int64(b.SizeBytes))))
 							}
 						})
 					}

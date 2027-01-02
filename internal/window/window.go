@@ -691,15 +691,6 @@ func (w *Window) Closed() bool {
 	return closed
 }
 
-// AttachSubagentBridge links bridge to w so parent Window turns and child
-// subagents share the same WriteGuard, takeover reporting, and Close cleanup.
-func (w *Window) AttachSubagentBridge(bridge *SubagentBridge) {
-	if w == nil || bridge == nil {
-		return
-	}
-	bridge.BindWindow(w)
-}
-
 func (w *Window) attachSubagentBridgeLocked(bridge *SubagentBridge) {
 	w.subagentMu.Lock()
 	w.subagentBridge = bridge

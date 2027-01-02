@@ -290,7 +290,7 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 		return doc, nil
 	}
 
-	rawText := normalizeLineEndings(string(data))
+	rawText := NormalizeLineEndings(string(data))
 	redactedText := applyRedact(redact, rawText)
 	ext := strings.ToLower(filepath.Ext(relSlash))
 
@@ -364,7 +364,7 @@ func LoadFile(rootDir, target string, redact func(string) string) (*Document, er
 
 // FromResult constructs a read-only preview document for a pinned execution result (_n).
 func FromResult(name, text string, generation int, turn int64, redact func(string) string) *Document {
-	clean := applyRedact(redact, normalizeLineEndings(text))
+	clean := applyRedact(redact, NormalizeLineEndings(text))
 	doc := &Document{
 		ID:         fmt.Sprintf("result:%d:%d:%s", generation, turn, name),
 		Kind:       KindResult,
@@ -689,7 +689,8 @@ func formatHexPreview(data []byte) string {
 	return strings.Join(parts, " ")
 }
 
-func normalizeLineEndings(s string) string {
+// NormalizeLineEndings converts CRLF and bare CR line endings to LF.
+func NormalizeLineEndings(s string) string {
 	if !strings.Contains(s, "\r") {
 		return s
 	}

@@ -1,4 +1,4 @@
-package safepath
+package pathguard
 
 import (
 	"errors"
@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 )
-
-const maxLinkHops = 40
 
 // Containment errors returned by WalkContained.
 var (
@@ -96,20 +94,20 @@ func WalkContained(realRoot, cleanSlash string) (string, error) {
 		}
 		if seg == ".." {
 			parent := filepath.Dir(cur)
-			if cur == realRoot || !WithinDir(realRoot, parent) {
+			if cur == realRoot || !isWithinDir(realRoot, parent) {
 				return "", fmt.Errorf("%w: link target escapes root for %q", ErrPathEscapesRoot, cleanSlash)
 			}
 			cur = parent
 			continue
 		}
 		next := filepath.Join(cur, seg)
-		if !WithinDir(realRoot, next) {
+		if !isWithinDir(realRoot, next) {
 			return "", fmt.Errorf("%w: %q", ErrPathEscapesRoot, cleanSlash)
 		}
 		// os.Readlink resolves both POSIX/Windows symlinks and Windows NTFS junctions/mount points.
 		if linkTarget, err := os.Readlink(next); err == nil {
 			hops++
-			if hops > maxLinkHops {
+			if hops > maxWorkspaceLinkHops {
 				return "", ErrTooManyLinkHops
 			}
 			// Strip Windows extended-length prefix if returned by Readlink on junctions.
@@ -122,7 +120,7 @@ func WalkContained(realRoot, cleanSlash string) (string, error) {
 				} else {
 					resolved = filepath.Clean(linkTarget)
 				}
-				if !WithinDir(realRoot, resolved) {
+				if !isWithinDir(realRoot, resolved) {
 					return "", fmt.Errorf("%w: link resolves outside root for %q", ErrPathEscapesRoot, cleanSlash)
 				}
 				relTarget, err := filepath.Rel(realRoot, resolved)
@@ -150,12 +148,12 @@ func WalkContained(realRoot, cleanSlash string) (string, error) {
 	}
 
 	if evaled, err := filepath.EvalSymlinks(cur); err == nil {
-		if !WithinDir(realRoot, evaled) {
+		if !isWithinDir(realRoot, evaled) {
 			return "", fmt.Errorf("%w: target resolves outside root for %q", ErrPathEscapesRoot, cleanSlash)
 		}
 		return evaled, nil
 	}
-	if !WithinDir(realRoot, cur) {
+	if !isWithinDir(realRoot, cur) {
 		return "", fmt.Errorf("%w: %q", ErrPathEscapesRoot, cleanSlash)
 	}
 	return cur, nil
@@ -179,15 +177,5 @@ func IsAbsoluteOrDrivePath(p string) bool {
 
 // WithinDir reports whether target is equal to or strictly contained within root.
 func WithinDir(root, target string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
+	return isWithinDir(root, target)
 }

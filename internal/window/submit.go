@@ -334,23 +334,7 @@ func (w *Window) executeHumanTurn(
 	// mode natively binds `_` and `_<res.TurnSeq>` to the live untruncated JS value
 	// for every completed turn with a result (single or multi-statement, including Preview).
 	valueBound := res.HasResult && !res.IsUndefined && !res.SessionClosed && res.Error == nil && runErr == nil && hasNumberedResult(res)
-
-	var toolErr *agent.ToolError
-	if res.Error != nil {
-		toolErr = &agent.ToolError{
-			Status:   string(res.Error.Status),
-			Message:  res.Error.Message,
-			Filename: res.Error.Filename,
-			Line:     res.Error.Line,
-			Column:   res.Error.Column,
-			Stack:    res.Error.Stack,
-		}
-	} else if runErr != nil {
-		toolErr = &agent.ToolError{
-			Status:  string(res.Status),
-			Message: runErr.Error(),
-		}
-	}
+	toolErr := toolErrorFromModeResult(res, runErr)
 
 	turn := PublicTurn{
 		BackgroundWarnings: agent.BackgroundWarningsFrom(res),
@@ -423,26 +407,9 @@ func (w *Window) executeHumanTurn(
 		didStream := streamedText != nil && streamedText.Load()
 		suppressDuplicateResult := isCommentOnly && didStream && toolErr == nil && runErr == nil && res.Error == nil
 		if !suppressDuplicateResult || len(res.Logs) > 0 || res.LogsTruncated || turn.Notice != "" || turn.HasBackgroundWarnings() || turnReceipts != nil || len(turnDiffs) > 0 {
-			tr := &agent.ToolCallResultEvent{
-				BackgroundWarnings: turn.BackgroundWarnings,
-
-				Status:        string(res.Status),
-				IsError:       toolErr != nil,
-				HasResult:     res.HasResult && !suppressDuplicateResult,
-				Result:        res.Value,
-				Preview:       res.Preview,
-				Truncated:     res.Truncated,
-				IsNull:        res.IsNull,
-				IsUndefined:   res.IsUndefined,
-				Logs:          res.Logs,
-				LogsTruncated: res.LogsTruncated,
-				LogsDropped:   res.LogsDropped,
-				StatePartial:  res.StatePartial,
-				SessionClosed: res.SessionClosed || sess.Closed(),
-				Error:         toolErr,
-				Receipts:      cloneTurnSummary(turnReceipts),
-				Notice:        turn.Notice,
-			}
+			tr := newToolCallResultEvent(res, toolErr, turn.BackgroundWarnings, turn.Notice, res.SessionClosed || sess.Closed())
+			tr.HasResult = res.HasResult && !suppressDuplicateResult
+			tr.Receipts = cloneTurnSummary(turnReceipts)
 			if suppressDuplicateResult {
 				tr.Result = nil
 				tr.Preview = false
@@ -567,4 +534,46 @@ func (w *Window) executeHumanTurn(
 	}
 
 	return outcome, nil
+}
+
+func toolErrorFromModeResult(res mode.Result, runErr error) *agent.ToolError {
+	if res.Error != nil {
+		return &agent.ToolError{
+			Status:   string(res.Error.Status),
+			Message:  res.Error.Message,
+			Filename: res.Error.Filename,
+			Line:     res.Error.Line,
+			Column:   res.Error.Column,
+			Stack:    res.Error.Stack,
+		}
+	}
+	if runErr != nil {
+		return &agent.ToolError{
+			Status:  string(res.Status),
+			Message: runErr.Error(),
+		}
+	}
+	return nil
+}
+
+func newToolCallResultEvent(res mode.Result, toolErr *agent.ToolError, warnings agent.BackgroundWarnings, notice string, sessionClosed bool) *agent.ToolCallResultEvent {
+	return &agent.ToolCallResultEvent{
+		BackgroundWarnings: warnings,
+
+		Status:        string(res.Status),
+		IsError:       toolErr != nil,
+		HasResult:     res.HasResult,
+		Result:        res.Value,
+		Preview:       res.Preview,
+		Truncated:     res.Truncated,
+		IsNull:        res.IsNull,
+		IsUndefined:   res.IsUndefined,
+		Logs:          res.Logs,
+		LogsTruncated: res.LogsTruncated,
+		LogsDropped:   res.LogsDropped,
+		StatePartial:  res.StatePartial,
+		SessionClosed: sessionClosed,
+		Error:         toolErr,
+		Notice:        notice,
+	}
 }

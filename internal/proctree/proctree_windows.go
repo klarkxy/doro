@@ -24,14 +24,17 @@ var resumeProcessThreadsHook func(pid uint32) error
 
 // Handle manages Windows Job Object isolation and termination for one exec.Cmd.
 type Handle struct {
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	job        windows.Handle
-	failClosed bool
-	suspended  bool
-	assigned   bool
-	terminated bool
-	closed     bool
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	job         windows.Handle
+	failClosed  bool
+	errorPrefix string
+	suspended   bool
+	assigned    bool
+	terminated  bool
+	closed      bool
+	assignHook  func(job, proc windows.Handle) error
+	resumeHook  func(pid uint32) error
 }
 
 // Prepare creates an anonymous Windows Job Object configured with
@@ -44,8 +47,9 @@ type Handle struct {
 // back to direct-process termination without returning an error.
 func Prepare(cmd *exec.Cmd, opts Options) (*Handle, error) {
 	h := &Handle{
-		cmd:        cmd,
-		failClosed: opts.FailClosed,
+		cmd:         cmd,
+		failClosed:  opts.FailClosed,
+		errorPrefix: opts.ErrorPrefix,
 	}
 
 	job, err := windows.CreateJobObject(nil, nil)
@@ -54,7 +58,7 @@ func Prepare(cmd *exec.Cmd, opts Options) (*Handle, error) {
 			if err == nil {
 				err = errors.New("null job handle")
 			}
-			return nil, fmt.Errorf("proctree: create windows job object: %w", err)
+			return nil, wrapErr(opts.ErrorPrefix, "create windows job object", err)
 		}
 	} else {
 		info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
@@ -70,7 +74,7 @@ func Prepare(cmd *exec.Cmd, opts Options) (*Handle, error) {
 		); setErr != nil {
 			_ = windows.CloseHandle(job)
 			if opts.FailClosed {
-				return nil, fmt.Errorf("proctree: configure windows job object: %w", setErr)
+				return nil, wrapErr(opts.ErrorPrefix, "configure windows job object", setErr)
 			}
 		} else {
 			h.job = job
@@ -90,13 +94,25 @@ func Prepare(cmd *exec.Cmd, opts Options) (*Handle, error) {
 	return h, nil
 }
 
+// SetWindowsTestHooks installs optional Windows Job Object / thread-resume test
+// hooks (intended for unit tests simulating host policy or resume failures).
+func (h *Handle) SetWindowsTestHooks(assign func(job, proc windows.Handle) error, resume func(pid uint32) error) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.assignHook = assign
+	h.resumeHook = resume
+	h.mu.Unlock()
+}
+
 // AfterStart assigns the started (suspended) process to the Windows Job Object
 // and resumes its threads so execution begins only after process-tree isolation
 // is established.
 func (h *Handle) AfterStart() error {
 	if h == nil || h.cmd == nil || h.cmd.Process == nil {
 		if h != nil && h.failClosed {
-			return errors.New("proctree: started process unavailable for job assignment")
+			return wrapErr(h.errorPrefix, "started process unavailable for job assignment", nil)
 		}
 		return nil
 	}
@@ -107,7 +123,7 @@ func (h *Handle) AfterStart() error {
 	if h.job == 0 {
 		if h.failClosed {
 			_ = h.cmd.Process.Kill()
-			return errors.New("proctree: windows job object unavailable")
+			return wrapErr(h.errorPrefix, "windows job object unavailable", nil)
 		}
 		return nil
 	}
@@ -124,14 +140,14 @@ func (h *Handle) AfterStart() error {
 		if h.failClosed || h.terminated {
 			_ = h.cmd.Process.Kill()
 			if h.failClosed {
-				return fmt.Errorf("proctree: open started process for job assignment: %w", err)
+				return wrapErr(h.errorPrefix, "open started process for job assignment", err)
 			}
 			return nil
 		}
 		if h.suspended {
 			if resErr := h.resumeThreads(pid); resErr != nil {
 				_ = h.cmd.Process.Kill()
-				return fmt.Errorf("proctree: resume suspended process: %w", resErr)
+				return wrapErr(h.errorPrefix, "resume suspended process", resErr)
 			}
 		}
 		return nil
@@ -139,7 +155,9 @@ func (h *Handle) AfterStart() error {
 	defer func() { _ = windows.CloseHandle(proc) }()
 
 	assign := windows.AssignProcessToJobObject
-	if assignProcessToJobHook != nil {
+	if h.assignHook != nil {
+		assign = h.assignHook
+	} else if assignProcessToJobHook != nil {
 		assign = assignProcessToJobHook
 	}
 	if err := assign(h.job, proc); err != nil {
@@ -149,7 +167,7 @@ func (h *Handle) AfterStart() error {
 			_ = windows.TerminateProcess(proc, 1)
 			_ = h.cmd.Process.Kill()
 			if h.failClosed {
-				return fmt.Errorf("proctree: assign process to windows job object: %w", err)
+				return wrapErr(h.errorPrefix, "assign process to windows job object", err)
 			}
 			return nil
 		}
@@ -157,7 +175,7 @@ func (h *Handle) AfterStart() error {
 			if resErr := h.resumeThreads(pid); resErr != nil {
 				_ = windows.TerminateProcess(proc, 1)
 				_ = h.cmd.Process.Kill()
-				return fmt.Errorf("proctree: resume suspended process: %w", resErr)
+				return wrapErr(h.errorPrefix, "resume suspended process", resErr)
 			}
 		}
 		return nil
@@ -176,7 +194,7 @@ func (h *Handle) AfterStart() error {
 			h.job = 0
 			_ = windows.TerminateProcess(proc, 1)
 			_ = h.cmd.Process.Kill()
-			return fmt.Errorf("proctree: resume suspended process: %w", err)
+			return wrapErr(h.errorPrefix, "resume suspended process", err)
 		}
 	}
 	return nil
@@ -184,7 +202,9 @@ func (h *Handle) AfterStart() error {
 
 func (h *Handle) resumeThreads(pid uint32) error {
 	resume := resumeProcessThreads
-	if resumeProcessThreadsHook != nil {
+	if h.resumeHook != nil {
+		resume = h.resumeHook
+	} else if resumeProcessThreadsHook != nil {
 		resume = resumeProcessThreadsHook
 	}
 	return resume(pid)
@@ -242,6 +262,19 @@ func resumeProcessThreads(pid uint32) error {
 		return fmt.Errorf("no threads found for suspended pid %d", pid)
 	}
 	return nil
+}
+
+// KillAfterLeaderExit terminates any remaining descendants in the Job Object
+// once the leader process has exited.
+func (h *Handle) KillAfterLeaderExit() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.job != 0 && h.assigned {
+		_ = windows.TerminateJobObject(h.job, 1)
+	}
+	h.mu.Unlock()
 }
 
 // MarkReaped is a no-op on Windows because Job Objects are kernel handles
@@ -324,4 +357,14 @@ func (h *Handle) Close(killTree bool) {
 // clears JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before closing.
 func (h *Handle) CloseAfterWait(killTree bool) {
 	h.Close(killTree)
+}
+
+func wrapErr(prefix, msg string, err error) error {
+	if prefix == "" {
+		prefix = "proctree"
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %s: %w", prefix, msg, err)
+	}
+	return fmt.Errorf("%s: %s", prefix, msg)
 }

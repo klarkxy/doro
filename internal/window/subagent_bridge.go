@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 
 	"github.com/klarkxy/doro/internal/approval"
-	"github.com/klarkxy/doro/internal/catalog"
-	"github.com/klarkxy/doro/internal/console"
 	"github.com/klarkxy/doro/internal/host"
 	"github.com/klarkxy/doro/internal/hostcap"
 	"github.com/klarkxy/doro/internal/llm"
@@ -138,111 +136,6 @@ func (b *SubagentBridge) LoadArchivedTasks(records []subagent.ArchivedTaskRecord
 		return
 	}
 	b.mgr.LoadArchivedTasks(records)
-}
-
-// WrapBackend wraps backend so TUI can discover SubagentManager() directly via
-// its Backend without mutating Window or tui.Config structs.
-func (b *SubagentBridge) WrapBackend(backend console.WindowBackend) console.WindowBackend {
-	if b == nil || backend == nil {
-		return backend
-	}
-	return &subagentWindowBackend{
-		WindowBackend: backend,
-		mgr:           b.mgr,
-	}
-}
-
-type subagentWindowBackend struct {
-	console.WindowBackend
-	mgr *subagent.Manager
-}
-
-func (s *subagentWindowBackend) SubagentManager() *subagent.Manager {
-	return s.mgr
-}
-
-func (s *subagentWindowBackend) DiscoverySnapshot() *catalog.DiscoverySnapshot {
-	if dp, ok := s.WindowBackend.(interface {
-		DiscoverySnapshot() *catalog.DiscoverySnapshot
-	}); ok {
-		return dp.DiscoverySnapshot()
-	}
-	return nil
-}
-
-func (s *subagentWindowBackend) InviteParticipantSummary(name, model, provider, scope string, recentTurns int) (string, error) {
-	if pc, ok := s.WindowBackend.(interface {
-		InviteParticipantSummary(name, model, provider, scope string, recentTurns int) (string, error)
-	}); ok {
-		return pc.InviteParticipantSummary(name, model, provider, scope, recentTurns)
-	}
-	return "", fmt.Errorf("participants not supported")
-}
-
-func (s *subagentWindowBackend) LeaveParticipant(name string) error {
-	if pc, ok := s.WindowBackend.(interface{ LeaveParticipant(string) error }); ok {
-		return pc.LeaveParticipant(name)
-	}
-	return fmt.Errorf("participants not supported")
-}
-
-func (s *subagentWindowBackend) ParticipantsSummary() string {
-	if pc, ok := s.WindowBackend.(interface{ ParticipantsSummary() string }); ok {
-		return pc.ParticipantsSummary()
-	}
-	return ""
-}
-
-func (s *subagentWindowBackend) SetDefaultRecipient(name string) error {
-	if pc, ok := s.WindowBackend.(interface{ SetDefaultRecipient(string) error }); ok {
-		return pc.SetDefaultRecipient(name)
-	}
-	return fmt.Errorf("participants not supported")
-}
-
-func (s *subagentWindowBackend) AvailableRecipients() []string {
-	if pc, ok := s.WindowBackend.(interface{ AvailableRecipients() []string }); ok {
-		return pc.AvailableRecipients()
-	}
-	return nil
-}
-
-func (s *subagentWindowBackend) ValidateRecipient(name string) (bool, string) {
-	if pc, ok := s.WindowBackend.(interface{ ValidateRecipient(string) (bool, string) }); ok {
-		return pc.ValidateRecipient(name)
-	}
-	return false, "participants not supported"
-}
-
-func (s *subagentWindowBackend) TakeoverStatus(ctx context.Context) (wasBusy, released, stillBusy, preservedVM bool, revoked int, holders, sideEffects []string) {
-	if tc, ok := s.WindowBackend.(interface {
-		TakeoverStatus(ctx context.Context) (bool, bool, bool, bool, int, []string, []string)
-	}); ok {
-		return tc.TakeoverStatus(ctx)
-	}
-	return false, true, false, true, 0, nil, nil
-}
-
-func (s *subagentWindowBackend) RequestTakeover() (bool, int) {
-	if rt, ok := s.WindowBackend.(interface{ RequestTakeover() (bool, int) }); ok {
-		return rt.RequestTakeover()
-	}
-	return false, 0
-}
-
-func (s *subagentWindowBackend) RunningSubagentSummaries() []string {
-	if rs, ok := s.WindowBackend.(interface{ RunningSubagentSummaries() []string }); ok {
-		return rs.RunningSubagentSummaries()
-	}
-	if s.mgr == nil {
-		return nil
-	}
-	running := s.mgr.RunningTasks()
-	out := make([]string, 0, len(running))
-	for _, tk := range running {
-		out = append(out, fmt.Sprintf("%s (%s · %s)", tk.ID, tk.Title, tk.Status))
-	}
-	return out
 }
 
 // NewSubagentBridge constructs a SubagentBridge from cfg.

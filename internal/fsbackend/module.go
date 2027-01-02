@@ -300,14 +300,6 @@ func RegisterNodeFSModules(reg *mode.StaticRegistry, b *Backend) error {
 	return RegisterNodeFSWrappers(reg, true)
 }
 
-// NodeFSWrapperSource returns the pure-JS wrapper source implementing node:fs
-// over the internal bridge module (for ESM synthetic module wiring in #431).
-func NodeFSWrapperSource() string { return nodeFSWrapperJS }
-
-// NodeFSPromisesWrapperSource returns the pure-JS wrapper source implementing
-// node:fs/promises over the internal bridge module.
-func NodeFSPromisesWrapperSource() string { return nodeFSPromisesWrapperJS }
-
 func (b *Backend) captureCWD(ctx context.Context) context.Context {
 	return pathguard.CaptureCWD(b.withActiveCWD(ctx))
 }

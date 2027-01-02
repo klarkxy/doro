@@ -16,6 +16,7 @@ import (
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/envutil"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -192,7 +193,7 @@ func ConnectMCPBridgeWithOptions(ctx context.Context, specs []MCPServerSpec, opt
 	}
 	childEnv := opts.ChildEnv
 	if childEnv == nil {
-		childEnv = defaultNestedChildEnv
+		childEnv = envutil.DefaultNestedChildEnv
 	}
 
 	type preparedMCPServer struct {
@@ -1060,33 +1061,4 @@ func isValidServerName(name string) bool {
 		}
 	}
 	return true
-}
-
-func defaultNestedChildEnv(base []string) []string {
-	depth := 0
-	for _, entry := range base {
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
-			if d, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && d > depth {
-				depth = d
-			} else if strings.TrimSpace(v) != "" {
-				depth = max(depth, 1)
-			}
-		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
-			depth = max(depth, 1)
-		}
-	}
-	out := make([]string, 0, len(base)+2)
-	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && (strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
-	return out
 }

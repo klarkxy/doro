@@ -8,14 +8,14 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/envutil"
+	"github.com/klarkxy/doro/internal/proctree"
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 	"github.com/klarkxy/doro/mode"
@@ -105,17 +105,9 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 			return nil, fmt.Errorf("%w: exec.run opts must be an object", mode.ErrInvalidArgument)
 		}
 		if v, exists := opts["cwd"]; exists && v != nil {
-			cwdStr, ok := v.(string)
-			if !ok {
-				return nil, fmt.Errorf("%w: exec.run opts.cwd must be a string", mode.ErrInvalidArgument)
-			}
-			resolvedCwd, displayCwd, err := w.guard.ResolvePathCtx(ctx, cwdStr, true)
+			resolvedCwd, err := w.resolveExecCWD(ctx, v, "exec.run")
 			if err != nil {
 				return nil, err
-			}
-			fi, err := os.Stat(resolvedCwd)
-			if err != nil || !fi.IsDir() {
-				return nil, fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
 			}
 			cwdAbs = resolvedCwd
 		}
@@ -195,41 +187,12 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 		return nil, err
 	}
 
-	resolvedCmd := resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
-	execTarget := cmdName
-	if resolvedCmd != "" {
-		execTarget = resolvedCmd
-	}
-
-	cmdBase := commandBasename(cmdName)
-	rh := receipts.FromContext(ctx).Attempt(receipts.KindExecRun, true, cmdBase)
-	if err := w.checkApproval(ctx, approval.Action{
-		Kind:           approval.ActionExecRun,
-		Mutating:       true,
-		OutOfWorkspace: w.isOutOfWorkspace(cwdAbs),
-		Target:         cmdBase,
-		Detail:         formatExecApprovalDetail(w.safeDisplayExecTarget(ctx, execTarget), cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
-		SecretEnvNames: secretEnvNames,
-		BoundaryNote:   execBoundaryNote,
-	}, rh); err != nil {
+	execTarget, resolvedCmd, cmdBase, rh, err := w.prepareExecTarget(
+		ctx, "exec", receipts.KindExecRun, approval.ActionExecRun,
+		cmdName, cmdArgs, cwdAbs, childState, secretEnvNames, scrubber,
+	)
+	if err != nil {
 		return nil, err
-	}
-
-	if resolvedCmd == "" && (!hasPathSeparator(cmdName) || runtime.GOOS == "windows") {
-		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
-		safeCmd := scrubber.RedactOverlapping(cmdName)
-		msg := scrubber.RedactOverlapping(notFoundErr.Error())
-		rh.MarkFailed("not_found", msg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
-		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
-			return nil, fmt.Errorf("exec %q failed: %s (hint: %s)", safeCmd, msg, hint)
-		}
-		return nil, fmt.Errorf("exec %q failed: %s", safeCmd, msg)
-	}
-	if runtime.GOOS == "windows" {
-		if err := ValidateBatchArgs(cmdName, resolvedCmd, cmdArgs); err != nil {
-			rh.MarkDenied("invalid_argument", err.Error())
-			return nil, err
-		}
 	}
 
 	runCtx := ctx
@@ -243,7 +206,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	// overrides (never mutating live process.env or host os.Environ), preserving
 	// inherited recursion-guard markers and always scrubbing doro API keys before
 	// injecting any explicitly authorized single-command secretEnv dev secrets.
-	windowEnv := preserveInheritedNestingEnv(childState.Environ(), state.Environ())
+	windowEnv := envutil.PreserveInheritedNestingEnv(childState.Environ(), state.Environ())
 
 	cmd := exec.CommandContext(runCtx, execTarget, cmdArgs...)
 	if resolvedCmd != "" && len(cmd.Args) > 0 {
@@ -259,7 +222,7 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	cmd.Env = injectSecretEnv(liveScrubber.current().ScrubEnv(w.childEnv(windowEnv)), secretValues, state.CaseFold())
 	cmd.WaitDelay = execProcessWaitDelay
 
-	procTree := prepareProcessTree(cmd)
+	procTree, _ := proctree.Prepare(cmd, proctree.Options{WireCancel: true})
 
 	captureLimit := func() int {
 		lookahead := liveScrubber.current().MaxSecretLen()
@@ -286,13 +249,13 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	start := time.Now()
 	started := false
 	if startErr := cmd.Start(); startErr != nil {
-		procTree.close(false)
+		procTree.Close(false)
 		err = startErr
 	} else {
 		started = true
-		_ = procTree.afterStart()
+		_ = procTree.AfterStart()
 		err = cmd.Wait()
-		procTree.close(runCtx.Err() != nil)
+		procTree.Close(runCtx.Err() != nil)
 	}
 	durationMs := time.Since(start).Milliseconds()
 
@@ -429,175 +392,93 @@ func (w *workspace) execRun(ctx context.Context, args []any) (any, error) {
 	}, nil
 }
 
+func (w *workspace) resolveExecCWD(ctx context.Context, v any, opName string) (string, error) {
+	cwdStr, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("%w: %s opts.cwd must be a string", mode.ErrInvalidArgument, opName)
+	}
+	resolvedCwd, displayCwd, err := w.guard.ResolvePathCtx(ctx, cwdStr, true)
+	if err != nil {
+		return "", err
+	}
+	fi, err := os.Stat(resolvedCwd)
+	if err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("exec cwd %q is not an existing directory", displayCwd)
+	}
+	return resolvedCwd, nil
+}
+
+func (w *workspace) prepareExecTarget(
+	ctx context.Context,
+	errPrefix string,
+	receiptKind receipts.Kind,
+	approvalKind approval.ActionKind,
+	cmdName string,
+	cmdArgs []string,
+	cwdAbs string,
+	childState *WindowState,
+	secretEnvNames []string,
+	scrubber *secrets.SecretScrubber,
+) (execTarget, resolvedCmd, cmdBase string, rh *receipts.Handle, err error) {
+	resolvedCmd = resolveCommandPath(cmdName, cwdAbs, childState, scrubber)
+	execTarget = cmdName
+	if resolvedCmd != "" {
+		execTarget = resolvedCmd
+	}
+
+	cmdBase = commandBasename(cmdName)
+	rh = receipts.FromContext(ctx).Attempt(receiptKind, true, cmdBase)
+	if err := w.checkApproval(ctx, approval.Action{
+		Kind:           approvalKind,
+		Mutating:       true,
+		OutOfWorkspace: w.isOutOfWorkspace(cwdAbs),
+		Target:         cmdBase,
+		Detail:         formatExecApprovalDetail(w.safeDisplayExecTarget(ctx, execTarget), cmdArgs, w.safeDisplayDir(ctx, cwdAbs), scrubber),
+		SecretEnvNames: secretEnvNames,
+		BoundaryNote:   execBoundaryNote,
+	}, rh); err != nil {
+		return "", "", "", nil, err
+	}
+
+	if resolvedCmd == "" && (!envutil.HasPathSeparator(cmdName) || runtime.GOOS == "windows") {
+		notFoundErr := &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
+		safeCmd := scrubber.RedactOverlapping(cmdName)
+		msg := scrubber.RedactOverlapping(notFoundErr.Error())
+		rh.MarkFailed("not_found", msg, &receipts.CommandMeta{Command: cmdBase, ArgCount: len(cmdArgs)})
+		if hint := unixBuiltinHint(cmdName, w.fsAccess); hint != "" {
+			return "", "", "", nil, fmt.Errorf("%s %q failed: %s (hint: %s)", errPrefix, safeCmd, msg, hint)
+		}
+		return "", "", "", nil, fmt.Errorf("%s %q failed: %s", errPrefix, safeCmd, msg)
+	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateBatchArgs(cmdName, execTarget, cmdArgs); err != nil {
+			rh.MarkDenied("invalid_argument", err.Error())
+			return "", "", "", nil, err
+		}
+	}
+	return execTarget, resolvedCmd, cmdBase, rh, nil
+}
+
 func resolveCommandPath(cmdName, cwdAbs string, state *WindowState, scrubber *secrets.SecretScrubber) string {
 	if state == nil {
 		return ""
 	}
-	return lookupCommand(cmdName, cwdAbs, func(key string) (string, bool) {
+	found, _ := envutil.LookupCommand(cmdName, cwdAbs, func(key string) (string, bool) {
 		return state.EnvGetFiltered(key, scrubber)
 	})
-}
-
-// hasPathSeparator reports whether name contains an OS path separator
-// ('/' on Unix; '/' or '\' on Windows). On Unix, '\' is a valid filename
-// character and must not bypass PATH lookup into the current working directory.
-func hasPathSeparator(name string) bool {
-	return hasPathSeparatorForOS(name, runtime.GOOS)
+	return found
 }
 
 func hasPathSeparatorForOS(name, goos string) bool {
-	if goos == "windows" {
-		return strings.ContainsAny(name, `/\`)
-	}
-	return strings.ContainsRune(name, '/')
+	return envutil.HasPathSeparatorForOS(name, goos)
 }
 
 // CommandOnStartupPath checks a declared bare name with the same absolute
 // PATH entries and extension rules as exec.run, without starting a process.
 func CommandOnStartupPath(name string) bool {
-	return !hasPathSeparator(name) && lookupCommand(name, "", os.LookupEnv) != ""
-}
-
-func lookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) string {
-	if strings.TrimSpace(cmdName) == "" {
-		return ""
+	if envutil.HasPathSeparator(name) {
+		return false
 	}
-	hasSep := hasPathSeparator(cmdName)
-	if runtime.GOOS == "windows" {
-		pathExt, _ := getenv("PATHEXT")
-		if strings.TrimSpace(pathExt) == "" {
-			pathExt = ".COM;.EXE;.BAT;.CMD"
-		}
-		var exts []string
-		for _, e := range strings.Split(pathExt, ";") {
-			e = strings.TrimSpace(e)
-			if e == "" {
-				continue
-			}
-			if !strings.HasPrefix(e, ".") {
-				e = "." + e
-			}
-			exts = append(exts, e)
-		}
-		findWin := func(base string) string {
-			if filepath.Ext(base) != "" {
-				if fi, err := os.Stat(base); err == nil && !fi.IsDir() {
-					return base
-				}
-			}
-			for _, ext := range exts {
-				cand := base + ext
-				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-					return cand
-				}
-			}
-			return ""
-		}
-		if hasSep || filepath.VolumeName(cmdName) != "" {
-			base := cmdName
-			if !filepath.IsAbs(base) {
-				base = filepath.Join(cwdAbs, base)
-			}
-			return findWin(base)
-		}
-		pathVal, ok := getenv("PATH")
-		if !ok || strings.TrimSpace(pathVal) == "" {
-			return ""
-		}
-		for _, dir := range filepath.SplitList(pathVal) {
-			// Skip empty or relative PATH entries (such as ".") to preserve Go's
-			// os/exec.ErrDot protection against workspace-planted executable hijacking.
-			if dir == "" || !filepath.IsAbs(dir) {
-				continue
-			}
-			if found := findWin(filepath.Join(dir, cmdName)); found != "" {
-				return found
-			}
-		}
-		return ""
-	}
-
-	// Unix: resolve explicit relative/absolute paths or search absolute window PATH dirs.
-	isExec := func(p string) bool {
-		fi, err := os.Stat(p)
-		return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
-	}
-	if hasSep {
-		base := cmdName
-		if !filepath.IsAbs(base) {
-			base = filepath.Join(cwdAbs, base)
-		}
-		if isExec(base) {
-			return base
-		}
-		return ""
-	}
-	pathVal, ok := getenv("PATH")
-	if !ok || strings.TrimSpace(pathVal) == "" {
-		return ""
-	}
-	for _, dir := range filepath.SplitList(pathVal) {
-		// Skip empty or relative PATH entries (preserving os/exec.ErrDot protection).
-		if dir == "" || !filepath.IsAbs(dir) {
-			continue
-		}
-		cand := filepath.Join(dir, cmdName)
-		if isExec(cand) {
-			return cand
-		}
-	}
-	return ""
-}
-
-// preserveInheritedNestingEnv strips any per-command override of DORO_NESTED /
-// DORO_NESTING_DEPTH and restores the inherited pre-override markers so a
-// command's temporary env override can never clear DORO_NESTED or lower depth.
-// Uses secrets.IsProtectedInternalEnvVar (exact non-trimmed case-insensitive
-// comparison) so ordinary env vars with surrounding whitespace remain overridable
-// and subject to secret validation/scrubbing.
-func preserveInheritedNestingEnv(merged, inherited []string) []string {
-	out := make([]string, 0, len(merged)+2)
-	for _, entry := range merged {
-		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	for _, entry := range inherited {
-		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
-// defaultNestedChildEnv provides fallback recursion-guard env markers when
-// ApplyOptions.ChildEnv is not supplied by the caller.
-func defaultNestedChildEnv(base []string) []string {
-	depth := 0
-	for _, entry := range base {
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
-			if d, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && d > depth {
-				depth = d
-			} else if strings.TrimSpace(v) != "" {
-				depth = max(depth, 1)
-			}
-		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
-			depth = max(depth, 1)
-		}
-	}
-	out := make([]string, 0, len(base)+2)
-	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && (strings.EqualFold(k, "DORO_NESTED") || strings.EqualFold(k, "DORO_NESTING_DEPTH")) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
-	return out
+	found, _ := envutil.LookupCommand(name, "", os.LookupEnv)
+	return found != ""
 }

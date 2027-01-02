@@ -46,7 +46,6 @@ const (
 type IgnoreReason string
 
 const (
-	IgnoreNone       IgnoreReason = ""
 	IgnoreDuplicate  IgnoreReason = "duplicate"
 	IgnorePostCancel IgnoreReason = "post_cancel"
 	IgnoreThinking   IgnoreReason = "thinking"

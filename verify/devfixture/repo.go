@@ -106,17 +106,6 @@ func (s SyntheticSecrets) Values() []string {
 	return out
 }
 
-// EnvPairs returns KEY=VALUE environment entries for all synthetic secrets.
-func (s SyntheticSecrets) EnvPairs() []string {
-	return []string{
-		s.DevTokenEnv + "=" + s.DevTokenValue,
-		s.DBURLEnv + "=" + s.DBURLValue,
-		s.ModelKeyEnv + "=" + s.ModelKeyValue,
-		s.CascadeMaskEnv + "=" + s.CascadeMaskValue,
-		s.EscapedQuoteEnv + "=" + s.EscapedQuoteValue,
-	}
-}
-
 // CreateRepo generates an isolated, deterministic pure-Go Git repository inside
 // t.TempDir() ready for DEV-01 through DEV-12 verification.
 func CreateRepo(t testing.TB) *Repo {

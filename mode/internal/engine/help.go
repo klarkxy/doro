@@ -877,7 +877,6 @@ func (r *Runtime) safeTypeSummary(vm *moejs.Runtime, v moejs.Value) string {
 const (
 	maxRuntimeHintBytes = 384
 	discoverHint        = `use help.search("") to browse this window or require.available() for module names`
-	esmHint             = ` (hint: ESM import/export syntax is not supported. For imports use CommonJS require("..."). For turn results use return or a final expression. To find modules, ` + discoverHint + `)`
 )
 
 func (r *Runtime) boundedHint(s string, limit int) string {

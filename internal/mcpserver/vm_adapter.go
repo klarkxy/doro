@@ -674,44 +674,6 @@ out;
 	return meta
 }
 
-// persistedArchivePath returns a stable, collision-free path identity for
-// host.PersistedFileState: PrimaryRoot-relative slash path when canonicalAbs
-// lies inside PrimaryRoot (preserving confinement privacy and avoiding cd()
-// ambiguity), or canonical absolute path for secondary/unconfined workdirs.
-func persistedArchivePath(canonicalAbs, displayPath, activeCWD string, guard *pathguard.PathGuard) string {
-	abs := strings.TrimSpace(canonicalAbs)
-	if abs == "" {
-		disp := strings.TrimSpace(displayPath)
-		if disp == "" {
-			return ""
-		}
-		if filepath.IsAbs(disp) {
-			abs = filepath.Clean(disp)
-		} else if base := strings.TrimSpace(activeCWD); base != "" {
-			if guard != nil {
-				if resolved, _, _, err := guard.ResolvePathFrom(base, disp, false); err == nil {
-					abs = filepath.Clean(resolved)
-				}
-			}
-			if abs == "" {
-				abs = filepath.Clean(filepath.Join(base, filepath.FromSlash(disp)))
-			}
-		} else {
-			return filepath.ToSlash(disp)
-		}
-	}
-	cleanAbs := filepath.Clean(abs)
-	if guard != nil {
-		if root := strings.TrimSpace(guard.PrimaryRoot()); root != "" {
-			if rel, err := filepath.Rel(root, cleanAbs); err == nil && rel != "" && rel != "." &&
-				rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-				return filepath.ToSlash(rel)
-			}
-		}
-	}
-	return filepath.ToSlash(cleanAbs)
-}
-
 func registryHasHostFuncs(reg mode.ModuleRegistry, modName string, fnNames ...string) bool {
 	if reg == nil {
 		return false

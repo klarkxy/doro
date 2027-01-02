@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klarkxy/doro/internal/approval"
+	"github.com/klarkxy/doro/internal/envutil"
 	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/internal/pathguard"
 	"github.com/klarkxy/doro/internal/proctree"
@@ -446,182 +447,14 @@ func boundedRedactedPreview(text string, scrubber *secrets.SecretScrubber, maxBy
 	return quoted
 }
 
-func hasOSPathSeparator(name string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.ContainsAny(name, `/\`)
-	}
-	return strings.ContainsRune(name, '/')
-}
-
-func lookupEnvInSlice(env []string, key string) (string, bool) {
-	caseFold := runtime.GOOS == "windows"
-	for i := len(env) - 1; i >= 0; i-- {
-		k, v, ok := strings.Cut(env[i], "=")
-		if !ok {
-			continue
-		}
-		if (caseFold && strings.EqualFold(k, key)) || (!caseFold && k == key) {
-			return v, true
-		}
-	}
-	return "", false
-}
-
 // lookupCommandInEnv resolves cmdName against the final child environment's
 // PATH / PATHEXT and cwdAbs (skipping relative PATH entries to preserve Go's
 // os/exec.ErrDot protection against workspace-planted binary hijacking).
 // Returns (resolvedPath, statErrCode).
 func lookupCommandInEnv(cmdName, cwdAbs string, env []string) (string, string) {
-	if strings.TrimSpace(cmdName) == "" {
-		return "", "ENOENT"
-	}
-	hasSep := hasOSPathSeparator(cmdName)
-	if runtime.GOOS == "windows" {
-		pathExt, _ := lookupEnvInSlice(env, "PATHEXT")
-		if strings.TrimSpace(pathExt) == "" {
-			pathExt = ".COM;.EXE;.BAT;.CMD"
-		}
-		var exts []string
-		for _, e := range strings.Split(pathExt, ";") {
-			e = strings.TrimSpace(e)
-			if e == "" {
-				continue
-			}
-			if !strings.HasPrefix(e, ".") {
-				e = "." + e
-			}
-			exts = append(exts, e)
-		}
-		findWin := func(base string) (string, string) {
-			if filepath.Ext(base) != "" {
-				if fi, err := os.Stat(base); err == nil {
-					if fi.IsDir() {
-						return "", "EACCES"
-					}
-					return base, ""
-				}
-			}
-			for _, ext := range exts {
-				cand := base + ext
-				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-					return cand, ""
-				}
-			}
-			return "", "ENOENT"
-		}
-		if hasSep || filepath.VolumeName(cmdName) != "" {
-			base := cmdName
-			if !filepath.IsAbs(base) {
-				if cwdAbs != "" {
-					base = filepath.Join(cwdAbs, base)
-				} else if abs, err := filepath.Abs(base); err == nil {
-					base = abs
-				}
-			}
-			return findWin(base)
-		}
-		pathVal, ok := lookupEnvInSlice(env, "PATH")
-		if !ok || strings.TrimSpace(pathVal) == "" {
-			return "", "ENOENT"
-		}
-		for _, dir := range filepath.SplitList(pathVal) {
-			if dir == "" || !filepath.IsAbs(dir) {
-				continue
-			}
-			if found, _ := findWin(filepath.Join(dir, cmdName)); found != "" {
-				return found, ""
-			}
-		}
-		return "", "ENOENT"
-	}
-
-	// Unix: resolve explicit path or search absolute child PATH dirs.
-	checkUnix := func(p string) (string, string) {
-		fi, err := os.Stat(p)
-		if err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				return "", "EACCES"
-			}
-			return "", "ENOENT"
-		}
-		if fi.IsDir() {
-			return "", "EACCES"
-		}
-		if fi.Mode().Perm()&0o111 == 0 {
-			return "", "EACCES"
-		}
-		return p, ""
-	}
-	if hasSep {
-		base := cmdName
-		if !filepath.IsAbs(base) {
-			if cwdAbs != "" {
-				base = filepath.Join(cwdAbs, base)
-			} else if abs, err := filepath.Abs(base); err == nil {
-				base = abs
-			}
-		}
-		return checkUnix(base)
-	}
-	pathVal, ok := lookupEnvInSlice(env, "PATH")
-	if !ok || strings.TrimSpace(pathVal) == "" {
-		return "", "ENOENT"
-	}
-	for _, dir := range filepath.SplitList(pathVal) {
-		if dir == "" || !filepath.IsAbs(dir) {
-			continue
-		}
-		cand := filepath.Join(dir, cmdName)
-		if found, _ := checkUnix(cand); found != "" {
-			return found, ""
-		}
-	}
-	return "", "ENOENT"
-}
-
-func preserveInheritedNestingEnv(merged, inherited []string) []string {
-	out := make([]string, 0, len(merged)+2)
-	for _, entry := range merged {
-		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	for _, entry := range inherited {
-		if k, _, ok := strings.Cut(entry, "="); ok && secrets.IsProtectedInternalEnvVar(k) {
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
-func defaultNestedChildEnv(base []string) []string {
-	depth := 0
-	for _, entry := range base {
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if strings.EqualFold(k, "DORO_NESTING_DEPTH") {
-			if d, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && d > depth {
-				depth = d
-			} else if strings.TrimSpace(v) != "" {
-				depth = max(depth, 1)
-			}
-		} else if strings.EqualFold(k, "DORO_NESTED") && strings.TrimSpace(v) != "" && v != "0" && !strings.EqualFold(v, "false") {
-			depth = max(depth, 1)
-		}
-	}
-	out := make([]string, 0, len(base)+2)
-	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && secrets.IsProtectedInternalEnvVar(k) {
-			continue
-		}
-		out = append(out, entry)
-	}
-	out = append(out, "DORO_NESTED=1", "DORO_NESTING_DEPTH="+strconv.Itoa(depth+1))
-	return out
+	return envutil.LookupCommand(cmdName, cwdAbs, func(key string) (string, bool) {
+		return envutil.LookupEnvInSlice(env, key)
+	})
 }
 
 func matchHiddenName(key string, extra []string) bool {
@@ -836,11 +669,11 @@ func executeChildProcess(
 		}
 		filteredEnv = append(filteredEnv, entry)
 	}
-	filteredEnv = preserveInheritedNestingEnv(filteredEnv, inheritedEnv)
+	filteredEnv = envutil.PreserveInheritedNestingEnv(filteredEnv, inheritedEnv)
 	if opts.ChildEnv != nil {
 		filteredEnv = opts.ChildEnv(filteredEnv)
 	} else {
-		filteredEnv = defaultNestedChildEnv(filteredEnv)
+		filteredEnv = envutil.DefaultNestedChildEnv(filteredEnv)
 	}
 	cleanEnv := scrubber.ScrubEnv(filteredEnv)
 

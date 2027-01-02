@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -215,12 +216,6 @@ type bgHostCallKey struct{}
 
 type syncHostCallToken struct {
 	active atomic.Bool
-}
-
-func newSyncHostCallToken() *syncHostCallToken {
-	tok := &syncHostCallToken{}
-	tok.active.Store(true)
-	return tok
 }
 
 func (t *syncHostCallToken) isActive() bool {
@@ -560,6 +555,232 @@ func (r *Runtime) resolveHostOrigin(vm *moejs.Runtime, origin asyncScope, boundS
 	return origin, ""
 }
 
+// syncHostContext is a lightweight context.Context for synchronous HostFunc
+// calls that avoids per-call context.WithCancel, context.AfterFunc, and
+// evalScope.registerHostCancel map/mutex overhead unless the handler actually
+// observes Done(). All cancellation, deadline, sync-token, and background-flag
+// semantics match deriveCallContext exactly.
+type syncHostContext struct {
+	parent     context.Context
+	baseCtx    context.Context
+	hosts      *hostLifetime
+	ownerScope *evalScope
+	boundScope *evalScope // non-nil only when boundScope.scopeID == origin.id
+	deadline   time.Time
+	timed      bool
+	bg         bool
+	tok        syncHostCallToken
+
+	state     atomic.Int32 // 0=open, 1=closed(fast), 2=materialized
+	closedErr error        // written once by finish() before 0->1 CAS
+	mu        sync.Mutex
+	derived   context.Context
+	cancel    context.CancelFunc
+	doneCh    <-chan struct{}
+	stops     [3]func() bool
+	unregs    [2]func()
+}
+
+func (c *syncHostContext) Deadline() (time.Time, bool) {
+	pd, hasPD := c.parent.Deadline()
+	if !c.timed {
+		return pd, hasPD
+	}
+	if !hasPD || c.deadline.Before(pd) {
+		return c.deadline, true
+	}
+	return pd, true
+}
+
+func (c *syncHostContext) Value(key any) any {
+	switch key.(type) {
+	case syncHostCallKey:
+		return &c.tok
+	case bgHostCallKey:
+		if c.bg {
+			return true
+		}
+	}
+	return c.parent.Value(key)
+}
+
+func (c *syncHostContext) liveErr() error {
+	if err := c.parent.Err(); err != nil {
+		return err
+	}
+	if c.baseCtx != nil && c.baseCtx != c.parent {
+		if err := c.baseCtx.Err(); err != nil {
+			return err
+		}
+	}
+	if c.ownerScope != nil && c.ownerScope.aborted.Load() {
+		return context.Canceled
+	}
+	if c.hosts != nil {
+		if c.hosts.stopped.Load() {
+			return context.Canceled
+		}
+		if c.hosts.frameCtx != nil {
+			if err := c.hosts.frameCtx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	if c.boundScope != nil && c.boundScope.hosts != nil && c.boundScope.hosts != c.hosts {
+		if c.boundScope.aborted.Load() || c.boundScope.hosts.stopped.Load() {
+			return context.Canceled
+		}
+		if c.boundScope.hosts.frameCtx != nil {
+			if err := c.boundScope.hosts.frameCtx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	if c.timed && !time.Now().Before(c.deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *syncHostContext) Err() error {
+	switch c.state.Load() {
+	case 1:
+		return c.closedErr
+	case 2:
+		c.mu.Lock()
+		err := c.derived.Err()
+		c.mu.Unlock()
+		return err
+	}
+	return c.liveErr()
+}
+
+func (c *syncHostContext) Done() <-chan struct{} {
+	if c.state.Load() == 1 {
+		return closedChan
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch c.state.Load() {
+	case 1:
+		return closedChan
+	case 2:
+		return c.doneCh
+	}
+	if !c.state.CompareAndSwap(0, 2) {
+		return closedChan
+	}
+	var derived context.Context
+	var cancel context.CancelFunc
+	if c.timed {
+		derived, cancel = context.WithDeadline(c.parent, c.deadline)
+	} else {
+		derived, cancel = context.WithCancel(c.parent)
+	}
+	if c.baseCtx != nil && c.parent != c.baseCtx {
+		c.stops[0] = context.AfterFunc(c.baseCtx, cancel)
+	}
+	c.unregs[0] = c.ownerScope.registerHostCancel(cancel)
+	if c.boundScope != nil && c.boundScope != c.ownerScope && !c.boundScope.outcomeSent.Load() {
+		c.unregs[1] = c.boundScope.registerHostCancel(cancel)
+	}
+	if c.hosts != nil {
+		if c.hosts.frameCtx != nil {
+			c.stops[1] = context.AfterFunc(c.hosts.frameCtx, cancel)
+		}
+		if c.hosts.stopped.Load() || (c.hosts.frameCtx != nil && c.hosts.frameCtx.Err() != nil) {
+			cancel()
+		}
+	}
+	if c.boundScope != nil && c.boundScope.hosts != nil && c.boundScope.hosts != c.hosts {
+		if c.boundScope.hosts.frameCtx != nil {
+			c.stops[2] = context.AfterFunc(c.boundScope.hosts.frameCtx, cancel)
+		}
+		if c.boundScope.aborted.Load() || c.boundScope.hosts.stopped.Load() ||
+			(c.boundScope.hosts.frameCtx != nil && c.boundScope.hosts.frameCtx.Err() != nil) {
+			cancel()
+		}
+	}
+	c.derived = derived
+	c.cancel = cancel
+	c.doneCh = derived.Done()
+	return c.doneCh
+}
+
+func (c *syncHostContext) finish() {
+	c.tok.invalidate()
+	if c.state.Load() == 0 {
+		err := c.liveErr()
+		if err == nil {
+			err = context.Canceled
+		}
+		c.closedErr = err
+		if c.state.CompareAndSwap(0, 1) {
+			return
+		}
+	}
+	c.mu.Lock()
+	for i, u := range c.unregs {
+		if u != nil {
+			u()
+			c.unregs[i] = nil
+		}
+	}
+	for i, s := range c.stops {
+		if s != nil {
+			s()
+			c.stops[i] = nil
+		}
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.mu.Unlock()
+}
+
+func (r *Runtime) deriveSyncCallContext(boundScope *evalScope, origin asyncScope, fromModuleEval bool) (*syncHostContext, *evalScope) {
+	hosts := origin.hosts
+	parent := r.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	var ownerScope *evalScope
+	if scope := r.getScope(origin.id); scope != nil && !scope.outcomeSent.Load() {
+		if !r.loop.IsBackgroundExecution() || fromModuleEval || (r.loop.execScope.id == 0 && scope == boundScope) {
+			ownerScope = scope
+			if scope.hostCtx != nil {
+				parent = scope.hostCtx
+			}
+		}
+	}
+	var deadline time.Time
+	timed := false
+	if hosts != nil && hosts.timed {
+		deadline, timed = hosts.deadline, true
+	}
+	var matchingBound *evalScope
+	if boundScope != nil && boundScope.scopeID == origin.id {
+		matchingBound = boundScope
+		if boundScope.hosts != nil && boundScope.hosts.timed {
+			if !timed || boundScope.hosts.deadline.Before(deadline) {
+				deadline, timed = boundScope.hosts.deadline, true
+			}
+		}
+	}
+	sc := &syncHostContext{
+		parent:     parent,
+		baseCtx:    r.baseCtx,
+		hosts:      hosts,
+		ownerScope: ownerScope,
+		boundScope: matchingBound,
+		deadline:   deadline,
+		timed:      timed,
+		bg:         ownerScope == nil,
+	}
+	sc.tok.active.Store(true)
+	return sc, ownerScope
+}
+
 func (r *Runtime) deriveCallContext(candidate *evalScope, boundScope *evalScope, origin asyncScope, fromModuleEval bool) (context.Context, *evalScope, func()) {
 	// The registering turn supplies the limits even after it unregisters.
 	// Only a still-active foreground turn can supply a floor token.
@@ -840,27 +1061,96 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		}
 
 		r.loop.markHostContinuation()
+		hasObjArg := false
+		for _, a := range rawArgs {
+			if a.IsObject() {
+				hasObjArg = true
+				break
+			}
+		}
 		args, valErr := extractJSArgs(vm, r.objectProto, rawArgs, r.inputLimits)
 		if _, isInt := valErr.(*moejs.InterruptedError); isInt {
 			return moejs.Undefined(), valErr
 		}
-		if !r.loop.IsBackgroundExecution() {
-			if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
-				intr := exitInterrupt{scopeID: scope.scopeID, code: int(scope.exitCode.Load())}
-				r.loop.SelfInterrupt(scope.scopeID, intr)
-				return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
+		if hasObjArg {
+			if !r.loop.IsBackgroundExecution() {
+				if scope := r.getScope(r.loop.CurrentExecScope()); scope != nil && scope.exitRequested.Load() {
+					intr := exitInterrupt{scopeID: scope.scopeID, code: int(scope.exitCode.Load())}
+					r.loop.SelfInterrupt(scope.scopeID, intr)
+					return moejs.Undefined(), &moejs.InterruptedError{Value: intr}
+				}
 			}
+			origin, sharedMod = r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
+			fromModuleEval = sharedMod != ""
+		}
+
+		if hf.sync {
+			syncCtx, ownerScope := r.deriveSyncCallContext(boundScope, origin, fromModuleEval)
+			if !ownerScope.canSettleHostCall() {
+				syncCtx.finish()
+				return moejs.Undefined(), syncAbortErr(ownerScope)
+			}
+			if err := r.checkHostAuthorization(origin, boundScope, syncCtx); err != nil {
+				syncCtx.finish()
+				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
+			}
+			if valErr == nil {
+				valErr = hf.validateArityAndCustom(args)
+				if hf.validateArgs != nil {
+					if !ownerScope.canSettleHostCall() {
+						syncCtx.finish()
+						return moejs.Undefined(), syncAbortErr(ownerScope)
+					}
+					if err := r.checkHostAuthorization(origin, boundScope, syncCtx); err != nil {
+						syncCtx.finish()
+						return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
+					}
+				}
+			}
+			if valErr != nil {
+				syncCtx.finish()
+				return moejs.Undefined(), rm.Throw(objVal(newTypeError(rm, "%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, fnObj))))
+			}
+
+			res, err := invokeHostHandler(syncCtx, hf, args)
+			syncCtx.finish()
+			if !ownerScope.canSettleHostCall() {
+				return moejs.Undefined(), syncAbortErr(ownerScope)
+			}
+			if err != nil {
+				safeErr := safeHostError(err)
+				if exitReq := findExitRequestError(safeErr, &syncCtx.tok); exitReq != nil {
+					if !ownerScope.canSettleHostCall() {
+						return moejs.Undefined(), syncAbortErr(ownerScope)
+					}
+					if exitReq.token == &syncCtx.tok {
+						if ownerScope != nil && !ownerScope.outcomeSent.Load() {
+							return r.triggerExitOnLoopForScope(ownerScope, exitReq.code)
+						}
+						return r.triggerExitOnLoop(exitReq.code)
+					}
+					safeErr = fmt.Errorf("%w: RequestExit error does not belong to the active synchronous HostFunc invocation", ErrInvalidInput)
+				}
+				return moejs.Undefined(), rm.Throw(objVal(hostError(safeErr)))
+			}
+			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
+			if retErr != nil {
+				return moejs.Undefined(), rm.Throw(objVal(hostError(retErr)))
+			}
+			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
+			if err != nil {
+				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
+			}
+			return v, nil
 		}
 
 		var candidate *evalScope
 		var activeReload *reloadAttempt
-		if !hf.sync && r.modLoader != nil && r.modLoader.reload != nil {
+		if r.modLoader != nil && r.modLoader.reload != nil {
 			activeReload = r.modLoader.reload
 			candidate = activeReload.owner
 		}
-		origin, sharedMod = r.resolveHostOrigin(vm, r.loop.execScope, boundScope)
-		fromModuleEval = sharedMod != ""
-		if !hf.sync && origin.reload != nil && origin.reload.aborted.Load() {
+		if origin.reload != nil && origin.reload.aborted.Load() {
 			return r.loop.pendingPromise(), nil
 		}
 		callCtx, ownerScope, cleanup := r.deriveCallContext(candidate, boundScope, origin, fromModuleEval)
@@ -872,9 +1162,6 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		stopDispatch := func() (moejs.Value, error, bool) {
 			if !ownerScope.canSettleHostCall() {
 				cleanup()
-				if hf.sync {
-					return moejs.Undefined(), syncAbortErr(ownerScope), true
-				}
 				return r.loop.pendingPromise(), nil, true
 			}
 			if err := r.checkHostAuthorization(origin, boundScope, callCtx); err != nil {
@@ -894,44 +1181,6 @@ func (r *Runtime) wrapHostFunc(vm *moejs.Runtime, hf *HostFunc, path string, isN
 		}
 		if valErr != nil {
 			return rejectCall(newTypeError(rm, "%s", r.argumentDiagnostic(hf, name, "invalid argument", valErr, fnObj)))
-		}
-
-		if hf.sync {
-			defer cleanup()
-			syncTok := newSyncHostCallToken()
-			defer syncTok.invalidate()
-			callCtx = context.WithValue(callCtx, syncHostCallKey{}, syncTok)
-
-			res, err := invokeHostHandler(callCtx, hf, args)
-			syncTok.invalidate()
-			if !ownerScope.canSettleHostCall() {
-				return moejs.Undefined(), syncAbortErr(ownerScope)
-			}
-			if err != nil {
-				safeErr := safeHostError(err)
-				if exitReq := findExitRequestError(safeErr, syncTok); exitReq != nil {
-					if !ownerScope.canSettleHostCall() {
-						return moejs.Undefined(), syncAbortErr(ownerScope)
-					}
-					if exitReq.token == syncTok {
-						if ownerScope != nil && !ownerScope.outcomeSent.Load() {
-							return r.triggerExitOnLoopForScope(ownerScope, exitReq.code)
-						}
-						return r.triggerExitOnLoop(exitReq.code)
-					}
-					safeErr = fmt.Errorf("%w: RequestExit error does not belong to the active synchronous HostFunc invocation", ErrInvalidInput)
-				}
-				return moejs.Undefined(), rm.Throw(objVal(hostError(safeErr)))
-			}
-			retNode, warning, retErr := prepareHostResult(res, r.inputLimits, name)
-			if retErr != nil {
-				return moejs.Undefined(), rm.Throw(objVal(hostError(retErr)))
-			}
-			v, err := r.deliverHostResult(vm, ownerScope, retNode, warning)
-			if err != nil {
-				return moejs.Undefined(), rm.Throw(objVal(hostError(err)))
-			}
-			return v, nil
 		}
 
 		// Default async path: create Promise on the event loop, run business handler

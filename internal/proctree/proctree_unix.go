@@ -42,6 +42,12 @@ func (h *Handle) AfterStart() error {
 	return nil
 }
 
+// KillAfterLeaderExit terminates any surviving process-group members immediately
+// after the group leader exits (before MarkReaped closes off future PGID signals).
+func (h *Handle) KillAfterLeaderExit() {
+	_ = h.Kill()
+}
+
 // MarkReaped records that cmd.Wait has reaped the process group leader, ensuring
 // subsequent Terminate, Kill, Stop, or Close calls never signal a potentially
 // recycled PGID.

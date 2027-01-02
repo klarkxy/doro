@@ -299,13 +299,6 @@ func (d *Driver) Errors() []error {
 	return out
 }
 
-// StepsExecuted returns how many scripted steps have been invoked.
-func (d *Driver) StepsExecuted() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.index
-}
-
 // RemainingSteps returns how many scripted steps remain unconsumed.
 func (d *Driver) RemainingSteps() int {
 	d.mu.Lock()
@@ -394,24 +387,6 @@ func ParseLastToolReceipt(req llm.Request) (*ToolReceipt, error) {
 		return &r, nil
 	}
 	return nil, nil
-}
-
-// ParseAllToolReceipts decodes all RoleTool messages in req.Messages in chronological order.
-func ParseAllToolReceipts(req llm.Request) ([]ToolReceipt, error) {
-	var out []ToolReceipt
-	for i, m := range req.Messages {
-		if m.Role != llm.RoleTool {
-			continue
-		}
-		for _, tr := range m.ToolResults() {
-			r, err := decodeToolResult(tr)
-			if err != nil {
-				return nil, fmt.Errorf("message[%d]: %w", i, err)
-			}
-			out = append(out, r)
-		}
-	}
-	return out, nil
 }
 
 func decodeToolResult(tr llm.ToolResult) (ToolReceipt, error) {

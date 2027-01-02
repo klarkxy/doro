@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klarkxy/doro/internal/proctree"
 	"github.com/klarkxy/doro/internal/secrets"
 )
 
@@ -149,7 +150,7 @@ type managedProc struct {
 	cwd        string
 	startedAt  time.Time
 	logs       *logBuffer
-	tree       *processTree
+	tree       *proctree.Handle
 	doneCh     chan struct{}
 
 	mu            sync.Mutex
@@ -332,7 +333,7 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		tree.close()
+		tree.Close(true)
 		m.markLaunchFailed(proc)
 		return proc.snapshot(), fmt.Errorf("bgproc: start %s: %w", displayCmd, err)
 	}
@@ -341,16 +342,16 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
-	// Call tree.afterStart() BEFORE publishing proc.tree so concurrent Stop/CloseAll
+	// Call tree.AfterStart() BEFORE publishing proc.tree so concurrent Stop/CloseAll
 	// never observes an unassigned Windows Job Object. Propagate any process-tree
 	// binding error cleanly and terminate the process instead of running unmanaged.
-	if err := tree.afterStart(); err != nil {
+	if err := tree.AfterStart(); err != nil {
 		_ = cmd.Process.Kill()
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
 		_ = cmd.Wait()
-		tree.markReaped()
-		tree.close()
+		tree.MarkReaped()
+		tree.Close(true)
 		m.markLaunchFailed(proc)
 		return proc.snapshot(), fmt.Errorf("bgproc: bind process tree %s: %w", displayCmd, err)
 	}
@@ -368,7 +369,7 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 		proc.mu.Lock()
 		proc.stopRequested = true
 		proc.mu.Unlock()
-		_ = tree.stopTree(context.Background(), 0, proc.doneCh)
+		_ = tree.Stop(context.Background(), 0, proc.doneCh)
 	}
 
 	// Drain stdout and stderr concurrently.
@@ -394,9 +395,9 @@ func (m *Manager) Start(ctx context.Context, spec StartSpec) (Info, error) {
 		waitErr := cmd.Wait()
 		// Clean up any surviving descendants in the process tree (both pipe-holding
 		// and stdio-redirected children) BEFORE marking the tree reaped/closed.
-		tree.killAfterLeaderExit()
-		tree.markReaped()
-		tree.close()
+		tree.KillAfterLeaderExit()
+		tree.MarkReaped()
+		tree.Close(true)
 
 		// Drain buffered pipe output with a bounded deadline; if any rogue
 		// process still holds a pipe descriptor, force-close read ends so
@@ -906,7 +907,7 @@ func (m *Manager) stopProc(ctx context.Context, p *managedProc, grace time.Durat
 	p.mu.Unlock()
 
 	if tree != nil {
-		_ = tree.stopTree(ctx, grace, p.doneCh)
+		_ = tree.Stop(ctx, grace, p.doneCh)
 	}
 
 	// Wait for process exit & pipe reader teardown.
@@ -919,7 +920,7 @@ func (m *Manager) stopProc(ctx context.Context, p *managedProc, grace time.Durat
 		tree = p.tree
 		p.mu.Unlock()
 		if tree != nil {
-			tree.close()
+			tree.Close(true)
 		}
 		select {
 		case <-p.doneCh:

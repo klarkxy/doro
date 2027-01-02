@@ -212,7 +212,7 @@ func LookupInMemorySourceHelp(reg Registry, spec string) (*PackageHelp, string, 
 	// native modules, and no builtinSources short-circuit first so package.json
 	// exports pointing at RegisterSourceWithHelp entries are discovered).
 	memPkgView := &StaticRegistry{sources: sourcesCopy}
-	if entry, err := Resolve(memPkgView, "", "", bare); err == nil && entry != nil {
+	if entry, err := resolveRequireCJS(memPkgView, "", "", bare); err == nil && entry != nil {
 		var h *PackageHelp
 		if entry.registration != nil && entry.registration.help != nil {
 			h = entry.registration.help.clone()
@@ -428,7 +428,7 @@ type StaticRegistry struct {
 	mutVersion      uint64
 	availableCache  []ModuleInfo
 	// Non-nil only on the private, synchronous discovery view.
-	probeManifests map[*registeredSource]scannedManifest
+	probeManifests map[*registeredSource]*parsedPkgJSON
 }
 
 // NewStaticRegistry creates an empty StaticRegistry with an optional virtual SourceLoader.
@@ -822,7 +822,7 @@ func (r *StaticRegistry) listSourcePackages(available map[string]ModuleInfo) []s
 	var view *StaticRegistry
 	if bounded || available != nil {
 		view = NewStaticRegistry(nil)
-		view.probeManifests = make(map[*registeredSource]scannedManifest)
+		view.probeManifests = make(map[*registeredSource]*parsedPkgJSON)
 	}
 	r.mu.RLock()
 	owned := make(map[string]bool, len(r.native))
@@ -942,7 +942,7 @@ func (r *StaticRegistry) CheckBareSpecifier(name string) error {
 	if budget, ok := r.loader.(manifestBudget); ok {
 		reg = specifierProbe{r, budget}
 	}
-	_, err := Resolve(reg, "", "", name)
+	_, err := resolveRequireCJS(reg, "", "", name)
 	return err
 }
 
@@ -956,7 +956,7 @@ func (r *StaticRegistry) resolvePackage(name string) *ResolvedModule {
 	if r == nil || !isValidPackageName(name) || name != strings.TrimSpace(name) {
 		return nil
 	}
-	entry, err := Resolve(r, "", "", name)
+	entry, err := resolveRequireCJS(r, "", "", name)
 	if err != nil {
 		return nil
 	}

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/klarkxy/doro/desktop/internal/safepath"
+	"github.com/klarkxy/doro/internal/pathguard"
 )
 
 // Structured error kinds returned by workspace-bounded preview operations.
@@ -83,18 +83,18 @@ func HumanMessage(err error) string {
 
 // ResolveWorkspaceRoot canonicalizes the authorized workspace root directory.
 func ResolveWorkspaceRoot(rootDir string) (string, error) {
-	realRoot, err := safepath.ResolveRoot(rootDir)
+	realRoot, err := pathguard.ResolveRoot(rootDir)
 	if err != nil {
-		var re *safepath.RootError
+		var re *pathguard.RootError
 		if errors.As(err, &re) {
 			switch re.Stage {
-			case safepath.RootStageEmpty:
+			case pathguard.RootStageEmpty:
 				return "", &Error{Kind: ErrInvalidRoot, Message: "当前工作区目录为空，无法预览文件。"}
-			case safepath.RootStageAbs:
+			case pathguard.RootStageAbs:
 				return "", &Error{Kind: ErrInvalidRoot, Cause: re.Cause, Message: "无法解析工作区根目录。"}
-			case safepath.RootStageEvalSymlinks:
+			case pathguard.RootStageEvalSymlinks:
 				return "", &Error{Kind: ErrInvalidRoot, Cause: re.Cause, Message: "工作区根目录不存在或无法访问。"}
-			case safepath.RootStageStat, safepath.RootStageNotDir:
+			case pathguard.RootStageStat, pathguard.RootStageNotDir:
 				return "", &Error{Kind: ErrInvalidRoot, Cause: re.Cause, Message: "工作区根路径不是有效目录。"}
 			}
 		}
@@ -124,7 +124,7 @@ func resolveWithinResolvedRoot(realRoot, target string) (resolvedPath, relSlash 
 	}
 
 	var relClean string
-	if safepath.IsAbsoluteOrDrivePath(target) {
+	if pathguard.IsAbsoluteOrDrivePath(target) {
 		// Allow absolute paths ONLY if they resolve strictly inside realRoot.
 		candidate := target
 		if evaled, evalErr := filepath.EvalSymlinks(candidate); evalErr == nil {
@@ -132,7 +132,7 @@ func resolveWithinResolvedRoot(realRoot, target string) (resolvedPath, relSlash 
 		} else {
 			candidate = filepath.Clean(candidate)
 		}
-		if !safepath.WithinDir(realRoot, candidate) {
+		if !pathguard.WithinDir(realRoot, candidate) {
 			return "", "", &Error{
 				Kind:    ErrUnauthorizedPath,
 				Path:    target,
@@ -140,7 +140,7 @@ func resolveWithinResolvedRoot(realRoot, target string) (resolvedPath, relSlash 
 			}
 		}
 		rel, relErr := filepath.Rel(realRoot, candidate)
-		if relErr != nil || !safepath.WithinDir(realRoot, candidate) {
+		if relErr != nil || !pathguard.WithinDir(realRoot, candidate) {
 			return "", "", &Error{
 				Kind:    ErrUnauthorizedPath,
 				Path:    target,
@@ -172,7 +172,7 @@ func resolveWithinResolvedRoot(realRoot, target string) (resolvedPath, relSlash 
 		}
 	}
 
-	resolved, err := safepath.WalkContained(realRoot, relClean)
+	resolved, err := pathguard.WalkContained(realRoot, relClean)
 	if err != nil {
 		return "", "", &Error{
 			Kind:    ErrUnauthorizedPath,
@@ -182,7 +182,7 @@ func resolveWithinResolvedRoot(realRoot, target string) (resolvedPath, relSlash 
 		}
 	}
 	finalRel, err := filepath.Rel(realRoot, resolved)
-	if err != nil || !safepath.WithinDir(realRoot, resolved) {
+	if err != nil || !pathguard.WithinDir(realRoot, resolved) {
 		return "", "", &Error{
 			Kind:    ErrUnauthorizedPath,
 			Path:    target,

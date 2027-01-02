@@ -101,12 +101,16 @@ func canonicalProjectDir(dir string) string {
 	return host.ResolveWorkspaceDir(dir)
 }
 
-func normalizedPathKey(dir string) string {
-	p := filepath.ToSlash(canonicalProjectDir(dir))
+func foldPathKey(p string) string {
+	s := filepath.ToSlash(p)
 	if runtime.GOOS == "windows" {
-		p = strings.ToLower(p)
+		return strings.ToLower(s)
 	}
-	return p
+	return s
+}
+
+func normalizedPathKey(dir string) string {
+	return foldPathKey(canonicalProjectDir(dir))
 }
 
 func projectIDForDir(dir string) string {

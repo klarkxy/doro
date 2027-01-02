@@ -35,6 +35,50 @@ func isArrayIndex(name string) bool {
 // inputs and nested values cannot supply receipts. Array properties share
 // the value's byte budget and go through the same data-only validation.
 func prepareHostResult(value any, limits InputLimits, name string) (preparedValue, *SourceWarning, error) {
+	norm := limits.normalize()
+	// Fast path for common primitive Go return values: zero allocations,
+	// avoiding name+" return", goPrepState, visiting map, and valuePath.
+	switch v := value.(type) {
+	case nil:
+		if norm.MaxBytes < 0 || 4 <= norm.MaxBytes {
+			return preparedValue{kind: kindNull}, nil, nil
+		}
+	case bool:
+		cost := 5
+		if v {
+			cost = 4
+		}
+		if norm.MaxBytes < 0 || cost <= norm.MaxBytes {
+			return preparedValue{kind: kindBool, bVal: v}, nil, nil
+		}
+	case int:
+		iv := int64(v)
+		if iv >= MinSafeInteger && iv <= MaxSafeInteger && (norm.MaxBytes < 0 || integerBytes(iv) <= norm.MaxBytes) {
+			return preparedValue{kind: kindInt, iVal: iv}, nil, nil
+		}
+	case int64:
+		if v >= MinSafeInteger && v <= MaxSafeInteger && (norm.MaxBytes < 0 || integerBytes(v) <= norm.MaxBytes) {
+			return preparedValue{kind: kindInt, iVal: v}, nil, nil
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			if math.Trunc(v) == v {
+				if v >= float64(MinSafeInteger) && v <= float64(MaxSafeInteger) {
+					iv := int64(v)
+					if norm.MaxBytes < 0 || integerBytes(iv) <= norm.MaxBytes {
+						return preparedValue{kind: kindInt, iVal: iv}, nil, nil
+					}
+				}
+			} else if norm.MaxBytes < 0 || floatBytes(v) <= norm.MaxBytes {
+				return preparedValue{kind: kindFloat, fVal: v}, nil, nil
+			}
+		}
+	case string:
+		if norm.MaxBytes < 0 || len(v)+2 <= norm.MaxBytes {
+			return preparedValue{kind: kindString, sVal: v}, nil, nil
+		}
+	}
+
 	var result HostResult
 	switch v := value.(type) {
 	case HostResult:
@@ -44,11 +88,15 @@ func prepareHostResult(value any, limits InputLimits, name string) (preparedValu
 			result = *v
 		}
 	default:
-		pv, err := prepareGoValue(value, limits, false, name+" return")
+		pv, err := prepareGoValue(value, norm, false, name+" return")
 		return pv, nil, err
 	}
-	st := newGoPrepState(limits, ErrInvalidInput, false)
-	path := rootValuePath(name + " return")
+	st := goPrepState{
+		limits:   norm,
+		category: ErrInvalidInput,
+	}
+	var pathBuf [96]byte
+	path := append(append(valuePath(pathBuf[:0]), name...), " return"...)
 	pv, err := st.prepare(result.Value, 0, path)
 	if err != nil {
 		return preparedValue{}, nil, err

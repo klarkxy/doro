@@ -436,10 +436,6 @@ func (b ArchiveBoundary) Normalize() ArchiveBoundary {
 	}
 }
 
-func (b ArchiveBoundary) canonicalDigest() [sha256.Size]byte {
-	return b.Normalize().canonicalDigestNormalized()
-}
-
 func (b ArchiveBoundary) canonicalDigestNormalized() [sha256.Size]byte {
 	h := sha256.New()
 	writeLenPrefixed(h, "doro-archive-boundary")
@@ -469,12 +465,6 @@ func (b ArchiveBoundary) canonicalDigestNormalized() [sha256.Size]byte {
 	var out [sha256.Size]byte
 	copy(out[:], h.Sum(nil))
 	return out
-}
-
-// Fingerprint returns a stable, opaque 16-hex-character digest of the normalized boundary.
-func (b ArchiveBoundary) Fingerprint() string {
-	sum := b.canonicalDigest()
-	return hex.EncodeToString(sum[:])[:16]
 }
 
 // ArchiveScope holds the resolved logical grouping namespace, opaque boundary

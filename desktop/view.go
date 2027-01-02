@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/klarkxy/doro/desktop/internal/deepview"
+	"github.com/klarkxy/doro/desktop/internal/preview"
 )
 
 // One card belongs to one immutable result or one fenced block. The list
@@ -221,15 +222,8 @@ func fenceStart(s string) string {
 	return m.marker
 }
 
-func normalizedLines(s string) string {
-	if !strings.Contains(s, "\r") {
-		return s
-	}
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-}
-
 func hasDeepFence(text string) bool {
-	for s := range strings.SplitSeq(normalizedLines(text), "\n") {
+	for s := range strings.SplitSeq(preview.NormalizeLineEndings(text), "\n") {
 		if fenceStart(s) != "" {
 			return true
 		}
@@ -287,7 +281,7 @@ func fenceSlot(text string, line int, code string) int {
 	}
 	var open fenceMeta
 	ordinal := 0
-	for s := range strings.SplitSeq(normalizedLines(text), "\n") {
+	for s := range strings.SplitSeq(preview.NormalizeLineEndings(text), "\n") {
 		line--
 		if line >= 0 {
 			m, ok := fenceStartMeta(s)
@@ -322,7 +316,7 @@ type closedFence struct {
 // scanClosedDeepFences finds all closed deepui fences in document order so
 // stream-to-final reconciliation can match cards in one pass without aliasing.
 func scanClosedDeepFences(text string) []closedFence {
-	lines := strings.Split(normalizedLines(text), "\n")
+	lines := strings.Split(preview.NormalizeLineEndings(text), "\n")
 	var out []closedFence
 	ordinal := 0
 	for i := 0; i < len(lines); i++ {

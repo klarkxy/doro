@@ -128,10 +128,6 @@ type redactingStreamWriter struct {
 	capped   bool
 }
 
-func newRedactingStreamWriter(stream string, maxBytes int, scrubber *secrets.SecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
-	return newLiveRedactingStreamWriter(stream, maxBytes, newLiveSecretScrubber(scrubber), emit)
-}
-
 func newLiveRedactingStreamWriter(stream string, maxBytes int, scrubber *liveSecretScrubber, emit func(stream, chunk string)) *redactingStreamWriter {
 	w := &redactingStreamWriter{
 		stream:   stream,

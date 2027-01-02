@@ -63,8 +63,9 @@ type SecretScrubber struct {
 	mu           sync.RWMutex
 	version      atomic.Uint64
 	values       map[string]struct{}
-	sorted       []string // unique secret values (>= MinRedactSecretLen) sorted by descending length
-	sortedBytes  [][]byte // byte-slice view of sorted for zero-allocation scanning
+	sorted       []string      // unique secret values (>= MinRedactSecretLen) sorted by descending length
+	sortedBytes  [][]byte      // byte-slice view of sorted for zero-allocation scanning
+	matcher      *multiMatcher // immutable precompiled multi-pattern matcher for sorted
 	hasMultiline bool
 }
 
@@ -115,6 +116,7 @@ func (s *SecretScrubber) Clone() *SecretScrubber {
 	}
 	out.hasMultiline = s.hasMultiline
 	out.sorted = slices.Clone(s.sorted)
+	out.matcher = s.matcher
 	if len(s.sortedBytes) > 0 {
 		out.sortedBytes = make([][]byte, len(s.sortedBytes))
 		for i, b := range s.sortedBytes {
@@ -394,10 +396,11 @@ func (s *SecretScrubber) rebuildSortedLocked() {
 	for i, v := range out {
 		outBytes[i] = []byte(v)
 	}
-	// Publish fresh immutable slices. Readers may keep a snapshot after
-	// releasing the lock without cloning it for each line or chunk.
+	// Publish fresh immutable slices and precompiled matcher. Readers may keep
+	// a snapshot after releasing the lock without cloning it for each line or chunk.
 	s.sorted = out
 	s.sortedBytes = outBytes
+	s.matcher = newMultiMatcher(out, outBytes)
 	s.version.Add(1)
 }
 
@@ -508,94 +511,39 @@ func (s *SecretScrubber) RedactLinesPreservingNewlines(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	vals, _ := s.snapshot()
+	vals, _, wm := s.snapshotWithMatcher()
 	if len(vals) == 0 {
 		return text
 	}
-	out, changed := maskPreservingNewlines(text, vals)
+	out, changed := maskPreservingNewlines(text, wm, vals)
 	if !changed {
 		return out
 	}
-	for _, key := range vals {
-		if strings.Contains(key, "*") {
-			for pass := 0; changed; pass++ {
-				if pass == 32 {
-					return maskAllNonNewlines(out)
-				}
-				out, changed = maskPreservingNewlines(out, vals)
+	if wm != nil && wm.hasStar {
+		for pass := 0; changed; pass++ {
+			if pass == 32 {
+				return maskAllNonNewlines(out)
 			}
-			break
+			out, changed = maskPreservingNewlines(out, wm, vals)
 		}
 	}
 	return out
 }
 
-func maskPreservingNewlines(text string, vals []string) (string, bool) {
-	var small [8]int
-	next := small[:]
-	if len(vals) > len(small) {
-		next = make([]int, len(vals))
-	}
-	next = next[:len(vals)]
-	find := func(i, off int) {
-		at := strings.Index(text[off:], vals[i])
-		if at < 0 {
-			next[i] = len(text)
-		} else {
-			next[i] = off + at
-		}
-	}
-	for i := range vals {
-		find(i, 0)
-	}
-
-	var out strings.Builder
-	pos := 0
-	matched := false
-	for pos < len(text) {
-		start, index := len(text), -1
-		for i, at := range next {
-			if at < start {
-				start, index = at, i
-			}
-		}
-		if index < 0 {
-			break
-		}
-		end := start + len(vals[index])
-		// Merge overlapping matches in original coordinates.
-		for {
-			extended := false
-			for i := range vals {
-				for next[i] < end {
-					if next[i]+len(vals[i]) > end {
-						end = next[i] + len(vals[i])
-						extended = true
-					}
-					find(i, next[i]+1)
-				}
-			}
-			if !extended {
-				break
-			}
-		}
-		if !matched {
-			out.Grow(len(text))
-			matched = true
-		}
-		if start > pos {
-			out.WriteString(text[pos:start])
-		}
-		writeMaskedSpanPreservingNewlines(&out, text[start:end])
-		pos = end
-		for i := range vals {
-			if next[i] < pos {
-				find(i, pos)
-			}
-		}
-	}
-	if !matched {
+func maskPreservingNewlines(text string, wm *multiMatcher, vals []string) (string, bool) {
+	spans := findMergedSpans(text, wm, vals)
+	if len(spans) == 0 {
 		return text, false
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	pos := 0
+	for _, sp := range spans {
+		if sp.start > pos {
+			out.WriteString(text[pos:sp.start])
+		}
+		writeMaskedSpanPreservingNewlines(&out, text[sp.start:sp.end])
+		pos = sp.end
 	}
 	if pos < len(text) {
 		out.WriteString(text[pos:])
@@ -634,15 +582,44 @@ func (s *SecretScrubber) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	vals, _ := s.snapshot()
-	return redactLiterals(text, vals)
+	vals, _, wm := s.snapshotWithMatcher()
+	if len(vals) == 0 {
+		return text
+	}
+	return redactLiteralsWithMatcher(text, wm, vals, false)
 }
 
-func redactLiterals(text string, vals []string) string {
+func redactLiteralsWithMatcher(text string, wm *multiMatcher, vals []string, preserveLines bool) string {
+	if wm != nil && len(text) < wm.minLen {
+		return text
+	}
+	if wm != nil {
+		var small [16]rawMatch
+		matches, overlapped := wm.findAllString(text, small[:0])
+		if !overlapped && len(matches) == 0 {
+			return text
+		}
+		if !overlapped && !wm.hasStar {
+			var out strings.Builder
+			out.Grow(len(text))
+			pos := 0
+			for _, m := range matches {
+				if m.start > pos {
+					out.WriteString(text[pos:m.start])
+				}
+				out.WriteString(wm.maskFor(m.patIdx, preserveLines))
+				pos = m.end
+			}
+			if pos < len(text) {
+				out.WriteString(text[pos:])
+			}
+			return out.String()
+		}
+	}
 	out := text
 	for _, secret := range vals {
 		if strings.Contains(out, secret) {
-			out = strings.ReplaceAll(out, secret, SecretMask)
+			out = strings.ReplaceAll(out, secret, replacement(secret, preserveLines))
 		}
 	}
 	return out
@@ -652,8 +629,8 @@ func redactLiterals(text string, vals []string) string {
 // samples, including after JSON escaping. Match in the original field so
 // replacing one literal cannot expose the remainder of another.
 func (s *SecretScrubber) RedactOverlapping(text string) string {
-	vals, _ := s.snapshot()
-	masked, _ := redactPreviewRange(text, 0, len(text), vals)
+	vals, _, wm := s.snapshotWithMatcher()
+	masked, _ := redactPreviewRange(text, 0, len(text), wm, vals)
 	return masked
 }
 
@@ -665,7 +642,7 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 	if s == nil || text == "" {
 		return text, false
 	}
-	vals, _ := s.snapshot()
+	vals, _, wm := s.snapshotWithMatcher()
 	if len(vals) == 0 {
 		return text, false
 	}
@@ -683,77 +660,42 @@ func (s *SecretScrubber) RedactPreviewEdge(text string, tail bool) (string, bool
 		hi = len(TruncateUTF8Bytes(text, hi-guard))
 	}
 
-	return redactPreviewRange(text, lo, hi, vals)
+	return redactPreviewRange(text, lo, hi, wm, vals)
 }
 
-func redactPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
-	out, changed := maskPreviewRange(text, lo, hi, vals)
+func redactPreviewRange(text string, lo, hi int, wm *multiMatcher, vals []string) (string, bool) {
+	out, changed := maskPreviewRange(text, lo, hi, wm, vals)
 	if !changed {
 		return out, false
 	}
 	// Only a literal containing a mask byte can be created by a replacement.
 	// Each subsequent pass merges overlaps in the new coordinates and
 	// strictly shrinks the field (MinRedactSecretLen > len(SecretMask)).
-	for _, key := range vals {
-		if strings.Contains(key, "*") {
-			// A repeated suffix such as "***aaaaa" can otherwise remove
-			// only five bytes per pass. Fail closed on pathological chains.
-			for pass := 0; changed; pass++ {
-				if pass == 32 {
-					return SecretMask, true
-				}
-				out, changed = maskPreviewRange(out, 0, len(out), vals)
+	if wm != nil && wm.hasStar {
+		// A repeated suffix such as "***aaaaa" can otherwise remove
+		// only five bytes per pass. Fail closed on pathological chains.
+		for pass := 0; changed; pass++ {
+			if pass == 32 {
+				return SecretMask, true
 			}
-			break
+			out, changed = maskPreviewRange(out, 0, len(out), wm, vals)
 		}
 	}
 	return out, true
 }
 
-func maskPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
-	// Merge matches in source order. Keep just one cursor per literal, so
-	// a single hit in a large field needs no per-byte bitmap or match list.
-	var small [8]int
-	next := small[:]
-	if len(vals) > len(small) {
-		next = make([]int, len(vals))
-	}
-	next = next[:len(vals)]
-	find := func(i, off int) {
-		at := strings.Index(text[off:], vals[i])
-		if at < 0 {
-			next[i] = len(text)
-		} else {
-			next[i] = off + at
-		}
-	}
-	for i := range vals {
-		find(i, 0)
+func maskPreviewRange(text string, lo, hi int, wm *multiMatcher, vals []string) (string, bool) {
+	spans := findMergedSpans(text, wm, vals)
+	if len(spans) == 0 {
+		return text[lo:hi], false
 	}
 	var out strings.Builder
 	pos := lo
-	matched := false
-	for pos < hi {
-		start, index := len(text), -1
-		for i, at := range next {
-			if at < start {
-				start, index = at, i
-			}
-		}
-		if index < 0 {
+	for _, sp := range spans {
+		if sp.start >= hi {
 			break
 		}
-		matched = true
-		if start >= hi {
-			break
-		}
-		key := vals[index]
-		off := start + len(key)
-		// Fold all self-overlaps starting before off into this interval.
-		window := text[start : off+min(len(key)-1, len(text)-off)]
-		end := off + strings.LastIndex(window, key)
-		find(index, off)
-		if end <= pos {
+		if sp.end <= pos {
 			continue
 		}
 		// A match straddling lo starts the first mask. Later overlaps
@@ -761,14 +703,14 @@ func maskPreviewRange(text string, lo, hi int, vals []string) (string, bool) {
 		if out.Len() == 0 {
 			out.Grow(hi - lo)
 		}
-		if pos == lo || start >= pos {
-			out.WriteString(text[pos:max(pos, start)])
+		if pos == lo || sp.start >= pos {
+			out.WriteString(text[pos:max(pos, sp.start)])
 			out.WriteString(SecretMask)
 		}
-		pos = end
+		pos = sp.end
 	}
 	if out.Len() == 0 {
-		return text[lo:hi], matched
+		return text[lo:hi], true
 	}
 	out.WriteString(text[min(pos, hi):hi])
 	return out.String(), true
@@ -781,19 +723,11 @@ func (s *SecretScrubber) RedactPreservingLines(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	s.mu.RLock()
-	vals := s.sorted
-	s.mu.RUnlock()
+	vals, _, wm := s.snapshotWithMatcher()
 	if len(vals) == 0 {
 		return text
 	}
-	out := text
-	for _, secret := range vals {
-		if strings.Contains(out, secret) {
-			out = strings.ReplaceAll(out, secret, maskPreservingLines(secret))
-		}
-	}
-	return out
+	return redactLiteralsWithMatcher(text, wm, vals, true)
 }
 
 func maskPreservingLines(secret string) string {
@@ -836,6 +770,15 @@ func (s *SecretScrubber) snapshot() ([]string, [][]byte) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.sorted, s.sortedBytes
+}
+
+func (s *SecretScrubber) snapshotWithMatcher() ([]string, [][]byte, *multiMatcher) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sorted, s.sortedBytes, s.matcher
 }
 
 // MaskPreservingLines replaces a secret with SecretMask while keeping newline

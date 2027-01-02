@@ -41,10 +41,6 @@ func ReadOnly() HostCaps { return capstate.ReadOnly() }
 // FullLocal returns the standard local host capability set (fs, exec, env).
 func FullLocal() HostCaps { return capstate.FullLocal() }
 
-// CanonicalCombinations returns all 9 normalized valid HostCaps combinations in
-// deterministic order.
-func CanonicalCombinations() []HostCaps { return capstate.CanonicalCombinations() }
-
 // Parse parses a comma-separated capability specification into a normalized HostCaps.
 func Parse(raw string) (HostCaps, error) { return capstate.Parse(raw) }
 

@@ -9,8 +9,13 @@ type Options struct {
 	// WireCancel sets cmd.Cancel to terminate the full process tree when cmd is
 	// created with exec.CommandContext.
 	WireCancel bool
+
 	// FailClosed causes Prepare and AfterStart to return an error instead of
 	// falling back to direct-process termination if platform process-tree setup
 	// (such as Windows Job Object creation or assignment) fails.
 	FailClosed bool
+
+	// ErrorPrefix optionally prefixes returned errors (for example "bgproc").
+	// When empty, "proctree" is used.
+	ErrorPrefix string
 }

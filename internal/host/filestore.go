@@ -263,10 +263,13 @@ type FileArchiveStore struct {
 	allowEnvKeys      []string
 	clock             func() time.Time
 
-	// Lock order: pruneMu must always be acquired before mu.
+	// Lock order: pruneMu -> mu -> indexMu.
 	pruneMu   sync.Mutex
 	mu        sync.RWMutex
 	lastPrune time.Time
+
+	indexMu sync.RWMutex
+	idx     archiveIndex
 }
 
 // NewFileArchiveStore validates cfg and creates a ready FileArchiveStore.
@@ -401,14 +404,31 @@ func (s *FileArchiveStore) Save(ctx context.Context, snap PersistedSession, vm V
 	}
 
 	scopePath, filePath := s.pathsForKey(key)
+	scopeDir := filepath.Base(scopePath)
+	preDirInfo, preDirErr := os.Stat(scopePath)
+	var preRootInfo os.FileInfo
+	var preRootErr error
+	needRootStat := s.needsRootStatOnSave(scopeDir)
+	if needRootStat {
+		preRootInfo, preRootErr = os.Stat(s.dir)
+	}
 	if err := os.MkdirAll(scopePath, archiveDirPerm); err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("host: create archive dir: %w", err)
 	}
-	if err := writeFileAtomic(scopePath, filePath, payload.Bytes()); err != nil {
+	payloadBytes := payload.Bytes()
+	if err := writeFileAtomic(scopePath, filePath, payloadBytes); err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("host: write archive %q: %w", key, err)
 	}
+	fileInfo, fErr := os.Lstat(filePath)
+	dirInfo, dErr := os.Stat(scopePath)
+	var rootInfo os.FileInfo
+	var rErr error
+	if needRootStat {
+		rootInfo, rErr = os.Stat(s.dir)
+	}
+	s.indexRecordSave(scopeDir, filepath.Base(filePath), filePath, env, int64(len(payloadBytes)), fileInfo, fErr, preDirInfo, preDirErr, dirInfo, dErr, preRootInfo, preRootErr, rootInfo, rErr)
 
 	shouldPrune := false
 	if s.retention > 0 && s.autoPruneInterval > 0 {
@@ -459,7 +479,7 @@ func (s *FileArchiveStore) Load(ctx context.Context, key SessionKey) (*Persisted
 	}
 
 	_, filePath := s.pathsForKey(key)
-	raw, info, err := s.readArchiveFile(ctx, filePath, nil)
+	raw, info, err := s.readArchiveFile(ctx, filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, errNonRegularArchive) {
 			return nil, nil
@@ -523,10 +543,15 @@ func (s *FileArchiveStore) Delete(ctx context.Context, key SessionKey) error {
 	defer s.mu.Unlock()
 
 	scopePath, filePath := s.pathsForKey(key)
+	preDirInfo, preDirErr := os.Stat(scopePath)
+	preRootInfo, preRootErr := os.Stat(s.dir)
 	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("host: delete archive %q: %w", key, err)
 	}
 	removeDirIfEmpty(scopePath)
+	dirInfo, dErr := os.Stat(scopePath)
+	rootInfo, rErr := os.Stat(s.dir)
+	s.indexRecordDelete(filepath.Base(scopePath), filepath.Base(filePath), preDirInfo, preDirErr, dirInfo, dErr, preRootInfo, preRootErr, rootInfo, rErr)
 	return nil
 }
 
@@ -575,7 +600,7 @@ func (s *FileArchiveStore) List(ctx context.Context, namespace string) ([]Persis
 	}
 
 	ns := strings.TrimSpace(namespace)
-	scopePath := filepath.Join(s.dir, scopeDirName(ns))
+	_, scopePath := s.resolveScopePath(ns)
 	return s.listScope(ctx, scopePath, &ns)
 }
 
@@ -592,7 +617,7 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 		return nil, nil
 	}
 
-	entries, err := s.readScopeEntries(s.dir)
+	scopeDirs, err := s.listArchiveScopeDirs()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -601,14 +626,11 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 	}
 
 	var out []PersistedSession
-	for _, entry := range entries {
+	for _, scopeDir := range scopeDirs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !entry.IsDir() || !isArchiveScopeDir(entry.Name()) {
-			continue
-		}
-		scopePath := filepath.Join(s.dir, entry.Name())
+		scopePath := filepath.Join(s.dir, scopeDir)
 		items, err := s.listScope(ctx, scopePath, nil)
 		if err != nil {
 			return nil, err
@@ -625,41 +647,248 @@ func (s *FileArchiveStore) ListAll(ctx context.Context) ([]PersistedSession, err
 	return out, nil
 }
 
-func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, wantNamespace *string) ([]PersistedSession, error) {
-	files, err := s.readScopeEntries(scopePath)
+func (s *FileArchiveStore) listArchiveScopeDirs() ([]string, error) {
+	rootInfo, err := os.Stat(s.dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			s.indexDropAll()
+		}
+		return nil, err
+	}
+	wallNow := time.Now()
+	if !isRacyModTime(rootInfo.ModTime(), wallNow) {
+		s.indexMu.RLock()
+		if s.idx.root.complete && s.idx.root.dirModTime.Equal(rootInfo.ModTime()) {
+			dirs := slices.Clone(s.idx.root.scopeDirs)
+			s.indexMu.RUnlock()
+			return dirs, nil
+		}
+		s.indexMu.RUnlock()
+	}
+
+	startGen := s.currentIndexGen()
+	entries, err := s.readScopeEntries(s.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.indexDropAll()
+		}
+		return nil, err
+	}
+	dirs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && isArchiveScopeDir(entry.Name()) {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	if postInfo, pErr := os.Stat(s.dir); pErr == nil && postInfo.ModTime().Equal(rootInfo.ModTime()) {
+		s.indexStoreRoot(rootInfo.ModTime(), slices.Clone(dirs), startGen)
+	}
+	return dirs, nil
+}
+
+func (s *FileArchiveStore) tryListScopeFromIndex(ctx context.Context, scopePath, scopeDir string, wantNamespace *string, dirModTime, wallNow, now time.Time) ([]PersistedSession, bool, error) {
+	if isRacyModTime(dirModTime, wallNow) {
+		return nil, false, nil
+	}
+	type cachedItem struct {
+		fullPath string
+		size     int64
+		modTime  time.Time
+		entry    *cachedSessionEntry
+	}
+
+	s.indexMu.RLock()
+	sc := s.idx.scopes[scopeDir]
+	if sc == nil || !sc.complete || sc.headerOnlyCount > 0 || !sc.dirModTime.Equal(dirModTime) || sc.isAnyFileRacy(wallNow) {
+		s.indexMu.RUnlock()
+		return nil, false, nil
+	}
+	items := make([]cachedItem, 0, len(sc.files))
+	for fileName, m := range sc.files {
+		if m.version != ArchiveSchemaVersion {
+			continue
+		}
+		if s.isExpired(m.archivedAt, now) {
+			// Expired file needs on-disk cleanup via removeIfUnchanged.
+			s.indexMu.RUnlock()
+			return nil, false, nil
+		}
+		if !m.valid {
+			// Preserve cold listScope parity for v1 archives with filename/key mismatch.
+			s.indexMu.RUnlock()
+			return nil, false, nil
+		}
+		if wantNamespace != nil && m.key.Namespace != *wantNamespace {
+			continue
+		}
+		if !archiveBoundaryMatches(m.key.Namespace, m.boundaryVersion) {
+			continue
+		}
+		ce := s.idx.sessionCache[sessionCacheKey{scopeDir: scopeDir, fileName: fileName}]
+		if ce == nil || ce.size != m.size || !ce.modTime.Equal(m.modTime) {
+			s.indexMu.RUnlock()
+			return nil, false, nil
+		}
+		fp := m.fullPath
+		if fp == "" {
+			fp = filepath.Join(scopePath, fileName)
+		}
+		items = append(items, cachedItem{
+			fullPath: fp,
+			size:     m.size,
+			modTime:  m.modTime,
+			entry:    ce,
+		})
+	}
+	s.indexMu.RUnlock()
+
+	out := make([]PersistedSession, 0, len(items))
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		linfo, err := os.Lstat(it.fullPath)
+		if err != nil || !linfo.Mode().IsRegular() ||
+			linfo.Size() != it.size || !linfo.ModTime().Equal(it.modTime) ||
+			isRacyModTime(linfo.ModTime(), wallNow) {
+			return nil, false, nil
+		}
+		out = append(out, clonePersistedSession(it.entry.session))
+	}
+	if len(out) == 0 {
+		s.mu.Lock()
+		removeDirIfEmpty(scopePath)
+		s.mu.Unlock()
+	}
+	slices.SortFunc(out, func(a, b PersistedSession) int {
+		return cmp.Compare(a.Key.Name, b.Key.Name)
+	})
+	return out, true, nil
+}
+
+func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, wantNamespace *string) ([]PersistedSession, error) {
+	scopeDir := filepath.Base(scopePath)
+	dirInfo, err := os.Stat(scopePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.indexDropScope(scopeDir)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("host: read archive scope dir: %w", err)
 	}
 
+	wallNow := time.Now()
 	now := s.clock()
+	if cached, ok, err := s.tryListScopeFromIndex(ctx, scopePath, scopeDir, wantNamespace, dirInfo.ModTime(), wallNow, now); err != nil {
+		return nil, err
+	} else if ok {
+		return cached, nil
+	}
+
+	startGen := s.currentIndexGen()
+	files, err := s.readScopeEntries(scopePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.indexDropScope(scopeDir)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("host: read archive scope dir: %w", err)
+	}
+
 	var out []PersistedSession
+	newFiles := make(map[string]*archiveFileMeta, len(files))
+	complete := true
+	removedAny := false
+
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+		name := f.Name()
+		if f.IsDir() || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		fullPath := filepath.Join(scopePath, f.Name())
-		raw, info, err := s.readArchiveFile(ctx, fullPath, nil)
+		if !f.Type().IsRegular() {
+			continue
+		}
+		fullPath := filepath.Join(scopePath, name)
+		info, iErr := f.Info()
+		if iErr == nil && !isRacyModTime(info.ModTime(), wallNow) {
+			if ce, ok := s.getCachedSession(scopeDir, name, info.Size(), info.ModTime()); ok {
+				if !s.isExpired(ce.session.Archive.ArchivedAt, now) {
+					normKey := ce.session.Key.Normalize()
+					meta := &archiveFileMeta{
+						fullPath:        fullPath,
+						size:            info.Size(),
+						modTime:         info.ModTime(),
+						version:         ArchiveSchemaVersion,
+						boundaryVersion: ce.boundaryVersion,
+						archivedAt:      ce.session.Archive.ArchivedAt,
+						pruneArchivedAt: ce.pruneArchivedAt,
+					}
+					if normKey.Validate() == nil && archiveBoundaryMatches(normKey.Namespace, ce.boundaryVersion) && sessionFileName(normKey.Name) == name {
+						meta.valid = true
+						meta.sessionID = ce.session.SessionID
+						meta.key = normKey
+					}
+					newFiles[name] = meta
+					if (wantNamespace == nil || normKey.Namespace == *wantNamespace) && archiveBoundaryMatches(normKey.Namespace, ce.boundaryVersion) {
+						out = append(out, clonePersistedSession(ce.session))
+					}
+					continue
+				}
+			}
+		}
+
+		raw, fileInfo, err := s.readArchiveFile(ctx, fullPath)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errNonRegularArchive) {
+				complete = false
 			}
 			continue
 		}
 		var env diskArchiveEnvelope
 		if err := json.Unmarshal(raw, &env); err != nil || env.Version != ArchiveSchemaVersion {
+			newFiles[name] = &archiveFileMeta{
+				size:    fileInfo.Size(),
+				modTime: fileInfo.ModTime(),
+				version: env.Version,
+			}
 			continue
 		}
 		if s.isExpired(env.Session.Archive.ArchivedAt, now) {
-			_, _ = s.removeIfUnchanged(fullPath, info, false)
+			if removed, _ := s.removeIfUnchanged(fullPath, fileInfo, false); removed {
+				removedAny = true
+			} else {
+				complete = false
+			}
 			continue
 		}
 		normKey := env.Session.Key.Normalize()
+		pruneAt := env.ArchivedAt
+		if pruneAt.IsZero() {
+			pruneAt = env.Session.Archive.ArchivedAt
+		}
+		meta := &archiveFileMeta{
+			fullPath:        fullPath,
+			size:            fileInfo.Size(),
+			modTime:         fileInfo.ModTime(),
+			version:         env.Version,
+			boundaryVersion: env.BoundaryVersion,
+			archivedAt:      env.Session.Archive.ArchivedAt,
+			pruneArchivedAt: pruneAt,
+		}
+		if normKey.Validate() == nil && archiveBoundaryMatches(normKey.Namespace, env.BoundaryVersion) && sessionFileName(normKey.Name) == name {
+			meta.valid = true
+			meta.sessionID = env.Session.SessionID
+			meta.key = normKey
+		}
+		newFiles[name] = meta
+		s.putCachedSession(scopeDir, name, fileInfo.Size(), fileInfo.ModTime(), env.BoundaryVersion, pruneAt, env.Session, startGen)
+
 		if wantNamespace != nil && normKey.Namespace != *wantNamespace {
 			continue
 		}
@@ -672,6 +901,13 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 		s.mu.Lock()
 		removeDirIfEmpty(scopePath)
 		s.mu.Unlock()
+		if _, err := os.Stat(scopePath); errors.Is(err, os.ErrNotExist) {
+			s.indexDropScope(scopeDir)
+		}
+	} else if complete && !removedAny {
+		if postInfo, pErr := os.Stat(scopePath); pErr == nil && postInfo.ModTime().Equal(dirInfo.ModTime()) {
+			s.indexStoreScope(scopeDir, dirInfo.ModTime(), newFiles, true, startGen)
+		}
 	}
 
 	slices.SortFunc(out, func(a, b PersistedSession) int {
@@ -681,7 +917,7 @@ func (s *FileArchiveStore) listScope(ctx context.Context, scopePath string, want
 }
 
 func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Time) (int, error) {
-	entries, err := s.readScopeEntries(s.dir)
+	scopeDirs, err := s.listArchiveScopeDirs()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
@@ -689,48 +925,218 @@ func (s *FileArchiveStore) pruneExpiredUnlocked(ctx context.Context, now time.Ti
 		return 0, fmt.Errorf("host: read archive root for prune: %w", err)
 	}
 
+	wallNow := time.Now()
 	pruned := 0
 	var firstErr error
-	for _, entry := range entries {
+	for _, scopeDir := range scopeDirs {
 		if err := ctx.Err(); err != nil {
 			return pruned, err
 		}
-		if !entry.IsDir() || !isArchiveScopeDir(entry.Name()) {
-			continue
-		}
-		scopePath := filepath.Join(s.dir, entry.Name())
-		files, err := s.readScopeEntries(scopePath)
+		scopePath := filepath.Join(s.dir, scopeDir)
+		dirInfo, err := os.Stat(scopePath)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			if errors.Is(err, os.ErrNotExist) {
+				s.indexDropScope(scopeDir)
+			} else if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+
+		// Fast path: if scope directory and all indexed files are unchanged and non-racy,
+		// skip the entire scope in O(1) when no entry is expired, or touch only expired entries.
+		if handled, n, err := s.tryPruneScopeFromIndex(ctx, scopePath, scopeDir, dirInfo.ModTime(), wallNow, now); handled {
+			pruned += n
+			if err != nil {
+				if ctx.Err() != nil {
+					return pruned, err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+			continue
+		}
+
+		startGen := s.currentIndexGen()
+		files, err := s.readScopeEntries(scopePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				s.indexDropScope(scopeDir)
+			} else if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		var oldFiles map[string]*archiveFileMeta
+		s.indexMu.RLock()
+		if sc := s.idx.scopes[scopeDir]; sc != nil && len(sc.files) > 0 {
+			oldFiles = make(map[string]*archiveFileMeta, len(sc.files))
+			for k, v := range sc.files {
+				oldFiles[k] = v
+			}
+		}
+		s.indexMu.RUnlock()
+
+		newFiles := make(map[string]*archiveFileMeta, len(files))
+		complete := true
+		prunedInScope := 0
+
 		for _, f := range files {
 			if err := ctx.Err(); err != nil {
 				return pruned, err
 			}
-			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+			name := f.Name()
+			if f.IsDir() || !strings.HasSuffix(name, ".json") {
 				continue
 			}
-			fullPath := filepath.Join(scopePath, f.Name())
+			if !f.Type().IsRegular() {
+				continue
+			}
+			fullPath := filepath.Join(scopePath, name)
+			info, iErr := f.Info()
+			prev := oldFiles[name]
+			if iErr == nil && prev != nil && prev.size == info.Size() && prev.modTime.Equal(info.ModTime()) && !isRacyModTime(info.ModTime(), wallNow) {
+				if prev.version != ArchiveSchemaVersion || !s.isExpired(prev.pruneArchivedAt, now) {
+					newFiles[name] = prev
+					continue
+				}
+				// Indexed entry is expired: verify header & FileInfo on disk before unlinking.
+				origInfo, version, archivedAt, err := s.readArchiveHeader(fullPath)
+				if err != nil || version != ArchiveSchemaVersion {
+					if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errNonRegularArchive) {
+						complete = false
+					}
+					continue
+				}
+				if s.isExpired(archivedAt, now) {
+					if removed, err := s.removeIfUnchanged(fullPath, origInfo, false); removed {
+						pruned++
+						prunedInScope++
+						continue
+					} else if err != nil && firstErr == nil {
+						firstErr = err
+					}
+				}
+				newFiles[name] = &archiveFileMeta{
+					size:            origInfo.Size(),
+					modTime:         origInfo.ModTime(),
+					headerOnly:      true,
+					version:         version,
+					pruneArchivedAt: archivedAt,
+				}
+				continue
+			}
+
 			origInfo, version, archivedAt, err := s.readArchiveHeader(fullPath)
-			if err != nil || version != ArchiveSchemaVersion {
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errNonRegularArchive) {
+					complete = false
+				}
 				continue
 			}
-			if s.isExpired(archivedAt, now) {
+			if version == ArchiveSchemaVersion && s.isExpired(archivedAt, now) {
 				if removed, err := s.removeIfUnchanged(fullPath, origInfo, false); removed {
 					pruned++
+					prunedInScope++
+					continue
 				} else if err != nil && firstErr == nil {
 					firstErr = err
 				}
 			}
+			// Preserve full lookup metadata if the file stats match an existing full entry.
+			if prev != nil && !prev.headerOnly && prev.size == origInfo.Size() && prev.modTime.Equal(origInfo.ModTime()) {
+				newFiles[name] = prev
+			} else {
+				newFiles[name] = &archiveFileMeta{
+					size:            origInfo.Size(),
+					modTime:         origInfo.ModTime(),
+					headerOnly:      true,
+					version:         version,
+					pruneArchivedAt: archivedAt,
+				}
+			}
 		}
+
+		if len(files) == 0 || prunedInScope > 0 {
+			s.mu.Lock()
+			removeDirIfEmpty(scopePath)
+			s.mu.Unlock()
+			if _, err := os.Stat(scopePath); errors.Is(err, os.ErrNotExist) {
+				s.indexDropScope(scopeDir)
+				continue
+			}
+		}
+		if complete && prunedInScope == 0 {
+			if postInfo, pErr := os.Stat(scopePath); pErr == nil && postInfo.ModTime().Equal(dirInfo.ModTime()) {
+				s.indexStoreScope(scopeDir, dirInfo.ModTime(), newFiles, true, startGen)
+			}
+		}
+	}
+	return pruned, firstErr
+}
+
+func (s *FileArchiveStore) tryPruneScopeFromIndex(ctx context.Context, scopePath, scopeDir string, dirModTime, wallNow, now time.Time) (bool, int, error) {
+	if isRacyModTime(dirModTime, wallNow) {
+		return false, 0, nil
+	}
+	s.indexMu.RLock()
+	sc := s.idx.scopes[scopeDir]
+	if sc == nil || !sc.complete || !sc.dirModTime.Equal(dirModTime) || sc.isAnyFileRacy(wallNow) {
+		s.indexMu.RUnlock()
+		return false, 0, nil
+	}
+	if len(sc.files) == 0 {
+		s.indexMu.RUnlock()
 		s.mu.Lock()
 		removeDirIfEmpty(scopePath)
 		s.mu.Unlock()
+		if _, err := os.Stat(scopePath); errors.Is(err, os.ErrNotExist) {
+			s.indexDropScope(scopeDir)
+		}
+		return true, 0, nil
 	}
-	return pruned, firstErr
+	if sc.minPruneArchived.IsZero() || !s.isExpired(sc.minPruneArchived, now) {
+		s.indexMu.RUnlock()
+		return true, 0, nil
+	}
+	var expiredNames []string
+	for name, m := range sc.files {
+		if m.version == ArchiveSchemaVersion && s.isExpired(m.pruneArchivedAt, now) {
+			expiredNames = append(expiredNames, name)
+		}
+	}
+	s.indexMu.RUnlock()
+
+	pruned := 0
+	var firstErr error
+	for _, name := range expiredNames {
+		if err := ctx.Err(); err != nil {
+			return true, pruned, err
+		}
+		fullPath := filepath.Join(scopePath, name)
+		origInfo, version, archivedAt, err := s.readArchiveHeader(fullPath)
+		if err != nil || version != ArchiveSchemaVersion {
+			continue
+		}
+		if s.isExpired(archivedAt, now) {
+			if removed, err := s.removeIfUnchanged(fullPath, origInfo, false); removed {
+				pruned++
+			} else if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if pruned > 0 {
+		s.mu.Lock()
+		removeDirIfEmpty(scopePath)
+		s.mu.Unlock()
+		if _, err := os.Stat(scopePath); errors.Is(err, os.ErrNotExist) {
+			s.indexDropScope(scopeDir)
+		}
+	}
+	return true, pruned, firstErr
 }
 
 // readArchiveHeader opens path, stats the open file descriptor, and streams just the

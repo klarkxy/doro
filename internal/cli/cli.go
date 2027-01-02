@@ -462,40 +462,22 @@ func (a *App) runAgent(args []string) int {
 	registerCommonFlags(fs, &common, &capsFlag)
 
 	var (
-		promptVal         string
-		modelFlag         string
-		baseURLFlag       string
-		protocolFlag      string
-		effortFlag        string
-		contextWindowFlag int
-		maxTokens         int
-		maxSteps          int
-		maxToolCalls      int
-		maxDuration       time.Duration
-		maxTokensBudget   int64
-		historyPath       string
-		confirmFlag       bool
-		noSetupFlag       bool
-		sysPromptFlags    systemPromptFlags
-		outPathFlags      outputPathFlags
-		outputSchemaPath  string
-		outputSchemaSet   bool
+		promptVal        string
+		modelFlags       modelRunFlags
+		historyPath      string
+		confirmFlag      bool
+		noSetupFlag      bool
+		sysPromptFlags   systemPromptFlags
+		outPathFlags     outputPathFlags
+		outputSchemaPath string
+		outputSchemaSet  bool
 	)
 	fs.StringVar(&promptVal, "p", "", "run a one-shot task with the given prompt (use '-' to read from stdin)")
 	fs.StringVar(&promptVal, "prompt", "", "alias for -p")
 	fs.BoolVar(&common.JSONOutput, "json", false, "emit newline-delimited JSON events (with -p)")
 	fs.BoolVar(&common.AllowNested, "allow-nested", false, "explicitly allow starting doro Agent when DORO_NESTED=1 is detected")
 	fs.StringVar(&common.ConfigPath, "config", "", "path to JSON model configuration file")
-	fs.StringVar(&modelFlag, "model", "", "override model name")
-	fs.StringVar(&baseURLFlag, "base-url", "", "override model API base URL")
-	fs.StringVar(&protocolFlag, "protocol", "", "override model API protocol (anthropic | openai | openai-responses | auto)")
-	fs.StringVar(&effortFlag, "effort", "", "override reasoning effort (default | off | minimal | low | medium | high | xhigh)")
-	fs.IntVar(&contextWindowFlag, "context-window", 0, "override model context window in tokens")
-	fs.IntVar(&maxTokens, "max-tokens", 0, "optional per-step max output tokens")
-	fs.IntVar(&maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
-	fs.IntVar(&maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
-	fs.DurationVar(&maxDuration, "max-duration", 0, "optional maximum wall-clock duration per turn (0 = unlimited)")
-	fs.Int64Var(&maxTokensBudget, "max-tokens-budget", 0, "optional maximum cumulative token budget per turn (0 = unlimited)")
+	modelFlags.register(fs)
 	fs.StringVar(&historyPath, "history", "", "optional JSON file to load/save conversation history for explicit continuation")
 	fs.BoolVar(&confirmFlag, "confirm", false, "require inline y/n confirmation before each run_code invocation")
 	fs.BoolVar(&noSetupFlag, "no-setup", false, "skip first-run interactive model setup wizard and open pure JS REPL")
@@ -575,27 +557,9 @@ func (a *App) runAgent(args []string) int {
 		common.ApprovalModeSet = true
 	}
 
-	if maxTokens < 0 {
-		return failConfig("--max-tokens must be >= 0 (got %d)", maxTokens)
-	}
-	if contextWindowFlag < 0 {
-		return failConfig("--context-window must be >= 0 (got %d)", contextWindowFlag)
-	}
-	parsedEffort, err := llm.ParseReasoningEffort(effortFlag)
+	parsedEffort, err := modelFlags.validate()
 	if err != nil {
 		return failConfig("%v", err)
-	}
-	if maxSteps < 0 {
-		return failConfig("--max-steps must be >= 0 (got %d)", maxSteps)
-	}
-	if maxToolCalls < 0 {
-		return failConfig("--max-tool-calls must be >= 0 (got %d)", maxToolCalls)
-	}
-	if maxDuration < 0 {
-		return failConfig("--max-duration must be >= 0 (got %s)", maxDuration)
-	}
-	if maxTokensBudget < 0 {
-		return failConfig("--max-tokens-budget must be >= 0 (got %d)", maxTokensBudget)
 	}
 	if err := sysPromptFlags.validateSyntax(); err != nil {
 		return failConfig("%v", err)
@@ -652,20 +616,9 @@ func (a *App) runAgent(args []string) int {
 	//   first-run setup wizard on interactive TTY when no user config exists, and falls back
 	//   cleanly to pure JS REPL mode when unconfigured (no exit code 2).
 	hasModel := false
-	modelCfg, modelErr := ResolveModelConfigWithOptions(ModelConfigOptions{
-		ConfigPath:           common.ConfigPath,
-		WorkDir:              explicitCLIWD,
-		WorkDirs:             common.EffectiveWorkDirs(""),
-		FallbackWorkDir:      effectiveWD,
-		Getenv:               a.getenv,
-		Protocol:             protocolFlag,
-		BaseURL:              baseURLFlag,
-		Model:                modelFlag,
-		MaxTokens:            maxTokens,
-		Effort:               string(parsedEffort),
-		ContextWindow:        contextWindowFlag,
-		SkipEffortValidation: a.LLMClient != nil,
-	})
+	modelCfg, modelErr := ResolveModelConfigWithOptions(modelFlags.modelConfigOptions(
+		common, explicitCLIWD, effectiveWD, a.getenv, parsedEffort, a.LLMClient != nil,
+	))
 	explicitConfigSet := strings.TrimSpace(common.ConfigPath) != "" || strings.TrimSpace(a.getenv(EnvConfigFile)) != ""
 	switch {
 	case modelErr == nil:
@@ -673,31 +626,10 @@ func (a *App) runAgent(args []string) int {
 	case a.LLMClient != nil && (errors.Is(modelErr, ErrModelConfigMissing) || errors.Is(modelErr, os.ErrNotExist)):
 		hasModel = true
 		if errors.Is(modelErr, os.ErrNotExist) {
-			modelCfg = ModelConfig{}
-			if envErr := applyEnvModelConfig(&modelCfg, a.getenv, strings.ToLower(strings.TrimSpace(protocolFlag))); envErr != nil {
+			var envErr error
+			modelCfg, envErr = modelFlags.fallbackInjectedModelConfig(a.getenv, parsedEffort)
+			if envErr != nil {
 				return failConfig("%v", envErr)
-			}
-			if v := strings.ToLower(strings.TrimSpace(protocolFlag)); v != "" {
-				modelCfg.Protocol = v
-				modelCfg.Provider = v
-			}
-			if v := strings.TrimSpace(modelFlag); v != "" {
-				modelCfg.Model = v
-			}
-			if v := strings.TrimSpace(baseURLFlag); v != "" {
-				modelCfg.BaseURL = v
-			}
-			if maxTokens > 0 {
-				modelCfg.MaxTokens = maxTokens
-				modelCfg.CLIMaxTokens = maxTokens
-			}
-			if parsedEffort != "" {
-				modelCfg.Effort = parsedEffort
-				modelCfg.CLIEffort = parsedEffort
-			}
-			if contextWindowFlag > 0 {
-				modelCfg.ContextWindow = contextWindowFlag
-				modelCfg.CLIContextWindow = contextWindowFlag
 			}
 		}
 		modelCfg.Source = "injected"
@@ -829,10 +761,10 @@ func (a *App) runAgent(args []string) int {
 			Confirm:        confirmFlag,
 			HistoryPath:    strings.TrimSpace(historyPath),
 			SystemPrompt:   resolvedSystemPrompt,
-			MaxSteps:       maxSteps,
-			MaxToolCalls:   maxToolCalls,
-			MaxDuration:    maxDuration,
-			MaxTotalTokens: maxTokensBudget,
+			MaxSteps:       modelFlags.maxSteps,
+			MaxToolCalls:   modelFlags.maxToolCalls,
+			MaxDuration:    modelFlags.maxDuration,
+			MaxTotalTokens: modelFlags.maxTokensBudget,
 			ToolTimeout:    common.Timeout,
 			ForcePrompt:    a.AgentPrompt,
 			ActionDecider:  interactiveDecider,
@@ -868,8 +800,8 @@ func (a *App) runAgent(args []string) int {
 			OutputPath:      outputPath,
 			OutputSchema:    compiledOutputSchema,
 			SystemPrompt:    resolvedSystemPrompt,
-			MaxDuration:     maxDuration,
-			MaxTotalTokens:  maxTokensBudget,
+			MaxDuration:     modelFlags.maxDuration,
+			MaxTotalTokens:  modelFlags.maxTokensBudget,
 			ModelConfig:     modelCfg,
 			EffectiveConfig: eff,
 			ModeOptions:     modeOpts,
@@ -889,10 +821,10 @@ func (a *App) runAgent(args []string) int {
 		Confirm:          confirmFlag,
 		HistoryPath:      strings.TrimSpace(historyPath),
 		SystemPrompt:     resolvedSystemPrompt,
-		MaxSteps:         maxSteps,
-		MaxToolCalls:     maxToolCalls,
-		MaxDuration:      maxDuration,
-		MaxTotalTokens:   maxTokensBudget,
+		MaxSteps:         modelFlags.maxSteps,
+		MaxToolCalls:     modelFlags.maxToolCalls,
+		MaxDuration:      modelFlags.maxDuration,
+		MaxTotalTokens:   modelFlags.maxTokensBudget,
 		ToolTimeout:      common.Timeout,
 		ModelConfig:      modelCfg,
 		Effective:        eff,
@@ -1967,4 +1899,105 @@ func runSmoke(stdout io.Writer) error {
 	}
 	_, err = fmt.Fprintln(stdout, string(data))
 	return err
+}
+
+// modelRunFlags holds the shared model, protocol, effort, and per-turn budget
+// flags accepted by both `doro` (interactive/prompt) and `doro acp`.
+type modelRunFlags struct {
+	model           string
+	baseURL         string
+	protocol        string
+	effort          string
+	contextWindow   int
+	maxTokens       int
+	maxSteps        int
+	maxToolCalls    int
+	maxDuration     time.Duration
+	maxTokensBudget int64
+}
+
+func (f *modelRunFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.model, "model", "", "override model name")
+	fs.StringVar(&f.baseURL, "base-url", "", "override model API base URL")
+	fs.StringVar(&f.protocol, "protocol", "", "override model API protocol (anthropic | openai | openai-responses | auto)")
+	fs.StringVar(&f.effort, "effort", "", "override reasoning effort (default | off | minimal | low | medium | high | xhigh)")
+	fs.IntVar(&f.contextWindow, "context-window", 0, "override model context window in tokens")
+	fs.IntVar(&f.maxTokens, "max-tokens", 0, "optional per-step max output tokens")
+	fs.IntVar(&f.maxSteps, "max-steps", DefaultAgentMaxSteps, "maximum model/tool steps per turn (0 = unlimited)")
+	fs.IntVar(&f.maxToolCalls, "max-tool-calls", 0, "optional maximum tool calls per turn (0 = unlimited)")
+	fs.DurationVar(&f.maxDuration, "max-duration", 0, "optional maximum wall-clock duration per turn (0 = unlimited)")
+	fs.Int64Var(&f.maxTokensBudget, "max-tokens-budget", 0, "optional maximum cumulative token budget per turn (0 = unlimited)")
+}
+
+func (f *modelRunFlags) validate() (llm.ReasoningEffort, error) {
+	if f.maxTokens < 0 {
+		return "", fmt.Errorf("--max-tokens must be >= 0 (got %d)", f.maxTokens)
+	}
+	if f.contextWindow < 0 {
+		return "", fmt.Errorf("--context-window must be >= 0 (got %d)", f.contextWindow)
+	}
+	parsedEffort, err := llm.ParseReasoningEffort(f.effort)
+	if err != nil {
+		return "", err
+	}
+	if f.maxSteps < 0 {
+		return "", fmt.Errorf("--max-steps must be >= 0 (got %d)", f.maxSteps)
+	}
+	if f.maxToolCalls < 0 {
+		return "", fmt.Errorf("--max-tool-calls must be >= 0 (got %d)", f.maxToolCalls)
+	}
+	if f.maxDuration < 0 {
+		return "", fmt.Errorf("--max-duration must be >= 0 (got %s)", f.maxDuration)
+	}
+	if f.maxTokensBudget < 0 {
+		return "", fmt.Errorf("--max-tokens-budget must be >= 0 (got %d)", f.maxTokensBudget)
+	}
+	return parsedEffort, nil
+}
+
+func (f *modelRunFlags) modelConfigOptions(common CommonFlags, explicitCLIWD, effectiveWD string, getenv func(string) string, parsedEffort llm.ReasoningEffort, skipEffortValidation bool) ModelConfigOptions {
+	return ModelConfigOptions{
+		ConfigPath:           common.ConfigPath,
+		WorkDir:              explicitCLIWD,
+		WorkDirs:             common.EffectiveWorkDirs(""),
+		FallbackWorkDir:      effectiveWD,
+		Getenv:               getenv,
+		Protocol:             f.protocol,
+		BaseURL:              f.baseURL,
+		Model:                f.model,
+		MaxTokens:            f.maxTokens,
+		Effort:               string(parsedEffort),
+		ContextWindow:        f.contextWindow,
+		SkipEffortValidation: skipEffortValidation,
+	}
+}
+
+func (f *modelRunFlags) fallbackInjectedModelConfig(getenv func(string) string, parsedEffort llm.ReasoningEffort) (ModelConfig, error) {
+	var cfg ModelConfig
+	if envErr := applyEnvModelConfig(&cfg, getenv, strings.ToLower(strings.TrimSpace(f.protocol))); envErr != nil {
+		return ModelConfig{}, envErr
+	}
+	if v := strings.ToLower(strings.TrimSpace(f.protocol)); v != "" {
+		cfg.Protocol = v
+		cfg.Provider = v
+	}
+	if v := strings.TrimSpace(f.model); v != "" {
+		cfg.Model = v
+	}
+	if v := strings.TrimSpace(f.baseURL); v != "" {
+		cfg.BaseURL = v
+	}
+	if f.maxTokens > 0 {
+		cfg.MaxTokens = f.maxTokens
+		cfg.CLIMaxTokens = f.maxTokens
+	}
+	if parsedEffort != "" {
+		cfg.Effort = parsedEffort
+		cfg.CLIEffort = parsedEffort
+	}
+	if f.contextWindow > 0 {
+		cfg.ContextWindow = f.contextWindow
+		cfg.CLIContextWindow = f.contextWindow
+	}
+	return cfg, nil
 }

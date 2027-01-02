@@ -16,6 +16,7 @@ import (
 	"github.com/klarkxy/doro/internal/approval"
 	"github.com/klarkxy/doro/internal/bgproc"
 	"github.com/klarkxy/doro/internal/debuglog"
+	"github.com/klarkxy/doro/internal/envutil"
 	"github.com/klarkxy/doro/internal/filediff"
 	"github.com/klarkxy/doro/internal/hostcap/capstate"
 	"github.com/klarkxy/doro/internal/pathguard"
@@ -158,7 +159,7 @@ func newWorkspace(opts ApplyOptions) (*workspace, error) {
 
 	childEnv := opts.ChildEnv
 	if childEnv == nil {
-		childEnv = defaultNestedChildEnv
+		childEnv = envutil.DefaultNestedChildEnv
 	}
 
 	rawHostEnv := os.Environ()

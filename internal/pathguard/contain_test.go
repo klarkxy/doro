@@ -1,4 +1,4 @@
-package safepath
+package pathguard
 
 import (
 	"errors"
@@ -240,7 +240,7 @@ func TestWalkContainedHopLimit(t *testing.T) {
 
 	// Build a chain of 41 symlinks: hop41 -> hop40 -> ... -> hop1 -> leaf.txt.
 	prev := "leaf.txt"
-	for i := 1; i <= maxLinkHops+1; i++ {
+	for i := 1; i <= maxWorkspaceLinkHops+1; i++ {
 		name := fmt.Sprintf("hop%d", i)
 		if err := os.Symlink(prev, filepath.Join(realRoot, name)); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
@@ -248,18 +248,18 @@ func TestWalkContainedHopLimit(t *testing.T) {
 		prev = name
 	}
 
-	// Exactly maxLinkHops (40) hops succeeds.
-	got, err := WalkContained(realRoot, fmt.Sprintf("hop%d", maxLinkHops))
+	// Exactly maxWorkspaceLinkHops (40) hops succeeds.
+	got, err := WalkContained(realRoot, fmt.Sprintf("hop%d", maxWorkspaceLinkHops))
 	if err != nil {
-		t.Fatalf("chain of %d hops failed: %v", maxLinkHops, err)
+		t.Fatalf("chain of %d hops failed: %v", maxWorkspaceLinkHops, err)
 	}
 	if got != targetFile {
-		t.Fatalf("chain of %d hops = %q, want %q", maxLinkHops, got, targetFile)
+		t.Fatalf("chain of %d hops = %q, want %q", maxWorkspaceLinkHops, got, targetFile)
 	}
 
-	// maxLinkHops+1 (41) hops fails with ErrTooManyLinkHops.
-	if _, err := WalkContained(realRoot, fmt.Sprintf("hop%d", maxLinkHops+1)); !errors.Is(err, ErrTooManyLinkHops) {
-		t.Fatalf("chain of %d hops: got err=%v, want ErrTooManyLinkHops", maxLinkHops+1, err)
+	// maxWorkspaceLinkHops+1 (41) hops fails with ErrTooManyLinkHops.
+	if _, err := WalkContained(realRoot, fmt.Sprintf("hop%d", maxWorkspaceLinkHops+1)); !errors.Is(err, ErrTooManyLinkHops) {
+		t.Fatalf("chain of %d hops: got err=%v, want ErrTooManyLinkHops", maxWorkspaceLinkHops+1, err)
 	}
 
 	// Symlink cycle also hits ErrTooManyLinkHops.

@@ -785,7 +785,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.legacySessionLease = legacyLease
 
 	cwdNotice := p.reopenCWDNotice
-	p.rows.Set(nil)
+	p.commitFullMutation(nil)
 	a.bumpSearchRevIfActive()
 	p.number = 0
 	p.ended.Set(false)
@@ -841,7 +841,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 			for _, hr := range snap.rows {
 				p.number++
 				hr.id = p.number
-				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+				p.appendRow(hr)
 			}
 			a.bumpSearchRevIfActive()
 		} else if len(rec.history) > 0 {
@@ -854,7 +854,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 			for _, hr := range histRows {
 				p.number++
 				hr.id = p.number
-				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+				p.appendRow(hr)
 			}
 			a.bumpSearchRevIfActive()
 		}
@@ -933,18 +933,18 @@ func (p *sheet) insertNoteBeforePrompt(caption, text string) {
 	if text == "" {
 		return
 	}
-	rs := p.rows.Peek()
+	oldRows := p.rows.Peek()
 	p.number++
 	note := &row{id: p.number, kind: "note", caption: caption, text: text}
-	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
-		tail := rs[len(rs)-1]
-		p.rows.Set(append(slices.Clone(rs[:len(rs)-1]), note, tail))
-		if p.ws != nil {
-			p.ws.bumpSearchRevIfActive()
-		}
-		return
+	if len(oldRows) > 0 && oldRows[len(oldRows)-1] != nil && oldRows[len(oldRows)-1].kind == "prompt" {
+		tail := oldRows[len(oldRows)-1]
+		next := append(oldRows, tail)
+		next[len(next)-2] = note
+		p.commitTailMutation(oldRows, next, len(next)-2)
+	} else {
+		next := append(oldRows, note)
+		p.commitTailMutation(oldRows, next, len(oldRows))
 	}
-	p.rows.Set(append(slices.Clone(rs), note))
 	if p.ws != nil {
 		p.ws.bumpSearchRevIfActive()
 	}

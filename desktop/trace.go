@@ -500,6 +500,20 @@ func finalizeTraceGroup(steps []*traceStep) *traceGroup {
 	return g
 }
 
+func isTrailingIndicatorRow(r *row) bool {
+	return r != nil && (r.kind == "busy" || r.kind == "prompt")
+}
+
+func sameSliceHeader(a, b []*row) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
+}
+
 func stepExceedsSingleStepBudget(st *traceStep) bool {
 	if st == nil || st.hasCard {
 		return false
@@ -559,6 +573,29 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 	items := make([]docItem, 0, len(rows))
 	groups := make(map[string]*traceGroup)
 	var failures []failureTarget
+	items, failures, _, _, _, _ = projectDocumentItemsInto(rows, 0, expanded, items, groups, failures, nil)
+	return items, groups, failures
+}
+
+func projectDocumentItemsInto(
+	rows []*row,
+	startRow int,
+	expanded map[string]bool,
+	items []docItem,
+	groups map[string]*traceGroup,
+	failures []failureTarget,
+	tailGroupIDs []string,
+) (
+	outItems []docItem,
+	outFailures []failureTarget,
+	tailRowStart int,
+	tailItemStart int,
+	tailFailureStart int,
+	outTailGroupIDs []string,
+) {
+	tailRowStart = startRow
+	tailItemStart = len(items)
+	tailFailureStart = len(failures)
 	emitRawRow := func(r *row) {
 		items = append(items, docItem{
 			key:  fmt.Sprintf("row:%d", r.id),
@@ -575,6 +612,7 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 	emitStepsAsGroup := func(runSteps []*traceStep) {
 		group := finalizeTraceGroup(runSteps)
 		groups[group.groupID] = group
+		tailGroupIDs = append(tailGroupIDs, group.groupID)
 		for _, idx := range group.failedIndices {
 			st := group.steps[idx]
 			failures = append(failures, failureTarget{
@@ -616,16 +654,30 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 			}
 		}
 	}
-	i := 0
+	i := startRow
 	for i < len(rows) {
+		spanStartRow := i
+		spanStartItem := len(items)
+		spanStartFailure := len(failures)
 		if !isAgentExecStartRow(rows[i]) {
-			emitRawRow(rows[i])
+			r := rows[i]
+			emitRawRow(r)
 			i++
+			// Keep the preceding tail span boundary intact when emitting the final
+			// trailing "busy" or "prompt" indicator, because subsequent tail
+			// insertions place new rows immediately before that indicator.
+			if !(i == len(rows) && isTrailingIndicatorRow(r)) {
+				tailRowStart = i
+				tailItemStart = len(items)
+				tailFailureStart = len(failures)
+				tailGroupIDs = tailGroupIDs[:0]
+			}
 			continue
 		}
 
 		// Collect a maximal contiguous run of same-actor/session/VM/floor Agent
 		// tool steps + strictly associated outcomes.
+		tailGroupIDs = tailGroupIDs[:0]
 		firstRow := rows[i]
 		var steps []*traceStep
 		var rawSpan []*row
@@ -657,6 +709,10 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 			}
 			break
 		}
+
+		tailRowStart = spanStartRow
+		tailItemStart = spanStartItem
+		tailFailureStart = spanStartFailure
 
 		// Single short standalone execution renders raw rows directly so single-turn UX,
 		// inline Deep View cards, and existing shortcuts stay zero-overhead.
@@ -697,22 +753,58 @@ func projectDocumentItems(rows []*row, expanded map[string]bool) ([]docItem, map
 
 		emitStepsAsGroup(steps)
 	}
-	return items, groups, failures
+	return items, failures, tailRowStart, tailItemStart, tailFailureStart, tailGroupIDs
 }
 
+// projectedItems returns a UI-thread-owned view of the projected document items
+// backed by p.cachedItems. Incremental updates mutate p.cachedItems in place,
+// so callers must consume the returned slice synchronously and never retain it
+// across subsequent projectedItems() calls or row mutations.
 func (p *sheet) projectedItems() []docItem {
 	rows := p.rows.Get()
 	rev := 0
 	if p.traceRev != nil {
 		rev = p.traceRev.Get()
 	}
-	if p.cachedItems != nil && p.cachedTraceRev == rev && len(rows) == len(p.cachedRows) &&
-		(len(rows) == 0 || (&rows[0] == &p.cachedRows[0] && rows[len(rows)-1] == p.cachedRows[len(rows)-1])) {
+	var lastRow *row
+	if len(rows) > 0 {
+		lastRow = rows[len(rows)-1]
+	}
+	sameHeader := sameSliceHeader(rows, p.lastManagedRows)
+	sameLastRow := len(rows) == 0 || lastRow == p.cachedLastRow
+	if p.cachedItems != nil && p.cachedTraceRev == rev && p.cachedRowGen == p.rowGen && sameHeader && sameLastRow {
 		return p.cachedItems
 	}
-	p.cachedRows = rows
+	if p.cachedItems != nil && p.cachedTraceRev == rev && p.cachedRowGen != p.rowGen &&
+		p.tailIncrementalOK && sameHeader &&
+		p.tailRowStart <= len(rows) && p.tailRowStart <= p.tailDirtyFrom {
+		clear(p.cachedItems[p.tailItemStart:])
+		p.cachedItems = p.cachedItems[:p.tailItemStart]
+		clear(p.cachedFailures[p.tailFailureStart:])
+		p.cachedFailures = p.cachedFailures[:p.tailFailureStart]
+		for _, gid := range p.tailGroupIDs {
+			delete(p.cachedGroups, gid)
+		}
+		p.tailGroupIDs = p.tailGroupIDs[:0]
+		p.cachedItems, p.cachedFailures, p.tailRowStart, p.tailItemStart, p.tailFailureStart, p.tailGroupIDs =
+			projectDocumentItemsInto(rows, p.tailRowStart, p.traceExpanded, p.cachedItems, p.cachedGroups, p.cachedFailures, p.tailGroupIDs)
+		p.cachedRowGen = p.rowGen
+		p.cachedLastRow = lastRow
+		p.tailDirtyFrom = len(rows)
+		p.tailIncrementalOK = true
+		return p.cachedItems
+	}
+	groups := make(map[string]*traceGroup)
+	p.tailGroupIDs = p.tailGroupIDs[:0]
+	p.cachedItems, p.cachedFailures, p.tailRowStart, p.tailItemStart, p.tailFailureStart, p.tailGroupIDs =
+		projectDocumentItemsInto(rows, 0, p.traceExpanded, make([]docItem, 0, len(rows)), groups, nil, p.tailGroupIDs)
+	p.cachedGroups = groups
+	p.lastManagedRows = rows
+	p.cachedRowGen = p.rowGen
+	p.cachedLastRow = lastRow
 	p.cachedTraceRev = rev
-	p.cachedItems, p.cachedGroups, p.cachedFailures = projectDocumentItems(rows, p.traceExpanded)
+	p.tailDirtyFrom = len(rows)
+	p.tailIncrementalOK = true
 	return p.cachedItems
 }
 
@@ -760,7 +852,8 @@ func (a *workspace) jumpToFailedStep(p *sheet, specificGroupID string) bool {
 	if p == nil {
 		return false
 	}
-	_, _, targets := projectDocumentItems(p.rows.Peek(), p.traceExpanded)
+	p.projectedItems()
+	targets := p.cachedFailures
 	if specificGroupID != "" {
 		filtered := make([]failureTarget, 0, len(targets))
 		for _, t := range targets {
@@ -798,12 +891,16 @@ func (a *workspace) jumpToFailedStep(p *sheet, specificGroupID string) bool {
 		p.traceExpanded[target.eventID] = true
 		changed = true
 	}
-	if changed && p.traceRev != nil {
-		p.traceRev.Update(func(n int) int { return n + 1 })
+	if changed {
+		if p.traceRev != nil {
+			p.traceRev.Update(func(n int) int { return n + 1 })
+		} else {
+			p.cachedItems = nil
+		}
 	}
 	p.focusedFailure.Set(target.eventID)
 
-	items, _, _ := projectDocumentItems(p.rows.Peek(), p.traceExpanded)
+	items := p.projectedItems()
 	targetIdx := -1
 	for i, it := range items {
 		if it.kind == docItemTraceStep && it.eventID == target.eventID {

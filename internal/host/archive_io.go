@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,15 +24,15 @@ func (s *FileArchiveStore) readScopeEntries(dir string) ([]os.DirEntry, error) {
 // Load, List, LookupSessionID, and CountScopeArchives.
 // Save uses atomic replacement. On Windows an open handle may block replacement,
 // so protect only the lifetime of that handle, never decoding or a whole scan.
-func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string, probe *archiveIDProbe) ([]byte, os.FileInfo, error) {
+func (s *FileArchiveStore) readArchiveFile(ctx context.Context, path string) ([]byte, os.FileInfo, error) {
 	if runtime.GOOS == "windows" {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 	}
-	return readRegularArchiveFile(ctx, path, probe)
+	return readRegularArchiveFile(ctx, path)
 }
 
-func readRegularArchiveFile(ctx context.Context, path string, probe *archiveIDProbe) ([]byte, os.FileInfo, error) {
+func readRegularArchiveFile(ctx context.Context, path string) ([]byte, os.FileInfo, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -57,14 +56,6 @@ func readRegularArchiveFile(ctx context.Context, path string, probe *archiveIDPr
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
 		return nil, nil, errNonRegularArchive
-	}
-	if probe != nil {
-		if possible, err := probe.possible(ctx, f); err != nil || !possible {
-			return nil, nil, err
-		}
-		if _, err = f.Seek(0, io.SeekStart); err != nil {
-			return nil, nil, err
-		}
 	}
 	var buf bytes.Buffer
 	// Leave enough room for ReadFrom's final EOF probe. Bound the hint
@@ -99,8 +90,12 @@ func (s *FileArchiveStore) removeIfUnchanged(path string, original os.FileInfo, 
 		}
 		return false, err
 	}
+	scopePath := filepath.Dir(path)
 	if cleanupDir {
-		removeDirIfEmpty(filepath.Dir(path))
+		removeDirIfEmpty(scopePath)
 	}
+	dirInfo, dErr := os.Stat(scopePath)
+	rootInfo, rErr := os.Stat(s.dir)
+	s.indexRecordDelete(filepath.Base(scopePath), filepath.Base(path), dirInfo, dErr, rootInfo, rErr)
 	return true, nil
 }

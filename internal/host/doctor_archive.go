@@ -38,7 +38,7 @@ func CountScopeArchives(root, namespace string, retention time.Duration, now tim
 			continue
 		}
 		fullPath := filepath.Join(scopePath, entry.Name())
-		raw, _, err := readRegularArchiveFile(context.Background(), fullPath, nil)
+		raw, _, err := readRegularArchiveFile(context.Background(), fullPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, errNonRegularArchive) {
 				continue

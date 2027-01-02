@@ -265,8 +265,13 @@ func (s *goPrepState) checkDepth(depth int, path valuePath) error {
 }
 
 func prepareInputs(inputs map[string]any, limits InputLimits) (*preparedObject, error) {
-	if len(inputs) == 0 {
+	if inputs == nil {
 		return emptyPreparedObject, nil
+	}
+	if len(inputs) == 0 {
+		if norm := limits.normalize(); norm.MaxBytes < 0 || norm.MaxBytes >= 2 {
+			return emptyPreparedObject, nil
+		}
 	}
 	pv, err := prepareGoValueWithCategory(inputs, limits, ErrInvalidInput, true, "inputs")
 	if err != nil {
@@ -276,8 +281,13 @@ func prepareInputs(inputs map[string]any, limits InputLimits) (*preparedObject, 
 }
 
 func prepareNativeExports(moduleName string, exports map[string]any, limits InputLimits) (*preparedObject, error) {
-	if len(exports) == 0 {
+	if exports == nil {
 		return emptyPreparedObject, nil
+	}
+	if len(exports) == 0 {
+		if norm := limits.normalize(); norm.MaxBytes < 0 || norm.MaxBytes >= 2 {
+			return emptyPreparedObject, nil
+		}
 	}
 	pv, err := prepareGoValueWithCategory(exports, limits, ErrInvalidInput, true, fmt.Sprintf("module %q exports", moduleName))
 	if err != nil {

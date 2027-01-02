@@ -1844,13 +1844,27 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 					hasProtoCtor && r.isBuiltinPromiseCtor(ctorProp) &&
 					r.isStandardPromiseSpecies() {
 					if state == moejs.PromiseFulfilled {
+						// Hold jobs across sendResult -> finish so getter-queued
+						// microtasks drain AFTER _ / _N are bound (matching the
+						// microtask-callback path).
+						realm.HoldJobs()
 						r.loop.withAsyncScope(turnScope, func() {
 							sendResult(settledVal)
 						})
+						if drainErr := r.loop.releaseJobsIsolated(0, nil); drainErr != nil {
+							if intErr, ok := drainErr.(*moejs.InterruptedError); ok {
+								if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
+									r.loop.ClearInterruptIfActive()
+									return
+								}
+							}
+							r.loop.withAsyncScope(turnScope, func() { commitRuntimeError(drainErr) })
+						}
 						return
 					}
 					if state == moejs.PromiseRejected {
 						delete(r.rejectionTracker, pObj)
+						realm.HoldJobs()
 						r.loop.withAsyncScope(turnScope, func() {
 							guardOutcomePanic(func() {
 								mapped := attachSeq(r.mapRejectedReason(filename, settledVal))
@@ -1860,6 +1874,15 @@ func (r *Runtime) EvalWithOptions(ctx context.Context, code string, inputs map[s
 								finish(settledVal, outcome{res: ExecResult{TurnSeq: seq}, err: mapped})
 							})
 						})
+						if drainErr := r.loop.releaseJobsIsolated(0, nil); drainErr != nil {
+							if intErr, ok := drainErr.(*moejs.InterruptedError); ok {
+								if ei, isExit := intErr.Value.(exitInterrupt); isExit && ei.scopeID != scope.scopeID {
+									r.loop.ClearInterruptIfActive()
+									return
+								}
+							}
+							r.loop.withAsyncScope(turnScope, func() { commitRuntimeError(drainErr) })
+						}
 						return
 					}
 				}

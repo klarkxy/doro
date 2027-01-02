@@ -257,6 +257,7 @@ type jsonResultState struct {
 	interrupted    bool
 	tryMixed       bool
 	needsMarshal   bool
+	ranUserCode    bool
 }
 
 func (s *jsonResultState) ensureVisiting() map[*moejs.Object]struct{} {
@@ -397,6 +398,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 	isProxy := cls == moejsengine.ClassProxy
 	isArr := cls == moejsengine.ClassArray
 	if isProxy {
+		s.ranUserCode = true
 		var err error
 		isArr, err = s.realm.IsArray(objVal(obj))
 		if err != nil {
@@ -415,6 +417,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 		if dense {
 			rawLen = int64(obj.ArrayLength())
 		} else {
+			s.ranUserCode = true
 			lenVal, err := previewGetPropErr(s.realm, obj, "length")
 			if err != nil {
 				if isInterruptedErr(err) {
@@ -451,10 +454,13 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 			}
 		}()
 
-		capHint := n
-		if !s.samplePreviews {
-			if budgetCap := max(0, (s.maxBytes-s.usedBytes+1)/2); capHint > budgetCap {
-				capHint = budgetCap
+		capHint := min(n, 256)
+		if s.samplePreviews || (dense && depth == 0) {
+			capHint = n
+			if !s.samplePreviews {
+				if budgetCap := max(0, (s.maxBytes-s.usedBytes+1)/2); capHint > budgetCap {
+					capHint = budgetCap
+				}
 			}
 		}
 		smallIntOnce.Do(initSmallIntStrings)
@@ -470,6 +476,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 			if elems != nil && i < len(elems) && !elems[i].IsHole() {
 				elemVal = elems[i]
 			} else {
+				s.ranUserCode = true
 				elemVal, err = obj.GetIndex(s.realm, uint32(i))
 				if err != nil {
 					if isInterruptedErr(err) {
@@ -501,6 +508,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 				s.ensureVisiting()[obj] = struct{}{}
 				visited = true
 			}
+			prevRanUserCode := s.ranUserCode
 			var elem any
 			var ok bool
 			if needFieldNumberKey && elemVal.IsNumber() {
@@ -516,13 +524,11 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 				s.rememberPrefix(obj, previewPrefix{items: arr, total: rawLen, hasStopped: true, stoppedAt: strconv.Itoa(i), value: elemVal})
 				return nil, false
 			}
-			if isObjElem && elems != nil {
-				// Nested getters or proxies could have mutated the outer array.
-				if obj.IsDenseArray() {
-					elems = obj.Elements()
-				} else {
-					elems = nil
-				}
+			if isObjElem && elems != nil && s.ranUserCode != prevRanUserCode {
+				// User JS ran while converting the child (getter/proxy) and could
+				// have mutated the outer array; drop the dense slice fast path
+				// instead of rescanning IsDenseArray() in O(N).
+				elems = nil
 			}
 			arr = append(arr, elem)
 		}
@@ -543,6 +549,9 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 	visiting[obj] = struct{}{}
 	defer delete(visiting, obj)
 
+	if isProxy {
+		s.ranUserCode = true
+	}
 	rawKeys, err := previewObjectRawKeys(s.realm, obj)
 	if err != nil {
 		if isInterruptedErr(err) {
@@ -554,26 +563,36 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 	// Fast path for non-sampled plain objects: avoid allocating a separate keys
 	// slice and avoid re-interning string keys back to PropertyKey.
 	if !s.samplePreviews {
+		if !isProxy && s.sampler != nil {
+			// Check for ambiguous replacement-character keys before reading any
+			// properties so earlier getters never run twice on collision fallback.
+			hasNonASCII := false
+			for _, rk := range rawKeys {
+				if rk.IsString() && !rk.String().IsASCII() {
+					hasNonASCII = true
+					break
+				}
+			}
+			if hasNonASCII {
+				keysForAmbig := make([]string, 0, len(rawKeys))
+				for _, rk := range rawKeys {
+					if name, nameOK := propKeyToString(rk); nameOK {
+						keysForAmbig = append(keysForAmbig, name)
+					}
+				}
+				for _, k := range keysForAmbig {
+					if s.sampler.ambiguousKey(obj, k, keysForAmbig) {
+						return nil, false
+					}
+				}
+			}
+		}
 		out := make(map[string]any, min(len(rawKeys), max(0, (s.maxBytes-s.usedBytes)/4)))
-		var keysForAmbig []string
 		idx := 0
 		for _, rk := range rawKeys {
 			k, ok := propKeyToString(rk)
 			if !ok {
 				continue
-			}
-			if !isProxy && s.sampler != nil && strings.ContainsRune(k, '\ufffd') {
-				if keysForAmbig == nil {
-					keysForAmbig = make([]string, 0, len(rawKeys))
-					for _, raw := range rawKeys {
-						if name, nameOK := propKeyToString(raw); nameOK {
-							keysForAmbig = append(keysForAmbig, name)
-						}
-					}
-				}
-				if s.sampler.ambiguousKey(obj, k, keysForAmbig) {
-					return nil, false
-				}
 			}
 			if !s.addKey(k, idx) {
 				return nil, false
@@ -584,6 +603,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 				if v, own := obj.GetOwnDataValue(rk); own {
 					propVal = v
 				} else {
+					s.ranUserCode = true
 					propVal, err = obj.GetProp(s.realm, rk)
 					if err != nil {
 						if isInterruptedErr(err) {
@@ -593,6 +613,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 					}
 				}
 			} else {
+				s.ranUserCode = true
 				propVal, err = obj.GetProp(s.realm, rk)
 				if err != nil {
 					if isInterruptedErr(err) {
@@ -644,6 +665,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 			if v, own := obj.GetOwnDataValue(rk); own {
 				propVal = v
 			} else {
+				s.ranUserCode = true
 				propVal, err = obj.GetProp(s.realm, rk)
 				if err != nil {
 					if isInterruptedErr(err) {
@@ -653,6 +675,7 @@ func (s *jsonResultState) convertObject(obj *moejs.Object, depth int) (any, bool
 				}
 			}
 		} else {
+			s.ranUserCode = true
 			propVal, err = obj.GetProp(s.realm, rk)
 			if err != nil {
 				if isInterruptedErr(err) {

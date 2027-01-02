@@ -571,13 +571,14 @@ type syncHostContext struct {
 	bg         bool
 	tok        syncHostCallToken
 
-	state   atomic.Int32 // 0=open, 1=closed(fast), 2=materialized
-	mu      sync.Mutex
-	derived context.Context
-	cancel  context.CancelFunc
-	doneCh  <-chan struct{}
-	stops   [3]func() bool
-	unregs  [2]func()
+	state     atomic.Int32 // 0=open, 1=closed(fast), 2=materialized
+	closedErr error        // written once by finish() before 0->1 CAS
+	mu        sync.Mutex
+	derived   context.Context
+	cancel    context.CancelFunc
+	doneCh    <-chan struct{}
+	stops     [3]func() bool
+	unregs    [2]func()
 }
 
 func (c *syncHostContext) Deadline() (time.Time, bool) {
@@ -603,16 +604,7 @@ func (c *syncHostContext) Value(key any) any {
 	return c.parent.Value(key)
 }
 
-func (c *syncHostContext) Err() error {
-	switch c.state.Load() {
-	case 1:
-		return context.Canceled
-	case 2:
-		c.mu.Lock()
-		err := c.derived.Err()
-		c.mu.Unlock()
-		return err
-	}
+func (c *syncHostContext) liveErr() error {
 	if err := c.parent.Err(); err != nil {
 		return err
 	}
@@ -648,6 +640,19 @@ func (c *syncHostContext) Err() error {
 		return context.DeadlineExceeded
 	}
 	return nil
+}
+
+func (c *syncHostContext) Err() error {
+	switch c.state.Load() {
+	case 1:
+		return c.closedErr
+	case 2:
+		c.mu.Lock()
+		err := c.derived.Err()
+		c.mu.Unlock()
+		return err
+	}
+	return c.liveErr()
 }
 
 func (c *syncHostContext) Done() <-chan struct{} {
@@ -704,8 +709,15 @@ func (c *syncHostContext) Done() <-chan struct{} {
 
 func (c *syncHostContext) finish() {
 	c.tok.invalidate()
-	if c.state.CompareAndSwap(0, 1) {
-		return
+	if c.state.Load() == 0 {
+		err := c.liveErr()
+		if err == nil {
+			err = context.Canceled
+		}
+		c.closedErr = err
+		if c.state.CompareAndSwap(0, 1) {
+			return
+		}
 	}
 	c.mu.Lock()
 	for i, u := range c.unregs {

@@ -1,20 +1,21 @@
-// Package proctree provides cross-platform process-tree isolation and cleanup
-// (Windows Job Objects and Unix process groups) shared by hostcap and bgproc.
+// Package proctree provides cross-platform subprocess tree isolation and
+// termination for exec.Cmd on Unix (process groups via Setpgid) and Windows
+// (anonymous Job Objects with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and
+// race-free CREATE_SUSPENDED startup).
 package proctree
 
-// Options controls how Prepare configures and manages a child process tree.
+// Options configures process-tree isolation behavior for Prepare.
 type Options struct {
-	// FailClosed causes Prepare and AfterStart to return errors instead of
-	// falling back to direct-process-only termination when OS process-tree
-	// isolation cannot be established. On Windows, FailClosed also starts the
-	// child with CREATE_SUSPENDED so zero instructions execute before Job
-	// Object assignment succeeds.
-	FailClosed bool
-
-	// WireCancel sets cmd.Cancel to terminate the managed process tree when
-	// cmd's context is cancelled or times out.
+	// WireCancel sets cmd.Cancel to terminate the full process tree when cmd is
+	// created with exec.CommandContext.
 	WireCancel bool
 
+	// FailClosed causes Prepare and AfterStart to return an error instead of
+	// falling back to direct-process termination if platform process-tree setup
+	// (such as Windows Job Object creation or assignment) fails.
+	FailClosed bool
+
 	// ErrorPrefix optionally prefixes returned errors (for example "bgproc").
+	// When empty, "proctree" is used.
 	ErrorPrefix string
 }

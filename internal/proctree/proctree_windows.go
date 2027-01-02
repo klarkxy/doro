@@ -15,23 +15,36 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Handle manages a child process and its descendants via a Windows Job Object.
+// assignProcessToJobHook allows unit tests to simulate Windows Job Object
+// assignment failures (e.g. restricted nested-job host policies).
+var assignProcessToJobHook func(job, proc windows.Handle) error
+
+// resumeProcessThreadsHook allows unit tests to simulate thread-resume failures.
+var resumeProcessThreadsHook func(pid uint32) error
+
+// Handle manages Windows Job Object isolation and termination for one exec.Cmd.
 type Handle struct {
 	mu          sync.Mutex
 	cmd         *exec.Cmd
 	job         windows.Handle
-	terminated  bool
 	failClosed  bool
 	errorPrefix string
+	suspended   bool
+	assigned    bool
+	terminated  bool
+	closed      bool
 	assignHook  func(job, proc windows.Handle) error
 	resumeHook  func(pid uint32) error
 }
 
 // Prepare creates an anonymous Windows Job Object configured with
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE for cmd. When opts.FailClosed is true,
-// failure to create or configure the Job Object returns an error and the child
-// is launched with CREATE_SUSPENDED so zero instructions execute before
-// AfterStart assigns it to the job.
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and adds CREATE_SUSPENDED to
+// cmd.SysProcAttr.CreationFlags so AfterStart can assign the process before any
+// user instructions execute or descendants can spawn.
+//
+// When opts.WireCancel is true, cmd.Cancel is wired to terminate the full job.
+// When opts.FailClosed is false and Job Object creation fails, Prepare falls
+// back to direct-process termination without returning an error.
 func Prepare(cmd *exec.Cmd, opts Options) (*Handle, error) {
 	h := &Handle{
 		cmd:         cmd,
@@ -65,21 +78,17 @@ func Prepare(cmd *exec.Cmd, opts Options) (*Handle, error) {
 			}
 		} else {
 			h.job = job
+			if cmd.SysProcAttr == nil {
+				cmd.SysProcAttr = &syscall.SysProcAttr{}
+			}
+			cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
+			h.suspended = true
 		}
-	}
-
-	if opts.FailClosed {
-		// Start the child suspended so ZERO user instructions can execute (and no
-		// descendant processes can be spawned) until AssignProcessToJobObject succeeds.
-		if cmd.SysProcAttr == nil {
-			cmd.SysProcAttr = &syscall.SysProcAttr{}
-		}
-		cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 	}
 
 	if opts.WireCancel {
 		cmd.Cancel = func() error {
-			return h.Terminate()
+			return h.Kill()
 		}
 	}
 	return h, nil
@@ -97,8 +106,9 @@ func (h *Handle) SetWindowsTestHooks(assign func(job, proc windows.Handle) error
 	h.mu.Unlock()
 }
 
-// AfterStart assigns the started child process to the Windows Job Object and,
-// in FailClosed mode, resumes its suspended threads only after assignment succeeds.
+// AfterStart assigns the started (suspended) process to the Windows Job Object
+// and resumes its threads so execution begins only after process-tree isolation
+// is established.
 func (h *Handle) AfterStart() error {
 	if h == nil || h.cmd == nil || h.cmd.Process == nil {
 		if h != nil && h.failClosed {
@@ -106,105 +116,98 @@ func (h *Handle) AfterStart() error {
 		}
 		return nil
 	}
-	if h.failClosed {
-		return h.afterStartFailClosed()
-	}
-	return h.afterStartBestEffort()
-}
 
-func (h *Handle) afterStartBestEffort() error {
-	h.mu.Lock()
-	job := h.job
-	h.mu.Unlock()
-	if job == 0 {
-		return nil
-	}
-
-	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(h.cmd.Process.Pid))
-	if err != nil {
-		// Clear empty job handle so Terminate() falls back to cmd.Process.Kill().
-		h.mu.Lock()
-		if h.job != 0 {
-			_ = windows.CloseHandle(h.job)
-			h.job = 0
-		}
-		h.mu.Unlock()
-		return nil
-	}
-	defer windows.CloseHandle(proc)
-
-	// Best-effort assignment: on Windows 8+ nested Job Objects are supported;
-	// if restricted by host policy, fall back to cmd.Process.Kill() on cancel.
-	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
-		h.mu.Lock()
-		if h.job != 0 {
-			_ = windows.CloseHandle(h.job)
-			h.job = 0
-		}
-		h.mu.Unlock()
-		return nil
-	}
-
-	// If Terminate() raced ahead of AssignProcessToJobObject, terminate the job now.
-	h.mu.Lock()
-	alreadyTerminated := h.terminated
-	curJob := h.job
-	h.mu.Unlock()
-	if alreadyTerminated && curJob != 0 {
-		_ = windows.TerminateJobObject(curJob, 1)
-	}
-	return nil
-}
-
-func (h *Handle) afterStartFailClosed() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	if h.job == 0 {
-		_ = h.cmd.Process.Kill()
-		return wrapErr(h.errorPrefix, "windows job object unavailable", nil)
+		if h.failClosed {
+			_ = h.cmd.Process.Kill()
+			return wrapErr(h.errorPrefix, "windows job object unavailable", nil)
+		}
+		return nil
 	}
 
 	pid := uint32(h.cmd.Process.Pid)
-	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	proc, err := windows.OpenProcess(
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+		false,
+		pid,
+	)
 	if err != nil {
 		_ = windows.CloseHandle(h.job)
 		h.job = 0
-		_ = h.cmd.Process.Kill()
-		return wrapErr(h.errorPrefix, "open started process for job assignment", err)
+		if h.failClosed || h.terminated {
+			_ = h.cmd.Process.Kill()
+			if h.failClosed {
+				return wrapErr(h.errorPrefix, "open started process for job assignment", err)
+			}
+			return nil
+		}
+		if h.suspended {
+			if resErr := h.resumeThreads(pid); resErr != nil {
+				_ = h.cmd.Process.Kill()
+				return wrapErr(h.errorPrefix, "resume suspended process", resErr)
+			}
+		}
+		return nil
 	}
-	defer windows.CloseHandle(proc)
+	defer func() { _ = windows.CloseHandle(proc) }()
 
 	assign := windows.AssignProcessToJobObject
 	if h.assignHook != nil {
 		assign = h.assignHook
+	} else if assignProcessToJobHook != nil {
+		assign = assignProcessToJobHook
 	}
 	if err := assign(h.job, proc); err != nil {
 		_ = windows.CloseHandle(h.job)
 		h.job = 0
-		_ = windows.TerminateProcess(proc, 1)
-		_ = h.cmd.Process.Kill()
-		return wrapErr(h.errorPrefix, "assign process to windows job object", err)
+		if h.failClosed || h.terminated {
+			_ = windows.TerminateProcess(proc, 1)
+			_ = h.cmd.Process.Kill()
+			if h.failClosed {
+				return wrapErr(h.errorPrefix, "assign process to windows job object", err)
+			}
+			return nil
+		}
+		if h.suspended {
+			if resErr := h.resumeThreads(pid); resErr != nil {
+				_ = windows.TerminateProcess(proc, 1)
+				_ = h.cmd.Process.Kill()
+				return wrapErr(h.errorPrefix, "resume suspended process", resErr)
+			}
+		}
+		return nil
 	}
 
+	h.assigned = true
 	if h.terminated {
 		_ = windows.TerminateJobObject(h.job, 1)
 		return nil
 	}
 
+	if h.suspended {
+		if err := h.resumeThreads(pid); err != nil {
+			_ = windows.TerminateJobObject(h.job, 1)
+			_ = windows.CloseHandle(h.job)
+			h.job = 0
+			_ = windows.TerminateProcess(proc, 1)
+			_ = h.cmd.Process.Kill()
+			return wrapErr(h.errorPrefix, "resume suspended process", err)
+		}
+	}
+	return nil
+}
+
+func (h *Handle) resumeThreads(pid uint32) error {
 	resume := resumeProcessThreads
 	if h.resumeHook != nil {
 		resume = h.resumeHook
+	} else if resumeProcessThreadsHook != nil {
+		resume = resumeProcessThreadsHook
 	}
-	if err := resume(pid); err != nil {
-		_ = windows.TerminateJobObject(h.job, 1)
-		_ = windows.CloseHandle(h.job)
-		h.job = 0
-		_ = windows.TerminateProcess(proc, 1)
-		_ = h.cmd.Process.Kill()
-		return wrapErr(h.errorPrefix, "resume suspended process", err)
-	}
-	return nil
+	return resume(pid)
 }
 
 func resumeProcessThreads(pid uint32) error {
@@ -212,7 +215,7 @@ func resumeProcessThreads(pid uint32) error {
 	if err != nil {
 		return fmt.Errorf("snapshot threads: %w", err)
 	}
-	defer windows.CloseHandle(snap)
+	defer func() { _ = windows.CloseHandle(snap) }()
 
 	var te windows.ThreadEntry32
 	te.Size = uint32(unsafe.Sizeof(te))
@@ -261,15 +264,43 @@ func resumeProcessThreads(pid uint32) error {
 	return nil
 }
 
-// Terminate forcefully terminates the Windows Job Object (or falls back to
-// killing the direct process if no job handle is bound).
+// KillAfterLeaderExit terminates any remaining descendants in the Job Object
+// once the leader process has exited.
+func (h *Handle) KillAfterLeaderExit() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.job != 0 && h.assigned {
+		_ = windows.TerminateJobObject(h.job, 1)
+	}
+	h.mu.Unlock()
+}
+
+// MarkReaped is a no-op on Windows because Job Objects are kernel handles
+// rather than PID-indexed process groups.
+func (h *Handle) MarkReaped() {}
+
+// Terminate terminates the entire Windows Job Object without calling
+// Process.Signal(syscall.SIGTERM), which is unsupported on Windows.
 func (h *Handle) Terminate() error {
+	return h.Kill()
+}
+
+// Kill forcefully terminates the entire Windows Job Object (killing both the
+// direct process and every descendant process in the job). If no Job Object is
+// attached yet, it falls back to cmd.Process.Kill().
+func (h *Handle) Kill() error {
 	if h == nil {
 		return nil
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
 	h.terminated = true
-	if h.job != 0 {
+	if h.job != 0 && h.assigned {
 		err := windows.TerminateJobObject(h.job, 1)
 		h.mu.Unlock()
 		if err == nil {
@@ -284,40 +315,26 @@ func (h *Handle) Terminate() error {
 	return nil
 }
 
-// KillAfterLeaderExit terminates any remaining descendants in the Job Object
-// once the leader process has exited.
-func (h *Handle) KillAfterLeaderExit() {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	if h.job != 0 {
-		_ = windows.TerminateJobObject(h.job, 1)
-	}
-	h.mu.Unlock()
-}
-
-// MarkReaped is a no-op on Windows where Job Object handles do not recycle like PGIDs.
-func (h *Handle) MarkReaped() {}
-
-// Stop forcefully terminates the entire Windows Job Object so inherited stdio
-// pipes close cleanly without deadlocking Wait.
+// Stop terminates the entire Windows Job Object immediately.
 func (h *Handle) Stop(_ context.Context, _ time.Duration, _ <-chan struct{}) error {
-	return h.Terminate()
+	return h.Kill()
 }
 
-// Close releases the Job Object handle. When killTree is true, all remaining
-// descendants are terminated first; when false, KILL_ON_JOB_CLOSE is cleared
-// before closing so intentionally detached children survive normal exit.
+// Close releases the Windows Job Object handle cleanly. When killTree is true,
+// any remaining processes in the job are terminated first; when killTree is
+// false (normal exit), JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is cleared before
+// closing so detached behavior matches Unix.
 func (h *Handle) Close(killTree bool) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.job != 0 {
-		job := h.job
-		h.job = 0
+	h.closed = true
+	job := h.job
+	h.job = 0
+
+	if job != 0 {
 		if killTree {
 			_ = windows.TerminateJobObject(job, 1)
 		} else {
@@ -333,15 +350,21 @@ func (h *Handle) Close(killTree bool) {
 	}
 }
 
+// CloseAfterWait releases the Windows Job Object handle after cmd.Wait has
+// returned. Unlike Unix PGIDs, a Windows Job Object is a kernel handle with no
+// PID-reuse risk, so when killTree is true it terminates any surviving
+// descendants in the job before closing the handle; when killTree is false it
+// clears JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before closing.
+func (h *Handle) CloseAfterWait(killTree bool) {
+	h.Close(killTree)
+}
+
 func wrapErr(prefix, msg string, err error) error {
-	if prefix != "" {
-		if err != nil {
-			return fmt.Errorf("%s: %s: %w", prefix, msg, err)
-		}
-		return fmt.Errorf("%s: %s", prefix, msg)
+	if prefix == "" {
+		prefix = "proctree"
 	}
 	if err != nil {
-		return fmt.Errorf("%s: %w", msg, err)
+		return fmt.Errorf("%s: %s: %w", prefix, msg, err)
 	}
-	return fmt.Errorf("%s", msg)
+	return fmt.Errorf("%s: %s", prefix, msg)
 }

@@ -350,7 +350,7 @@ func buildMCPTransport(spec MCPServerSpec, childEnv func([]string) []string, scr
 		} else {
 			cmd.Env = childEnv(rawEnv)
 		}
-		return &mcp.CommandTransport{Command: cmd}, nil
+		return &stdioProcessTransport{cmd: cmd}, nil
 	}
 	return nil, fmt.Errorf("MCP server %q has neither URL nor Command configured", spec.Name)
 }

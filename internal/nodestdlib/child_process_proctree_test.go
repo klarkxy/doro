@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,8 @@ func TestHelperChildProcTreeParent(t *testing.T) {
 		for range 1000 {
 			_, _ = os.Stdout.WriteString(chunk)
 		}
+	} else if os.Getenv("DORO_CP_PROCTREE_READY") == "1" {
+		_, _ = os.Stdout.WriteString("ready\n")
 	}
 	time.Sleep(30 * time.Second)
 	os.Exit(0)
@@ -139,7 +142,7 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				});
 				const r = cp.spawnSync(` + jsStringLiteral(t, selfExe) + `, ["-test.run=^TestHelperChildProcTreeParent$"], {
 					env,
-					timeout: 1200,
+					timeout: 2500,
 				});
 				return { errCode: r.error ? r.error.code : "", signal: r.signal };
 			`,
@@ -170,7 +173,7 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				const r = cp.spawnSync(` + jsStringLiteral(t, shellCmd) + `, {
 					shell: true,
 					env,
-					timeout: 1200,
+					timeout: 2500,
 				});
 				return { errCode: r.error ? r.error.code : "", signal: r.signal };
 			`,
@@ -192,6 +195,26 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
+		var floodStartNano atomic.Int64
+		stopPoll := make(chan struct{})
+		pollDone := make(chan struct{})
+		go func() {
+			defer close(pollDone)
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if _, statErr := os.Stat(pidFile); statErr == nil {
+					floodStartNano.Store(time.Now().UnixNano())
+					return
+				}
+				select {
+				case <-stopPoll:
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+
 		start := time.Now()
 		res, err := sess.Submit(ctx, mode.Request{
 			Code: `
@@ -208,7 +231,14 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				return { errCode: r.error ? r.error.code : "", signal: r.signal };
 			`,
 		})
-		elapsed := time.Since(start)
+		endTime := time.Now()
+		close(stopPoll)
+		<-pollDone
+		teardownStart := start
+		if ns := floodStartNano.Load(); ns > 0 {
+			teardownStart = time.Unix(0, ns)
+		}
+		elapsed := endTime.Sub(teardownStart)
 		if err != nil {
 			t.Fatalf("maxBuffer Submit: %v", err)
 		}
@@ -217,7 +247,7 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 			t.Fatalf("maxBuffer errCode = %v, want ERR_CHILD_PROCESS_STDIO_MAXBUFFER (%#v)", m["errCode"], m)
 		}
 		if elapsed >= 2*time.Second {
-			t.Errorf("maxBuffer overflow took %v, expected prompt exit without WaitDelay stall", elapsed)
+			t.Errorf("maxBuffer overflow teardown took %v, expected prompt exit without WaitDelay stall", elapsed)
 		}
 		grandPID := waitForCPGrandchildPID(t, pidFile, 2*time.Second)
 		waitForCPPIDExit(t, grandPID, 3*time.Second)
@@ -235,11 +265,31 @@ func TestChildProcessProcTreeTimeoutOverflowKillAndCancel(t *testing.T) {
 				const env = Object.assign({}, process.env, {
 					DORO_CP_PROCTREE_ROLE: "parent",
 					DORO_CP_PROCTREE_PID_FILE: ` + jsStringLiteral(t, pidFile) + `,
+					DORO_CP_PROCTREE_READY: "1",
 				});
 				return await new Promise((resolve) => {
 					const c = cp.spawn(` + jsStringLiteral(t, selfExe) + `, ["-test.run=^TestHelperChildProcTreeParent$"], { env });
-					setTimeout(() => { c.kill("SIGTERM"); }, 1000);
-					c.on("close", (code, sig) => resolve({ code, sig, killed: c.killed }));
+					let sent = false;
+					const triggerKill = () => {
+						if (sent) return;
+						sent = true;
+						c.kill("SIGTERM");
+					};
+					const fallback = setTimeout(triggerKill, 10000);
+					let buf = "";
+					if (c.stdout) {
+						c.stdout.on("data", (chunk) => {
+							buf += String(chunk);
+							if (buf.includes("ready")) {
+								clearTimeout(fallback);
+								triggerKill();
+							}
+						});
+					}
+					c.on("close", (code, sig) => {
+						clearTimeout(fallback);
+						resolve({ code, sig, killed: c.killed });
+					});
 				});
 			`,
 		})

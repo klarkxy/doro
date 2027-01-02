@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -130,8 +131,26 @@ func (p valuePath) index(i int) valuePath {
 }
 
 func integerBytes(v int64) int {
-	var buf [20]byte
-	return len(strconv.AppendInt(buf[:0], v, 10))
+	n := 1
+	var u uint64
+	if v < 0 {
+		n = 2
+		u = uint64(-v)
+	} else {
+		u = uint64(v)
+	}
+	for u >= 10000 {
+		u /= 10000
+		n += 4
+	}
+	if u >= 100 {
+		u /= 100
+		n += 2
+	}
+	if u >= 10 {
+		n++
+	}
+	return n
 }
 
 func floatBytes(v float64) int {
@@ -186,13 +205,25 @@ type goPrepState struct {
 	visiting   map[visitKey]struct{}
 }
 
+var (
+	emptyPreparedObject = &preparedObject{}
+	mapStringAnyType    = reflect.TypeFor[map[string]any]()
+	sliceAnyType        = reflect.TypeFor[[]any]()
+)
+
 func newGoPrepState(limits InputLimits, category error, allowFuncs bool) *goPrepState {
 	return &goPrepState{
 		limits:     limits.normalize(),
 		category:   category,
 		allowFuncs: allowFuncs,
-		visiting:   make(map[visitKey]struct{}),
 	}
+}
+
+func (s *goPrepState) ensureVisiting() map[visitKey]struct{} {
+	if s.visiting == nil {
+		s.visiting = make(map[visitKey]struct{})
+	}
+	return s.visiting
 }
 
 func (s *goPrepState) fail(cause error, path valuePath, msg string) error {
@@ -234,8 +265,8 @@ func (s *goPrepState) checkDepth(depth int, path valuePath) error {
 }
 
 func prepareInputs(inputs map[string]any, limits InputLimits) (*preparedObject, error) {
-	if inputs == nil {
-		return &preparedObject{}, nil
+	if len(inputs) == 0 {
+		return emptyPreparedObject, nil
 	}
 	pv, err := prepareGoValueWithCategory(inputs, limits, ErrInvalidInput, true, "inputs")
 	if err != nil {
@@ -245,8 +276,8 @@ func prepareInputs(inputs map[string]any, limits InputLimits) (*preparedObject, 
 }
 
 func prepareNativeExports(moduleName string, exports map[string]any, limits InputLimits) (*preparedObject, error) {
-	if exports == nil {
-		return &preparedObject{}, nil
+	if len(exports) == 0 {
+		return emptyPreparedObject, nil
 	}
 	pv, err := prepareGoValueWithCategory(exports, limits, ErrInvalidInput, true, fmt.Sprintf("module %q exports", moduleName))
 	if err != nil {
@@ -260,7 +291,13 @@ func prepareGoValue(val any, limits InputLimits, allowFuncs bool, rootPath strin
 }
 
 func prepareGoValueWithCategory(val any, limits InputLimits, category error, allowFuncs bool, rootPath string) (preparedValue, error) {
-	return newGoPrepState(limits, category, allowFuncs).prepare(val, 0, rootValuePath(rootPath))
+	st := goPrepState{
+		limits:     limits.normalize(),
+		category:   category,
+		allowFuncs: allowFuncs,
+	}
+	var pathBuf [96]byte
+	return st.prepare(val, 0, append(valuePath(pathBuf[:0]), rootPath...))
 }
 
 func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue, error) {
@@ -361,10 +398,114 @@ func (s *goPrepState) prepare(val any, depth int, path valuePath) (preparedValue
 			return preparedValue{}, err
 		}
 		return preparedValue{kind: kindString, sVal: ts}, nil
+
+	case map[string]any:
+		return s.prepareMapStringAny(v, depth, path)
+
+	case []any:
+		return s.prepareSliceAny(v, depth, path)
 	}
 
 	rv := reflect.ValueOf(val)
 	return s.prepareReflect(rv, depth, path)
+}
+
+func (s *goPrepState) prepareMapStringAny(v map[string]any, depth int, path valuePath) (preparedValue, error) {
+	if v == nil {
+		if err := s.addBytes(4, path); err != nil {
+			return preparedValue{}, err
+		}
+		return preparedValue{kind: kindNull}, nil
+	}
+	if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, err
+	}
+	if err := s.addBytes(2, path); err != nil {
+		return preparedValue{}, err
+	}
+	if len(v) == 0 {
+		return preparedValue{kind: kindObject}, nil
+	}
+	ptr := reflect.ValueOf(v).Pointer()
+	if ptr != 0 {
+		key := visitKey{typ: mapStringAnyType, ptr: ptr}
+		if _, seen := s.visiting[key]; seen {
+			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
+		}
+		visiting := s.ensureVisiting()
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
+	}
+	var small [8]string
+	keys := small[:0]
+	if len(v) > len(small) {
+		keys = make([]string, 0, len(v))
+	}
+	for k := range v {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	entries := make([]preparedEntry, 0, len(keys))
+	for i, k := range keys {
+		sep := 1
+		if i > 0 {
+			sep++
+		}
+		childPath := path.field(k)
+		if err := s.addBytes(len(k)+2+sep, childPath); err != nil {
+			return preparedValue{}, err
+		}
+		elem, err := s.prepare(v[k], depth+1, childPath)
+		if err != nil {
+			return preparedValue{}, err
+		}
+		entries = append(entries, preparedEntry{key: k, val: elem})
+	}
+	return preparedValue{kind: kindObject, objVal: entries}, nil
+}
+
+func (s *goPrepState) prepareSliceAny(v []any, depth int, path valuePath) (preparedValue, error) {
+	if v == nil {
+		if err := s.addBytes(4, path); err != nil {
+			return preparedValue{}, err
+		}
+		return preparedValue{kind: kindNull}, nil
+	}
+	if err := s.checkDepth(depth+1, path); err != nil {
+		return preparedValue{}, err
+	}
+	if err := s.addBytes(2, path); err != nil {
+		return preparedValue{}, err
+	}
+	n := len(v)
+	if n == 0 {
+		return preparedValue{kind: kindArray}, nil
+	}
+	if ptr := uintptr(unsafe.Pointer(unsafe.SliceData(v))); ptr != 0 {
+		key := visitKey{typ: sliceAnyType, ptr: ptr, length: n}
+		if _, seen := s.visiting[key]; seen {
+			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
+		}
+		visiting := s.ensureVisiting()
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
+	}
+	items := make([]preparedValue, 0, n)
+	for i, item := range v {
+		childPath := path.index(i)
+		if i > 0 {
+			if err := s.addBytes(1, childPath); err != nil {
+				return preparedValue{}, err
+			}
+		}
+		elem, err := s.prepare(item, depth+1, childPath)
+		if err != nil {
+			return preparedValue{}, err
+		}
+		items = append(items, elem)
+	}
+	return preparedValue{kind: kindArray, arrVal: items}, nil
 }
 
 // Snapshot the function by value, including functions nested in arrays or
@@ -530,8 +671,9 @@ func (s *goPrepState) prepareReflect(rv reflect.Value, depth int, path valuePath
 		if _, seen := s.visiting[key]; seen {
 			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
 		}
-		s.visiting[key] = struct{}{}
-		defer delete(s.visiting, key)
+		visiting := s.ensureVisiting()
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
 		return s.prepare(rv.Elem().Interface(), depth, path)
 
 	case reflect.Bool:
@@ -600,8 +742,9 @@ func (s *goPrepState) prepareMap(rv reflect.Value, depth int, path valuePath) (p
 		if _, seen := s.visiting[key]; seen {
 			return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
 		}
-		s.visiting[key] = struct{}{}
-		defer delete(s.visiting, key)
+		visiting := s.ensureVisiting()
+		visiting[key] = struct{}{}
+		defer delete(visiting, key)
 	}
 
 	// Native modules commonly return map[string]any. Avoid boxing every
@@ -672,8 +815,9 @@ func (s *goPrepState) prepareSlice(rv reflect.Value, depth int, path valuePath) 
 			if _, seen := s.visiting[key]; seen {
 				return preparedValue{}, s.fail(ErrUnsupportedType, path, "circular reference detected")
 			}
-			s.visiting[key] = struct{}{}
-			defer delete(s.visiting, key)
+			visiting := s.ensureVisiting()
+			visiting[key] = struct{}{}
+			defer delete(visiting, key)
 		}
 	}
 

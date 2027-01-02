@@ -2,7 +2,6 @@ package engine
 
 import (
 	"sync"
-	"sync/atomic"
 
 	"github.com/MoeForge/moejs"
 	moejsnode "github.com/MoeForge/moejs/node"
@@ -53,5 +52,3 @@ func (a *nodeLoopAdapter) Hold() func() {
 		})
 	}
 }
-
-var _ atomic.Int64

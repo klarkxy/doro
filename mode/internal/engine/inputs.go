@@ -211,14 +211,6 @@ var (
 	sliceAnyType        = reflect.TypeFor[[]any]()
 )
 
-func newGoPrepState(limits InputLimits, category error, allowFuncs bool) *goPrepState {
-	return &goPrepState{
-		limits:     limits.normalize(),
-		category:   category,
-		allowFuncs: allowFuncs,
-	}
-}
-
 func (s *goPrepState) ensureVisiting() map[visitKey]struct{} {
 	if s.visiting == nil {
 		s.visiting = make(map[visitKey]struct{})

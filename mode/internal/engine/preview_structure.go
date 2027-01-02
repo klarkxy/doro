@@ -625,14 +625,6 @@ func boxInt64(n int64) any {
 	return n
 }
 
-func formatInt64(n int64) string {
-	if n >= 0 && n < smallIntTableLimit {
-		smallIntOnce.Do(initSmallIntStrings)
-		return smallIntBuf[smallIntOffs[n]:smallIntOffs[n+1]]
-	}
-	return strconv.FormatInt(n, 10)
-}
-
 // redactInt64 redacts an int64 without boxing into any or invoking efaceeq.
 // Returns (masked, true, false) when replaced, ("", false, false) when unchanged,
 // or ("", false, true) when canceled.

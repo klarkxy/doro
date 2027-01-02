@@ -497,7 +497,8 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 		statusMessage:   ui.NewSignal(""),
 		revision:        ui.NewSignal(0),
 	}
-	if status == archiveStatusAvailable {
+	switch status {
+	case archiveStatusAvailable:
 		for _, b := range bindings {
 			if b.Restorable {
 				rec.restorable = append(rec.restorable, b)
@@ -506,7 +507,7 @@ func (a *workspace) buildArchiveRecoveryState(p *sheet) *archiveRecoveryState {
 				rec.skipped = append(rec.skipped, b)
 			}
 		}
-	} else if status == archiveStatusBoundaryChanged {
+	case archiveStatusBoundaryChanged:
 		// Under a changed capability boundary, mark every prior binding as
 		// skipped and never restorable.
 		for _, b := range bindings {
@@ -641,7 +642,8 @@ func (a *workspace) closeSheet(windowID string) error {
 	}
 	a.picker.Set(false)
 	var closeErr error
-	if st == stateHot {
+	switch st {
+	case stateHot:
 		// Invalidate p.run BEFORE canceling so any late queued worker callbacks
 		// cannot mutate rows or re-mark unread after close starts.
 		e := p.run.Peek()
@@ -660,7 +662,7 @@ func (a *workspace) closeSheet(windowID string) error {
 			<-e.done
 		}
 		closeErr = p.closeAndPurge()
-	} else if st == stateArchived {
+	case stateArchived:
 		proj := a.projectByID(p.projectID)
 		curBoundary := p.boundary.normalize()
 		if proj != nil {
@@ -783,7 +785,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 	p.legacySessionLease = legacyLease
 
 	cwdNotice := p.reopenCWDNotice
-	p.rows.Set(nil)
+	p.commitFullMutation(nil)
 	a.bumpSearchRevIfActive()
 	p.number = 0
 	p.ended.Set(false)
@@ -839,7 +841,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 			for _, hr := range snap.rows {
 				p.number++
 				hr.id = p.number
-				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+				p.appendRow(hr)
 			}
 			a.bumpSearchRevIfActive()
 		} else if len(rec.history) > 0 {
@@ -852,7 +854,7 @@ func (a *workspace) reopenArchivedSheet(windowID string, selectedBindings []stri
 			for _, hr := range histRows {
 				p.number++
 				hr.id = p.number
-				p.rows.Set(append(slices.Clone(p.rows.Peek()), hr))
+				p.appendRow(hr)
 			}
 			a.bumpSearchRevIfActive()
 		}
@@ -931,18 +933,18 @@ func (p *sheet) insertNoteBeforePrompt(caption, text string) {
 	if text == "" {
 		return
 	}
-	rs := p.rows.Peek()
+	oldRows := p.rows.Peek()
 	p.number++
 	note := &row{id: p.number, kind: "note", caption: caption, text: text}
-	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
-		tail := rs[len(rs)-1]
-		p.rows.Set(append(slices.Clone(rs[:len(rs)-1]), note, tail))
-		if p.ws != nil {
-			p.ws.bumpSearchRevIfActive()
-		}
-		return
+	if len(oldRows) > 0 && oldRows[len(oldRows)-1] != nil && oldRows[len(oldRows)-1].kind == "prompt" {
+		tail := oldRows[len(oldRows)-1]
+		next := append(oldRows, tail)
+		next[len(next)-2] = note
+		p.commitTailMutation(oldRows, next, len(next)-2)
+	} else {
+		next := append(oldRows, note)
+		p.commitTailMutation(oldRows, next, len(oldRows))
 	}
-	p.rows.Set(append(slices.Clone(rs), note))
 	if p.ws != nil {
 		p.ws.bumpSearchRevIfActive()
 	}

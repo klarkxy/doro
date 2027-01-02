@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -331,7 +332,7 @@ func TestGlobDistinctCaseSensitiveRoots(t *testing.T) {
 	for _, dir := range []string{"Work", "work"} {
 		path := filepath.Join(parent, dir)
 		if err := os.Mkdir(path, 0700); err != nil {
-			if os.IsExist(err) {
+			if errors.Is(err, fs.ErrExist) {
 				t.Skip("requires a case-sensitive volume")
 			}
 			t.Fatal(err)

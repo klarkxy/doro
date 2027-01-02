@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,7 +170,7 @@ func TestFix425_MCPRunCodeReceiptsAndBeat1Omission(t *testing.T) {
 	if beat1Out.Receipts != nil {
 		t.Fatalf("Beat-1 session_archived wake must omit Receipts (zero code executed), got %+v", beat1Out.Receipts)
 	}
-	if _, statErr := os.Stat(filepath.Join(wsDir, "should_not_run.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "should_not_run.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("Beat-1 wake unexpectedly executed user code!")
 	}
 	if !strings.Contains(beat1Out.Notice, "arch.txt") {

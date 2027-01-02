@@ -116,7 +116,7 @@ func WalkContained(realRoot, cleanSlash string) (string, error) {
 			linkTarget = strings.TrimPrefix(linkTarget, `\??\`)
 			if IsAbsoluteOrDrivePath(linkTarget) {
 				// Evaluate symlinks before lexical Clean so nested links + ".." follow OS semantics.
-				resolved := linkTarget
+				var resolved string
 				if evaled, err := filepath.EvalSymlinks(linkTarget); err == nil {
 					resolved = evaled
 				} else {

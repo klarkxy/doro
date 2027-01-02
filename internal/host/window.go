@@ -351,7 +351,7 @@ func BuildPersistedFileStates(tracker *filediff.Tracker, guard *pathguard.PathGu
 	if tracker == nil {
 		return nil
 	}
-	changes := tracker.ListChanges()
+	changes := tracker.ListChangesMetadata()
 	if len(changes) == 0 {
 		return nil
 	}

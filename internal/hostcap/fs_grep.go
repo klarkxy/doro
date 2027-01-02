@@ -191,7 +191,7 @@ func (w *workspace) fsGrep(ctx context.Context, args []any) (res any, retErr err
 
 	info, err := os.Stat(absTarget)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("path not found: %q", displayTarget)
 		}
 		return nil, fmt.Errorf("cannot search %q", displayTarget)

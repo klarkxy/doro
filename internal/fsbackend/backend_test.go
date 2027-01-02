@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,15 @@ import (
 	"github.com/klarkxy/doro/internal/receipts"
 	"github.com/klarkxy/doro/internal/secrets"
 )
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return dir
+}
 
 func newTestBackend(t *testing.T, dirs []string, confine bool, access capstate.FSAccess, eng *approval.Engine, scrubber *secrets.SecretScrubber) (*Backend, *filediff.Tracker) {
 	t.Helper()
@@ -71,7 +81,7 @@ func TestBackend_HostCapsMatrix(t *testing.T) {
 	assertFSErrorCode(t, err, CodeEACCES)
 	err = bNone.WriteFile(context.Background(), "blocked.txt", []byte("x"), WriteFileOptions{})
 	assertFSErrorCode(t, err, CodeEACCES)
-	if _, statErr := os.Stat(filepath.Join(ws, "blocked.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "blocked.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("FSNone wrote file to disk!")
 	}
 
@@ -93,7 +103,7 @@ func TestBackend_HostCapsMatrix(t *testing.T) {
 	assertFSErrorCode(t, mkdirErr, CodeEROFS)
 	assertFSErrorCode(t, bRO.Rename(context.Background(), "hello.txt", "moved.txt"), CodeEROFS)
 	assertFSErrorCode(t, bRO.CopyFile(context.Background(), "hello.txt", "copy.txt", 0), CodeEROFS)
-	if _, statErr := os.Stat(filepath.Join(ws, "ro.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "ro.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("FSRead created ro.txt on disk!")
 	}
 
@@ -207,7 +217,7 @@ func TestBackend_SyncApprovalFailClosedNeverDeadlocks(t *testing.T) {
 	if !errors.Is(err, ErrSyncApprovalRequired) {
 		t.Fatalf("expected ErrSyncApprovalRequired unwrap, got %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(ws, "sync_blocked.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "sync_blocked.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("writeFileSync wrote to disk despite sync approval refusal!")
 	}
 	sum := col.Finalize(false)
@@ -258,7 +268,7 @@ func TestBackend_AsyncApprovalDenialAndAllow(t *testing.T) {
 
 	ctx1, col1 := receipts.Start(context.Background(), receipts.Options{})
 	assertFSErrorCode(t, b.WriteFile(ctx1, "denied.txt", []byte("nope"), WriteFileOptions{}), CodeEACCES)
-	if _, statErr := os.Stat(filepath.Join(ws, "denied.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(ws, "denied.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("denied WriteFile created file on disk!")
 	}
 	if sum := col1.Finalize(false); sum.Denied != 1 {
@@ -276,7 +286,7 @@ func TestBackend_AsyncApprovalDenialAndAllow(t *testing.T) {
 }
 
 func TestBackend_ImplicitExternalDriftRejectionAndGitUndoPreservation(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 
 	// Initialize a git repo with pre-task staged, unstaged, and untracked files (skip git setup if git absent).
 	hasGit := exec.Command("git", "--version").Run() == nil
@@ -418,7 +428,7 @@ func TestBackend_FailClosedSizeAndEntryLimits(t *testing.T) {
 }
 
 func TestBackend_AllOperationsPOSIXCodesTextBOMCRLFAndBinary(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	b, tr := newTestBackend(t, []string{ws}, true, capstate.FSReadWrite, nil, nil)
 
 	// ENOENT on missing file & missing parent dir on WriteFile.
@@ -528,7 +538,7 @@ func TestBackend_AllOperationsPOSIXCodesTextBOMCRLFAndBinary(t *testing.T) {
 }
 
 func TestBackend_Audit356_OversizedBaselineUndoNeverTruncates(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	bigContent := bytes.Repeat([]byte("A"), 2048)
 	bigPath := filepath.Join(ws, "big.txt")
 	bigDelPath := filepath.Join(ws, "big_del.txt")
@@ -583,7 +593,7 @@ func TestBackend_Audit356_OversizedBaselineUndoNeverTruncates(t *testing.T) {
 	if _, err := tr.Undo(context.Background(), bigDelPath); !errors.Is(err, filediff.ErrUndoSnapshotTooLarge) {
 		t.Fatalf("expected ErrUndoSnapshotTooLarge on Undo of deleted oversized file, got %v", err)
 	}
-	if _, statErr := os.Stat(bigDelPath); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(bigDelPath); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("Undo unexpectedly recreated 0-byte big_del.txt!")
 	}
 }
@@ -627,7 +637,7 @@ func TestBackend_Audit356_GlobFiltersSensitivePaths(t *testing.T) {
 }
 
 func TestBackend_Audit356_RenameDirGuardAndOversizedTracking(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	if err := os.MkdirAll(filepath.Join(ws, "protected_dir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -688,7 +698,7 @@ func TestBackend_Audit356_RenameDirGuardAndOversizedTracking(t *testing.T) {
 }
 
 func TestBackend_Audit356_RmGuardBeforeEISDIRAndOverflowTracking(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=1"), 0o600); err != nil {
 		t.Fatal(err)
 	}

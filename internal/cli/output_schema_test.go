@@ -2,6 +2,8 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -276,7 +278,7 @@ func TestCLI_OutputSchemaEndToEndRepairAndAtomicFileGating(t *testing.T) {
 		if code != ExitRuntimeError {
 			t.Fatalf("exit = %d, want %d", code, ExitRuntimeError)
 		}
-		if _, err := os.Stat(outFile); !os.IsNotExist(err) {
+		if _, err := os.Stat(outFile); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("-o file must not be created on output_invalid")
 		}
 		if len(handler.Recorded()) != 1 {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +70,7 @@ setTimeout(() => {
 	// Wait for background timer to fire after turn 1 has completed.
 	time.Sleep(150 * time.Millisecond)
 
-	if _, statErr := os.Stat(filepath.Join(wsDir, "bg_escape.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "bg_escape.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("background timer bypassed Config.Approval ModeReadOnly and created bg_escape.txt (statErr=%v)", statErr)
 	}
 
@@ -191,8 +193,8 @@ await require("node:fs/promises").writeFile("a.txt", "new-in-sub\n", "utf8");
 // keeps PrimaryRoot-relative paths distinct across subdirs and preserves canonical
 // paths for secondary workdirs.
 func TestPersistedArchivePath_PrimaryAndSecondaryRoots(t *testing.T) {
-	root1 := t.TempDir()
-	root2 := t.TempDir()
+	root1 := host.ResolveWorkspaceDir(t.TempDir())
+	root2 := host.ResolveWorkspaceDir(t.TempDir())
 	guard, err := pathguard.NewPathGuard([]string{root1, root2}, true, pathguard.PathGuardConfig{})
 	if err != nil {
 		t.Fatal(err)

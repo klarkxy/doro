@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -997,11 +998,8 @@ func (b *fantasyToolCallBuffer) finalize(proto Protocol, finishReason fantasy.Fi
 	slots := make([]*fantasyToolCallSlot, len(b.order))
 	copy(slots, b.order)
 	if sortByIndex {
-		sort.Slice(slots, func(i, j int) bool {
-			if slots[i].index != slots[j].index {
-				return slots[i].index < slots[j].index
-			}
-			return slots[i].seq < slots[j].seq
+		slices.SortFunc(slots, func(a, b *fantasyToolCallSlot) int {
+			return cmp.Or(cmp.Compare(a.index, b.index), cmp.Compare(a.seq, b.seq))
 		})
 	}
 

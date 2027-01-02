@@ -337,7 +337,7 @@ func (a *workspace) renderParticipantPanel(p *sheet) {
 				part := st
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(4, 8), s.Radius(6), s.Background(surface)).Children(func() {
 					ui.Text(part.Name).Style(s.Font(mono), s.FontSize(12), s.FontWeight(s.Semibold))
-					kindLabel := part.Kind
+					var kindLabel string
 					if part.Kind == "agent" {
 						if part.Primary {
 							kindLabel = "主 Agent"

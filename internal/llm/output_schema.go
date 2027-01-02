@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -443,7 +442,7 @@ func validateSupportedSchemaTree(s *jsonschema.Schema, path string, visited map[
 		for k := range s.Extra {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		return &ConfigError{
 			Field:   "output_schema",
 			Message: fmt.Sprintf("unsupported schema keyword %q at %s", keys[0], path),
@@ -458,7 +457,7 @@ func validateSupportedSchemaTree(s *jsonschema.Schema, path string, visited map[
 		for k := range m {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			if err := validateSupportedSchemaTree(m[k], fmt.Sprintf("%s.%s[%q]", path, label, k), visited); err != nil {
 				return err

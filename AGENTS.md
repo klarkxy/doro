@@ -6,7 +6,7 @@ This repository contains three Go modules linked via local `replace` directives:
 
 - **Root module** (`github.com/klarkxy/doro`, `go.mod`): CLI, MCP, ACP, TUI, presets, host manager, and verification suites.
 - **Runtime module** (`github.com/klarkxy/doro/mode`, `mode/go.mod`): Embedded pure-Go JavaScript window runtime.
-- **Desktop module** (`github.com/klarkxy/doro/desktop`, `desktop/go.mod`): Standalone desktop GUI module (validated via `.github/workflows/desktop.yml` on Windows; intentionally excluded from `golangci-lint` in CI and pre-commit for now, while `gofmt` still applies).
+- **Desktop module** (`github.com/klarkxy/doro/desktop`, `desktop/go.mod`): Standalone desktop GUI module (validated via `.github/workflows/desktop.yml` on Windows; linted with `golangci-lint` and `gofmt` alongside root and `mode/`).
 
 ### Dependency Guardrails
 
@@ -17,7 +17,7 @@ This repository contains three Go modules linked via local `replace` directives:
 
 ## Local Verification Commands
 
-Run these checks before committing or opening a pull request (`golangci-lint` applies to the root and `mode/` modules; `desktop/` is verified separately via `go vet` / `go test` and `.github/workflows/desktop.yml`):
+Run these checks before committing or opening a pull request:
 
 ```sh
 # 1. Formatting (must produce empty output across all modules)
@@ -25,9 +25,10 @@ gofmt -l .
 # To auto-format:
 gofmt -w .
 
-# 2. Static linting (root and mode modules; desktop/ is excluded)
+# 2. Static linting (root, mode, and desktop modules)
 golangci-lint run ./...
 (cd mode && golangci-lint run --config=../.golangci.yml ./...)
+(cd desktop && GOOS=windows golangci-lint run --config=../.golangci.yml ./...)
 
 # 3. Vet (default and debug build tags)
 go vet ./...
@@ -35,16 +36,18 @@ go vet -tags debug ./...
 (cd mode && go vet ./...)
 (cd desktop && go vet ./...)
 
-# 4. Tests with race detector
+# 4. Tests with race detector (on Windows, where -race requires CGO, run the non-race root command below)
 go test -race -count=1 ./...
 go test -tags debug -race -count=1 ./...
 (cd mode && go test -race -count=1 ./...)
 (cd desktop && go test -count=1 ./...)
+# Windows (without CGO / -race; excludes ./verify/...):
+go test -count=1 . ./examples/... ./internal/...
 ```
 
 ## Pre-Commit Hooks
 
-Install [pre-commit](https://pre-commit.com/) hooks to run `gofmt` (all staged Go files) and `golangci-lint` (root and `mode/` modules; `desktop/` is intentionally excluded) automatically on commit:
+Install [pre-commit](https://pre-commit.com/) hooks to run `gofmt` (all staged Go files) and `golangci-lint` (root, `mode/`, and `desktop/` modules) automatically on commit:
 
 ```sh
 pre-commit install

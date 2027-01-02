@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -143,7 +144,7 @@ func TestMargo442_bde726ea_ConcurrentAppendAndCancelReceipt(t *testing.T) {
 	if err := b.WriteFile(cctx, "never.txt", []byte("nope"), WriteFileOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "never.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(dir, "never.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("canceled write unexpectedly created file")
 	}
 	sum := col.Snapshot()
@@ -390,7 +391,7 @@ func TestMargo442_ce09a5e6_And_38288b0c_NumericFlagsAndOctalStringModes(t *testi
 }
 
 func TestMargo442_68b9d7d2_And_699aeb91_CustomLargeMaxSnapshotBytesNeverZeroFillsUndo(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	guard, _ := pathguard.NewPathGuard([]string{dir}, true, pathguard.PathGuardConfig{})
 	// Configure Tracker with MaxSnapshotBytes LARGER than DefaultMaxSnapshotBytes (4 MiB)!
 	tracker := filediff.NewTrackerWithOptions(guard, nil, filediff.TrackerOptions{
@@ -450,7 +451,7 @@ func TestMargo442_68b9d7d2_And_699aeb91_CustomLargeMaxSnapshotBytesNeverZeroFill
 	if _, err := tracker.Undo(ctx, f2); !errors.Is(err, filediff.ErrUndoSnapshotTooLarge) {
 		t.Fatalf("expected ErrUndoSnapshotTooLarge on batch overflow file, got %v", err)
 	}
-	if _, statErr := os.Stat(f2); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(f2); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("overflow Undo unexpectedly recreated f2")
 	}
 }
@@ -483,7 +484,7 @@ func TestMargo442_fd72d2db_RenameDirProtectedWriteDescendants(t *testing.T) {
 	})
 	err := b.Rename(context.Background(), "staging", "release")
 	assertFSErrorCode(t, err, CodeEACCES)
-	if _, statErr := os.Stat(filepath.Join(dir, "release", "config.json")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(dir, "release", "config.json")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("protected release/config.json was created via dir rename!")
 	}
 }
@@ -540,7 +541,7 @@ func TestMargo442_dccc5baf_And_abe54404_CopyRawBytesAndMergedSecrets(t *testing.
 }
 
 func TestMargo442_490d1557_LstatDotAndWorkspaceRoot(t *testing.T) {
-	dir := t.TempDir()
+	dir := canonicalTempDir(t)
 	sub := filepath.Join(dir, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -651,7 +652,7 @@ func TestMargo442_SymlinkCases_GlobTOCTOU_RenameOntoLink_ExclusiveDanglingLink(t
 	}
 	b, _ := newMargo442Backend(t, dir, capstate.FSReadWrite, pathguard.PathGuardConfig{})
 	assertFSErrorCode(t, b.WriteFileSync(context.Background(), "dangling.txt", []byte("x"), WriteFileOptions{Flag: "wx"}), CodeEEXIST)
-	if _, statErr := os.Stat(missingTarget); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(missingTarget); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("wx on dangling symlink created target file!")
 	}
 
@@ -744,7 +745,7 @@ func TestMargo442_84807119_TrailingWhitespaceCWDPreserved(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(spaceDir, "result.txt")); err != nil {
 		t.Fatalf("expected result.txt inside 'data ', err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(plainDir, "result.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(plainDir, "result.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("result.txt was written to trimmed 'data' instead of 'data '!")
 	}
 }
@@ -801,7 +802,7 @@ func TestMargo442_5ca3519e_And_cacf3c10_RecursiveRmRootConfinementAndDrift(t *te
 	if err := b.Rm(ctx, "tree", RmOptions{Recursive: true}); err != nil {
 		t.Fatalf("recursive rm after re-read failed: %v", err)
 	}
-	if _, statErr := os.Stat(tree); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(tree); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("tree still exists after recursive rm: %v", statErr)
 	}
 }

@@ -1208,7 +1208,7 @@ walk:
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
-			if os.IsNotExist(err) {
+			if errors.Is(err, fs.ErrNotExist) {
 				if slices.Contains(remaining, "..") {
 					return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, fs.ErrNotExist)
 				}
@@ -1313,7 +1313,7 @@ func (g *PathGuard) resolveLinksUnconfinedWithHops(candidate, rawPath string) (s
 			if errors.Is(err, syscall.ENOTDIR) {
 				return "", hopPaths, fmt.Errorf("access path %q: %w", rawPath, syscall.ENOTDIR)
 			}
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, fs.ErrNotExist) {
 				return "", hopPaths, pathInspectionError(rawPath, err)
 			}
 			if slices.Contains(remaining, "..") {

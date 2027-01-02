@@ -3,6 +3,7 @@ package hostcap
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -288,7 +289,7 @@ func TestWindowsBatchMetacharacterRejection(t *testing.T) {
 		if res.Error == nil || !strings.Contains(res.Error.Message, ErrBatchMetacharRejected.Error()) {
 			t.Fatalf("expected ErrBatchMetacharRejected error, got: %+v", res.Error)
 		}
-		if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		if _, statErr := os.Stat(markerPath); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("injected command executed and created %s!", markerPath)
 		}
 	}

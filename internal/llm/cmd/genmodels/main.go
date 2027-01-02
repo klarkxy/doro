@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -187,7 +187,7 @@ func parseProviderAllowlist(csv string) ([]string, error) {
 	trimmed := strings.TrimSpace(csv)
 	if trimmed == "" {
 		out := slices.Clone(defaultOfficialProviders)
-		sort.Strings(out)
+		slices.Sort(out)
 		return out, nil
 	}
 	var out []string
@@ -208,7 +208,7 @@ func parseProviderAllowlist(csv string) ([]string, error) {
 	if len(out) == 0 {
 		return nil, errors.New("provider allowlist must not be empty")
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -282,7 +282,7 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 	}
 
 	sortedAllow := slices.Clone(allowProviders)
-	sort.Strings(sortedAllow)
+	slices.Sort(sortedAllow)
 
 	var outProviders []snapshotProvider
 	totalModels := 0
@@ -323,7 +323,7 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 		for mk := range rawModelsMap {
 			rawModelKeys = append(rawModelKeys, mk)
 		}
-		sort.Strings(rawModelKeys)
+		slices.Sort(rawModelKeys)
 
 		var models []snapshotModel
 		seenModels := make(map[string]bool, len(rawModelKeys))
@@ -396,8 +396,8 @@ func buildSnapshot(raw []byte, source string, allowProviders []string) (snapshot
 		if len(models) == 0 {
 			continue
 		}
-		sort.Slice(models, func(i, j int) bool {
-			return models[i].ID < models[j].ID
+		slices.SortFunc(models, func(a, b snapshotModel) int {
+			return cmp.Compare(a.ID, b.ID)
 		})
 		outProviders = append(outProviders, snapshotProvider{
 			ID:     provID,

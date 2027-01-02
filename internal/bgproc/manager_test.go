@@ -719,3 +719,49 @@ func TestManager_LosslessLogsPaginationAndConcurrentStartClose(t *testing.T) {
 	_ = raceMgr.CloseAll(300 * time.Millisecond)
 	waitUntilDead(t, pids, 4*time.Second)
 }
+
+func TestManager_RestartCloseAllRace(t *testing.T) {
+	const iterations = 20
+
+	for i := 0; i < iterations; i++ {
+		mgr := bgproc.NewManager(100+i, 4, nil)
+		info, err := mgr.Start(context.Background(), helperSpec("sleeper", "BGPROC_TEST_SECRET=top-secret-value"))
+		if err != nil {
+			_ = mgr.CloseAll(300 * time.Millisecond)
+			t.Fatalf("iteration %d: Start sleeper: %v", i, err)
+		}
+
+		var (
+			wg         sync.WaitGroup
+			startGate  = make(chan struct{})
+			restartErr error
+			restarted  bgproc.Info
+		)
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			restarted, restartErr = mgr.Restart(context.Background(), info.ID, 500*time.Millisecond, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-startGate
+			_ = mgr.CloseAll(500 * time.Millisecond)
+		}()
+
+		close(startGate)
+		wg.Wait()
+
+		_ = mgr.CloseAll(500 * time.Millisecond)
+		if restartErr != nil && !errors.Is(restartErr, bgproc.ErrManagerClosed) && !errors.Is(restartErr, bgproc.ErrProcessNotFound) {
+			t.Fatalf("iteration %d: unexpected Restart error: %v", i, restartErr)
+		}
+
+		pids := []int{info.PID}
+		if restartErr == nil && restarted.PID > 0 {
+			pids = append(pids, restarted.PID)
+		}
+		waitUntilDead(t, pids, 4*time.Second)
+	}
+}

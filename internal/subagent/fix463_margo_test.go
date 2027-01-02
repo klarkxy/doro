@@ -3,6 +3,7 @@ package subagent
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,7 +136,7 @@ func TestFix463ConcurrentApprovalIDsNeverCollide(t *testing.T) {
 	if err != nil || !resB.OK {
 		t.Fatalf("expected task B to succeed, got res=%+v err=%v", resB, err)
 	}
-	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
+	if _, err := os.Stat(pathA); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("approving task B must NOT have written task A's file! stat err=%v", err)
 	}
 	if rem := mgr.PendingApprovals(); len(rem) != 1 || rem[0].RequestID != reqA.RequestID {
@@ -660,7 +661,7 @@ func TestFix463R2RenameScopeDynamicScrubberCancelUnblockArchiveValueAndIsolatedR
 	}); !errors.Is(err, ErrEscalationDenied) {
 		t.Fatalf("expected ErrEscalationDenied, got %v", err)
 	}
-	if _, statErr := os.Stat(isoRoot); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(isoRoot); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("rejected isolatedWorkspace spawn should not have created %q (stat err=%v)", isoRoot, statErr)
 	}
 }

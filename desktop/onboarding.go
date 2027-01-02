@@ -638,7 +638,7 @@ func probeModelEndpoint(ctx context.Context, client *http.Client, proto, baseURL
 	effBase := effectiveProbeBaseURL(proto, baseURL)
 	parsed, err := url.Parse(effBase)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, errors.New("Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整地址。")
+		return nil, errors.New("base URL 格式无效，请填写以 http:// 或 https:// 开头的完整地址。")
 	}
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("请先输入 API Key 再测试连接。")
@@ -885,7 +885,7 @@ func (a *workspace) saveOnboardingConfig(backupCorrupt bool) error {
 	baseURL := strings.TrimSpace(ob.baseURL.Peek())
 	if baseURL != "" {
 		if parsed, err := url.Parse(baseURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			err := errors.New("Base URL 格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认）")
+			err := errors.New("base URL 格式无效，请填写以 http:// 或 https:// 开头的地址（或留空使用官方默认）")
 			ob.errText.Set(err.Error())
 			return err
 		}

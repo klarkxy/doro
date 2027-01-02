@@ -4,6 +4,8 @@ package debuglog
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,7 +37,7 @@ func TestReleaseBuildIsNoOp(t *testing.T) {
 		t.Fatalf("Close returned error: %v", err)
 	}
 
-	if _, err := os.Stat(target); !os.IsNotExist(err) {
+	if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("release build must not create log file %q (stat err=%v)", target, err)
 	}
 	if errOut.Len() != 0 {

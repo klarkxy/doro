@@ -99,6 +99,9 @@ func TestWindow_SessionDiffWithNodeFSAndDoroEditAndPathGuard(t *testing.T) {
 
 func TestWindow_SessionUndoRedactsReturnedPaths(t *testing.T) {
 	wsDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(wsDir); err == nil {
+		wsDir = resolved
+	}
 	const secret = "WIN_SECRET_TOKEN_456"
 	singleName := "single_" + secret + ".txt"
 	batchName := "batch_" + secret + ".txt"

@@ -366,7 +366,7 @@ func standalone(a *workspace, p *sheet) error {
 	release := make(chan struct{})
 	done := make(chan struct{})
 
-	var store host.ArchiveStore = a.archiveStore
+	store := a.archiveStore
 	var wakeStore *wakeArchiveStore
 	if a.archiveStore != nil {
 		wakeStore = newWakeArchiveStore(a.archiveStore, key, p.legacyArchiveKey, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {
@@ -544,7 +544,7 @@ func configured(setup func(*cli.App), args ...string) openWindow {
 		if p.project != "" && normalizedPathKey(p.project) != normalizedPathKey(a.dir) {
 			primaryOverride = p.project
 		}
-		var store host.ArchiveStore = a.archiveStore
+		store := a.archiveStore
 		var wakeStore *wakeArchiveStore
 		if a.archiveStore != nil {
 			wakeStore = newWakeArchiveStore(a.archiveStore, key, p.legacyArchiveKey, workDir, p.boundary.ConfineWorkDir, func(snap *host.PersistedSession) {

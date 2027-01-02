@@ -586,94 +586,99 @@ type row struct {
 }
 
 type sheet struct {
-	ws                         *workspace
-	id                         string
-	projectID                  string
-	title                      *ui.Signal[string]
-	titleSource                titleSource
-	state                      *ui.Signal[windowState]
-	unread                     *ui.Signal[int]
-	sessionKey                 host.SessionKey
-	legacyArchiveKey           host.SessionKey
-	legacyPresets              []string
-	boundary                   capabilityBoundary
-	boundaryChanged            *ui.Signal[bool]
-	boundaryDiff               []string
-	identityCorrupt            bool
-	wokeFromArchive            bool
-	wokeArchive                *host.ArchiveRecord
-	wokeHistory                []host.TurnRecord
-	wokeReconcile              *host.ReconcileReport
-	reopenCWDNotice            string
-	probeOnly                  bool
-	reopening                  bool
-	mgr                        *host.Manager
-	ctrl                       *host.SessionControl
-	sessionLease               *sessionLease
-	legacySessionLease         *sessionLease
-	archiveHook                func(host.ArchiveReason) (bool, error)
-	closeHook                  func() error
-	recovery                   *ui.Signal[*archiveRecoveryState]
-	totalTurns                 int
-	streamUnread               bool
-	archiveSaveFailed          bool
-	lastActiveAt               time.Time
-	archivedAt                 time.Time
-	archiveReason              host.ArchiveReason
-	archivedBindings           []host.BindingSummary
-	filteredEnvKeys            []string
-	archivedHistory            []host.TurnRecord
-	win                        *window.Window
-	snapshot                   *ui.Signal[*snapshot]
-	historical                 *ui.Signal[*row]
-	redact                     func(string) string
-	redactRev                  uint64
-	backend                    console.WindowBackend
-	release                    func()
-	model                      *ui.Signal[string]
-	modelRevision              *ui.Signal[int]
-	modelInfo                  *ui.Signal[cli.WindowModelInfo]
-	modelState                 *ui.Signal[modelAvailability]
-	modelError                 *ui.Signal[string]
-	pendingModel               *ui.Signal[string]
-	pendingEffort              *ui.Signal[llm.ReasoningEffort]
-	pendingEffortSet           *ui.Signal[bool]
-	pendingEffortTarget        string
-	ai                         *ui.Signal[bool]
-	recipient                  *ui.Signal[string]
-	availableRecipients        *ui.Signal[[]string]
-	recipientValidator         func(string) (bool, string)
-	recipientDrafts            map[string]*recipientDraftSlot
-	participantPanelOpen       *ui.Signal[bool]
-	inviteNameInput            *ui.Signal[string]
-	inviteModelInput           *ui.Signal[string]
-	inviteProviderInput        *ui.Signal[string]
-	inviteScopeInput           *ui.Signal[window.HistoryScope]
-	inviteError                *ui.Signal[string]
-	participantsRev            *ui.Signal[int]
-	promptNotice               *ui.Signal[string]
-	speakerTracker             console.SpeakerSegmentTracker
-	activeSessionID            string
-	activeVMGen                int
-	runningAI                  bool
-	runningRecipient           string
-	alternate                  *editor.Buffer
-	otherHistory               []string
-	otherPos                   int
-	otherSaved                 string
-	project                    string
-	cwd                        *ui.Signal[string]
-	lastEnd                    *agent.TurnEndEvent
-	answerDisplayed            bool
-	comment                    bool
-	waiting                    *ui.Signal[*interaction]
-	waitingQueue               []*interaction
-	forms                      map[string]*formState
-	pendingFollowups           *ui.Signal[[]string]
-	stream                     *row
-	editors                    map[*editor.Buffer]*editor.State
-	live                       *ui.Signal[bool]
-	list                       *ui.ListElement[docItem, string]
+	ws                   *workspace
+	id                   string
+	projectID            string
+	title                *ui.Signal[string]
+	titleSource          titleSource
+	state                *ui.Signal[windowState]
+	unread               *ui.Signal[int]
+	sessionKey           host.SessionKey
+	legacyArchiveKey     host.SessionKey
+	legacyPresets        []string
+	boundary             capabilityBoundary
+	boundaryChanged      *ui.Signal[bool]
+	boundaryDiff         []string
+	identityCorrupt      bool
+	wokeFromArchive      bool
+	wokeArchive          *host.ArchiveRecord
+	wokeHistory          []host.TurnRecord
+	wokeReconcile        *host.ReconcileReport
+	reopenCWDNotice      string
+	probeOnly            bool
+	reopening            bool
+	mgr                  *host.Manager
+	ctrl                 *host.SessionControl
+	sessionLease         *sessionLease
+	legacySessionLease   *sessionLease
+	archiveHook          func(host.ArchiveReason) (bool, error)
+	closeHook            func() error
+	recovery             *ui.Signal[*archiveRecoveryState]
+	totalTurns           int
+	streamUnread         bool
+	archiveSaveFailed    bool
+	lastActiveAt         time.Time
+	archivedAt           time.Time
+	archiveReason        host.ArchiveReason
+	archivedBindings     []host.BindingSummary
+	filteredEnvKeys      []string
+	archivedHistory      []host.TurnRecord
+	win                  *window.Window
+	snapshot             *ui.Signal[*snapshot]
+	historical           *ui.Signal[*row]
+	redact               func(string) string
+	redactRev            uint64
+	backend              console.WindowBackend
+	release              func()
+	model                *ui.Signal[string]
+	modelRevision        *ui.Signal[int]
+	modelInfo            *ui.Signal[cli.WindowModelInfo]
+	modelState           *ui.Signal[modelAvailability]
+	modelError           *ui.Signal[string]
+	pendingModel         *ui.Signal[string]
+	pendingEffort        *ui.Signal[llm.ReasoningEffort]
+	pendingEffortSet     *ui.Signal[bool]
+	pendingEffortTarget  string
+	ai                   *ui.Signal[bool]
+	recipient            *ui.Signal[string]
+	availableRecipients  *ui.Signal[[]string]
+	recipientValidator   func(string) (bool, string)
+	recipientDrafts      map[string]*recipientDraftSlot
+	participantPanelOpen *ui.Signal[bool]
+	inviteNameInput      *ui.Signal[string]
+	inviteModelInput     *ui.Signal[string]
+	inviteProviderInput  *ui.Signal[string]
+	inviteScopeInput     *ui.Signal[window.HistoryScope]
+	inviteError          *ui.Signal[string]
+	participantsRev      *ui.Signal[int]
+	promptNotice         *ui.Signal[string]
+	speakerTracker       console.SpeakerSegmentTracker
+	activeSessionID      string
+	activeVMGen          int
+	runningAI            bool
+	runningRecipient     string
+	alternate            *editor.Buffer
+	otherHistory         []string
+	otherPos             int
+	otherSaved           string
+	project              string
+	cwd                  *ui.Signal[string]
+	lastEnd              *agent.TurnEndEvent
+	answerDisplayed      bool
+	comment              bool
+	waiting              *ui.Signal[*interaction]
+	waitingQueue         []*interaction
+	forms                map[string]*formState
+	pendingFollowups     *ui.Signal[[]string]
+	stream               *row
+	editors              map[*editor.Buffer]*editor.State
+	live                 *ui.Signal[bool]
+	list                 *ui.ListElement[docItem, string]
+	// rows is owned exclusively by the single-threaded UI loop. Managed tail
+	// helpers (beforeBusy, beforeTail, insertNoteBeforePrompt, popTailKind)
+	// mutate the backing array in place for amortized O(1) growth and GC slot
+	// clearing, so readers must consume slices from rows.Get()/rows.Peek()
+	// synchronously and never retain a snapshot across subsequent mutations.
 	rows                       *ui.Signal[[]*row]
 	draft                      *editor.Buffer
 	field                      ui.Element
@@ -692,7 +697,16 @@ type sheet struct {
 	activeQuestion             *row
 	activeQuestionToolReceipts bool
 	turnStartCWD               string
-	cachedRows                 []*row
+	rowGen                     uint64
+	cachedRowGen               uint64
+	lastManagedRows            []*row
+	cachedLastRow              *row
+	tailRowStart               int
+	tailItemStart              int
+	tailFailureStart           int
+	tailGroupIDs               []string
+	tailDirtyFrom              int
+	tailIncrementalOK          bool
 	cachedTraceRev             int
 	cachedItems                []docItem
 	cachedGroups               map[string]*traceGroup
@@ -1312,7 +1326,7 @@ func (a *workspace) cancelSearchRefresh() {
 
 func (s *sheet) append(kind, caption, text string) {
 	s.number++
-	s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: kind, caption: caption, text: text}))
+	s.appendRow(&row{id: s.number, kind: kind, caption: caption, text: text})
 	if kind != "prompt" && kind != "busy" && s.ws != nil {
 		s.ws.bumpSearchRevIfActive()
 	}
@@ -1414,15 +1428,12 @@ func (a *workspace) submit(s *sheet) {
 	s.saved = ""
 	s.draft.Reset("")
 	// Replace the live prompt with immutable input before starting the worker.
-	rs := s.rows.Peek()
-	if len(rs) > 0 && rs[len(rs)-1].kind == "prompt" {
-		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-	}
+	s.popTailKind("prompt")
 	if s.ai.Peek() {
 		s.number++
 		q := &row{id: s.number, kind: "question", caption: "user", text: text, actor: "user", actorKind: console.ActorHuman, floorDepth: 0}
 		s.applyRowSpeakerSegment(q)
-		s.rows.Set(append(s.rows.Peek(), q))
+		s.appendRow(q)
 		a.bumpSearchRevIfActive()
 		s.activeQuestion = q
 		s.activeQuestionToolReceipts = false
@@ -1445,7 +1456,7 @@ func (a *workspace) submit(s *sheet) {
 		}
 		s.applyRowSpeakerSegment(r)
 		s.activeHumanExec = r
-		s.rows.Set(append(s.rows.Peek(), r))
+		s.appendRow(r)
 		a.bumpSearchRevIfActive()
 	}
 	s.append("busy", "", "")
@@ -1638,14 +1649,11 @@ func (s *sheet) finish(out console.SubmitOutcome, err error) {
 		s.refreshStatus()
 		s.syncFileDiffsFromTracker()
 	}
-	rs := s.rows.Peek()
-	if len(rs) > 0 && rs[len(rs)-1].kind == "busy" {
-		s.rows.Set(rs[: len(rs)-1 : len(rs)-1])
-	}
+	s.popTailKind("busy")
 	if err != nil && !errors.Is(err, context.Canceled) {
 		safeErr := s.safeErrorMessage(err.Error())
 		s.number++
-		s.rows.Set(append(s.rows.Peek(), &row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true}))
+		s.appendRow(&row{id: s.number, kind: "error", caption: "错误", text: safeErr, detached: true})
 		if s.ws != nil {
 			s.ws.bumpSearchRevIfActive()
 		}
@@ -1800,7 +1808,7 @@ func (s *sheet) noteRebuild(generation int) {
 	}
 	note := &row{id: s.number, kind: "note", caption: "重建", text: "已创建新的执行环境。"}
 	next := append(rs[:i:i], note)
-	s.rows.Set(append(next, rs[i:]...))
+	s.commitFullMutation(append(next, rs[i:]...))
 	if s.ws != nil {
 		s.ws.bumpSearchRevIfActive()
 	}
@@ -1904,7 +1912,7 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		return
 	}
 	renderer := s.win.Renderer()
-	write := func(kind, label, text string) *row {
+	write := func(kind, label, text string, init ...func(*row)) *row {
 		if text == "" {
 			return nil
 		}
@@ -1914,6 +1922,11 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			text = console.StripANSI(text)
 		}
 		r := &row{id: s.number, kind: kind, caption: label, text: text}
+		for _, fn := range init {
+			if fn != nil {
+				fn(r)
+			}
+		}
 		s.beforeBusy(r)
 		return r
 	}
@@ -1950,20 +1963,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 		s.beforeBusy(r)
 	case console.EventInput:
 		if ev.FloorDepth > 0 {
-			r := write("reply", "user", ev.Code)
-			if r != nil {
+			write("reply", "user", ev.Code, func(r *row) {
 				s.stampRowAttribution(r, ev, "user", console.ActorHuman, false)
 				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
 					r.parentEventID = s.activeHumanExec.eventID
 				}
-			}
+			})
 		}
 	case console.EventStreamRetry:
 		s.breakSpeakerSegment()
 		if ev.StreamRetry != nil && ev.StreamRetry.HadPartialOutput {
-			if r := write("note", "重试", "上一段输出未完成，正在重试。"); r != nil {
+			write("note", "重试", "上一段输出未完成，正在重试。", func(r *row) {
 				r.detached = true
-			}
+			})
 		}
 	case console.EventTurnEnd:
 		if end := ev.TurnEnd; end != nil {
@@ -1990,19 +2002,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 					s.stampRowAttribution(r, ev, defaultActor, console.ActorAgent, false)
 					s.beforeBusy(r)
 				} else {
-					if r := write("reply", caption, end.FinalText); r != nil {
+					write("reply", caption, end.FinalText, func(r *row) {
 						s.stampRowAttribution(r, ev, defaultActor, console.ActorAgent, false)
-					}
+					})
 				}
 			}
 			s.endStream()
 			s.breakSpeakerSegment()
 			if end.Error != "" {
 				safeErr := s.safeErrorMessage(end.Error)
-				if r := write("error", "错误", safeErr); r != nil {
+				write("error", "错误", safeErr, func(r *row) {
 					r.detached = true
 					r.canceled = end.StopReason == agent.StopCanceled
-				}
+				})
 				switch end.StopReason {
 				case agent.StopCanceled, agent.StopMaxTurns, agent.StopBudgetExhausted, agent.StopPermissionDenied:
 					// User cancellation, permission denial, or execution budgets are not model/network outages.
@@ -2012,9 +2024,9 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			} else if end.StopReason == agent.StopCompleted {
 				s.modelError.Set("")
 			}
-			if r := write("note", "提示", end.Notice); r != nil {
+			write("note", "提示", end.Notice, func(r *row) {
 				r.detached = true
-			}
+			})
 		} else {
 			s.breakSpeakerSegment()
 		}
@@ -2028,13 +2040,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if s.redact != nil {
 				qText = s.redact(qText)
 			}
-			r := write("note", caption, qText)
-			if r != nil {
+			write("note", caption, qText, func(r *row) {
 				s.stampRowAttribution(r, ev, strings.TrimSpace(ev.AskPrompt.FromActor), console.ActorAgent, false)
 				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
 					r.parentEventID = s.activeHumanExec.eventID
 				}
-			}
+			})
 		}
 	case console.EventActionApprovalReply:
 		if ev.ActionApprovalReply != nil && ev.ActionApprovalReply.Decision == approval.DenyOnce {
@@ -2043,15 +2054,19 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			if reason != "" {
 				msg = fmt.Sprintf("已拒绝该宿主操作（%s）。", s.safeErrorMessage(reason))
 			}
-			r := write("note", "授权", msg)
-			if r != nil && s.activeHumanExec != nil && len(s.activeExecs) == 0 {
-				r.parentEventID = s.activeHumanExec.eventID
-			}
+			write("note", "授权", msg, func(r *row) {
+				if s.activeHumanExec != nil && len(s.activeExecs) == 0 {
+					r.parentEventID = s.activeHumanExec.eventID
+				}
+			})
 		}
 	case console.EventPermissionReply:
 		if ev.PermissionReply != nil && ev.PermissionReply.Decision == agent.PermissionDeny {
-			r := write("note", "授权", "已拒绝这次执行。")
-			if r != nil && ev.PermissionReply.CallID != "" {
+			canceledActiveExec := false
+			write("note", "授权", "已拒绝这次执行。", func(r *row) {
+				if ev.PermissionReply.CallID == "" {
+					return
+				}
 				r.callID = ev.PermissionReply.CallID
 				if st := s.activeExecs[r.callID]; st != nil {
 					r.parentEventID = st.eventID
@@ -2060,7 +2075,12 @@ func (s *sheet) consume(ev console.WindowEvent) {
 						st.duration = max(time.Since(st.startedAt), time.Millisecond)
 					}
 					delete(s.activeExecs, r.callID)
+					s.tailIncrementalOK = false
+					canceledActiveExec = true
 				}
+			})
+			if canceledActiveExec && s.traceRev != nil {
+				s.traceRev.Update(func(n int) int { return n + 1 })
 			}
 		}
 	case console.EventToolCallResult:
@@ -2126,20 +2146,16 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 		}
 		if len(ev.FileDiffs) > 0 {
-			if !s.syncFileDiffsFromTracker() {
+			if !s.syncFileDiffsMetadataFromTracker() {
 				s.mergeFileDiffs(ev.FileDiffs)
 			}
 		}
-		attachMeta := func(r *row) *row {
-			if r == nil {
-				return nil
-			}
+		attachMeta := func(r *row) {
 			r.callID = callID
 			r.parentEventID = parentEventID
 			r.duration = dur
-			return r
 		}
-		attachMeta(write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false)))
+		write("log", "日志", renderer.RenderLogs(0, t.Logs, t.LogsTruncated, t.LogsDropped, false), attachMeta)
 		duplicate := s.comment && s.answerDisplayed && ev.FloorDepth == 0 && ev.Actor == "user" && s.lastEnd != nil && !t.IsError && t.Error == nil
 		if t.HasResult && !duplicate {
 			label := "结果"
@@ -2148,60 +2164,104 @@ func (s *sheet) consume(ev console.WindowEvent) {
 			}
 			opts := console.ResultRenderOptions{IsUndefined: t.IsUndefined, IsNull: t.IsNull, TurnIndex: ev.TurnIndex, ShowIndex: ev.ShowIndex, Preview: t.Preview, Truncated: t.Truncated}
 			text, hidden := renderer.RenderResult(t.Result, opts)
-			r := attachMeta(write("result", label, s.resultText(text)))
-			if r != nil && !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
-				r.card = s.resultCard(t.Result)
-			}
-			if r != nil && (ev.TurnIndex > 0 || ev.ShowIndex > 0) {
-				r.turn = int64(ev.ShowIndex)
-				if ev.TurnIndex > 0 {
-					r.generation = s.generation.Peek()
+			write("result", label, s.resultText(text), attachMeta, func(r *row) {
+				if !t.Preview && !t.Truncated && !t.IsError && t.Error == nil {
+					r.card = s.resultCard(t.Result)
 				}
-				if hidden > 0 {
+				if ev.TurnIndex > 0 || ev.ShowIndex > 0 {
+					r.turn = int64(ev.ShowIndex)
 					if ev.TurnIndex > 0 {
-						opts.TurnIndex = 0
-						archived, _ := renderer.RenderResult(t.Result, opts)
-						r.archived = s.resultText(archived)
+						r.generation = s.generation.Peek()
 					}
-					opts.ShowIndex = 0
-					closed, _ := renderer.RenderResult(t.Result, opts)
-					r.closedText = s.resultText(closed)
+					if hidden > 0 {
+						if ev.TurnIndex > 0 {
+							opts.TurnIndex = 0
+							archived, _ := renderer.RenderResult(t.Result, opts)
+							r.archived = s.resultText(archived)
+						}
+						opts.ShowIndex = 0
+						closed, _ := renderer.RenderResult(t.Result, opts)
+						r.closedText = s.resultText(closed)
+					}
 				}
-			}
+			})
 		}
 		if e := t.Error; e != nil {
 			renderedErr := renderer.RenderError(console.ErrorInfo{Message: e.Message, Status: e.Status, Source: ev.SourceCode, Filename: e.Filename, Line: e.Line, Column: e.Column, Stack: e.Stack}, 0)
-			if r := attachMeta(write("error", "错误", s.safeErrorMessage(renderedErr))); r != nil {
+			write("error", "错误", s.safeErrorMessage(renderedErr), attachMeta, func(r *row) {
 				r.canceled = isCanceled
-			}
+			})
 			if s.comment && ev.FloorDepth == 0 && s.modelError.Peek() == "" && (s.lastEnd == nil || s.lastEnd.StopReason != agent.StopCanceled) {
 				s.modelError.Set(s.safeErrorMessage(e.Message))
 			}
 		}
-		attachMeta(write("note", "提示", t.DisplayNotice()))
+		write("note", "提示", t.DisplayNotice(), attachMeta)
 	case console.EventBackgroundLogs:
 		if l := ev.BackgroundLogs; l != nil {
 			// Detached background logs carry no causal CallID and must never be
 			// folded into an unrelated execution step.
-			if r := write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true)); r != nil {
+			write("log", "后台", renderer.RenderLogs(0, l.Entries, l.Truncated, l.Dropped, true), func(r *row) {
 				r.detached = true
 				s.stampRowAttribution(r, ev, "", console.ActorAgent, true)
-			}
+			})
 		}
 	case console.EventSystemNotice:
 		s.breakSpeakerSegment()
-		if r := write("note", "提示", strings.TrimSpace(ev.Notice)); r != nil {
+		write("note", "提示", strings.TrimSpace(ev.Notice), func(r *row) {
 			r.detached = true
-		}
+		})
 	}
 }
+func (s *sheet) commitTailMutation(oldRows, nextRows []*row, dirtyIdx int) {
+	if !sameSliceHeader(oldRows, s.lastManagedRows) {
+		s.tailIncrementalOK = false
+	}
+	s.rowGen++
+	s.lastManagedRows = nextRows
+	if s.tailIncrementalOK {
+		if dirtyIdx < s.tailDirtyFrom {
+			s.tailDirtyFrom = dirtyIdx
+		}
+		if s.tailDirtyFrom < s.tailRowStart {
+			s.tailIncrementalOK = false
+		}
+	}
+	s.rows.Set(nextRows)
+}
+
+func (s *sheet) commitFullMutation(nextRows []*row) {
+	s.rowGen++
+	s.lastManagedRows = nextRows
+	s.tailIncrementalOK = false
+	s.rows.Set(nextRows)
+}
+
+func (s *sheet) appendRow(r *row) {
+	oldRows := s.rows.Peek()
+	next := append(oldRows, r)
+	s.commitTailMutation(oldRows, next, len(oldRows))
+}
+
+func (s *sheet) popTailKind(kind string) {
+	oldRows := s.rows.Peek()
+	if len(oldRows) == 0 || oldRows[len(oldRows)-1] == nil || oldRows[len(oldRows)-1].kind != kind {
+		return
+	}
+	oldRows[len(oldRows)-1] = nil
+	next := oldRows[:len(oldRows)-1]
+	s.commitTailMutation(oldRows, next, len(next))
+}
+
 func (s *sheet) beforeBusy(r *row) {
-	rows := s.rows.Peek()
-	if len(rows) > 0 && rows[len(rows)-1].kind == "busy" {
-		tail := rows[len(rows)-1]
-		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	oldRows := s.rows.Peek()
+	if len(oldRows) > 0 && oldRows[len(oldRows)-1] != nil && oldRows[len(oldRows)-1].kind == "busy" {
+		tail := oldRows[len(oldRows)-1]
+		next := append(oldRows, tail)
+		next[len(next)-2] = r
+		s.commitTailMutation(oldRows, next, len(next)-2)
 	} else {
-		s.rows.Set(append(rows, r))
+		next := append(oldRows, r)
+		s.commitTailMutation(oldRows, next, len(oldRows))
 	}
 	if r != nil && r != s.stream && r.kind != "prompt" && r.kind != "busy" && s.ws != nil {
 		s.ws.bumpSearchRevIfActive()
@@ -2211,12 +2271,15 @@ func (s *sheet) beforeBusy(r *row) {
 // beforeTail keeps trailing active rows (busy indicator or active prompt) at
 // the end when asynchronous show_view or settled form rows arrive.
 func (s *sheet) beforeTail(r *row) {
-	rows := s.rows.Peek()
-	if len(rows) > 0 && (rows[len(rows)-1].kind == "busy" || rows[len(rows)-1].kind == "prompt") {
-		tail := rows[len(rows)-1]
-		s.rows.Set(append(rows[:len(rows)-1:len(rows)-1], r, tail))
+	oldRows := s.rows.Peek()
+	if len(oldRows) > 0 && isTrailingIndicatorRow(oldRows[len(oldRows)-1]) {
+		tail := oldRows[len(oldRows)-1]
+		next := append(oldRows, tail)
+		next[len(next)-2] = r
+		s.commitTailMutation(oldRows, next, len(next)-2)
 	} else {
-		s.rows.Set(append(rows, r))
+		next := append(oldRows, r)
+		s.commitTailMutation(oldRows, next, len(oldRows))
 	}
 	if r != nil && r.kind != "prompt" && r.kind != "busy" && s.ws != nil {
 		s.ws.bumpSearchRevIfActive()

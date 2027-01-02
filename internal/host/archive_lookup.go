@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 )
@@ -26,7 +27,7 @@ func (s *FileArchiveStore) LookupSessionID(ctx context.Context, namespace, id st
 	ns := strings.TrimSpace(namespace)
 	dir := filepath.Join(s.dir, scopeDirName(ns))
 	files, err := s.readScopeEntries(dir)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return SessionKey{}, false, nil
 	}
 	if err != nil {

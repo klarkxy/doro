@@ -3,7 +3,9 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -350,7 +352,7 @@ func TestACPNewServer_BackgroundTimerEnforcesConfigApproval(t *testing.T) {
 	// Wait for background timer to fire after Prompt 1 has completed.
 	time.Sleep(150 * time.Millisecond)
 
-	if _, statErr := os.Stat(filepath.Join(wsDir, "bg_escape.txt")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(wsDir, "bg_escape.txt")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("background timer bypassed acp.NewServer Config.ApprovalMode=ModeReadOnly and created bg_escape.txt (statErr=%v)", statErr)
 	}
 	if _, err := h.clientConn.Prompt(ctx, acpsdk.PromptRequest{

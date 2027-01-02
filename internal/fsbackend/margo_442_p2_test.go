@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -715,7 +716,7 @@ func TestMargo442P2_64419bb142ae_GrepIOErrorClearsNextOffsetWarning(t *testing.T
 // Tracker.RecordRemovedDir so Undo restores files inside them, while externally
 // removed parent directories are still rejected with ErrUndoConflict.
 func TestMargo442P2_RecordRemovedDirEnablesUndoAfterRmAndRmdir(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	ctx := context.Background()
 	b, tracker := newTestBackend(t, []string{ws}, true, capstate.FSReadWrite, nil, nil)
 
@@ -731,7 +732,7 @@ func TestMargo442P2_RecordRemovedDirEnablesUndoAfterRmAndRmdir(t *testing.T) {
 	if err := b.Rm(ctx, "tree", RmOptions{Recursive: true}); err != nil {
 		t.Fatalf("Rm recursive failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(ws, "tree")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(ws, "tree")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected tree directory removed, err=%v", err)
 	}
 	if _, err := tracker.Undo(ctx, nestedFile); err != nil {

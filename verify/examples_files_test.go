@@ -1,7 +1,9 @@
 package verify
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,7 +72,7 @@ func TestExamplesAnalysis(t *testing.T) {
 		})
 		if _, err := os.ReadDir(blocked); err == nil {
 			t.Skip("this user can list a mode-0000 directory")
-		} else if !os.IsPermission(err) {
+		} else if !errors.Is(err, fs.ErrPermission) {
 			t.Fatal(err)
 		}
 		ws.reject(t, 1, "blocked", summarize...)

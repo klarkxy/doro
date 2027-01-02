@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -99,7 +100,7 @@ func (w *workspace) fsRead(ctx context.Context, args []any) (any, error) {
 
 	info, err := os.Stat(absPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("file not found: %q", displayPath)
 		} else {
 			err = fmt.Errorf("cannot read %q", displayPath)

@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -188,7 +188,7 @@ func ParseModelCatalog(data []byte) (*ModelCatalog, error) {
 	if totalModels == 0 {
 		return nil, errors.New("model catalog snapshot contains no models")
 	}
-	sort.Strings(providerOrder)
+	slices.Sort(providerOrder)
 
 	return &ModelCatalog{
 		snapshot:      snap,

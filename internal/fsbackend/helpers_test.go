@@ -18,7 +18,7 @@ import (
 )
 
 func TestDoroEdit_CapabilitiesApprovalDryRunAndUndo(t *testing.T) {
-	ws := t.TempDir()
+	ws := canonicalTempDir(t)
 	appPath := filepath.Join(ws, "app.go")
 	orig := "package app\n\nfunc Answer() int { return 41 }\n"
 	if err := os.WriteFile(appPath, []byte(orig), 0o600); err != nil {

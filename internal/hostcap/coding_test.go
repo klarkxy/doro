@@ -3,6 +3,7 @@ package hostcap
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -561,7 +562,7 @@ func TestCodingPresetListAndGrepBlockEscapingDirLinksAndJunctions(t *testing.T) 
 			t.Fatalf("error for %s leaked host path: %q", code, rBad.Error.Message)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("escaping junction write created file outside workspace!")
 	}
 }

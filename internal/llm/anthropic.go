@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -405,7 +405,7 @@ func (c *anthropicClient) Stream(ctx context.Context, req Request, emit func(Eve
 	for idx := range blocks {
 		indices = append(indices, idx)
 	}
-	sort.Ints(indices)
+	slices.Sort(indices)
 
 	var textSB, thinkingSB strings.Builder
 	for _, idx := range indices {

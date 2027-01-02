@@ -1044,11 +1044,7 @@ func executeChildProcess(
 		if len(cmdArgs) > 0 {
 			fullCmd = file + " " + strings.Join(cmdArgs, " ")
 		}
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(runCtx, "cmd.exe", "/d", "/s", "/c", fullCmd)
-		} else {
-			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", fullCmd)
-		}
+		cmd = buildShellCommand(runCtx, fullCmd)
 	} else {
 		cmd = exec.CommandContext(runCtx, resolvedCmd, cmdArgs...)
 		if len(cmd.Args) > 0 {
@@ -1258,6 +1254,14 @@ func executeChildProcess(
 		"errCode":   errCode,
 		"errMsg":    errMsg,
 	}, nil
+}
+
+// formatWindowsShellCmdLine builds the verbatim command line passed to cmd.exe
+// via SysProcAttr.CmdLine. Under /d /s /c, cmd.exe strips only the outermost
+// pair of double quotes, preserving embedded quotes in paths and arguments
+// without MSVCRT backslash escaping.
+func formatWindowsShellCmdLine(fullCmd string) string {
+	return `cmd.exe /d /s /c "` + fullCmd + `"`
 }
 
 func classifyStartErrorCode(err error) string {

@@ -1122,6 +1122,17 @@ func (b *cliWindowBackend) ListFileDiffs() []filediff.FileDiff {
 	return ws.Tracker().ListChanges()
 }
 
+func (b *cliWindowBackend) ListFileDiffMetadata() []filediff.FileDiff {
+	if b == nil || b.getActiveState == nil {
+		return nil
+	}
+	ws, _ := b.getActiveState()
+	if ws == nil || ws.Tracker() == nil {
+		return nil
+	}
+	return ws.Tracker().ListChangesMetadata()
+}
+
 func (b *cliWindowBackend) DiffAbsPath(id string) (string, bool) {
 	if b == nil || b.getActiveState == nil {
 		return "", false
@@ -1278,7 +1289,7 @@ func (b *cliWindowBackend) Submit(ctx context.Context, req console.SubmitRequest
 }
 
 func snapshotTrackerDiffVersions(tr *filediff.Tracker) map[string]string {
-	changes := tr.ListChanges()
+	changes := tr.ListChangesMetadata()
 	out := make(map[string]string, len(changes))
 	for _, ch := range changes {
 		out[ch.Path] = ch.ChangeType + ":" + ch.NewVersion
@@ -1287,7 +1298,7 @@ func snapshotTrackerDiffVersions(tr *filediff.Tracker) map[string]string {
 }
 
 func collectNewTrackerDiffs(tr *filediff.Tracker, before map[string]string) []filediff.FileDiff {
-	changes := tr.ListChanges()
+	changes := tr.ListChangesMetadata()
 	if len(changes) == 0 {
 		return nil
 	}

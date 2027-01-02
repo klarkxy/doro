@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -208,7 +210,7 @@ func TestWindowCLI_FirstRunSetupSkipAndWrite0600NoSecretLeak(t *testing.T) {
 		if strings.TrimSpace(stdout.String()) != "42" {
 			t.Fatalf("pure REPL after skip stdout = %q, want 42 (stderr=%q)", stdout.String(), stderr.String())
 		}
-		if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("skipping setup must not write ~/.doro/config.json")
 		}
 	})
@@ -265,7 +267,7 @@ func TestWindowCLI_FirstRunSetupSkipAndWrite0600NoSecretLeak(t *testing.T) {
 				t.Fatalf("~/.doro/config.json mode = %#o, want 0600", perm)
 			}
 		}
-		if _, err := os.Stat(filepath.Join(wsDir, ".doro.json")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(wsDir, ".doro.json")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("first-run setup must NEVER write workspace .doro.json")
 		}
 
@@ -719,7 +721,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		if code := app.Run(nil); code != ExitSyntaxError {
 			t.Fatalf("auto with blank base_url exit = %d, want 2 (stderr=%q)", code, stderr.String())
 		}
-		if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(homeDir, ".doro", "config.json")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("invalid auto config must NOT be written to ~/.doro/config.json")
 		}
 	})
@@ -739,7 +741,7 @@ func TestWindowCLI_MargoRegressionFixes(t *testing.T) {
 		if strings.TrimSpace(stdout.String()) != "7" {
 			t.Fatalf("stdout = %q, want 7", stdout.String())
 		}
-		if _, err := os.Stat(filepath.Join(wsDir, ".config", "doro", "config.json")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(wsDir, ".config", "doro", "config.json")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("must never write relative .config/doro/config.json into workspace")
 		}
 	})

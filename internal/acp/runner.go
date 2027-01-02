@@ -191,7 +191,7 @@ func (r *hostSessionRunner) TaskStateProvider(initialProjectCtx *projectctx.Cont
 			snap.ProjectRoot = filepath.ToSlash(r.cwd)
 		}
 		if ws != nil && ws.Tracker() != nil {
-			for _, ch := range ws.Tracker().ListChanges() {
+			for _, ch := range ws.Tracker().ListChangesMetadata() {
 				tag := "M"
 				switch ch.ChangeType {
 				case "created":
@@ -259,7 +259,7 @@ func (r *hostSessionRunner) resumeMetadata() host.ResumeMetadata {
 		absResolver, _ := any(tracker).(trackerAbsPathResolver)
 		hashResolver, _ := any(tracker).(trackerLastWrittenHasher)
 		activeCWD := strings.TrimSpace(ws.CWD())
-		for _, ch := range tracker.ListChanges() {
+		for _, ch := range tracker.ListChangesMetadata() {
 			var canonicalAbs string
 			if absResolver != nil && ch.ID != "" {
 				if p, ok := absResolver.AbsPathByID(ch.ID); ok && strings.TrimSpace(p) != "" {
@@ -405,7 +405,7 @@ func snapshotPreCallDiffs(ws *hostcap.WindowState) map[string]preCallFileSnapsho
 		return nil
 	}
 	tracker := ws.Tracker()
-	changes := tracker.ListChanges()
+	changes := tracker.ListChangesMetadata()
 	if len(changes) == 0 {
 		return nil
 	}
@@ -433,7 +433,7 @@ func collectTurnDiffs(ws *hostcap.WindowState, before map[string]preCallFileSnap
 		return nil
 	}
 	tracker := ws.Tracker()
-	changes := tracker.ListChanges()
+	changes := tracker.ListChangesMetadata()
 	if len(changes) == 0 {
 		return nil
 	}

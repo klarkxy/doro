@@ -136,12 +136,13 @@ func LookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) (
 		pathExt, _ := getenv("PATHEXT")
 		exts := WindowsPathExts(pathExt)
 		findWin := func(base string) (string, string) {
+			sawDir := false
 			if filepath.Ext(base) != "" {
 				if fi, err := os.Stat(base); err == nil {
-					if fi.IsDir() {
-						return "", "EACCES"
+					if !fi.IsDir() {
+						return base, ""
 					}
-					return base, ""
+					sawDir = true
 				}
 			}
 			for _, ext := range exts {
@@ -149,6 +150,9 @@ func LookupCommand(cmdName, cwdAbs string, getenv func(string) (string, bool)) (
 				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
 					return cand, ""
 				}
+			}
+			if sawDir {
+				return "", "EACCES"
 			}
 			return "", "ENOENT"
 		}

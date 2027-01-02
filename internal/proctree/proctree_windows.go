@@ -269,12 +269,14 @@ func (h *Handle) Terminate() error {
 	}
 	h.mu.Lock()
 	h.terminated = true
-	job := h.job
-	h.mu.Unlock()
-	if job != 0 {
-		if err := windows.TerminateJobObject(job, 1); err == nil {
+	if h.job != 0 {
+		err := windows.TerminateJobObject(h.job, 1)
+		h.mu.Unlock()
+		if err == nil {
 			return nil
 		}
+	} else {
+		h.mu.Unlock()
 	}
 	if h.cmd != nil && h.cmd.Process != nil {
 		return h.cmd.Process.Kill()
@@ -312,10 +314,10 @@ func (h *Handle) Close(killTree bool) {
 		return
 	}
 	h.mu.Lock()
-	job := h.job
-	h.job = 0
-	h.mu.Unlock()
-	if job != 0 {
+	defer h.mu.Unlock()
+	if h.job != 0 {
+		job := h.job
+		h.job = 0
 		if killTree {
 			_ = windows.TerminateJobObject(job, 1)
 		} else {
@@ -329,4 +331,17 @@ func (h *Handle) Close(killTree bool) {
 		}
 		_ = windows.CloseHandle(job)
 	}
+}
+
+func wrapErr(prefix, msg string, err error) error {
+	if prefix != "" {
+		if err != nil {
+			return fmt.Errorf("%s: %s: %w", prefix, msg, err)
+		}
+		return fmt.Errorf("%s: %s", prefix, msg)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	return fmt.Errorf("%s", msg)
 }

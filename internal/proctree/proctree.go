@@ -2,8 +2,6 @@
 // (Windows Job Objects and Unix process groups) shared by hostcap and bgproc.
 package proctree
 
-import "fmt"
-
 // Options controls how Prepare configures and manages a child process tree.
 type Options struct {
 	// FailClosed causes Prepare and AfterStart to return errors instead of
@@ -19,17 +17,4 @@ type Options struct {
 
 	// ErrorPrefix optionally prefixes returned errors (for example "bgproc").
 	ErrorPrefix string
-}
-
-func wrapErr(prefix, msg string, err error) error {
-	if prefix != "" {
-		if err != nil {
-			return fmt.Errorf("%s: %s: %w", prefix, msg, err)
-		}
-		return fmt.Errorf("%s: %s", prefix, msg)
-	}
-	if err != nil {
-		return fmt.Errorf("%s: %w", msg, err)
-	}
-	return fmt.Errorf("%s", msg)
 }
